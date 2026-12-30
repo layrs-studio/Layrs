@@ -1,18 +1,18 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { nativeRemote } from "../tauri";
+import { isTokenInClear, tokenPlace, type CredentialStore } from "./credentialStore";
 import { explainError, type ErrorContext } from "./errors";
 import {
   lastOrigin,
   normalizeOrigin,
-  readActivity,
   rememberAuthority,
   rememberOrigin,
   rememberedAuthority,
   rememberedOrigin,
-  saveActivity,
   type ActivityEntry,
   type ActivityKind,
 } from "./serverMemory";
+import { changedFolder, describeFailure, describeSuccess, useTransfers, type Notice, type OperationReply, type Transfer } from "./transfers";
 
 export type RemoteAction = { action: string; [key: string]: unknown };
 export type RemoteIdentity = { root: string; origin: string; principalId: string };
@@ -21,7 +21,7 @@ export type Session =
   | { state: "none" }
   | { state: "unknown" }
   | { state: "checking" }
-  | { state: "connected"; principalId: string; displayName?: string }
+  | { state: "connected"; principalId: string; displayName?: string; credentialStore?: CredentialStore }
   | { state: "signedOut"; reason?: string }
   | { state: "unreachable"; reason: string };
 
@@ -34,30 +34,16 @@ export type Login = {
   error?: string;
 };
 
-export type Transfer = {
-  entryId: string;
-  transferId: string | null;
-  kind: ActivityKind;
-  label: string;
-  startedAt: string;
-  steps: string[];
-  cancelling: boolean;
-};
-
-export type Notice = { tone: "success" | "info" | "warning" | "danger"; title: string; body?: string; detail?: string };
-
-type Reply = {
+type Reply = OperationReply & {
   status?: string;
   principalId?: string;
   principal_id?: string;
   display_name?: string;
+  credentialStore?: CredentialStore;
   userCode?: string;
   verificationUri?: string;
   expiresIn?: number;
   interval?: number;
-  receipt?: { status: string };
-  received?: { divergent: boolean };
-  state?: { worktree: { checkoutRoot: string } };
 };
 
 type OperateSpec = {
@@ -67,7 +53,16 @@ type OperateSpec = {
   busy: string;
   context: ErrorContext;
   cancellable?: boolean;
+  /** Keeps the preferences of the folder it made, before that folder opens. */
+  remember?: () => void;
 };
+
+const connectedAs = (reply: Reply): Session => ({
+  state: "connected",
+  principalId: reply.principalId || reply.principal_id || "",
+  displayName: reply.display_name || undefined,
+  credentialStore: reply.credentialStore,
+});
 
 type RemoteApi = {
   root: string;
@@ -94,7 +89,7 @@ type RemoteApi = {
   /** Server operation under the foreground lock, recorded in the activity log. */
   operate: <T extends Reply>(spec: OperateSpec, action: RemoteAction) => Promise<T | null>;
   /** Records an operation driven by another lock owner (limited access). Rethrows failures. */
-  track: <T>(spec: Omit<OperateSpec, "busy">, work: () => Promise<T>, describe: (result: T) => Pick<Notice, "tone" | "title" | "body"> & { unconfirmed?: boolean }) => Promise<T>;
+  track: <T>(spec: Pick<OperateSpec, "kind" | "label" | "context">, work: () => Promise<T>, describe: (result: T) => Pick<Notice, "tone" | "title" | "body"> & { unconfirmed?: boolean }) => Promise<T>;
   cancelTransfer: () => Promise<void>;
   /** Raw authenticated call for embedded team surfaces. */
   transport: <T>(action: RemoteAction, identity?: RemoteIdentity) => Promise<T>;
@@ -106,10 +101,6 @@ export function useRemote() {
   const value = useContext(RemoteContext);
   if (!value) throw new Error("useRemote must be used inside <RemoteProvider>");
   return value;
-}
-
-function newId() {
-  return crypto.randomUUID();
 }
 
 /** Per-folder server connection, transfers and their activity log. */
@@ -136,13 +127,10 @@ export function RemoteProvider({
   const [session, setSession] = useState<Session>(() => ((rememberedOrigin(root) || lastOrigin()) ? { state: "unknown" } : { state: "none" }));
   const [epoch, setEpoch] = useState(0);
   const [login, setLogin] = useState<Login | null>(null);
-  const [transfer, setTransfer] = useState<Transfer | null>(null);
-  const [activity, setActivity] = useState<ActivityEntry[]>(() => readActivity(root));
   const [notice, setNotice] = useState<Notice | null>(null);
   const generation = useRef(0);
   const inFlight = useRef(false);
   const polling = useRef(false);
-  const current = useRef<Transfer | null>(null);
   const config = useRef({ root, origin, authority });
   config.current = { root, origin, authority };
 
@@ -157,34 +145,21 @@ export function RemoteProvider({
     return nativeRemote<T>(target.root, { origin: target.origin, caPem: target.authority || null, expectedPrincipalId, action });
   }, []);
 
-  const record = useCallback((entry: ActivityEntry) => {
-    const key = config.current.root;
-    saveActivity(key, entry);
-    setActivity(readActivity(key));
-  }, []);
-
-  // A transfer still marked running belongs to a Layrs process that stopped.
-  useEffect(() => {
-    const entries = readActivity(root);
-    for (const entry of entries.filter((item) => item.outcome === "running")) {
-      saveActivity(root, {
-        ...entry,
-        outcome: "interrupted",
-        endedAt: entry.endedAt ?? new Date().toISOString(),
-        message:
-          entry.kind === "publish" || entry.kind === "publishIntegrate" || entry.kind === "candidates"
-            ? "Layrs s’est arrêté pendant cette publication. Relancez Publier : la même publication est rejouée pour connaître son résultat, sans doublon. Vos captures locales sont conservées."
-            : "Layrs s’est arrêté pendant ce transfert. Les fichiers locaux n’ont été remplacés qu’après vérification ; relancez l’opération si besoin.",
-      });
-    }
-    setActivity(readActivity(root));
-  }, [root]);
+  const { transfer, activity, begin, cancel } = useTransfers(root);
 
   const invalidate = useCallback(() => {
     generation.current++;
     polling.current = false;
     setEpoch((value) => value + 1);
   }, []);
+
+  /** Tells the page without a folder which server and session this one has now. */
+  const announce = useCallback(
+    (checked?: Session) => {
+      if (root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: config.current.origin, session: checked } }));
+    },
+    [root, announceConnection],
+  );
 
   const check = useCallback(async () => {
     const target = config.current;
@@ -194,35 +169,42 @@ export function RemoteProvider({
     }
     const version = generation.current;
     setSession({ state: "checking" });
+    let next: Session;
     try {
-      const reply = await call<Reply>({ action: "whoami" }, target);
-      if (version !== generation.current) return;
-      setSession({ state: "connected", principalId: reply.principalId || reply.principal_id || "", displayName: reply.display_name || undefined });
-      rememberOrigin(target.root, target.origin);
-      if (target.root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: target.origin } }));
+      next = connectedAs(await call<Reply>({ action: "whoami" }, target));
     } catch (cause) {
-      if (version !== generation.current) return;
       const explained = explainError(cause, "session");
-      setSession(explained.signedOut ? { state: "signedOut" } : { state: "unreachable", reason: explained.detail });
-      if (target.root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: target.origin } }));
+      next = explained.signedOut ? { state: "signedOut" } : { state: "unreachable", reason: explained.detail };
     }
-  }, [call, announceConnection]);
+    if (version !== generation.current) return;
+    setSession(next);
+    if (next.state === "connected") rememberOrigin(target.root, target.origin);
+    announce(next);
+  }, [call, announce]);
+
+  /** Another server or another certificate: every earlier answer is void. */
+  const connectTo = useCallback(
+    (origin: string, authority: string) => {
+      // Callers may start a login right away, before the next render.
+      config.current = { ...config.current, origin, authority };
+      invalidate();
+      setOrigin(origin);
+      setAuthority(authority);
+      setSession(origin ? { state: "unknown" } : { state: "none" });
+    },
+    [invalidate],
+  );
 
   const chooseServer = useCallback(
     (value: string) => {
       const next = normalizeOrigin(value);
       if (fixed || next === config.current.origin) return;
-      // Callers may start a login right away, before the next render.
-      config.current = { ...config.current, origin: next, authority: rememberedAuthority(next) };
-      invalidate();
+      connectTo(next, rememberedAuthority(next));
       setLogin(null);
       setNotice(null);
-      setOrigin(next);
-      setAuthority(rememberedAuthority(next));
-      setSession(next ? { state: "unknown" } : { state: "none" });
-      if (root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: next } }));
+      announce();
     },
-    [fixed, invalidate, root, announceConnection],
+    [fixed, connectTo, announce],
   );
 
   const bindOrigin = useCallback(
@@ -230,26 +212,20 @@ export function RemoteProvider({
       const next = normalizeOrigin(value);
       setFixed(true);
       if (next === config.current.origin) return;
-      config.current = { ...config.current, origin: next, authority: rememberedAuthority(next) };
-      invalidate();
+      connectTo(next, rememberedAuthority(next));
       setLogin(null);
-      setOrigin(next);
-      setAuthority(rememberedAuthority(next));
-      setSession(next ? { state: "unknown" } : { state: "none" });
     },
-    [invalidate],
+    [connectTo],
   );
 
   const saveAuthority = useCallback(
     (pem: string) => {
-      rememberAuthority(config.current.origin, pem);
-      config.current = { ...config.current, authority: pem.trim() ? pem : "" };
-      setAuthority(pem.trim() ? pem : "");
-      invalidate();
-      setSession(config.current.origin ? { state: "unknown" } : { state: "none" });
-      if (root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: config.current.origin } }));
+      const { origin } = config.current;
+      rememberAuthority(origin, pem);
+      connectTo(origin, pem.trim() ? pem : "");
+      announce();
     },
-    [invalidate, root, announceConnection],
+    [connectTo, announce],
   );
 
   // Read-only session check whenever the server or its certificate changes.
@@ -261,21 +237,19 @@ export function RemoteProvider({
   useEffect(() => {
     if (root || announceConnection) return;
     const update = (event: Event) => {
-      const next = (event as CustomEvent<{ origin?: string }>).detail?.origin;
+      const { origin: next, session: checked } = (event as CustomEvent<{ origin?: string; session?: Session }>).detail ?? {};
       if (!next) return;
-      if (next !== config.current.origin) chooseServer(next);
-      else if (rememberedAuthority(next) !== config.current.authority) {
-        const authority = rememberedAuthority(next);
-        config.current = { ...config.current, authority };
-        invalidate();
-        setAuthority(authority);
-        setSession({ state: "unknown" });
-      }
-      else { invalidate(); void check(); }
+      if (next !== config.current.origin) return chooseServer(next);
+      const authority = rememberedAuthority(next);
+      if (authority !== config.current.authority) return connectTo(next, authority);
+      invalidate();
+      // The folder has just asked the same server with the same token: same answer.
+      if (checked) setSession(checked);
+      else void check();
     };
     window.addEventListener("layrs-remote-changed", update);
     return () => window.removeEventListener("layrs-remote-changed", update);
-  }, [root, announceConnection, chooseServer, invalidate, check]);
+  }, [root, announceConnection, chooseServer, connectTo, invalidate, check]);
 
   const startLogin = useCallback(async () => {
     const target = config.current;
@@ -320,10 +294,10 @@ export function RemoteProvider({
       if (reply.status === "authorized") {
         setLogin(null);
         setEpoch((value) => value + 1);
-        setSession({ state: "connected", principalId: reply.principalId || reply.principal_id || "" });
-        setNotice({ tone: "success", title: "Connexion autorisée.", body: "Le jeton est conservé dans le coffre du système." });
+        setSession(connectedAs(reply));
+        setNotice({ tone: isTokenInClear(reply.credentialStore) ? "warning" : "success", title: "Connexion autorisée.", body: tokenPlace(reply.credentialStore) });
         rememberOrigin(config.current.root, config.current.origin);
-        if (root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: config.current.origin } }));
+        announce();
         void check();
       } else {
         setLogin((value) => value && { ...value, status: "waiting", interval: Math.max(value.interval, reply.interval ?? value.interval) });
@@ -341,7 +315,7 @@ export function RemoteProvider({
     } finally {
       if (version === generation.current) polling.current = false;
     }
-  }, [call, check, login, root, announceConnection]);
+  }, [call, check, login, announce]);
 
   // Bounded automatic check at the interval requested by the server.
   useEffect(() => {
@@ -364,49 +338,34 @@ export function RemoteProvider({
       await call({ action: "logout" });
       invalidate();
       setSession({ state: "signedOut" });
-      if (root || announceConnection) window.dispatchEvent(new CustomEvent("layrs-remote-changed", { detail: { origin: config.current.origin } }));
-      setNotice({ tone: "info", title: "Session révoquée.", body: "Le jeton de cet ordinateur a été supprimé du coffre du système." });
+      announce();
+      setNotice({ tone: "info", title: "Session révoquée.", body: "Le jeton de cet ordinateur a été supprimé." });
     } catch (cause) {
       const explained = explainError(cause, "session");
       setNotice({ tone: "danger", title: "La déconnexion n’a pas abouti.", body: "Le jeton est conservé pour réessayer la révocation.", detail: explained.detail });
     } finally {
       inFlight.current = false;
     }
-  }, [call, invalidate, root, announceConnection]);
+  }, [call, invalidate, announce]);
 
   const track = useCallback<RemoteApi["track"]>(
     async (spec, work, describe) => {
-      const entry: ActivityEntry = {
-        id: newId(),
-        kind: spec.kind,
-        label: spec.label,
-        origin: config.current.origin,
-        startedAt: new Date().toISOString(),
-        outcome: "running",
-        steps: ["Démarré"],
-      };
-      record(entry);
+      const finish = begin({ ...spec, origin: config.current.origin });
       setNotice(null);
-      const view: Transfer = { entryId: entry.id, transferId: null, kind: spec.kind, label: spec.label, startedAt: entry.startedAt, steps: entry.steps, cancelling: false };
-      current.current = view;
-      setTransfer(view);
       try {
         const result = await work();
-        const described = describe(result);
-        record({ ...entry, endedAt: new Date().toISOString(), outcome: described.unconfirmed ? "unconfirmed" : "success", message: described.title, steps: [...(current.current?.steps ?? entry.steps), "Terminé"] });
-        setNotice({ tone: described.tone, title: described.title, body: described.body });
+        const { unconfirmed, ...described } = describe(result);
+        finish(unconfirmed ? "unconfirmed" : "success", described.title, "Terminé");
+        setNotice(described);
         return result;
       } catch (cause) {
-        const explained = explainError(cause, spec.context);
-        record({ ...entry, endedAt: new Date().toISOString(), outcome: explained.unconfirmed ? "unconfirmed" : "failed", message: explained.title, steps: [...(current.current?.steps ?? entry.steps), "Échec"] });
-        setNotice({ tone: explained.unconfirmed ? "warning" : "danger", title: explained.title, body: explained.body, detail: explained.detail });
+        const failure = describeFailure(cause, spec.context);
+        finish(failure.outcome, failure.notice.title, failure.lastStep);
+        setNotice(failure.notice);
         throw cause;
-      } finally {
-        current.current = null;
-        setTransfer(null);
       }
     },
-    [record],
+    [begin],
   );
 
   const operate = useCallback<RemoteApi["operate"]>(
@@ -417,21 +376,8 @@ export function RemoteProvider({
       if (!acquire(spec.busy)) return null;
       inFlight.current = true;
       setNotice(null);
-      const transferId = spec.cancellable ? newId() : null;
-      const entry: ActivityEntry = {
-        id: newId(),
-        kind: spec.kind,
-        label: spec.label,
-        origin: target.origin,
-        startedAt: new Date().toISOString(),
-        outcome: "running",
-        steps: [spec.cancellable ? "Transfert démarré, annulable" : "Démarré"],
-      };
-      record(entry);
-      const view: Transfer = { entryId: entry.id, transferId, kind: spec.kind, label: spec.label, startedAt: entry.startedAt, steps: entry.steps, cancelling: false };
-      current.current = view;
-      setTransfer(view);
-      let changed: string | undefined;
+      const transferId = spec.cancellable ? crypto.randomUUID() : null;
+      const finish = begin({ ...spec, origin: target.origin, transferId });
       let result: T | null = null;
       try {
         const request = transferId ? { ...action, action: `${action.action}Cancellable`, transferId } : action;
@@ -440,92 +386,31 @@ export function RemoteProvider({
           throw new Error(
             "Publication refusée. Recevez la vue actuelle, puis vérifiez les droits, les protections et les têtes avant un nouvel essai.",
           );
-        const title =
-          action.action === "publishCandidates"
-            ? "Captures candidates admises. Les têtes distantes restent inchangées ; prévisualisez maintenant votre choix."
-            : action.action === "publish"
-              ? "Publication confirmée par le serveur."
-              : reply.received?.divergent
-                ? "Réception terminée. Plusieurs têtes sont conservées ; une intégration reste nécessaire."
-                : action.action === "receive"
-                  ? "Réception terminée et vérifiée."
-                  : action.action === "clone" || action.action === "cloneProjection" || action.action === "cloneProjectionSelected"
-                    ? "Projet récupéré et vérifié."
-                    : action.action === "provision"
-                      ? "Projet créé sur le serveur."
-                      : action.action === "migrateProjection"
-                        ? "Accès limité créé. Ce dossier et son historique sont conservés."
-                        : "Opération terminée.";
-        const body =
-          action.action === "publish"
-            ? "Le reçu du serveur est appliqué sur cet ordinateur."
-            : reply.received?.divergent
-              ? "Préparez une fusion pour réunir les têtes."
-              : undefined;
-        record({ ...entry, endedAt: new Date().toISOString(), outcome: "success", message: title, steps: [...(current.current?.steps ?? entry.steps), "Terminé"] });
-        setNotice({ tone: reply.received?.divergent ? "warning" : "success", title, body });
-        if (["clone", "cloneProjection", "cloneProjectionSelected", "receive", "publish", "provision"].includes(action.action))
-          changed = reply.state?.worktree.checkoutRoot || target.root;
-        if (action.action === "migrateProjection") changed = String(action.destination);
+        const notice = describeSuccess(action.action, reply);
+        finish("success", notice.title, "Terminé");
+        setNotice(notice);
+        spec.remember?.();
         result = reply;
       } catch (cause) {
-        const explained = explainError(cause, spec.context);
-        if (explained.signedOut) {
+        const failure = describeFailure(cause, spec.context);
+        if (failure.signedOut) {
           invalidate();
           setSession({ state: "signedOut" });
         }
-        record({
-          ...entry,
-          endedAt: new Date().toISOString(),
-          outcome: explained.cancelled ? "cancelled" : explained.unconfirmed ? "unconfirmed" : "failed",
-          message: explained.title,
-          steps: [...(current.current?.steps ?? entry.steps), explained.cancelled ? "Annulé" : "Échec"],
-        });
-        setNotice({
-          tone: explained.cancelled ? "info" : explained.unconfirmed ? "warning" : "danger",
-          title: explained.title,
-          body: explained.body,
-          detail: explained.cancelled ? undefined : explained.detail,
-        });
+        finish(failure.outcome, failure.notice.title, failure.lastStep);
+        setNotice(failure.notice);
       } finally {
-        current.current = null;
-        setTransfer(null);
         inFlight.current = false;
         release();
       }
+      const changed = result && changedFolder(action, result, target.root);
       if (changed) onChanged(changed);
       return result;
     },
-    [acquire, call, invalidate, onChanged, record, release, session],
+    [acquire, begin, call, invalidate, onChanged, release, session],
   );
 
-  const cancelTransfer = useCallback(async () => {
-    const active = current.current;
-    if (!active?.transferId || active.cancelling) return;
-    const update = (step: string, cancelling: boolean) => {
-      if (current.current?.entryId !== active.entryId) return;
-      const next = { ...current.current, cancelling, steps: [...current.current.steps, step] };
-      current.current = next;
-      setTransfer(next);
-    };
-    update("Arrêt demandé", true);
-    try {
-      const result = await call<{ status: string }>({ action: "cancelTransfer", transferId: active.transferId });
-      const publication = active.kind === "publish" || active.kind === "publishIntegrate" || active.kind === "candidates";
-      update(
-        result.status === "tooLate"
-          ? publication
-            ? "La publication a déjà été engagée ; attendez son reçu."
-            : "L’application locale a déjà commencé ; attendez son résultat."
-          : result.status === "notFound"
-            ? "Annulation indisponible pour le moment. Réessayez si le transfert reste actif."
-            : "Arrêt demandé. Le résultat du transfert précisera si l’annulation a pu être effectuée.",
-        result.status !== "notFound",
-      );
-    } catch (cause) {
-      update(`Demande d’arrêt non transmise : ${explainError(cause, "remote").title}`, false);
-    }
-  }, [call]);
+  const cancelTransfer = useCallback(() => cancel((transferId) => call({ action: "cancelTransfer", transferId })), [call, cancel]);
 
   const transport = useCallback(<T,>(action: RemoteAction, identity?: RemoteIdentity) => {
     const target = config.current;

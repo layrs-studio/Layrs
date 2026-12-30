@@ -2,12 +2,11 @@
  * Non-secret server preferences of this computer: which server a project
  * talks to, the public certificate authority trusted for a server, the
  * remote Layer targeted by a limited-access folder, and a short log of
- * transfers. Access tokens never pass through here: they stay in the OS
- * credential store, managed by the native side.
+ * transfers. Access tokens never pass through here: the native side keeps
+ * them.
  */
 
 const STORAGE_KEY = "layrs.desktop.servers.v1";
-const LEGACY_ORIGIN_KEY = "layrs.native.origin";
 const ACTIVITY_LIMIT = 20;
 const PEM_LIMIT = 64 * 1024;
 
@@ -84,13 +83,7 @@ export function hostOf(origin: string) {
 }
 
 export function lastOrigin(): string {
-  const memory = read();
-  if (memory.last) return memory.last;
-  try {
-    return normalizeOrigin(localStorage.getItem(LEGACY_ORIGIN_KEY) ?? "");
-  } catch {
-    return "";
-  }
+  return read().last ?? "";
 }
 
 export function rememberedOrigin(root: string): string {

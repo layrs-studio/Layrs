@@ -1,5 +1,4 @@
 use super::*;
-use layrs_core::scm::StepId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::{error::Error, fmt};
 use url::Url;
@@ -115,6 +114,13 @@ impl ValidateV3 for ObjectDescriptor {
     }
 }
 
+fn ensure(holds: bool, code: &'static str, field: &'static str, message: &str) -> V3Result<()> {
+    if holds {
+        Ok(())
+    } else {
+        Err(V3ValidationError::new(code, field, message))
+    }
+}
 fn sorted_unique<T: Ord>(items: &[T], field: &'static str) -> V3Result<()> {
     if items.windows(2).any(|w| w[0] >= w[1]) {
         return Err(V3ValidationError::new(
@@ -163,157 +169,41 @@ fn absolute_transfer_url(
 
 impl ValidateV3 for SyncTransactionRequest {
     fn validate_v3(&self) -> V3Result<()> {
-        max_len(&self.steps, 10_000, "steps")?;
+        max_len(&self.steps, MAX_TRANSACTION_STEPS, "steps")?;
         max_len(&self.observations, 10_000, "observations")?;
-        max_len(&self.products, 10_000, "products")?;
-        if self.steps.is_empty()
-            && self.observations.is_empty()
-            && self.products.is_empty()
-            && self.view_mutation.is_none()
-            && self.policy_root_mutation.is_none()
-        {
-            return Err(V3ValidationError::new(
-                "invalid_request",
-                "transaction",
-                "semantic transaction is empty",
-            ));
-        }
+        max_len(&self.products, MAX_TRANSACTION_PRODUCTS, "products")?;
+        ensure(
+            !self.steps.is_empty()
+                || !self.observations.is_empty()
+                || !self.products.is_empty()
+                || self.view_mutation.is_some()
+                || self.policy_root_mutation.is_some(),
+            "invalid_request",
+            "transaction",
+            "semantic transaction is empty",
+        )?;
         let computed = self.computed_request_digest().map_err(|e| {
             V3ValidationError::new("canonicalization_failed", "requestDigest", e.to_string())
         })?;
-        if computed != self.request_digest {
-            return Err(V3ValidationError::new(
-                "request_digest_mismatch",
-                "requestDigest",
-                format!("computed {computed}"),
-            ));
-        }
-
-        let positions: BTreeMap<&StepId, usize> = self
-            .steps
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.id(), i))
-            .collect();
-        if positions.len() != self.steps.len() {
-            return Err(V3ValidationError::new(
-                "duplicate_identity",
-                "steps",
-                "duplicate Step ID",
-            ));
-        }
-        for (index, step) in self.steps.iter().enumerate() {
-            for parent in step.parent_step_ids() {
-                if positions.get(parent).is_some_and(|p| *p >= index) {
-                    return Err(V3ValidationError::new(
-                        "non_topological_steps",
-                        "steps",
-                        "parent must precede child",
-                    ));
-                }
-            }
-        }
-        let mut observation_ids = BTreeSet::new();
-        for observation in &self.observations {
-            if !observation_ids.insert(observation.id()) {
-                return Err(V3ValidationError::new(
-                    "duplicate_identity",
-                    "observations",
-                    "duplicate Observation ID",
-                ));
-            }
-        }
-        let product_positions: BTreeMap<&str, usize> = self
-            .products
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.logical_id(), i))
-            .collect();
-        if product_positions.len() != self.products.len() {
-            return Err(V3ValidationError::new(
-                "duplicate_identity",
-                "products",
-                "duplicate product logical identity",
-            ));
-        }
-        let mut product_objects = BTreeSet::new();
-        for (index, product) in self.products.iter().enumerate() {
-            if !product_objects.insert(product.object_id()) {
-                return Err(V3ValidationError::new(
-                    "duplicate_identity",
-                    "products",
-                    "duplicate product object identity",
-                ));
-            }
-            let (steps, products) = product.dependencies();
-            product.validate_v3()?;
-            if product.record_space_id() != &self.space_id {
-                return Err(V3ValidationError::new(
-                    "cross_space_reference",
-                    "products.record.spaceId",
-                    "product record belongs to another Space",
-                ));
-            }
-            sorted_unique(steps, "products.dependsOnStepIds")?;
-            sorted_unique(products, "products.dependsOnProductIds")?;
-            for dependency in products {
-                // A Policy revision references its previously admitted version by
-                // exact object ID, while the projected logical ID stays the same.
-                // This is not an in-batch self dependency. Admission must verify
-                // the predecessor outside the batch, including its immutable version.
-                let previous_policy_version = matches!(product,
-                    ProductEnvelope::Policy { previous_product_object_id, record, .. }
-                    if previous_product_object_id.as_ref().is_some_and(|id| id != product.object_id())
-                        && dependency.as_str() == record.policy_id.as_str());
-                if previous_policy_version {
-                    continue;
-                }
-                if product_positions
-                    .get(dependency.as_str())
-                    .is_some_and(|p| *p >= index)
-                {
-                    return Err(V3ValidationError::new(
-                        "non_topological_products",
-                        "products",
-                        "product dependency must precede dependent",
-                    ));
-                }
-            }
-        }
+        ensure(
+            computed == self.request_digest,
+            "request_digest_mismatch",
+            "requestDigest",
+            &format!("computed {computed}"),
+        )?;
+        self.validate_steps()?;
+        let observations: BTreeSet<_> = self.observations.iter().map(|o| o.id()).collect();
+        ensure(
+            observations.len() == self.observations.len(),
+            "duplicate_identity",
+            "observations",
+            "duplicate Observation ID",
+        )?;
+        self.validate_products()?;
         if let Some(mutation) = &self.view_mutation {
             mutation.validate_v3()?;
             for intent in &mutation.layer_mutations {
-                if let Some(decision_object_id) = &intent.decision_product_object_id {
-                    if let Some(product) = self
-                        .products
-                        .iter()
-                        .find(|product| product.object_id() == decision_object_id)
-                    {
-                        if product.decision_layer_id() != Some(&intent.layer_id) {
-                            return Err(V3ValidationError::new(
-                                "invalid_view_mutation",
-                                "decisionProductObjectId",
-                                "referenced object must be the exact Decision Product for this Layer",
-                            ));
-                        }
-                        if let (Some(decision), ProposedRepositoryView::Inline { view }) =
-                            (product.decision_record(), &mutation.proposed_view)
-                        {
-                            let proposed_heads = view
-                                .layer_heads()
-                                .iter()
-                                .find(|heads| heads.layer_id() == &intent.layer_id)
-                                .map_or(&[][..], |heads| heads.step_ids());
-                            if decision.chosen_head_step_ids != proposed_heads {
-                                return Err(V3ValidationError::new(
-                                    "invalid_view_mutation",
-                                    "decisionProductObjectId",
-                                    "Decision chosen heads must equal the proposed View heads for the Layer",
-                                ));
-                            }
-                        }
-                    }
-                }
+                self.validate_decision(intent, &mutation.proposed_view)?;
             }
         }
         if let Some(mutation) = &self.policy_root_mutation {
@@ -323,36 +213,98 @@ impl ValidateV3 for SyncTransactionRequest {
     }
 }
 
-impl ValidateV3 for SyncTransactionError {
-    fn validate_v3(&self) -> V3Result<()> {
-        if self.http_status != 409 || self.receipt_created {
-            return Err(V3ValidationError::new(
-                "invalid_transaction_error",
-                "httpStatus",
-                "pre-semantic transaction errors are HTTP 409 and never create receipts",
-            ));
+/// Every key with its place, when none is there twice.
+fn places<K: Ord>(keys: impl ExactSizeIterator<Item = K>) -> Option<BTreeMap<K, usize>> {
+    let count = keys.len();
+    let places: BTreeMap<_, _> = keys.enumerate().map(|(place, key)| (key, place)).collect();
+    (places.len() == count).then_some(places)
+}
+
+impl SyncTransactionRequest {
+    fn validate_steps(&self) -> V3Result<()> {
+        let places = places(self.steps.iter().map(|step| step.id())).ok_or_else(|| {
+            V3ValidationError::new("duplicate_identity", "steps", "duplicate Step ID")
+        })?;
+        for (index, step) in self.steps.iter().enumerate() {
+            for parent in step.parent_step_ids() {
+                ensure(
+                    places.get(parent).is_none_or(|place| *place < index),
+                    "non_topological_steps",
+                    "steps",
+                    "parent must precede child",
+                )?;
+            }
         }
-        if self.request_digest == self.expected_request_digest {
-            return Err(V3ValidationError::new(
-                "invalid_transaction_error",
-                "expectedRequestDigest",
-                "a digest mismatch requires two different digests",
-            ));
+        Ok(())
+    }
+
+    fn validate_products(&self) -> V3Result<()> {
+        let duplicate =
+            |message: &str| V3ValidationError::new("duplicate_identity", "products", message);
+        let places = places(self.products.iter().map(ProductEnvelope::logical_id))
+            .ok_or_else(|| duplicate("duplicate product logical identity"))?;
+        let mut objects = BTreeSet::new();
+        for (index, product) in self.products.iter().enumerate() {
+            if !objects.insert(product.object_id()) {
+                return Err(duplicate("duplicate product object identity"));
+            }
+            product.validate_v3()?;
+            ensure(
+                product.record_space_id() == &self.space_id,
+                "cross_space_reference",
+                "products.record.spaceId",
+                "product record belongs to another Space",
+            )?;
+            for dependency in product.dependencies().1 {
+                // A new version of a Policy names the one before, which has the
+                // same logical ID and is admitted already: not a dependency on
+                // itself. Admission verifies that version.
+                let previous_policy_version = matches!(product,
+                    ProductEnvelope::Policy { previous_product_object_id, record, .. }
+                    if previous_product_object_id.as_ref().is_some_and(|id| id != product.object_id())
+                        && dependency.as_str() == record.policy_id.as_str());
+                let place = places.get(dependency.as_str());
+                ensure(
+                    previous_policy_version || place.is_none_or(|place| *place < index),
+                    "non_topological_products",
+                    "products",
+                    "product dependency must precede dependent",
+                )?;
+            }
         }
-        match (self.code, self.existing_receipt_unchanged) {
-            (TransactionErrorCode::IdempotencyDigestMismatch, Some(true))
-            | (TransactionErrorCode::RequestDigestMismatch, None) => Ok(()),
-            (TransactionErrorCode::IdempotencyDigestMismatch, _) => Err(V3ValidationError::new(
-                "invalid_transaction_error",
-                "existingReceiptUnchanged",
-                "idempotency mismatch must affirm that the stored receipt remains unchanged",
-            )),
-            (TransactionErrorCode::RequestDigestMismatch, Some(_)) => Err(V3ValidationError::new(
-                "invalid_transaction_error",
-                "existingReceiptUnchanged",
-                "request digest mismatch occurs before any receipt lookup or creation",
-            )),
-        }
+        Ok(())
+    }
+
+    /// The Decision `intent` names, when this transaction brings it.
+    fn validate_decision(
+        &self,
+        intent: &LayerMutationIntent,
+        proposed: &ProposedRepositoryView,
+    ) -> V3Result<()> {
+        let named = intent.decision_product_object_id.as_ref();
+        let product = named.and_then(|id| self.products.iter().find(|p| p.object_id() == id));
+        let Some(product) = product else {
+            return Ok(());
+        };
+        ensure(
+            product.decision_layer_id() == Some(&intent.layer_id),
+            "invalid_view_mutation",
+            "decisionProductObjectId",
+            "referenced object must be the exact Decision Product for this Layer",
+        )?;
+        let (Some(decision), ProposedRepositoryView::Inline { view }) =
+            (product.decision_record(), proposed)
+        else {
+            return Ok(());
+        };
+        let mut heads = view.layer_heads().iter();
+        let heads = heads.find(|heads| heads.layer_id() == &intent.layer_id);
+        ensure(
+            decision.chosen_head_step_ids == heads.map_or(&[][..], |heads| heads.step_ids()),
+            "invalid_view_mutation",
+            "decisionProductObjectId",
+            "Decision chosen heads must equal the proposed View heads for the Layer",
+        )
     }
 }
 

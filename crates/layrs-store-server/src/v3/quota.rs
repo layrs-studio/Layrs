@@ -1,10 +1,10 @@
 //! Conservative logical CAS quotas. Reservations survive plan expiry until a
 //! future verified GC can prove their possible durable CAS orphans are gone.
-use super::{PgV3Repository, V3StoreError, V3StoreResult, pg_error};
+use super::{PgV3Repository, V3StoreError, V3StoreResult};
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::ObjectDescriptor;
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +36,9 @@ impl CasQuotas {
     }
 }
 
+/// The turn of one writer of this process.
+pub(crate) type BudgetWriter = tokio::sync::OwnedMutexGuard<()>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CasBudgetUsage {
@@ -49,17 +52,6 @@ pub struct CasBudgetUsage {
 /// Database credentials are the authority for this maintenance-only read.
 /// Do not expose it through an unauthenticated or ordinary-user HTTP endpoint.
 pub async fn read_cas_budget(
-    pool: &PgPool,
-    space: Option<&SpaceId>,
-) -> V3StoreResult<CasBudgetUsage> {
-    let mut tx = pool.begin().await.map_err(pg_error)?;
-    let result = usage(&mut tx, space, &[]).await?;
-    tx.commit().await.map_err(pg_error)?;
-    Ok(result)
-}
-
-/// Caller-owned transaction variant for authenticated administrator reads.
-pub async fn read_cas_budget_in(
     tx: &mut Transaction<'_, Postgres>,
     space: Option<&SpaceId>,
 ) -> V3StoreResult<CasBudgetUsage> {
@@ -67,19 +59,29 @@ pub async fn read_cas_budget_in(
 }
 
 impl PgV3Repository {
+    /// A transaction that holds the budget lock, and this process's writer
+    /// gate, which the caller keeps as long as the transaction: writers then
+    /// wait without a connection, and the one that runs always finds one more
+    /// for its authorizer and its reads.
+    pub(crate) async fn begin_writer(
+        &self,
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'static, Postgres>)> {
+        let writer = self.cas_budget_writer().await;
+        let mut tx = self.pool().begin().await?;
+        self.lock_cas_budget(&mut tx).await?;
+        Ok((writer, tx))
+    }
+
     /// Must precede identity, Space and catalogue row locks in writer paths.
     /// A transaction-scoped advisory lock works across processes and releases
     /// automatically on crash/rollback. All serving replicas need equal limits.
-    /// Writers acquire the repository's local gate before opening a SQL
-    /// transaction, so waiters cannot exhaust the pool needed by authorization.
     pub(crate) async fn lock_cas_budget(
         &self,
         tx: &mut Transaction<'_, Postgres>,
     ) -> V3StoreResult<()> {
         sqlx::query("SELECT pg_advisory_xact_lock(1818327410, 1903521652)")
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         Ok(())
     }
 
@@ -174,7 +176,7 @@ async fn usage(
             COALESCE(BOOL_OR(variants<>1),false) AS inconsistent
         FROM objects
     "#).bind(space.map(SpaceId::as_str)).bind(ids).bind(canonical).bind(encoded)
-        .bind(kinds).bind(compressions).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .bind(kinds).bind(compressions).fetch_one(&mut **tx).await?;
     if row.get::<bool, _>("inconsistent") {
         return Err(V3StoreError::CorruptObject(
             "inconsistent CAS reservation metadata".into(),

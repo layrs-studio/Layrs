@@ -5,8 +5,9 @@ use layrs_core::scm::{
 };
 use layrs_store::scm::CanonicalObject;
 use std::collections::BTreeMap;
+mod incremental;
 mod spool;
-pub(crate) use spool::SnapshotChunkSpool;
+pub use spool::SnapshotChunkSpool;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -16,9 +17,6 @@ pub struct SnapshotLimits {
     pub max_depth: usize,
     pub max_file_bytes: usize,
     pub max_total_bytes: usize,
-    /// Captures keep a file of 1 byte to 1 MiB as one `whole` chunk named
-    /// by its FileId: a Store of format 7 (council s13 Q5).
-    pub whole_files: bool,
 }
 impl Default for SnapshotLimits {
     fn default() -> Self {
@@ -27,17 +25,10 @@ impl Default for SnapshotLimits {
             max_depth: 128,
             max_file_bytes: 64 * 1024 * 1024,
             max_total_bytes: 256 * 1024 * 1024,
-            whole_files: false,
         }
     }
 }
 impl SnapshotLimits {
-    /// These limits for a Store that keeps small files `whole` (format 7).
-    pub fn with_whole_files(mut self, whole_files: bool) -> Self {
-        self.whole_files = whole_files;
-        self
-    }
-
     /// Logical limits for spool-backed paths: content is never held whole,
     /// so file and capture sizes are unbounded (ADR 0027); only the disk
     /// bounds them. In-memory callers deliberately retain the Default limits.
@@ -46,6 +37,16 @@ impl SnapshotLimits {
             max_file_bytes: usize::MAX,
             max_total_bytes: usize::MAX,
             ..Self::default()
+        }
+    }
+}
+impl From<SnapshotLimits> for layrs_store_local::scm_v1::checkout::CheckoutLimits {
+    fn from(limits: SnapshotLimits) -> Self {
+        Self {
+            max_entries: limits.max_entries,
+            max_depth: limits.max_depth,
+            max_file_bytes: limits.max_file_bytes,
+            max_total_bytes: limits.max_total_bytes,
         }
     }
 }
@@ -143,228 +144,6 @@ impl PreparedSnapshot {
         snapshot.chunks = Some(std::sync::Arc::new(chunks));
         Ok(snapshot)
     }
-    /// As `from_streaming_referencing`, building only the folders where
-    /// `entries` differs from `base` (and their ancestors): every other
-    /// folder keeps its base Tree, read from the base Tree of its parent
-    /// (`read_tree`), so a capture costs its changed folders, not the whole
-    /// checkout (council s20). `base_root` is the Tree of `base` as a
-    /// projection (no Tombstone, Conflict or empty folder: the caller
-    /// checked it). The same Trees as the full construction.
-    pub(super) fn incremental(
-        base: &[layrs_store_local::scm_v1::checkout::CheckoutProjectionEntry],
-        base_root: &TreeId,
-        entries: &[layrs_store_local::scm_v1::checkout::CheckoutProjectionEntry],
-        manifests: Vec<FileManifest>,
-        mut chunks: SnapshotChunkSpool,
-        read_tree: &mut dyn FnMut(&TreeId) -> Result<Tree>,
-    ) -> Result<Self> {
-        let _span = layrs_store_local::perf::span("snapshot.incremental");
-        fn folder_of(path: &str) -> &str {
-            path.rsplit_once('/').map_or("", |(folder, _)| folder)
-        }
-        // Folders holding a difference, with every ancestor.
-        let mut changed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        // A folder already marked has its ancestors marked.
-        fn mark<'a>(path: &'a str, changed: &mut std::collections::BTreeSet<&'a str>) {
-            let mut folder = folder_of(path);
-            while changed.insert(folder) && !folder.is_empty() {
-                folder = folder_of(folder);
-            }
-        }
-        let (mut left, mut right) = (base.iter().peekable(), entries.iter().peekable());
-        loop {
-            match (left.peek(), right.peek()) {
-                (None, None) => break,
-                (Some(old), None) => {
-                    mark(&old.path, &mut changed);
-                    left.next();
-                }
-                (None, Some(new)) => {
-                    mark(&new.path, &mut changed);
-                    right.next();
-                }
-                (Some(old), Some(new)) => match old.path.cmp(&new.path) {
-                    std::cmp::Ordering::Less => {
-                        mark(&old.path, &mut changed);
-                        left.next();
-                    }
-                    std::cmp::Ordering::Greater => {
-                        mark(&new.path, &mut changed);
-                        right.next();
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if old.content != new.content {
-                            mark(&new.path, &mut changed);
-                        }
-                        left.next();
-                        right.next();
-                    }
-                },
-            }
-        }
-        let manifests: BTreeMap<_, _> = manifests
-            .into_iter()
-            .map(|m| (m.file_id().clone(), m))
-            .collect();
-        // The direct children of each changed folder, from `entries`: files
-        // and symlinks, and the names of its subfolders.
-        let mut leaves: BTreeMap<
-            &str,
-            Vec<&layrs_store_local::scm_v1::checkout::CheckoutProjectionEntry>,
-        > = BTreeMap::new();
-        let mut folders: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
-        for entry in entries {
-            let folder = folder_of(&entry.path);
-            if changed.contains(folder) {
-                leaves.entry(folder).or_default().push(entry);
-            }
-            // Subfolders of changed folders: the first component below each.
-            let mut child = folder;
-            while !child.is_empty() {
-                let parent = folder_of(child);
-                if changed.contains(parent) {
-                    let name = child.rsplit_once('/').map_or(child, |(_, name)| name);
-                    if !folders.entry(parent).or_default().insert(name) {
-                        break;
-                    }
-                }
-                child = parent;
-            }
-        }
-        let mut objects: BTreeMap<String, CanonicalObject> = BTreeMap::new();
-        let mut retained = std::collections::BTreeSet::new();
-        // Builds folder `path` (changed) whose base Tree is `base_tree`.
-        #[allow(clippy::too_many_arguments)]
-        fn build(
-            path: &str,
-            base_tree: Option<&TreeId>,
-            changed: &std::collections::BTreeSet<&str>,
-            leaves: &BTreeMap<
-                &str,
-                Vec<&layrs_store_local::scm_v1::checkout::CheckoutProjectionEntry>,
-            >,
-            folders: &BTreeMap<&str, std::collections::BTreeSet<&str>>,
-            manifests: &BTreeMap<FileId, FileManifest>,
-            objects: &mut BTreeMap<String, CanonicalObject>,
-            retained: &mut std::collections::BTreeSet<ChunkId>,
-            read_tree: &mut dyn FnMut(&TreeId) -> Result<Tree>,
-        ) -> Result<TreeId> {
-            use layrs_store_local::scm_v1::checkout::CheckoutProjectionContent;
-            let mut children = Vec::new();
-            for entry in leaves.get(path).into_iter().flatten() {
-                let name = entry
-                    .path
-                    .rsplit_once('/')
-                    .map_or(entry.path.as_str(), |(_, name)| name);
-                let (target, executable) = match &entry.content {
-                    CheckoutProjectionContent::File {
-                        file_id,
-                        byte_length,
-                        executable,
-                    } => {
-                        if let Some(manifest) = manifests.get(file_id) {
-                            if manifest.byte_length() != *byte_length {
-                                return Err(NativeClientError::InvalidState(
-                                    "streamed file length changed",
-                                ));
-                            }
-                            retained.extend(manifest.chunks().iter().map(|c| c.chunk_id().clone()));
-                            let object = CanonicalObject::FileManifest(manifest.clone());
-                            objects
-                                .entry(object.object_id().as_str().to_owned())
-                                .or_insert(object);
-                        }
-                        (TreeEntryTarget::file(file_id.clone()), *executable)
-                    }
-                    CheckoutProjectionContent::Symlink { target } => {
-                        let link = Symlink::new(target)?;
-                        let id = link.id().clone();
-                        let object = CanonicalObject::Symlink(link);
-                        objects
-                            .entry(object.object_id().as_str().to_owned())
-                            .or_insert(object);
-                        (TreeEntryTarget::symlink(id), false)
-                    }
-                };
-                children.push(TreeEntry::new(
-                    RepoPathComponent::parse(name)?,
-                    target,
-                    executable,
-                ));
-            }
-            if let Some(names) = folders.get(path) {
-                // The base Tree of this folder, read once, only when one of
-                // its subfolders is kept.
-                let mut base: Option<Tree> = None;
-                for name in names {
-                    let child = if path.is_empty() {
-                        (*name).to_owned()
-                    } else {
-                        format!("{path}/{name}")
-                    };
-                    let base_child = match base_tree {
-                        Some(id) => {
-                            if base.is_none() {
-                                base = Some(read_tree(id)?);
-                            }
-                            base.as_ref()
-                                .and_then(|tree| tree.entry_named(name))
-                                .and_then(|entry| entry.target().tree_id())
-                                .cloned()
-                        }
-                        None => None,
-                    };
-                    let id = if changed.contains(child.as_str()) {
-                        build(
-                            &child,
-                            base_child.as_ref(),
-                            changed,
-                            leaves,
-                            folders,
-                            manifests,
-                            objects,
-                            retained,
-                            read_tree,
-                        )?
-                    } else {
-                        base_child.ok_or(NativeClientError::InvalidState(
-                            "an unchanged folder is missing from its base Tree",
-                        ))?
-                    };
-                    children.push(TreeEntry::new(
-                        RepoPathComponent::parse(*name)?,
-                        TreeEntryTarget::tree(id),
-                        false,
-                    ));
-                }
-            }
-            let tree = Tree::new(children)?;
-            let id = tree.id().clone();
-            let object = CanonicalObject::Tree(tree);
-            objects
-                .entry(object.object_id().as_str().to_owned())
-                .or_insert(object);
-            Ok(id)
-        }
-        let root = build(
-            "",
-            Some(base_root),
-            &changed,
-            &leaves,
-            &folders,
-            &manifests,
-            &mut objects,
-            &mut retained,
-            read_tree,
-        )?;
-        chunks.retain(&retained);
-        Ok(Self {
-            root_tree_id: root,
-            objects: objects.into_values().collect(),
-            chunks: Some(std::sync::Arc::new(chunks)),
-        })
-    }
-
     /// A capture that found exactly its base projection: no new object, and
     /// the root is that projection's Tree (what building it would give).
     pub(super) fn unchanged(root_tree_id: TreeId) -> Self {
@@ -435,24 +214,22 @@ impl SnapshotBuilder {
 
     pub fn add_file(&mut self, path: RepoPath, bytes: &[u8], executable: bool) -> Result<()> {
         let parts = self.validate(&path, bytes.len())?;
-        let (chunks, manifest) =
-            if layrs_core::scm::capture_chunking(bytes.len() as u64, self.limits.whole_files)
-                .is_whole()
-            {
-                let chunks = vec![Chunk::whole(bytes.to_vec())?];
-                let manifest = FileManifest::from_chunks(ChunkingDescriptor::whole(), &chunks)?;
-                (chunks, manifest)
-            } else {
-                let chunks = bytes
-                    .chunks(CHUNK_BYTES)
-                    .map(|b| Chunk::new(b.to_vec()))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let manifest = FileManifest::from_chunks(
-                    ChunkingDescriptor::deterministic_fixed(CHUNK_BYTES as u64)?,
-                    &chunks,
-                )?;
-                (chunks, manifest)
-            };
+        let (chunks, manifest) = if layrs_core::scm::capture_chunking(bytes.len() as u64).is_whole()
+        {
+            let chunks = vec![Chunk::whole(bytes.to_vec())?];
+            let manifest = FileManifest::from_chunks(ChunkingDescriptor::whole(), &chunks)?;
+            (chunks, manifest)
+        } else {
+            let chunks = bytes
+                .chunks(CHUNK_BYTES)
+                .map(|b| Chunk::new(b.to_vec()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let manifest = FileManifest::from_chunks(
+                ChunkingDescriptor::deterministic_fixed(CHUNK_BYTES as u64)?,
+                &chunks,
+            )?;
+            (chunks, manifest)
+        };
         insert(
             &mut self.entries,
             &parts,

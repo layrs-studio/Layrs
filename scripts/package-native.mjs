@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { localStore } from "./native-upgrade-input.mjs";
 import { rustSourceInputs, sourceTreeDigest } from "./package-source.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -79,7 +80,7 @@ add("verify-native-package.mjs", readFileSync(join(root, "scripts/verify-native-
 const manifest = {
   schema: "layrs.native-distribution.v1", createdAt: new Date().toISOString(),
   source: { commit, dirty, treeSha256: sourcesBeforeBuild, cargoLockSha256: sha256(readFileSync(join(root, "Cargo.lock"))) },
-  target, profile: options.profile, rust, signature: "unsigned", protocol: "V3", localStore: "native-format-2",
+  target, profile: options.profile, rust, signature: "unsigned", protocol: "V3", localStore,
   partialLocalStore: "native-format-3",
   semanticLensHost: process.platform === "win32" ? "windows-job-object-wasmi" : "linux-seccomp-rlimit-wasmi",
   files,

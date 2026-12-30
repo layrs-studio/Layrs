@@ -1,18 +1,8 @@
 //! Read one explicitly authorized file without constructing a partial Worktree.
+use super::closure::object_claim;
 use super::*;
 
 impl NativeRemote {
-    pub fn read_remote_file(
-        &self,
-        workspace: &NativeWorkspace,
-        step: &StepId,
-        path: &RepoPath,
-    ) -> RemoteResult<(FileId, Vec<u8>)> {
-        let (graph, file_id) = self.authorized_file(workspace, step, path)?;
-        let bytes = graph.file_bytes(&file_id)?;
-        Ok((file_id, bytes))
-    }
-
     /// Verify the complete authorized file before creating a new output, then
     /// write one verified chunk at a time. Never replaces an existing path.
     pub fn download_remote_file(
@@ -22,27 +12,23 @@ impl NativeRemote {
         path: &RepoPath,
         output: &Path,
     ) -> RemoteResult<(FileId, u64)> {
-        let (graph, file_id) = self.authorized_file(workspace, step, path)?;
+        let binding = self.binding(workspace)?;
+        let mut graph = GraphObjects::default();
+        let file_id = self.fetch_authorized_file(&binding, step, path, &mut graph)?;
         graph.verify_file(graph.manifest(&file_id)?)?;
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(output)?;
-        let length = graph.write_file(&file_id, &mut file)?;
-        file.sync_all()?;
-        Ok((file_id, length))
-    }
-
-    fn authorized_file(
-        &self,
-        workspace: &NativeWorkspace,
-        step: &StepId,
-        path: &RepoPath,
-    ) -> RemoteResult<(GraphObjects, FileId)> {
-        let binding = self.binding(workspace)?;
-        let mut graph = GraphObjects::default();
-        let file_id = self.fetch_authorized_file(&binding, step, path, &mut graph)?;
-        Ok((graph, file_id))
+        let written = graph
+            .write_file(&file_id, &mut file)
+            .and_then(|length| Ok(file.sync_all().map(|()| length)?));
+        if written.is_err() {
+            // A part of the file under its name would refuse the next attempt.
+            drop(file);
+            let _ = std::fs::remove_file(output);
+        }
+        Ok((file_id, written?))
     }
 
     pub(super) fn fetch_authorized_file(
@@ -55,18 +41,15 @@ impl NativeRemote {
         let root = AuthorizationRoot::Step {
             step_id: step.clone(),
         };
-        self.fetch_visit(
-            binding,
-            FetchClaim::Object {
-                object: ObjectReference {
-                    kind: ObjectKind::Step,
-                    object_id: ObjectId::parse(step.as_str())?,
-                },
-                root: root.clone(),
-                repo_path: Nullable::null(),
-            },
-            |object| graph.insert(object),
-        )?;
+        // What the graph holds is already verified and never asked for again:
+        // only the claim of the file proves the right to read at this path.
+        let fetch = |kind, id: &str, folder: &str, graph: &mut GraphObjects| {
+            let claim = object_claim(kind, id, root.clone(), folder)?;
+            self.fetch_visit(binding, claim, |object| graph.insert(object))
+        };
+        if !graph.steps.contains_key(step) {
+            fetch(ObjectKind::Step, step.as_str(), "", graph)?;
+        }
         let mut tree_id = graph
             .steps
             .get(step)
@@ -78,18 +61,10 @@ impl NativeRemote {
             return Err(NativeRemoteError::Invalid("file path exceeds depth bound"));
         }
         for (index, part) in parts.iter().enumerate() {
-            self.fetch_visit(
-                binding,
-                FetchClaim::Object {
-                    object: ObjectReference {
-                        kind: ObjectKind::Tree,
-                        object_id: ObjectId::parse(tree_id.as_str())?,
-                    },
-                    root: root.clone(),
-                    repo_path: Nullable::null(),
-                },
-                |object| graph.insert(object),
-            )?;
+            if !graph.has(&TreeEntryTarget::tree(tree_id.clone())) {
+                let folder = parts[..index].join("/");
+                fetch(ObjectKind::Tree, tree_id.as_str(), &folder, graph)?;
+            }
             let Some(CanonicalObject::Tree(tree)) =
                 graph.objects.get(&StoreObjectId::Tree(tree_id.clone()))
             else {

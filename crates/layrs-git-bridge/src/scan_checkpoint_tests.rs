@@ -144,7 +144,7 @@ fn checkpoint_larger_than_serialization_buffer_preserves_exact_plan_and_trailer(
         &mut |_| true,
     )
     .unwrap();
-    assert_eq!(direct.canonical_objects(), resumed.canonical_objects());
+    assert_eq!(direct.objects, resumed.objects);
     assert_eq!(
         canonical_json(direct.report()).unwrap(),
         canonical_json(resumed.report()).unwrap()
@@ -195,7 +195,7 @@ fn frozen_scan_resumes_without_source_or_git_and_keeps_exact_plan_and_import_ide
             canonical_json(direct.report()).unwrap(),
             canonical_json(resumed.report()).unwrap()
         );
-        assert_eq!(direct.canonical_objects(), resumed.canonical_objects());
+        assert_eq!(direct.objects, resumed.objects);
         let native = NativeWorkspace::initialize(temp.directory("native"), "Frozen scan").unwrap();
         let first = resumed.install(&native).unwrap();
         assert!(!first.already_imported);
@@ -286,18 +286,6 @@ fn checkpoint_rejects_wrong_pin_truncation_corruption_counts_and_inconsistent_gr
             &checkpoint.digest,
             GitBridgeLimits {
                 max_objects: 1,
-                ..GitBridgeLimits::default()
-            },
-            &mut |_| true
-        )
-        .is_err()
-    );
-    assert!(
-        resume_git_scan_checkpoint(
-            &checkpoint.path,
-            &checkpoint.digest,
-            GitBridgeLimits {
-                max_object_bytes: 1,
                 ..GitBridgeLimits::default()
             },
             &mut |_| true

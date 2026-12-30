@@ -1,5 +1,5 @@
 /// <reference path="./raw-import.d.ts" />
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import localHost from "../../../../deploy/lens-runtime.html?raw";
 import { useLensRuntime, selectProjectLens } from "./runtime";
 import { pinKey, type LensView, type LensViewInput } from "./types";
@@ -9,8 +9,15 @@ import { validateView, verifyViewer } from "./verify";
 export function LensViewer({ input, fallback }: { input: LensViewInput; fallback?: ReactNode }) {
   const runtime = useLensRuntime();
   const item = runtime?.configuration ? selectProjectLens(runtime.configuration, input) : undefined;
-  const key = `${runtime?.scope}|${runtime?.configuration?.revision}|${item ? pinKey(item.pin) : ""}|${JSON.stringify(input)}`;
-  return <View key={key} input={input} fallback={fallback} />;
+  const [shown, setShown] = useState({ input, version: 0 });
+  if (!sameInput(shown.input, input)) setShown({ input, version: shown.version + 1 });
+  const key = `${item ? `${runtime?.scope}|${runtime?.configuration?.revision}|${pinKey(item.pin)}` : ""}|${shown.version}`;
+  return <View key={key} input={shown.input} fallback={fallback} />;
+}
+/** Callers build a new object at each render; only new content restarts the lens. */
+function sameInput(a: LensViewInput, b: LensViewInput) {
+  return a.kind === b.kind && a.path === b.path && a.text === b.text && a.mediaType === b.mediaType
+    && (a.lines === b.lines || (a.lines?.length === b.lines?.length && JSON.stringify(a.lines) === JSON.stringify(b.lines)));
 }
 function View({ input, fallback }: { input: LensViewInput; fallback?: ReactNode }) {
   const runtime = useLensRuntime();
@@ -20,7 +27,6 @@ function View({ input, fallback }: { input: LensViewInput; fallback?: ReactNode 
   const [error, setError] = useState("");
   const frame = useRef<HTMLIFrameElement>(null);
   const [ready, setReady] = useState(false);
-  const serialized = useMemo(() => JSON.stringify(input), [input]);
   useEffect(() => {
     if (!runtime || !item) return;
     let alive = true;
@@ -35,7 +41,7 @@ function View({ input, fallback }: { input: LensViewInput; fallback?: ReactNode 
     channel.port1.onmessage = ({ data }) => {
       if (finished) return;
       if (data?.ready === true) {
-        channel.port1.postMessage({ ...loaded, input: JSON.parse(serialized) });
+        channel.port1.postMessage({ ...loaded, input: JSON.parse(JSON.stringify(input)) });
         return;
       }
       finished = true;
@@ -48,7 +54,7 @@ function View({ input, fallback }: { input: LensViewInput; fallback?: ReactNode 
     };
     frame.current.contentWindow.postMessage("layrs.lens.worker.v1", "*", [channel.port2]);
     return () => { finished = true; clearTimeout(deadline); channel.port1.close(); };
-  }, [loaded, ready, serialized]);
+  }, [loaded, ready, input]);
   if (!runtime || !item) return <>{fallback}</>;
   return <section aria-label={`Lens ${item.manifest.name}`}>
     <p className="team-muted">{item.manifest.name} · {item.pin.version} · {view ? "Chargée" : error ? "Indisponible" : "Chargement…"}{runtime.offline ? " · Cache hors ligne" : ""}</p>

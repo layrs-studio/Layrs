@@ -39,8 +39,28 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
-    let path = absolute_lexical(path)?;
+/// `path` as an absolute one without any `..`, which `std::path::absolute`
+/// leaves there on Linux. As for the system, one after a link leaves what the
+/// link leads to.
+pub fn absolute(path: &Path) -> io::Result<PathBuf> {
+    let mut found = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == Component::ParentDir {
+            let named =
+                |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", found.display()));
+            found = fs::canonicalize(&found).map_err(named)?;
+            found.pop();
+        } else {
+            found.push(part);
+        }
+    }
+    Ok(found)
+}
+
+/// `std::fs::create_dir_all`, once each new folder has its name for good. A link
+/// on the way is refused.
+pub fn create_dir_all_durable(path: &Path) -> io::Result<()> {
+    let path = absolute(path)?;
     let mut missing = Vec::new();
     let mut cursor = path.as_path();
     loop {
@@ -79,30 +99,6 @@ pub(crate) fn create_dir_all_durable(path: &Path) -> io::Result<()> {
         sync_directory(parent)?;
     }
     Ok(())
-}
-
-fn absolute_lexical(path: &Path) -> io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("path escapes its filesystem root: {}", path.display()),
-                    ));
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    Ok(normalized)
 }
 
 pub(crate) fn open_read_no_follow(path: &Path) -> io::Result<File> {
@@ -148,17 +144,10 @@ pub(crate) fn create_new_file_no_follow(path: &Path) -> io::Result<File> {
 }
 
 fn set_no_follow(options: &mut OpenOptions) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0o400_000;
-        options.custom_flags(O_NOFOLLOW);
-    }
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0x100;
-        options.custom_flags(O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     #[cfg(windows)]
     {
@@ -169,7 +158,7 @@ fn set_no_follow(options: &mut OpenOptions) {
 }
 
 fn validate_directory_non_reparse(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
-    if metadata_has_reparse_point(metadata) {
+    if has_reparse_point(metadata) {
         return reparse_error(path);
     }
     if !metadata.is_dir() {
@@ -182,7 +171,7 @@ fn validate_directory_non_reparse(path: &Path, metadata: &fs::Metadata) -> io::R
 }
 
 fn validate_regular_non_reparse(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
-    if metadata_has_reparse_point(metadata) {
+    if has_reparse_point(metadata) {
         return reparse_error(path);
     }
     if !metadata.is_file() {
@@ -205,6 +194,10 @@ fn reparse_error<T>(path: &Path) -> io::Result<T> {
 }
 
 pub fn contains_reparse_component(path: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    if crate::secure_fs::exists_without_links(path) {
+        return Ok(false);
+    }
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
@@ -214,7 +207,7 @@ pub fn contains_reparse_component(path: &Path) -> io::Result<bool> {
             continue;
         }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata_has_reparse_point(&metadata) => return Ok(true),
+            Ok(metadata) if has_reparse_point(&metadata) => return Ok(true),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -243,7 +236,7 @@ pub(crate) fn reject_reparse_components_all(paths: &[&Path]) -> io::Result<()> {
                 continue;
             }
             match fs::symlink_metadata(&current) {
-                Ok(metadata) if metadata_has_reparse_point(&metadata) => {
+                Ok(metadata) if has_reparse_point(&metadata) => {
                     return reparse_error(path);
                 }
                 Ok(_) => {}
@@ -255,7 +248,8 @@ pub(crate) fn reject_reparse_components_all(paths: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
-fn metadata_has_reparse_point(metadata: &fs::Metadata) -> bool {
+/// Whether `metadata`, read without following a link, is that of a link.
+pub(crate) fn has_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

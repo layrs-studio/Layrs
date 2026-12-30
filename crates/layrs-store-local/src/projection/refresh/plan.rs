@@ -37,7 +37,7 @@ pub(super) fn normalize(
     if same_observation {
         for entry in &before.entries {
             if entry.state == EntryState::Absent
-                && !next.entries.iter().any(|e| e.path == entry.path)
+                && offline::entry(target, &entry.path).is_none_or(|e| e.state == EntryState::Absent)
             {
                 next.entries.push(entry.clone());
             }
@@ -126,7 +126,7 @@ pub(super) fn prepare(
                 .ok_or_else(|| invalid("refresh old files exceed4GiB"))?;
             old.push(record);
         } else if entry.state == EntryState::Absent
-            && files::present(&store.root.join(entry.path.as_str()))?
+            && file::present(&store.root.join(entry.path.as_str()))?
         {
             return Err(invalid(
                 "local creation must be published before projection refresh",

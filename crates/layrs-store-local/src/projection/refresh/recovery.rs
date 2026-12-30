@@ -1,63 +1,35 @@
 use super::*;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
-pub(super) fn resume(store: &ProjectionStore) -> Result<VersionedProjection> {
-    resume_with_access(store, format::recovery_access(store, None, false)?)
-}
 pub(in crate::projection) fn resume_with_access(
-    store: &ProjectionStore,
     access: format::Access,
 ) -> Result<VersionedProjection> {
-    access.run(|access: &mut format::Access| -> Result<_> {
-        let length: Option<u64> = access
-            .connection
-            .query_row(
-                "SELECT length(payload) FROM projection_refresh_pending WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(length) = length else {
-            database::require_idle(&access.connection)?;
-            access.verify()?;
-            return database::current(&access.connection);
+    access.run(|c, held| {
+        let Some(bytes) = journal::read(c, journal::REFRESH, MAX_JOURNAL)? else {
+            database::require_idle(c)?;
+            return database::current(c);
         };
-        if length > 64 * 1024 * 1024 {
-            return Err(invalid("refresh journal exceeds64MiB"));
-        }
-        let bytes: Vec<u8> = access.connection.query_row(
-            "SELECT payload FROM projection_refresh_pending WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?;
         let journal: Journal = serde_json::from_slice(&bytes).map_err(invalid)?;
         if encode(&journal)? != bytes {
             return Err(invalid("refresh journal is not canonical"));
         }
-        let current = validate(access, &journal)?;
-        if !journal.ready {
-            // Only private staging may exist. No checkout operation precedes Ready.
-            // Incomplete staged bytes are retained privately; retry supplies bytes again.
-            access.verify()?;
-            access.connection.execute(
-                "DELETE FROM projection_refresh_pending WHERE singleton=1",
-                [],
-            )?;
-            return Ok(current);
+        if journal.ready {
+            return finish(c, held, &journal, &NoRefreshFaults);
         }
-        finish(store, access, &journal, &NoRefreshFaults)
+        // Nothing moved in the checkout yet. What was staged stays private; a new
+        // refresh asks for the bytes again.
+        let current = validate(c, &journal)?;
+        held.validate(c)?;
+        journal::remove(c, journal::REFRESH)?;
+        Ok(current)
     })
 }
 
-fn validate(access: &format::Access, journal: &Journal) -> Result<VersionedProjection> {
-    let current = database::current(&access.connection)?;
-    selection::verify_target(&access.connection, &journal.target)?;
+fn validate(c: &rusqlite::Connection, journal: &Journal) -> Result<VersionedProjection> {
+    let current = database::current(c)?;
+    selection::verify_target(c, &journal.target)?;
     validate_snapshot(&current, journal)?;
-    let other: bool = access.connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_publication_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| r.get(0))?;
-    if other {
-        return Err(invalid("another local operation blocks refresh recovery"));
-    }
+    journal::require_alone(c, journal::REFRESH)?;
     Ok(current)
 }
 
@@ -135,157 +107,105 @@ pub(super) fn validate_snapshot(current: &VersionedProjection, journal: &Journal
 }
 
 pub(super) fn finish(
-    store: &ProjectionStore,
-    access: &mut format::Access,
+    c: &mut rusqlite::Connection,
+    held: &format::Held,
     journal: &Journal,
     faults: &dyn RefreshFaults,
 ) -> Result<VersionedProjection> {
-    let current = validate(access, journal)?;
-    if !journal.ready {
-        return Err(invalid("refresh staging incomplete"));
-    }
-    let root = PinnedDirectory::open(&store.root)?;
-    let parent = PinnedDirectory::open(&store.root.join(".layrs"))?
-        .ensure_private_child("projection-quarantine".as_ref())?;
-    let directory = parent.ensure_private_child(journal.directory.as_ref())?;
-    if Some(directory.identity_token()) != journal.directory_identity {
-        return Err(invalid("refresh quarantine directory replaced"));
-    }
-    let directory_path = store
-        .root
-        .join(".layrs/projection-quarantine")
-        .join(&journal.directory);
-    let (remove, _) = plan::operations(&current.snapshot, &journal.target);
-    let removed = remove.iter().map(String::as_str).collect();
-    // Validate the entire surviving source/stage set before each recovery phase.
-    for record in &journal.old {
-        if remove.contains(&record.path) && files::present(&directory_path.join(&record.name))? {
-            files::read_verify(&directory, &record.name, record)?;
-        } else {
-            files::read_verify(&root, &record.path, record)?;
-        }
-    }
-    for record in &journal.new {
-        install::files::reject_aliases(&store.root, &record.path, journal.target.path_semantics)?;
-        if files::present(&directory_path.join(&record.name))? {
-            files::read_verify(&directory, &record.name, record)?;
-            files::destination(store, &record.path, &removed)?;
-        } else {
-            files::read_verify(&root, &record.path, record)?;
-        }
-    }
-    for record in journal.old.iter().filter(|r| remove.contains(&r.path)) {
-        if !files::present(&directory_path.join(&record.name))? {
-            let source = files::read_verify(&root, &record.path, record)?;
-            let (source_parent, _) = root.existing_parent(Path::new(&record.path))?;
-            if source.rename_to(&directory, record.name.as_ref())? {
-                return Err(invalid("refresh quarantine collision; no overwrite"));
-            }
-            source_parent.sync()?;
-            directory.sync()?;
-        }
-        files::read_verify(&directory, &record.name, record)?;
-        root.verify_path_identity()?;
-        access.verify()?;
+    let current = validate(c, journal)?;
+    let identity = journal.directory_identity.as_deref();
+    let exchange = Exchange::open(held, QUARANTINE, &journal.directory, identity)?;
+    let (removed, _) = plan::operations(&current.snapshot, &journal.target);
+    require_movable(held, &exchange, journal, &removed)?;
+    for old in journal.old.iter().filter(|r| removed.contains(&r.path)) {
+        exchange.set_aside(&old.moved())?;
         faults.check(RefreshPoint::PathQuarantined)?;
     }
-    for record in &journal.new {
-        if files::present(&directory_path.join(&record.name))? {
-            install::files::destination_selected_absent(
-                &root,
-                &store.root,
-                &record.path,
-                journal.target.path_semantics,
-            )?;
-            let source = files::read_verify(&directory, &record.name, record)?;
-            let (parent, name) = root.components_to_parent(Path::new(&record.path))?;
-            if source.rename_to(&parent, &name)? {
-                return Err(invalid("refresh destination appeared; no overwrite"));
-            }
-            parent.sync()?;
-            directory.sync()?;
-        }
-        files::read_verify(&root, &record.path, record)?;
-        root.verify_path_identity()?;
-        access.verify()?;
+    for new in &journal.new {
+        require_unaliased(held, journal, &new.path)?;
+        exchange.install(&new.moved())?;
         faults.check(RefreshPoint::PathInstalled)?;
     }
     faults.check(RefreshPoint::BeforeCommit)?;
-    for record in &journal.old {
-        if remove.contains(&record.path) {
-            files::read_verify(&directory, &record.name, record)?;
+    verify_moved(held, &exchange, journal, &removed)?;
+    held.validate(c)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let after = database::advance(&tx, &current, &journal.target)?;
+    tx.execute(
+        "INSERT INTO projection_refresh_history VALUES(?1,?2)",
+        params![after.generation, encode(journal)?],
+    )?;
+    journal::remove(&tx, journal::REFRESH)?;
+    // The files that go were the base of the generation before, not local ones:
+    // they stay with it, so that its retirement releases them.
+    let directory = &journal.directory;
+    for (kind, generation) in [("refresh", &after), ("refresh-old-base", &current)] {
+        let digest = &generation.digest;
+        retention::transfer(&tx, held, kind, directory, "generation", digest)?;
+    }
+    retention::finish_budget(&tx, held)?;
+    tx.commit()?;
+    faults.check(RefreshPoint::AfterCommit)?;
+    Ok(after)
+}
+
+fn require_unaliased(held: &format::Held, journal: &Journal, path: &str) -> Result<()> {
+    install::files::reject_aliases(&held.store.root, path, journal.target.path_semantics)
+}
+
+/// Every file is intact, and every new one has its place, before any moves.
+fn require_movable(
+    held: &format::Held,
+    exchange: &Exchange,
+    journal: &Journal,
+    removed: &BTreeSet<String>,
+) -> Result<()> {
+    for old in &journal.old {
+        if removed.contains(&old.path) {
+            exchange.verify(&old.moved())?;
         } else {
-            files::read_verify(&root, &record.path, record)?;
+            exchange.installed(&old.moved())?;
         }
     }
-    for record in &journal.new {
-        install::files::reject_aliases(&store.root, &record.path, journal.target.path_semantics)?;
-        files::read_verify(&root, &record.path, record)?;
+    let leaving = removed.iter().map(String::as_str).collect();
+    for new in &journal.new {
+        require_unaliased(held, journal, &new.path)?;
+        let moved = new.moved();
+        exchange.verify(&moved)?;
+        if exchange.holds(&moved)? {
+            files::destination(&held.store, &new.path, &leaving)?;
+        }
     }
-    // A revoked/deleted leaf must not have reappeared while other files moved.
-    for path in &remove {
-        if !journal
-            .new
-            .iter()
-            .any(|r| r.path == *path || r.path.starts_with(&format!("{path}/")))
-            && files::present(&store.root.join(path))?
-        {
+    Ok(())
+}
+
+/// Every file is where the refresh puts it, and no path it removed is back.
+fn verify_moved(
+    held: &format::Held,
+    exchange: &Exchange,
+    journal: &Journal,
+    removed: &BTreeSet<String>,
+) -> Result<()> {
+    for old in &journal.old {
+        if removed.contains(&old.path) {
+            exchange.aside(&old.moved())?;
+        } else {
+            exchange.installed(&old.moved())?;
+        }
+    }
+    for new in &journal.new {
+        require_unaliased(held, journal, &new.path)?;
+        exchange.installed(&new.moved())?;
+    }
+    let arrived: BTreeSet<_> = journal.new.iter().map(|new| new.path.as_str()).collect();
+    for path in removed {
+        let below = format!("{path}/");
+        let next = arrived.range(below.as_str()..).next();
+        let replaced =
+            arrived.contains(path.as_str()) || next.is_some_and(|new| new.starts_with(&below));
+        if !replaced && file::present(&held.store.root.join(path))? {
             return Err(invalid("revoked path reappeared during refresh"));
         }
     }
-    access.verify()?;
-    let generation = current
-        .generation
-        .checked_add(1)
-        .filter(|n| *n <= i64::MAX as u64)
-        .ok_or_else(|| invalid("projection generation exhausted"))?;
-    let bytes = journal.target.canonical_bytes()?;
-    let digest = database::digest(generation, Some(&current.digest), &bytes);
-    let tx = access
-        .connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-        params![generation, digest, current.digest, bytes],
-    )?;
-    tx.execute(
-        "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-        [generation],
-    )?;
-    tx.execute(
-        "INSERT INTO projection_refresh_history VALUES(?1,?2)",
-        params![generation, encode(journal)?],
-    )?;
-    tx.execute(
-        "DELETE FROM projection_refresh_pending WHERE singleton=1",
-        [],
-    )?;
-    retention::transfer(
-        &tx,
-        store,
-        "refresh",
-        &journal.directory,
-        "generation",
-        &digest,
-    )?;
-    // These were verified-clean outgoing remote bases, not local preimages.
-    // Keep them with their original generation so explicit retirement can release
-    // them without contaminating the new generation's base dependencies.
-    retention::transfer(
-        &tx,
-        store,
-        "refresh-old-base",
-        &journal.directory,
-        "generation",
-        &current.digest,
-    )?;
-    retention::finish_budget(&tx, store)?;
-    tx.commit()?;
-    faults.check(RefreshPoint::AfterCommit)?;
-    access.verify()?;
-    Ok(VersionedProjection {
-        generation,
-        digest,
-        snapshot: journal.target.clone(),
-    })
+    Ok(())
 }

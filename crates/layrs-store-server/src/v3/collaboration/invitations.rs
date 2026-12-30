@@ -72,7 +72,7 @@ impl PgCollaborationStore {
         tx: &mut Transaction<'_, Postgres>,
         principal: &PrincipalContext,
     ) -> V3StoreResult<()> {
-        let active:Option<String>=sqlx::query_scalar("SELECT principal_id FROM principals WHERE principal_id=$1 AND deployment_id=$2 AND status='active' AND subject_digest=$3 AND principal_kind IN ('account','bootstrap_admin') FOR SHARE").bind(principal.principal_id.as_str()).bind(&principal.deployment_id).bind(&principal.subject_digest).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        let active:Option<String>=sqlx::query_scalar("SELECT principal_id FROM principals WHERE principal_id=$1 AND deployment_id=$2 AND status='active' AND subject_digest=$3 AND principal_kind IN ('account','bootstrap_admin') FOR SHARE").bind(principal.principal_id.as_str()).bind(&principal.deployment_id).bind(&principal.subject_digest).fetch_optional(&mut **tx).await?;
         active.ok_or(V3StoreError::InvalidCapability)?;
         Ok(())
     }
@@ -82,7 +82,7 @@ impl PgCollaborationStore {
         id: &str,
         locked: bool,
     ) -> V3StoreResult<sqlx::postgres::PgRow> {
-        sqlx::query(&format!("SELECT {COLUMNS} FROM layrs_collaboration.space_invitations i JOIN spaces s USING(space_id) WHERE invitation_id=$1 {}",if locked {"FOR UPDATE OF i"} else {""})).bind(id).fetch_optional(&mut **tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)
+        sqlx::query(&format!("SELECT {COLUMNS} FROM layrs_collaboration.space_invitations i JOIN spaces s USING(space_id) WHERE invitation_id=$1 {}",if locked {"FOR UPDATE OF i"} else {""})).bind(id).fetch_optional(&mut **tx).await?.ok_or(V3StoreError::NotFound)
     }
     pub async fn list_invitations(
         &self,
@@ -91,22 +91,18 @@ impl PgCollaborationStore {
         query: InvitationListQuery,
     ) -> V3StoreResult<Value> {
         let after = i64::try_from(query.after.unwrap_or(0)).map_err(bad)?;
-        let mut tx = if let Some(space) = space {
-            let auth = self
-                .authority(principal, space, V3Action::AdministerPolicy)
+        if let Some(space) = space {
+            self.authority(principal, space, V3Action::AdministerPolicy)
                 .await?;
             self.require_shared_team_context(space).await?;
-            self.locked(principal, &auth).await?
-        } else {
-            self.repository.pool().begin().await.map_err(pg_error)?
-        };
+        }
+        let mut tx = self.repository.pool().begin().await?;
         self.lock_invitation_principal(&mut tx, principal).await?;
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,18))")
             .bind(&principal.deployment_id)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
-        let rows=sqlx::query(&format!("SELECT {COLUMNS} FROM layrs_collaboration.space_invitations i JOIN spaces s USING(space_id) JOIN workspaces w ON w.workspace_id=s.workspace_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id WHERE w.deployment_id=$4 AND (($1::text IS NULL AND i.recipient_principal_id=$2) OR i.space_id=$1) AND i.sequence>$3 AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$2) OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id))) ORDER BY i.sequence LIMIT 101")).bind(space.map(SpaceId::as_str)).bind(principal.principal_id.as_str()).bind(after).bind(&principal.deployment_id).fetch_all(&mut *tx).await.map_err(pg_error)?;
+            .await?;
+        let rows=sqlx::query(&format!("SELECT {COLUMNS} FROM layrs_collaboration.space_invitations i JOIN spaces s USING(space_id) JOIN workspaces w ON w.workspace_id=s.workspace_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=w.deployment_id WHERE w.deployment_id=$4 AND (($1::text IS NULL AND i.recipient_principal_id=$2) OR i.space_id=$1) AND i.sequence>$3 AND ((c.kind='personal' AND dc.personal_projects_enabled AND c.owner_principal_id=$2) OR (COALESCE(c.kind,'organisation')<>'personal' AND (dc.multi_organisation_enabled OR dc.primary_workspace_id=w.workspace_id))) ORDER BY i.sequence LIMIT 101")).bind(space.map(SpaceId::as_str)).bind(principal.principal_id.as_str()).bind(after).bind(&principal.deployment_id).fetch_all(&mut *tx).await?;
         let more = rows.len() > 100;
         let visible = &rows[..rows.len().min(100)];
         Ok(
@@ -136,12 +132,12 @@ impl PgCollaborationStore {
             .format(&Rfc3339)
             .map_err(bad)?;
         let evidence=self.evidence(&json!({"schemaVersion":"layrs.space-invitation.v1","invitationId":id,"spaceId":space,"inviterPrincipalId":principal.principal_id,"recipientPrincipalId":request.recipient_principal_id,"role":request.role,"expiresAt":expires,"policySetId":authority.policy_set_id,"authorizationEpoch":authority.authorization_epoch})).await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         self.lock_invitation_principal(&mut tx, principal).await?;
         if !super::super::space_access::workspace_administrator(&mut *tx, principal, space).await? {
             return Err(V3StoreError::InvalidCapability);
         }
-        let old:Option<String>=sqlx::query_scalar("SELECT request_digest FROM layrs_collaboration.space_invitations WHERE invitation_id=$1").bind(&id).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+        let old:Option<String>=sqlx::query_scalar("SELECT request_digest FROM layrs_collaboration.space_invitations WHERE invitation_id=$1").bind(&id).fetch_optional(&mut *tx).await?;
         if let Some(old) = old {
             if old != request_digest {
                 return Err(invalid("invitation_idempotency_mismatch"));
@@ -155,18 +151,18 @@ impl PgCollaborationStore {
             &authority.policy_set_id,
         )
         .await?;
-        let recipient:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals WHERE principal_id=$1 AND deployment_id=$2 AND status='active' AND principal_kind IN ('account','bootstrap_admin'))").bind(request.recipient_principal_id.as_str()).bind(&principal.deployment_id).fetch_one(&mut *tx).await.map_err(pg_error)?;
+        let recipient:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals WHERE principal_id=$1 AND deployment_id=$2 AND status='active' AND principal_kind IN ('account','bootstrap_admin'))").bind(request.recipient_principal_id.as_str()).bind(&principal.deployment_id).fetch_one(&mut *tx).await?;
         if !recipient {
             return Err(V3StoreError::NotFound);
         }
-        let pending:i64=sqlx::query_scalar("SELECT count(*) FROM layrs_collaboration.space_invitations WHERE space_id=$1 AND state='pending' AND expires_at>clock_timestamp()").bind(space.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+        let pending:i64=sqlx::query_scalar("SELECT count(*) FROM layrs_collaboration.space_invitations WHERE space_id=$1 AND state='pending' AND expires_at>clock_timestamp()").bind(space.as_str()).fetch_one(&mut *tx).await?;
         if pending >= 256 {
             return Err(invalid("pending_invitation_limit"));
         }
-        self.install(&mut tx, space, &evidence).await?;
-        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,0,'evidence',$2)")
-            .bind(evidence.descriptor.object_id.as_str()).bind(authority.policy_set_id.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
-        sqlx::query("INSERT INTO layrs_collaboration.space_invitations(invitation_id,space_id,inviter_principal_id,recipient_principal_id,member_role,request_digest,policy_set_id,authorization_epoch,expires_at,proposal_object_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::text::timestamptz,$10)").bind(&id).bind(space.as_str()).bind(principal.principal_id.as_str()).bind(request.recipient_principal_id.as_str()).bind(request.role.name()).bind(request_digest).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).bind(expires).bind(evidence.descriptor.object_id.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
+        let named = [authority.policy_set_id.as_str()];
+        self.install_naming(&mut tx, space, &evidence, named)
+            .await?;
+        sqlx::query("INSERT INTO layrs_collaboration.space_invitations(invitation_id,space_id,inviter_principal_id,recipient_principal_id,member_role,request_digest,policy_set_id,authorization_epoch,expires_at,proposal_object_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::text::timestamptz,$10)").bind(&id).bind(space.as_str()).bind(principal.principal_id.as_str()).bind(request.recipient_principal_id.as_str()).bind(request.role.name()).bind(request_digest).bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64).bind(expires).bind(evidence.descriptor.object_id.as_str()).execute(&mut *tx).await?;
         self.notify(
             &mut tx,
             principal,
@@ -177,7 +173,7 @@ impl PgCollaborationStore {
         )
         .await?;
         let result = document(&self.invitation_row(&mut tx, &id, false).await?);
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(result)
     }
 }

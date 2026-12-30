@@ -85,37 +85,6 @@ pub enum ScmGraphError {
     InternalInvariant(&'static str),
 }
 
-impl ScmGraphError {
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::DuplicateStep(_) => "duplicate_step",
-            Self::DuplicateStepParent { .. } => "duplicate_step_parent",
-            Self::MissingStep { .. } => "missing_step",
-            Self::DuplicateOperation(_) => "duplicate_operation",
-            Self::DuplicateOperationParent { .. } => "duplicate_operation_parent",
-            Self::MissingOperation { .. } => "missing_operation",
-            Self::SelfParent { .. } => "self_parent",
-            Self::Cycle { .. } => "graph_cycle",
-            Self::DuplicateHead(_) => "duplicate_head",
-            Self::LayerHeadsNotAntichain { .. } => "layer_heads_not_antichain",
-            Self::DuplicateLayerHeadSet(_) => "duplicate_layer_head_set",
-            Self::InvalidInitializeParents(_) => "initialize_has_parents",
-            Self::DuplicateSpaceInitialization { .. } => "duplicate_space_initialization",
-            Self::OperationRequiresParent(_) => "operation_requires_parent",
-            Self::IntegrationRequiresMultipleParents(_) => "integration_requires_multiple_parents",
-            Self::IntegrationRequiresDedicatedAdmission(_) => {
-                "integration_requires_dedicated_admission"
-            }
-            Self::OperationSpaceMismatch { .. } => "operation_space_mismatch",
-            Self::NotIntegrationOperation(_) => "not_integration_operation",
-            Self::DuplicateIntegrationParent(_) => "duplicate_integration_parent",
-            Self::IntegrationParentSpaceMismatch { .. } => "integration_parent_space_mismatch",
-            Self::IntegrationParentsMismatch { .. } => "integration_parents_mismatch",
-            Self::InternalInvariant(_) => "internal_graph_invariant",
-        }
-    }
-}
-
 impl fmt::Display for ScmGraphError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

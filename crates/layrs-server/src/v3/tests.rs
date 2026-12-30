@@ -8,9 +8,9 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
-    FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse, PrincipalId,
-    SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, SyncTransactionReceipt,
-    SyncTransactionRequest, ValidateV3,
+    FetchPlanRequest, FetchPlanResponse, IdempotencyKey, ObjectPlanRequest, ObjectPlanResponse,
+    PrincipalId, SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, StepClosureRequest,
+    SyncTransactionReceipt, SyncTransactionRequest, TransactionReference, ValidateV3,
 };
 use std::sync::{
     Arc, Mutex,
@@ -26,6 +26,8 @@ const FETCH_PLAN_REQUEST: &str =
     include_str!("../../../../docs/contracts/sync-v3/examples/fetch-plan-request.json");
 const FETCH_PLAN_RESPONSE: &str =
     include_str!("../../../../docs/contracts/sync-v3/examples/fetch-plan-response.json");
+const STEP_CLOSURE_REQUEST: &str =
+    include_str!("../../../../docs/contracts/sync-v3/examples/step-closure-request.json");
 const EVENT_REQUEST: &str =
     include_str!("../../../../docs/contracts/sync-v3/examples/event-page-request.json");
 const EVENT_RESPONSE: &str =
@@ -42,6 +44,9 @@ struct MockFacade {
     upload_length_override: Mutex<Option<u64>>,
     download_mode: AtomicU8,
     transaction_calls: AtomicUsize,
+    /// Holds each transaction until the test lets it end.
+    transactions_end: Option<tokio::sync::Semaphore>,
+    finished_transaction: Mutex<Option<StoredTransactionReceipt>>,
     last_receipt_jcs: Mutex<Vec<u8>>,
     mismatch_object_plan_principal: AtomicBool,
 }
@@ -97,12 +102,23 @@ impl V3Facade for MockFacade {
         serde_json::from_str(FETCH_PLAN_RESPONSE).map_err(|_| V3ServiceError::Internal)
     }
 
+    async fn step_closure(
+        &self,
+        _principal: &AuthenticatedPrincipal,
+        _request: StepClosureRequest,
+    ) -> Result<DownloadStream, V3ServiceError> {
+        Ok(Box::pin(stream::iter([Ok(Bytes::from_static(b"records"))])))
+    }
+
     async fn transact(
         &self,
         _principal: &AuthenticatedPrincipal,
         request: SyncTransactionRequest,
     ) -> Result<StoredTransactionReceipt, V3ServiceError> {
         self.transaction_calls.fetch_add(1, Ordering::AcqRel);
+        if let Some(end) = &self.transactions_end {
+            let _ = end.acquire().await.map_err(|_| V3ServiceError::Internal)?;
+        }
         let mut receipt: SyncTransactionReceipt =
             serde_json::from_str(RECEIPT).map_err(|_| V3ServiceError::Internal)?;
         receipt.space_id = request.space_id;
@@ -114,7 +130,17 @@ impl V3Facade for MockFacade {
             .last_receipt_jcs
             .lock()
             .map_err(|_| V3ServiceError::Internal)? = canonical.clone();
-        StoredTransactionReceipt::new(receipt, Bytes::from(canonical))
+        let stored = StoredTransactionReceipt::new(receipt, Bytes::from(canonical))?;
+        *self.finished_transaction.lock().unwrap() = Some(stored.clone());
+        Ok(stored)
+    }
+
+    async fn transaction_receipt(
+        &self,
+        _principal: &AuthenticatedPrincipal,
+        _transaction: &TransactionReference,
+    ) -> Result<Option<StoredTransactionReceipt>, V3ServiceError> {
+        Ok(self.finished_transaction.lock().unwrap().clone())
     }
 
     async fn events(
@@ -257,7 +283,7 @@ async fn response_body(response: axum::response::Response) -> Bytes {
 }
 
 #[tokio::test]
-async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
+async fn every_route_has_its_exact_method_and_no_v1_mount() {
     let facade = Arc::new(MockFacade::default());
     let app = test_router(facade, V3HttpLimits::default());
     let transaction = serde_json::to_vec(&transaction_request()).unwrap();
@@ -276,6 +302,11 @@ async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
             "/v3/spaces/space:demo/fetch-plans",
             FETCH_PLAN_REQUEST,
         ),
+        json_request(
+            "POST",
+            "/v3/spaces/space:demo/step-closures",
+            STEP_CLOSURE_REQUEST,
+        ),
         json_request("POST", "/v3/spaces/space:demo/transactions", transaction),
         json_request("POST", "/v3/spaces/space:demo/events/page", EVENT_REQUEST),
         upload_request(Body::from("abcd"), Some(4)),
@@ -286,6 +317,7 @@ async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
     ];
     let expected_statuses = [
         StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::OK,
         StatusCode::OK,
         StatusCode::OK,
         StatusCode::OK,
@@ -303,6 +335,7 @@ async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
         "/v3/spaces/space:demo/bootstrap",
         "/v3/spaces/space:demo/object-plans",
         "/v3/spaces/space:demo/fetch-plans",
+        "/v3/spaces/space:demo/step-closures",
         "/v3/spaces/space:demo/transactions",
         "/v3/spaces/space:demo/events/page",
         "/v3/transfers/uploads",
@@ -323,13 +356,42 @@ async fn all_seven_routes_have_exact_methods_and_no_v1_mount() {
             .status(),
         StatusCode::NOT_FOUND
     );
+    // A newer client recognises a route this server does not have.
+    let unknown = app
+        .oneshot(request("GET", "/v3/unknown", Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let body = to_bytes(unknown.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn a_step_closure_is_answered_in_its_media_type_within_its_limits() {
+    let app = test_router(Arc::new(MockFacade::default()), V3HttpLimits::default());
+    let path = "/v3/spaces/space:demo/step-closures";
+    let answer = app
+        .clone()
+        .oneshot(json_request("POST", path, STEP_CLOSURE_REQUEST))
+        .await
+        .unwrap();
     assert_eq!(
-        app.oneshot(request("GET", "/v3/unknown", Body::empty()))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
+        answer.headers()[header::CONTENT_TYPE],
+        layrs_sync::v3::STEP_CLOSURE_MEDIA_TYPE
     );
+    let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body, "records");
+
+    let mut request: StepClosureRequest = serde_json::from_str(STEP_CLOSURE_REQUEST).unwrap();
+    let id = request.wanted_step_ids[0].clone();
+    request.wanted_step_ids = vec![id; layrs_sync::v3::MAX_CLOSURE_STEP_IDS + 1];
+    let too_many = serde_json::to_vec(&request).unwrap();
+    let refused = app
+        .oneshot(json_request("POST", path, too_many))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -498,6 +560,76 @@ async fn semantic_transaction_reaches_engine_and_returns_exact_stored_jcs() {
         expected.len()
     );
     assert_eq!(response_body(response).await.as_ref(), expected.as_slice());
+}
+
+#[tokio::test]
+async fn a_transaction_outlives_its_connection_and_a_retry_joins_it() {
+    let facade = Arc::new(MockFacade {
+        transactions_end: Some(tokio::sync::Semaphore::new(0)),
+        ..MockFacade::default()
+    });
+    let app = test_router(facade.clone(), V3HttpLimits::default());
+    let transaction = transaction_request();
+    let send = |path: &str, body: Vec<u8>, wait: Option<&str>| {
+        let mut request = json_request("POST", path, body);
+        if let Some(wait) = wait {
+            request
+                .headers_mut()
+                .insert("prefer", wait.parse().unwrap());
+        }
+        app.clone().oneshot(request)
+    };
+    let path = "/v3/spaces/space:demo/transactions";
+    let body = serde_json::to_vec(&transaction).unwrap();
+    let reference = serde_json::to_vec(&TransactionReference::from(&transaction)).unwrap();
+    let receipt_path = format!("{path}/receipt");
+
+    let unknown = send(&receipt_path, reference.clone(), None).await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // A client without the preference hangs up while the server works.
+    let hang_up = std::time::Duration::from_millis(20);
+    let abandoned = tokio::time::timeout(hang_up, send(path, body.clone(), None)).await;
+    assert!(abandoned.is_err());
+    let retry = send(path, body, Some("respond-async, wait=0")).await;
+    assert_eq!(retry.unwrap().status(), StatusCode::ACCEPTED);
+    let running = send(&receipt_path, reference.clone(), Some("wait=0")).await;
+    assert_eq!(running.unwrap().status(), StatusCode::ACCEPTED);
+
+    facade.transactions_end.as_ref().unwrap().add_permits(1);
+    let joined = send(&receipt_path, reference.clone(), Some("wait=30")).await;
+    let joined = joined.unwrap();
+    assert_eq!(joined.status(), StatusCode::OK);
+    let expected = facade.last_receipt_jcs.lock().unwrap().clone();
+    assert_eq!(response_body(joined).await.as_ref(), expected.as_slice());
+    let finished = send(&receipt_path, reference, None).await.unwrap();
+    assert_eq!(finished.status(), StatusCode::OK);
+    assert_eq!(facade.transaction_calls.load(Ordering::Acquire), 1);
+}
+
+/// One account must not take every place: the others still publish.
+#[tokio::test]
+async fn one_principal_leaves_room_for_the_transactions_of_others() {
+    let facade = Arc::new(MockFacade {
+        transactions_end: Some(tokio::sync::Semaphore::new(0)),
+        ..MockFacade::default()
+    });
+    let transactions = running::RunningTransactions::default();
+    let start = |principal: &str, key: usize| {
+        let mut request = transaction_request();
+        request.idempotency_key =
+            IdempotencyKey::parse(format!("transaction-number-{key}")).unwrap();
+        let principal_id = PrincipalId::parse(principal).unwrap();
+        let principal = AuthenticatedPrincipal { principal_id };
+        transactions
+            .start(facade.clone(), principal, request)
+            .map(drop)
+    };
+    let refused = (0..64).position(|key| start("principal:alexa", key).is_err());
+    assert_eq!(refused, Some(16));
+    // One that runs already is joined, and another principal has its own.
+    assert_eq!(start("principal:alexa", 0), Ok(()));
+    assert_eq!(start("principal:sam", 0), Ok(()));
 }
 
 #[tokio::test]

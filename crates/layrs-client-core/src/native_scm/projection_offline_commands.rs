@@ -29,9 +29,6 @@ pub enum ProjectionOfflineAction {
     RecoverDatabases {
         expected: RecoveryBinding,
     },
-    ResumeInitialization {
-        expected: RecoveryBinding,
-    },
     CurrentVersion {},
     Availability {
         request: AvailabilityRequest,
@@ -84,183 +81,174 @@ pub enum ProjectionOfflineAction {
     },
 }
 
+/// Discovery, recovery and conversion each open the checkout in their own way:
+/// showing a surface must not resume an interrupted operation.
 pub fn execute_projection_offline(
     root: impl AsRef<Path>,
     action: ProjectionOfflineAction,
 ) -> Result<Value, String> {
-    // Discovery and conversion previews must not migrate a legacy database or
-    // resume an interrupted operation just to render the Desktop surface.
-    let inspection = match &action {
-        ProjectionOfflineAction::InspectConversionSource {}
-        | ProjectionOfflineAction::InspectRecovery {} => {
-            Some(ProjectionStore::inspect_recovery(root.as_ref()))
-        }
-        ProjectionOfflineAction::RecoverDatabases { expected } => Some(
-            ProjectionStore::open_bound_recovery(root.as_ref(), expected)
-                .and_then(|recovery| recovery.recover_databases()),
-        ),
-        ProjectionOfflineAction::ResumeInitialization { expected } => Some(
-            ProjectionStore::open_bound_recovery(root.as_ref(), expected)
-                .and_then(|recovery| recovery.resume_initialization()),
-        ),
-        _ => None,
-    };
-    if let Some(inspection) = inspection {
-        return inspection.map(inspection_result).map_err(error);
-    }
-    if let ProjectionOfflineAction::CancelSharedReservation { expected } = &action {
-        ProjectionStore::open_bound_recovery(root.as_ref(), expected)
-            .and_then(|recovery| recovery.cancel_shared_reservation())
-            .map_err(error)?;
-        return Ok(json!({"reservationCancelled":true}));
-    }
-    // Recovery binds the explicit family and destination itself. The original
-    // checkout may have changed or become unavailable after conversion failed.
-    if let ProjectionOfflineAction::AbandonConversion {
-        family_root,
-        destination,
-    } = &action
-    {
-        let family = PartialStoreFamily::open(family_root).map_err(error)?;
-        family.abandon_conversion(destination).map_err(error)?;
-        return Ok(json!({"destination":destination,"abandoned":true,"filesRetained":true}));
-    }
-    let store = match &action {
-        ProjectionOfflineAction::CreateFamily { .. }
-        | ProjectionOfflineAction::ConvertIntoFamily { .. }
-        | ProjectionOfflineAction::ResumeConversion { .. } => {
-            ProjectionStore::open_conversion_source(root).map_err(error)?
-        }
-        _ => ProjectionStore::open(root).map_err(error)?,
-    };
+    use ProjectionOfflineAction as Action;
+    let root = root.as_ref();
+    let open = || ProjectionStore::open(root).map_err(error);
+    let recovery = |expected| ProjectionStore::open_bound_recovery(root, expected).map_err(error);
+    let conversion_source = || ProjectionStore::open_conversion_source(root).map_err(error);
     match action {
-        ProjectionOfflineAction::InspectConversionSource {}
-        | ProjectionOfflineAction::InspectRecovery {}
-        | ProjectionOfflineAction::RecoverDatabases { .. }
-        | ProjectionOfflineAction::ResumeInitialization { .. } => {
-            unreachable!("handled before opening mutable source")
+        Action::InspectConversionSource {} | Action::InspectRecovery {} => {
+            inspection_result(ProjectionStore::inspect_recovery(root))
         }
-        ProjectionOfflineAction::CurrentVersion {} => Ok(
-            json!({"version": store.current_version().map_err(error)?, "shared": store.is_shared()}),
-        ),
-        ProjectionOfflineAction::Availability { request } => {
-            Ok(json!(store.availability(&request).map_err(error)?))
+        Action::RecoverDatabases { expected } => {
+            inspection_result(recovery(&expected)?.recover_databases())
         }
-        ProjectionOfflineAction::Compare { request } => {
-            Ok(json!({"differences": store.compare_versions(&request).map_err(error)?}))
+        Action::CancelSharedReservation { expected } => {
+            recovery(&expected)?
+                .cancel_shared_reservation()
+                .map_err(error)?;
+            Ok(json!({"reservationCancelled":true}))
         }
-        ProjectionOfflineAction::ReadFile {
+        Action::CurrentVersion {} => {
+            let store = open()?;
+            let version = store.current_version().map_err(error)?;
+            Ok(json!({"version":version,"shared":store.is_shared()}))
+        }
+        Action::Availability { request } => {
+            Ok(json!(open()?.availability(&request).map_err(error)?))
+        }
+        Action::Compare { request } => {
+            let differences = open()?.compare_versions(&request).map_err(error)?;
+            Ok(json!({"differences":differences}))
+        }
+        Action::ReadFile {
             version,
             path,
             max_bytes,
-        } => {
-            if max_bytes == 0 || max_bytes > 1024 * 1024 {
-                return Err("offline_preview_limit: maxBytes must be between 1 and 1048576".into());
-            }
-            let mut output = BoundedOutput {
-                bytes: Vec::new(),
-                limit: max_bytes as usize,
-            };
-            store
-                .read_version_file(&version, &path, &mut output)
-                .map_err(error)?;
-            Ok(json!({"version":version,"path":path,"encoding":"base64",
-                "bytes":output.bytes.len(),"content":STANDARD.encode(&output.bytes)}))
-        }
-        ProjectionOfflineAction::Preparations {} => {
-            Ok(json!({"preparations": store.preparations().map_err(error)?}))
-        }
-        ProjectionOfflineAction::PreviewRestore {
+        } => read_file(&open()?, &version, &path, max_bytes),
+        Action::PreviewRestore {
             expected_generation,
             version,
             paths,
         } => {
-            let preview = store
-                .preview_restore(
-                    expected_generation,
-                    &RestoreSource::Version { version, paths },
-                )
+            let source = RestoreSource::Version { version, paths };
+            let preview = open()?
+                .preview_restore(expected_generation, &source)
                 .map_err(error)?;
             Ok(json!({"preview":preview}))
         }
-        ProjectionOfflineAction::ApplyRestore { preview } => {
-            if !matches!(&preview.source, RestoreSource::Version { .. }) {
-                return Err("offline_restore_requires_exact_version".into());
-            }
-            // Recomputes the preview under exclusive access, checking current
-            // eligibility, generation and checkout bytes before staging writes.
-            let receipt = store.apply_restore(&preview).map_err(error)?;
-            Ok(json!({"restoration":receipt}))
+        Action::ApplyRestore { preview } => apply_restore(&open()?, &preview),
+        Action::Preparations {} => {
+            Ok(json!({"preparations":open()?.preparations().map_err(error)?}))
         }
-        ProjectionOfflineAction::ReleasePreparation { id } => {
-            if id.is_empty() || id.len() > 256 {
-                return Err("invalid_preparation_id".into());
-            }
-            store.release_preparation(&id).map_err(error)?;
-            Ok(json!({"released":id}))
-        }
-        ProjectionOfflineAction::CancelSharedReservation { .. } => {
-            unreachable!("handled before ordinary open")
-        }
-        ProjectionOfflineAction::ReleaseGenerationRetention { generation } => {
-            let released = store
+        Action::ReleasePreparation { id } => release_preparation(&open()?, &id),
+        Action::ReleaseGenerationRetention { generation } => {
+            let released = open()?
                 .release_generation_retention(generation)
                 .map_err(error)?;
             Ok(json!({"generation":generation,"releasedClaims":released}))
         }
-        ProjectionOfflineAction::FamilyUsage {} => {
-            let family = family(&store)?;
-            Ok(
-                json!({"identity":family.identity(),"path":family.root(),"usage":family.usage().map_err(error)?}),
-            )
-        }
-        ProjectionOfflineAction::SetFamilyQuota { bytes } => {
-            let family = family(&store)?;
+        Action::FamilyUsage {} => described(&family(&open()?)?),
+        Action::SetFamilyQuota { bytes } => {
+            let family = family(&open()?)?;
             family.set_quota(SharedQuota { bytes }).map_err(error)?;
             Ok(json!({"usage":family.usage().map_err(error)?}))
         }
-        ProjectionOfflineAction::EvictUnretained {} => {
-            let family = family(&store)?;
+        Action::EvictUnretained {} => {
+            let family = family(&open()?)?;
             // The Store reconciles durable private claims before reclaiming.
             let reclaimed = family.evict_unretained().map_err(error)?;
             Ok(json!({"evictedObjects":reclaimed,"usage":family.usage().map_err(error)?}))
         }
-        ProjectionOfflineAction::CreateFamily { path, quota_bytes } => {
-            let source = store.identity();
-            let identity = PartialStoreIdentity {
-                store_id: StoreId::parse(format!("store:{}", uuid::Uuid::new_v4()))
-                    .map_err(error)?,
-                space_id: source.space_id.clone(),
-                origin: source.origin.clone(),
-                principal_id: source.principal_id.clone(),
-            };
-            let family =
-                PartialStoreFamily::create(path, identity, SharedQuota { bytes: quota_bytes })
-                    .map_err(error)?;
-            Ok(
-                json!({"identity":family.identity(),"path":family.root(),"usage":family.usage().map_err(error)?}),
-            )
+        Action::CreateFamily { path, quota_bytes } => {
+            create_family(&conversion_source()?, path, quota_bytes)
         }
-        ProjectionOfflineAction::ConvertIntoFamily {
+        Action::ConvertIntoFamily {
+            family_root,
+            destination,
+        } => convert(&conversion_source()?, &family_root, &destination),
+        Action::ResumeConversion { destination } => {
+            let (converted, receipt) = conversion_source()?
+                .resume_conversion_into(&destination)
+                .map_err(error)?;
+            conversion_result(&converted, &destination, receipt)
+        }
+        // Binds the explicit family and destination itself: the original checkout
+        // may have changed or become unavailable after the conversion failed.
+        Action::AbandonConversion {
             family_root,
             destination,
         } => {
             let family = PartialStoreFamily::open(family_root).map_err(error)?;
-            let id =
-                WorktreeId::parse(format!("worktree:{}", uuid::Uuid::new_v4())).map_err(error)?;
-            let (converted, receipt) = store
-                .convert_into_family(&family, &destination, id)
-                .map_err(error)?;
-            conversion_result(&converted, &destination, receipt)
-        }
-        ProjectionOfflineAction::ResumeConversion { destination } => {
-            let (converted, receipt) = store.resume_conversion_into(&destination).map_err(error)?;
-            conversion_result(&converted, &destination, receipt)
-        }
-        ProjectionOfflineAction::AbandonConversion { .. } => {
-            unreachable!("handled before opening source")
+            family.abandon_conversion(&destination).map_err(error)?;
+            Ok(json!({"destination":destination,"abandoned":true,"filesRetained":true}))
         }
     }
+}
+
+fn read_file(
+    store: &ProjectionStore,
+    version: &ProjectionVersion,
+    path: &RepoPath,
+    max_bytes: u32,
+) -> Result<Value, String> {
+    if max_bytes == 0 || max_bytes > 1024 * 1024 {
+        return Err("offline_preview_limit: maxBytes must be between 1 and 1048576".into());
+    }
+    let mut output = BoundedOutput {
+        bytes: Vec::new(),
+        limit: max_bytes as usize,
+    };
+    store
+        .read_version_file(version, path, &mut output)
+        .map_err(error)?;
+    Ok(json!({"version":version,"path":path,"encoding":"base64",
+        "bytes":output.bytes.len(),"content":STANDARD.encode(&output.bytes)}))
+}
+
+/// Recomputes the preview under exclusive access, checking current eligibility,
+/// generation and checkout bytes before staging writes.
+fn apply_restore(store: &ProjectionStore, preview: &RestorePreview) -> Result<Value, String> {
+    if !matches!(preview.source, RestoreSource::Version { .. }) {
+        return Err("offline_restore_requires_exact_version".into());
+    }
+    let receipt = store.apply_restore(preview).map_err(error)?;
+    Ok(json!({"restoration":receipt}))
+}
+
+fn release_preparation(store: &ProjectionStore, id: &str) -> Result<Value, String> {
+    if id.is_empty() || id.len() > 256 {
+        return Err("invalid_preparation_id".into());
+    }
+    store.release_preparation(id).map_err(error)?;
+    Ok(json!({"released":id}))
+}
+
+fn create_family(source: &ProjectionStore, path: PathBuf, bytes: u64) -> Result<Value, String> {
+    let source = source.identity();
+    let identity = PartialStoreIdentity {
+        store_id: StoreId::parse(format!("store:{}", uuid::Uuid::new_v4())).map_err(error)?,
+        space_id: source.space_id.clone(),
+        origin: source.origin.clone(),
+        principal_id: source.principal_id.clone(),
+    };
+    let family =
+        PartialStoreFamily::create(path, identity, SharedQuota { bytes }).map_err(error)?;
+    described(&family)
+}
+
+fn convert(
+    source: &ProjectionStore,
+    family_root: &Path,
+    destination: &Path,
+) -> Result<Value, String> {
+    let family = PartialStoreFamily::open(family_root).map_err(error)?;
+    let id = WorktreeId::parse(format!("worktree:{}", uuid::Uuid::new_v4())).map_err(error)?;
+    let (converted, receipt) = source
+        .convert_into_family(&family, destination, id)
+        .map_err(error)?;
+    conversion_result(&converted, destination, receipt)
+}
+
+fn described(family: &PartialStoreFamily) -> Result<Value, String> {
+    let usage = family.usage().map_err(error)?;
+    Ok(json!({"identity":family.identity(),"path":family.root(),"usage":usage}))
 }
 
 fn family(store: &ProjectionStore) -> Result<PartialStoreFamily, String> {
@@ -285,8 +273,11 @@ fn error(value: impl std::fmt::Display) -> String {
     value.to_string()
 }
 
-fn inspection_result(inspection: ProjectionInspection) -> Value {
-    json!({
+fn inspection_result(
+    inspection: layrs_store_local::projection::Result<ProjectionInspection>,
+) -> Result<Value, String> {
+    let inspection = inspection.map_err(error)?;
+    Ok(json!({
         "identity":inspection.identity,
         "binding":inspection.binding,
         "shared":inspection.shared,
@@ -295,7 +286,7 @@ fn inspection_result(inspection: ProjectionInspection) -> Value {
             "allowed":inspection.conversion_eligible,
             "reason":inspection.conversion_blocker,
         },
-    })
+    }))
 }
 
 struct BoundedOutput {

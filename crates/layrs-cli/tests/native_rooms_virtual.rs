@@ -3,16 +3,14 @@
 //! Covers change detection without reopening files (in-sync placeholders and
 //! the change index), `.layrsignore`, renames inside the Room, and `drop`.
 #![cfg(windows)]
+mod command;
+
+use command::*;
 use layrs_client_core::native_scm::{
     VfsHostClient, VfsHostCommand, VfsHostResponse, VfsHostTicket,
 };
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
+use std::{fs, path::PathBuf, time::Duration};
 
 /// Stops the host of `ticket` (bounded) if the test panics while it may
 /// still run, so a failed assertion never leaves it holding its lease.
@@ -36,28 +34,6 @@ impl Drop for HostGuard {
                 self.0.endpoint_id
             );
         }
-    }
-}
-
-fn run(root: &Path, args: &[&str], success: bool) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(root)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        result.status.success(),
-        success,
-        "{args:?}: {} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let envelope: Value = serde_json::from_slice(&result.stdout).unwrap();
-    if success {
-        envelope["data"].clone()
-    } else {
-        envelope["error"].clone()
     }
 }
 

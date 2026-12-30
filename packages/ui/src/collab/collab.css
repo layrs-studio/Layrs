@@ -1,4 +1,4 @@
-/* Collaboration pages (P06–P14), shared by Web and Desktop. Tokens only. */
+/* Collaboration pages, shared by Web and Desktop. Tokens only. */
 
 .collab-muted {
   color: var(--text-muted);
@@ -268,17 +268,6 @@
   background: var(--surface-3);
 }
 
-.collab-row[aria-current="true"]::before {
-  content: "";
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: 0;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--layrs-gradient);
-}
-
 .collab-row__icon {
   display: inline-flex;
   flex: none;
@@ -431,7 +420,7 @@
   padding: var(--space-3) 0 var(--space-4);
 }
 
-.collab-timeline__item:not(:last-child)::before {
+.collab-timeline__item:not(.layrs-rows:last-child > :last-child)::before {
   content: "";
   position: absolute;
   top: 40px;
@@ -585,7 +574,8 @@
   flex: 1 1 320px;
 }
 
-.collab-thread {
+.collab-thread,
+.collab-thread > .layrs-rows {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);

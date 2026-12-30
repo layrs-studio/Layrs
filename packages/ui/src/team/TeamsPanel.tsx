@@ -7,13 +7,15 @@ import { SelectField, TextAreaField, TextField } from "../components/Field";
 import { useToast } from "../components/Toast";
 import { when } from "./time";
 import { describeError } from "./errors";
+import { FormDialog } from "./FormDialog";
 import { personName, teamRoles, type Person, type Team, type TeamHistoryPage, type TeamRole, type TeamTransport } from "./types";
 import type { Directory } from "./useDirectory";
 import { OrganisationTeamsPanel } from "./OrganisationTeamsPanel";
+import { PanelError } from "./PanelError";
 
 type Editor = { original: Team | null; archive: boolean };
 
-/** P15 · Équipes: composition, role and history of each team. */
+/** Équipes: composition, role and history of each team. */
 export function TeamsPanel({
   scope,
   directory,
@@ -50,7 +52,7 @@ export function TeamsPanel({
       {organisationTeams}
       <h2 className="team-section-title">Équipes historiques du projet</h2>
       <p className="team-muted">Ces équipes restent liées à ce projet. Leur composition et leurs droits existants sont conservés.</p>
-      {error && <Banner tone="danger">{error}</Banner>}
+      <PanelError error={error} onRetry={directory.reload} />
       <div className="team-toolbar">
         <p className="team-muted">
           Une équipe donne le même rôle à tous ses membres dans ce projet. Les accès individuels restent indépendants et un refus explicite reste prioritaire.
@@ -60,9 +62,11 @@ export function TeamsPanel({
         </Button>
       </div>
       {!teams.length ? (
-        <EmptyState compact icon={<Users size={22} />} title="Aucune équipe dans ce projet">
-          {canManage ? "Créez une équipe pour donner le même rôle à plusieurs membres." : "Les administrateurs du projet peuvent créer des équipes."}
-        </EmptyState>
+        !error && (
+          <EmptyState compact icon={<Users size={22} />} title="Aucune équipe dans ce projet">
+            {canManage ? "Créez une équipe pour donner le même rôle à plusieurs membres." : "Les administrateurs du projet peuvent créer des équipes."}
+          </EmptyState>
+        )
       ) : (
         <div className="team-cards">
           {[...active, ...archived].map((team) => (
@@ -136,13 +140,10 @@ function TeamEditor({
   const [members, setMembers] = useState<string[]>([]);
   const [reason, setReason] = useState("");
   const [query, setQuery] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   const retry = useRef<{ digest: string; key: string } | null>(null);
 
   useEffect(() => {
     retry.current = null;
-    setError("");
     setQuery("");
     setName(value?.original?.name ?? "");
     setRole(value?.original?.role ?? "member");
@@ -170,116 +171,101 @@ function TeamEditor({
     const action = archive ? "archiveTeam" : original ? "updateTeam" : "createTeam";
     const digest = JSON.stringify({ action, team: original?.teamId, body });
     if (retry.current?.digest !== digest) retry.current = { digest, key: `team-${crypto.randomUUID()}` };
-    setBusy(true);
-    setError("");
-    try {
-      await administration<{ team: Team }>({ action, team: original?.teamId, request: { ...body, idempotencyKey: retry.current.key } });
-      retry.current = null;
-      await directory.reload();
-      onChanged?.();
-      toast.show({
-        tone: "success",
-        title: archive ? "Équipe archivée" : original ? "Équipe enregistrée" : "Équipe créée",
-        description: archive ? "Ses droits sont retirés ; son historique reste consultable." : "Les droits du projet ont été relus sur le serveur.",
-      });
-      onClose();
-    } catch (cause) {
-      setError(describeError(cause, archive ? "L’équipe n’a pas été archivée." : "L’équipe n’a pas été enregistrée."));
-    } finally {
-      setBusy(false);
-    }
+    await administration<{ team: Team }>({ action, team: original?.teamId, request: { ...body, idempotencyKey: retry.current.key } });
+    retry.current = null;
+    await directory.reload();
+    onChanged?.();
+    toast.show({
+      tone: "success",
+      title: archive ? "Équipe archivée" : original ? "Équipe enregistrée" : "Équipe créée",
+      description: archive ? "Ses droits sont retirés ; son historique reste consultable." : "Les droits du projet ont été relus sur le serveur.",
+    });
+    onClose();
   }
 
   const invalid = archive ? (!reason.trim() ? "Indiquez le motif d’archivage." : undefined) : !name.trim() ? "Donnez un nom à l’équipe." : undefined;
   return (
-    <Dialog
+    <FormDialog
       open={value !== null}
-      onClose={() => !busy && onClose()}
-      dismissible={!busy}
+      onClose={onClose}
       size="lg"
       title={archive ? `Archiver l’équipe ${original?.name}` : original ? `Modifier l’équipe ${original.name}` : "Nouvelle équipe"}
       description={`Projet ${projectName}.${original ? ` Modification de la version ${original.version} : une modification concurrente sera refusée.` : ""}`}
-      footer={
-        <>
-          <Button onClick={onClose} disabled={busy}>
-            Fermer sans enregistrer
-          </Button>
-          <Button variant={archive ? "danger" : "primary"} busy={busy} busyLabel="Enregistrement…" disabledReason={invalid} onClick={() => void save()}>
-            {archive ? "Archiver l’équipe" : "Enregistrer l’équipe"}
-          </Button>
-        </>
-      }
+      submitLabel={archive ? "Archiver l’équipe" : "Enregistrer l’équipe"}
+      busyLabel="Enregistrement…"
+      cancelLabel="Fermer sans enregistrer"
+      danger={archive}
+      disabledReason={invalid}
+      onSubmit={save}
+      failure={archive ? "L’équipe n’a pas été archivée." : "L’équipe n’a pas été enregistrée."}
     >
-      <div className="team-form">
-        {archive ? (
-          <>
-            <Banner tone="warning" title="Effets de l’archivage">
-              Les droits accordés par cette équipe sont retirés à ses {original?.memberPrincipalIds.length ?? 0} membre(s). Leurs accès individuels et leurs autres équipes sont
-              conservés. L’historique reste consultable.
-            </Banner>
-            <TextAreaField label="Motif d’archivage" required maxLength={4096} value={reason} onChange={(event) => setReason(event.target.value)} />
-          </>
-        ) : (
-          <>
-            <div className="team-grid-2">
-              <TextField label="Nom de l’équipe" required maxLength={128} value={name} onChange={(event) => setName(event.target.value)} />
-              <SelectField label="Rôle de l’équipe" value={role} onChange={(event) => setRole(event.target.value as TeamRole)}>
-                {Object.entries(teamRoles).map(([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ))}
-              </SelectField>
-            </div>
-            <fieldset className="team-picker">
-              <legend className="layrs-field__label">Membres ({members.length}/64)</legend>
-              <p className="layrs-field__hint">Seuls les comptes humains actifs de l’organisation sont proposés. Invitez d’abord une personne extérieure.</p>
-              {directory.members.length > 6 && (
-                <TextField label="Rechercher un membre" hideLabel placeholder="Rechercher par nom…" value={query} onChange={(event) => setQuery(event.target.value)} />
-              )}
-              <ul className="team-picker__list team-picker__list--checks">
-                {eligible.map((member) => {
-                  const checked = members.includes(member.principalId);
-                  return (
-                    <li key={member.principalId}>
-                      <label className="team-check">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={!checked && members.length >= 64}
-                          onChange={(event) =>
-                            setMembers((current) => (event.target.checked ? [...current, member.principalId] : current.filter((id) => id !== member.principalId)))
-                          }
-                        />
-                        <Avatar name={member.displayName} size={24} />
-                        {member.displayName}
-                      </label>
-                    </li>
-                  );
-                })}
-              </ul>
-            </fieldset>
-            {unavailable.map((id) => (
-              <Banner key={id} tone="warning" actions={<Button size="sm" onClick={() => setMembers((current) => current.filter((item) => item !== id))}>Retirer de l’équipe</Button>}>
-                {personName(directory.people, id)} n’est plus un compte actif de l’organisation.
-              </Banner>
-            ))}
-            {original && (added.length > 0 || removed.length > 0 || role !== original.role) && (
-              <Banner tone="info" title="Changements prévus">
-                {[
-                  role !== original.role && `Rôle : ${teamRoles[original.role]} → ${teamRoles[role]}`,
-                  added.length > 0 && `Ajout : ${added.map((id) => personName(directory.people, id)).join(", ")}`,
-                  removed.length > 0 && `Retrait : ${removed.map((id) => personName(directory.people, id)).join(", ")}`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </Banner>
+      {archive ? (
+        <>
+          <Banner tone="warning" title="Effets de l’archivage">
+            Les droits accordés par cette équipe sont retirés à ses {original?.memberPrincipalIds.length ?? 0} membre(s). Leurs accès individuels et leurs autres équipes sont
+            conservés. L’historique reste consultable.
+          </Banner>
+          <TextAreaField label="Motif d’archivage" required maxLength={4096} value={reason} onChange={(event) => setReason(event.target.value)} />
+        </>
+      ) : (
+        <>
+          <div className="team-grid-2">
+            <TextField label="Nom de l’équipe" required maxLength={128} value={name} onChange={(event) => setName(event.target.value)} />
+            <SelectField label="Rôle de l’équipe" value={role} onChange={(event) => setRole(event.target.value as TeamRole)}>
+              {Object.entries(teamRoles).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </SelectField>
+          </div>
+          <fieldset className="team-picker">
+            <legend className="layrs-field__label">Membres ({members.length}/64)</legend>
+            <p className="layrs-field__hint">Seuls les comptes humains actifs de l’organisation sont proposés. Invitez d’abord une personne extérieure.</p>
+            {directory.members.length > 6 && (
+              <TextField label="Rechercher un membre" hideLabel placeholder="Rechercher par nom…" value={query} onChange={(event) => setQuery(event.target.value)} />
             )}
-          </>
-        )}
-        {error && <Banner tone="danger">{error}</Banner>}
-      </div>
-    </Dialog>
+            <ul className="team-picker__list team-picker__list--checks">
+              {eligible.map((member) => {
+                const checked = members.includes(member.principalId);
+                return (
+                  <li key={member.principalId}>
+                    <label className="team-check">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={!checked && members.length >= 64}
+                        onChange={(event) =>
+                          setMembers((current) => (event.target.checked ? [...current, member.principalId] : current.filter((id) => id !== member.principalId)))
+                        }
+                      />
+                      <Avatar name={member.displayName} size={24} />
+                      {member.displayName}
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          </fieldset>
+          {unavailable.map((id) => (
+            <Banner key={id} tone="warning" actions={<Button size="sm" onClick={() => setMembers((current) => current.filter((item) => item !== id))}>Retirer de l’équipe</Button>}>
+              {personName(directory.people, id)} n’est plus un compte actif de l’organisation.
+            </Banner>
+          ))}
+          {original && (added.length > 0 || removed.length > 0 || role !== original.role) && (
+            <Banner tone="info" title="Changements prévus">
+              {[
+                role !== original.role && `Rôle : ${teamRoles[original.role]} → ${teamRoles[role]}`,
+                added.length > 0 && `Ajout : ${added.map((id) => personName(directory.people, id)).join(", ")}`,
+                removed.length > 0 && `Retrait : ${removed.map((id) => personName(directory.people, id)).join(", ")}`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </Banner>
+          )}
+        </>
+      )}
+    </FormDialog>
   );
 }
 

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use futures_util::stream;
 use layrs_core::scm::{Chunk, ObjectId};
-use layrs_store_server::v3::{CasLimits, FsCasMaintenance, FsServerCas, ServerCas};
+use layrs_store_server::v3::{CasLimits, FsCasMaintenance, FsServerCas};
 use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
 use std::path::PathBuf;
 
@@ -88,7 +88,7 @@ async fn maintenance_excludes_processes_clones_and_outstanding_read_streams() {
     let cas = FsServerCas::open(&root, CasLimits::default())
         .await
         .unwrap();
-    assert!(cas.head(&object).await.unwrap().is_some());
+    assert!(cas.holds(&object).await.unwrap());
     drop(cas);
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     std::fs::remove_dir_all(root).unwrap();

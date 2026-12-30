@@ -1,21 +1,28 @@
-//! Format 8 keeps no projection rows, hence none of the foreign keys through
-//! which formats 5 to 7 refuse a dangling reference (council s26 r1). Every
-//! reference those foreign keys guarded is listed here, typed, once: the
-//! writer checks a batch's (`check_batch`), fsck the whole Store's.
+//! Every reference between the records and rows of a Store, typed and listed
+//! once: the writer checks a batch's (`check_batch`), fsck the whole Store's.
+//! Records live in packs, so no foreign key can hold them.
+use layrs_core::scm::{FileId, OperationId, StepId};
 use layrs_store::scm::{
-    CanonicalObject, EntityRecord, Result, StoreError, StoreMutation, StoreObjectId, WriteBatch,
+    CanonicalConflict, CanonicalObject, EntityRecord, Result, StoreError, StoreMutation,
+    StoreObjectId, WriteBatch,
 };
+use layrs_weave::graph_merge::{ConflictReferences, PlannedConflict};
 use rusqlite::{Connection, OptionalExtension};
 
-/// What a record names and a foreign key of formats 5 to 7 required to
-/// exist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a record names, which must exist.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Reference {
     /// A canonical record of this kind, admitted or not.
     Record(StoreObjectId),
+    /// A File: some manifest of it. Those of a Tree are not listed: admission
+    /// closes them, and fsck counts them.
+    File(FileId),
+    /// A Step a Conflict comes from. It may be missing: a clone brings those
+    /// that its heads reach.
+    Origin(StepId),
     /// A metadata row: (table, key column, key).
     Row(&'static str, &'static str, String),
-    /// Format 8: a history record (Operation), by its id (council s27).
+    /// A history record (Operation), by its id.
     History(u8, String),
 }
 
@@ -23,11 +30,22 @@ impl Reference {
     fn row(table: &'static str, column: &'static str, id: impl ToString) -> Self {
         Self::Row(table, column, id.to_string())
     }
+
+    fn operation(id: &OperationId) -> Self {
+        Self::History(super::cas::OPERATION_KIND, id.as_str().to_owned())
+    }
 }
 
-/// The references of a canonical record (its `object_edges`, `steps`,
-/// `step_parents` and `repository_view_*` rows in formats 5 to 7).
-pub(crate) fn object_references(object: &CanonicalObject) -> Vec<Reference> {
+/// What `conflict` names, or why it is not one.
+pub(crate) fn conflict_references(conflict: &CanonicalConflict) -> Result<ConflictReferences> {
+    PlannedConflict::from_canonical_bytes(conflict.canonical_json())
+        .and_then(|parsed| parsed.references())
+        .map_err(|error| StoreError::Corruption {
+            message: format!("Conflict {}: {error}", conflict.id()),
+        })
+}
+
+pub(crate) fn object_references(object: &CanonicalObject) -> Result<Vec<Reference>> {
     let mut references = Vec::new();
     match object {
         CanonicalObject::Tree(tree) => {
@@ -103,79 +121,63 @@ pub(crate) fn object_references(object: &CanonicalObject) -> Vec<Reference> {
                     .map(Reference::Record),
             );
         }
+        CanonicalObject::Conflict(conflict) => {
+            let names = conflict_references(conflict)?;
+            references.extend(names.origins.into_iter().map(Reference::Origin));
+            references.extend(names.files.into_iter().map(Reference::File));
+            let trees = names.trees.into_iter().map(StoreObjectId::Tree);
+            let symlinks = names.symlinks.into_iter().map(StoreObjectId::Symlink);
+            references.extend(trees.chain(symlinks).map(Reference::Record));
+        }
         CanonicalObject::ChunkRaw(_)
         | CanonicalObject::FileManifest(_)
         | CanonicalObject::Symlink(_)
-        | CanonicalObject::Tombstone(_)
-        | CanonicalObject::Conflict(_) => {}
+        | CanonicalObject::Tombstone(_) => {}
     }
-    references
+    Ok(references)
 }
 
-/// The records an entity names (`operations.resulting_view_id`, rewrites,
-/// observations, Markers and Releases in formats 5 to 7), and in format 8
-/// (`history`) what the history tables' keys guarded: an Operation's Space
-/// and parents, an observation's Space, Worktree and Operation, a
-/// Worktree's and a publication's Operation.
-pub(crate) fn entity_references(record: &EntityRecord, history: bool) -> Vec<Reference> {
-    let operation = |id: &layrs_core::scm::OperationId| {
-        Reference::History(crate::scm_v1::cas::OPERATION_KIND, id.as_str().to_owned())
-    };
-    let mut references = match record {
-        EntityRecord::Operation(value) if history => {
-            let mut references = vec![Reference::row("spaces", "space_id", value.space_id())];
-            references.extend(value.parent_operation_ids().iter().map(operation));
+pub(crate) fn entity_references(record: &EntityRecord) -> Vec<Reference> {
+    let step = |id: &StepId| Reference::Record(StoreObjectId::Step(id.clone()));
+    match record {
+        EntityRecord::Operation(value) => {
+            let mut references = vec![
+                Reference::row("spaces", "space_id", value.space_id()),
+                Reference::Record(StoreObjectId::RepositoryView(
+                    value.resulting_view_id().clone(),
+                )),
+            ];
+            references.extend(
+                value
+                    .parent_operation_ids()
+                    .iter()
+                    .map(Reference::operation),
+            );
+            for rewrite in value.rewrite_map() {
+                references.push(step(rewrite.old_step_id()));
+                references.extend(rewrite.new_step_ids().iter().map(step));
+            }
             references
         }
-        EntityRecord::StepObservation(value) if history => {
-            let mut references = Vec::new();
+        EntityRecord::StepObservation(value) => {
+            let mut references = vec![step(value.step_id())];
             if let Some(space) = value.space_id() {
                 references.push(Reference::row("spaces", "space_id", space));
             }
             if let Some(worktree) = value.worktree_id() {
                 references.push(Reference::row("worktrees", "worktree_id", worktree));
             }
-            references.extend(value.operation_id().map(operation));
+            references.extend(value.operation_id().map(Reference::operation));
             references
         }
-        EntityRecord::Worktree(value) if history => vec![operation(value.active_operation_id())],
-        EntityRecord::ReleasePublication(value) if history => {
-            value.operation_id().map(operation).into_iter().collect()
-        }
-        _ => Vec::new(),
-    };
-    references.extend(record_references(record));
-    references
-}
-
-fn record_references(record: &EntityRecord) -> Vec<Reference> {
-    match record {
-        EntityRecord::Operation(operation) => {
-            let mut references = vec![Reference::Record(StoreObjectId::RepositoryView(
-                operation.resulting_view_id().clone(),
-            ))];
-            for rewrite in operation.rewrite_map() {
-                references.push(Reference::Record(StoreObjectId::Step(
-                    rewrite.old_step_id().clone(),
-                )));
-                references.extend(
-                    rewrite
-                        .new_step_ids()
-                        .iter()
-                        .map(|step| Reference::Record(StoreObjectId::Step(step.clone()))),
-                );
-            }
-            references
-        }
-        EntityRecord::StepObservation(observation) => vec![Reference::Record(StoreObjectId::Step(
-            observation.step_id().clone(),
-        ))],
-        EntityRecord::Marker(marker) => vec![Reference::Record(StoreObjectId::Step(
-            marker.target_step_id().clone(),
-        ))],
-        EntityRecord::Release(release) => vec![Reference::Record(StoreObjectId::Step(
-            release.target_step_id().clone(),
-        ))],
+        EntityRecord::Worktree(value) => vec![Reference::operation(value.active_operation_id())],
+        EntityRecord::ReleasePublication(value) => value
+            .operation_id()
+            .map(Reference::operation)
+            .into_iter()
+            .collect(),
+        EntityRecord::Marker(value) => vec![step(value.target_step_id())],
+        EntityRecord::Release(value) => vec![step(value.target_step_id())],
         _ => Vec::new(),
     }
 }
@@ -194,7 +196,8 @@ pub(crate) fn row_exists(
         .map(|found| found.is_some())
 }
 
-fn label(reference: &Reference) -> &'static str {
+/// What `reference` names, for a message.
+pub(crate) fn label(reference: &Reference) -> &'static str {
     match reference {
         Reference::Record(id) => match id {
             StoreObjectId::ChunkRaw(_) => "Chunk",
@@ -207,6 +210,8 @@ fn label(reference: &Reference) -> &'static str {
             StoreObjectId::Conflict(_) => "Conflict",
             StoreObjectId::Product(_) => "Product",
         },
+        Reference::File(_) => "File",
+        Reference::Origin(_) => "Step",
         Reference::Row("spaces", ..) => "Space",
         Reference::Row("layers", ..) => "Layer",
         Reference::Row("markers", ..) => "Marker",
@@ -218,24 +223,22 @@ fn label(reference: &Reference) -> &'static str {
 }
 
 /// Every reference a batch's records, entities and current View make,
-/// checked once its rows are written (where formats 5 to 7 check their
-/// deferred foreign keys): a record registered in the Store (`registered`,
-/// which also answers for the batch's own), a metadata row in SQLite.
+/// checked once its rows are written: a record or a File registered in the
+/// Store (`registered` and `file`, which also answer for the batch's own), a
+/// metadata row in SQLite.
 pub(crate) fn check_batch(
     connection: &Connection,
     batch: &WriteBatch,
     registered: impl Fn(&StoreObjectId) -> Result<bool>,
+    file: impl Fn(&FileId) -> Result<bool>,
     history: impl Fn(u8, &str) -> Result<bool>,
 ) -> Result<()> {
-    let operation = |id: &layrs_core::scm::OperationId| {
-        Reference::History(crate::scm_v1::cas::OPERATION_KIND, id.as_str().to_owned())
-    };
     let mut references = Vec::new();
     for object in batch.canonical_objects() {
-        references.extend(object_references(object));
+        references.extend(object_references(object)?);
     }
     for record in batch.entity_records() {
-        references.extend(entity_references(record, true));
+        references.extend(entity_references(record));
     }
     for mutation in batch.mutations() {
         match mutation {
@@ -245,16 +248,21 @@ pub(crate) fn check_batch(
                 )));
             }
             StoreMutation::OperationHeads(change) => {
-                references.extend(change.new_head_ids().iter().map(operation));
+                references.extend(change.new_head_ids().iter().map(Reference::operation));
             }
             StoreMutation::WorktreeActiveOperation(change) => {
-                references.push(operation(change.new_operation_id()));
+                references.push(Reference::operation(change.new_operation_id()));
             }
         }
     }
-    for reference in references {
-        let present = match &reference {
+    // Each reference once: the observations of an import all name its
+    // Operation, whose record is read and decoded to be checked.
+    let mut checked = std::collections::HashSet::new();
+    for reference in references.iter().filter(|value| checked.insert(*value)) {
+        let present = match reference {
             Reference::Record(id) => registered(id)?,
+            Reference::File(id) => file(id)?,
+            Reference::Origin(_) => true,
             Reference::Row(table, column, id) => row_exists(connection, table, column, id)
                 .map_err(|error| StoreError::Backend {
                     message: error.to_string(),
@@ -262,12 +270,14 @@ pub(crate) fn check_batch(
             Reference::History(code, id) => history(*code, id)?,
         };
         if !present {
-            let id = match &reference {
+            let id = match reference {
                 Reference::Record(id) => id.to_string(),
+                Reference::File(id) => id.to_string(),
+                Reference::Origin(id) => id.to_string(),
                 Reference::Row(_, _, id) | Reference::History(_, id) => id.clone(),
             };
             return Err(StoreError::NotFound {
-                kind: label(&reference),
+                kind: label(reference),
                 id,
             });
         }

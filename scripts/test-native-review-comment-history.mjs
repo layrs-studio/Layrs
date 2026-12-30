@@ -1,16 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import vm from "node:vm";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const ts = createRequire(path.join(root, "packages/ui/package.json"))("typescript");
-const code = ts.transpileModule(fs.readFileSync(path.join(root, "packages/ui/src/native-review-comment-history.ts"), "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-const module = { exports: {} };
-vm.runInNewContext(code, { module, exports: module.exports });
-const { commentHistory } = module.exports;
+import { loadUiTypeScript } from "./lib/load-ui-typescript.mjs";
+const { commentHistory } = loadUiTypeScript("native-review-comment-history.ts");
 const original = { actionId: "review-action:one", version: 1, action: "comment", body: "Texte d’origine", actorPrincipalId: "principal:alice", createdAt: "2026-09-20T10:00:00Z", anchor: { path: "src/one.ts", startLine: 7, endLine: 7 } };
 const corrected = revision => ({ evidenceObjectId: `blake3:correction${revision}`, record: {
   schemaVersion: "layrs.review-comment-correction.v1", correctionId: `correction:${revision}`, reviewId: "review:one", version: 1,

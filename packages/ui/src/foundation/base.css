@@ -121,3 +121,17 @@ samp {
 .layrs-skip-link:focus {
   transform: none;
 }
+
+/*
+ * A group of rows in a long list is laid out and painted on its own; when the
+ * height of its rows is known, the browser skips it while it is off screen.
+ * The rows stay in the page, so find-in-page and assistive tools see them. A
+ * group that shows a focus ring or a tooltip is not contained: both overflow.
+ */
+.layrs-rows:not(:has(:focus-visible, .layrs-reason:hover)) {
+  contain: layout paint style;
+}
+
+.layrs-rows--skippable:not(:has(:focus-visible, .layrs-reason:hover)) {
+  content-visibility: auto;
+}

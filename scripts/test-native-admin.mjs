@@ -1,24 +1,10 @@
 // Pure administration transport contract; no browser or additional test runtime.
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import vm from "node:vm";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const require = createRequire(path.join(root, "packages/ui/package.json"));
-const ts = require("typescript");
-const source = fs.readFileSync(path.join(root, "packages/ui/src/native-admin-route.ts"), "utf8");
-const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-const module = { exports: {} };
-vm.runInNewContext(compiled, { require, module, exports: module.exports });
-const route = module.exports.nativeAdminRoute;
+import { loadUiTypeScript } from "./lib/load-ui-typescript.mjs";
+const { nativeAdminRoute: route } = loadUiTypeScript("native-admin-route.ts");
+const { nativeMetrics: metrics } = loadUiTypeScript("native-metrics-model.ts");
 const plain = value => JSON.parse(JSON.stringify(value));
-const metricsSource = fs.readFileSync(path.join(root, "packages/ui/src/native-metrics-model.ts"), "utf8");
-const metricsModule = { exports: {} };
-vm.runInNewContext(ts.transpileModule(metricsSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { module: metricsModule, exports: metricsModule.exports });
-const metrics = metricsModule.exports.nativeMetrics;
 const sampleMetrics = () => ({
   schemaVersion: "layrs.telemetry.v1", scope: "current_process", observedUnixMs: 1789900000000, uptimeSeconds: 10,
   http: { inFlight: 1, completed: 4, interruptedBeforeHeaders: 0, headersLatencyMicrosecondsTotal: 8000,

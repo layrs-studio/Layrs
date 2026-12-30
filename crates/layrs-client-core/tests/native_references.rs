@@ -1,22 +1,17 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_store_local::scm_v1;
-use std::{fs, path::PathBuf};
+use std::fs;
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf, NativeWorkspace);
+struct Fixture(TempDir, NativeWorkspace);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("layrs-references-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
+        let root = TempDir::new("references");
         fs::write(root.join("file"), b"original").unwrap();
         let workspace = NativeWorkspace::initialize(&root, "References").unwrap();
         Self(root, workspace)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
     }
 }
 #[test]
@@ -51,6 +46,8 @@ fn corrected_release_is_a_new_version_and_invalid_requests_do_not_capture() {
     assert!(f.1.create_release("v1", "replace silently").is_err());
     assert!(f.1.create_release("", "invalid").is_err());
     assert!(f.1.create_marker("", "invalid").is_err());
+    assert!(f.1.create_layer("").is_err());
+    assert!(f.1.create_layer("main").is_err());
     assert_eq!(f.1.state().unwrap().operation.id(), &before);
     assert!(f.1.is_dirty().unwrap());
     assert_eq!(fs::read(f.0.join("file")).unwrap(), b"corrected");

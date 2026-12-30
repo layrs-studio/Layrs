@@ -10,18 +10,11 @@ use layrs_core::{
     scm::{RepoPath, TreeEntryTarget, canonical_json},
 };
 use rusqlite::Connection;
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, io::Write};
 
 const PREVIEW_SCHEMA: &str = "layrs.projection-rebase-preview.v1";
 const JOURNAL_SCHEMA: &str = "layrs.projection-rebase-journal.v1";
 const MAX_JOURNAL: usize = 64 * 1024 * 1024;
-static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -103,6 +96,65 @@ struct Journal {
     old: Vec<FileRecord>,
     new: Vec<FileRecord>,
 }
+impl Journal {
+    /// It names the files that its preview replaces and installs. Until it is
+    /// ready, none is staged.
+    fn validate(&self) -> Result<()> {
+        let preview = &self.preview;
+        if self.schema_version != JOURNAL_SCHEMA
+            || preview.digest != preview.computed_digest()?
+            || preview.before.keys().ne(preview.resolutions.keys())
+            || !self
+                .directory
+                .starts_with(&format!("rebase-{}-", &preview.digest[7..23]))
+            || self.directory.len() > 96
+        {
+            return Err(invalid("rebase journal identity mismatch"));
+        }
+        validate_resolutions(&preview.target, &preview.resolutions)?;
+        let old = changed(&preview.before, &preview.resolutions);
+        let new = changed(&preview.resolutions, &preview.before);
+        let staged = match &self.directory_identity {
+            Some(identity) => self.ready && !identity.is_empty() && recorded(&self.new, new, "new"),
+            None => !self.ready && self.new.is_empty(),
+        };
+        if !staged || !recorded(&self.old, old, "old") {
+            return Err(invalid("rebase journal files differ from its preview"));
+        }
+        Ok(())
+    }
+}
+
+type Files = BTreeMap<RepoPath, Option<CapturedFile>>;
+
+/// The files of `from` that `to` has not.
+fn changed<'a>(
+    from: &'a Files,
+    to: &'a Files,
+) -> impl Iterator<Item = (&'a RepoPath, &'a CapturedFile)> {
+    from.iter()
+        .filter(|(path, file)| to[*path] != **file)
+        .filter_map(|(path, file)| Some((path, file.as_ref()?)))
+}
+
+fn recorded<'a>(
+    records: &[FileRecord],
+    files: impl Iterator<Item = (&'a RepoPath, &'a CapturedFile)>,
+    side: &str,
+) -> bool {
+    let files: Vec<_> = files.collect();
+    records.len() == files.len()
+        && records
+            .iter()
+            .zip(files)
+            .enumerate()
+            .all(|(index, (record, (path, file)))| {
+                record.path == *path
+                    && record.file == *file
+                    && record.name == format!("{side}-{index:08}")
+                    && !record.identity.is_empty()
+            })
+}
 
 impl ProjectionStore {
     pub fn preview_rebase(
@@ -113,25 +165,16 @@ impl ProjectionStore {
         resolutions: &BTreeMap<RepoPath, Option<CapturedFile>>,
     ) -> Result<RebasePreview> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let current = database::current(&access.connection)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let current = database::current(c)?;
             if current.generation != expected_generation {
                 return Err(ProjectionStoreError::Stale {
                     expected: expected_generation,
                     actual: current.generation,
                 });
             }
-            let value = preview(
-                self,
-                &access.connection,
-                &current,
-                capture_sequence,
-                target,
-                resolutions,
-            )?;
-            access.verify()?;
-            Ok(value)
+            preview(c, held, &current, capture_sequence, target, resolutions)
         })
     }
     /// `write_file` may only read prepared local bytes; no network I/O under the lock.
@@ -150,25 +193,16 @@ impl ProjectionStore {
     ) -> Result<CapturedPatch> {
         engine::apply(self, preview, write_file, faults)
     }
-    pub fn resume_rebase(root: impl AsRef<Path>) -> Result<CapturedPatch> {
-        let root = std::path::absolute(root)?;
-        let marker = format::read_marker(&root)?;
-        engine::resume(&Self { root, marker })
-    }
     /// Validate and return a durable completed result without reading live checkout files.
     pub fn completed_rebase(&self, operation_id: &str) -> Result<Option<CapturedPatch>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            let result = history::completed_id(&access.connection, self, operation_id)?;
-            access.verify()?;
-            Ok(result)
-        })
+        access.run(|c, held| history::completed_id(c, held, operation_id))
     }
 }
 
 fn preview(
-    store: &ProjectionStore,
     c: &Connection,
+    held: &format::Held,
     current: &VersionedProjection,
     capture_sequence: u64,
     target: &ProjectionSnapshot,
@@ -177,32 +211,27 @@ fn preview(
     selection::verify_target(c, target)?;
     validate_target(&current.snapshot, target, &selection::current(c)?)?;
     validate_resolutions(target, resolutions)?;
-    let scan = capture::scan::scan(store, c, &current.snapshot, false)?;
-    let captured = exact_current_capture(c, store, current, capture_sequence, &scan)?;
-    let root = PinnedDirectory::open(&store.root)?;
+    let scan = capture::scan::scan(c, held, &current.snapshot)?;
+    let captured = latest_capture(c, held, current, capture_sequence)?;
+    if captured.changes != scan.changes {
+        return Err(invalid("rebase capture no longer matches current checkout"));
+    }
+    let root = PinnedDirectory::open(&held.store.root)?;
     let mut before = BTreeMap::new();
     let mut after = scan.files.clone();
     for (path, resolved) in resolutions {
         let actual = scan.files.get(path.as_str()).cloned().unwrap_or(None);
         if !scan.files.contains_key(path.as_str()) {
-            install::files::destination_absent(&root, &store.root, path.as_str())?;
+            install::files::destination_absent(&root, &held.store.root, path.as_str())?;
         }
         before.insert(path.clone(), actual);
         after.insert(path.to_string(), resolved.clone());
     }
-    validate_after(target, &after)?;
+    capture::require_budget(target, &after)?;
     root.verify_path_identity()?;
     let mut value = RebasePreview {
         schema_version: PREVIEW_SCHEMA.into(),
-        operation_id: format!(
-            "{}-{}-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(invalid)?
-                .as_nanos(),
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ),
+        operation_id: unique_id()?,
         projection_generation: current.generation,
         projection_digest: current.digest.clone(),
         capture_sequence,
@@ -249,8 +278,8 @@ fn validate_target(
         let new = next
             .get(&old.path)
             .ok_or_else(|| invalid("rebase target must retain old observed paths"))?;
-        if old.writable && regular(old) {
-            if !new.writable || !regular(new) {
+        if old.writable && capture::is_regular(old) {
+            if !new.writable || !capture::is_regular(new) {
                 return Err(invalid("rebase changes writable regular path authority"));
             }
         } else if matches!(old.state, EntryState::Reserved | EntryState::Unavailable) {
@@ -276,20 +305,14 @@ fn validate_target(
         if !selection.includes(&entry.path) {
             continue;
         }
-        if entry.writable && regular(entry) {
+        if entry.writable && capture::is_regular(entry) {
             reserved.check_path(entry.path.as_str())?;
         }
-        if !old.contains_key(&entry.path) && (!entry.writable || !regular(entry)) {
+        if !old.contains_key(&entry.path) && (!entry.writable || !capture::is_regular(entry)) {
             return Err(invalid("rebase adds an unsupported path"));
         }
     }
     Ok(())
-}
-fn regular(entry: &layrs_core::projection::ProjectionEntry) -> bool {
-    matches!(
-        (&entry.state, &entry.target),
-        (EntryState::Materialized, Some(TreeEntryTarget::File { .. })) | (EntryState::Absent, None)
-    )
 }
 fn validate_resolutions(
     target: &ProjectionSnapshot,
@@ -298,7 +321,7 @@ fn validate_resolutions(
     let required: Vec<_> = target
         .entries
         .iter()
-        .filter(|e| e.writable && regular(e))
+        .filter(|e| e.writable && capture::is_regular(e))
         .map(|e| &e.path)
         .collect();
     if required.iter().copied().ne(resolutions.keys()) {
@@ -318,61 +341,25 @@ fn validate_resolutions(
     }
     Ok(())
 }
-fn validate_after(
-    target: &ProjectionSnapshot,
-    after: &BTreeMap<String, Option<CapturedFile>>,
-) -> Result<()> {
-    let mut changes = 0usize;
-    let mut total = 0u64;
-    for entry in &target.entries {
-        if matches!(entry.state, EntryState::Reserved | EntryState::Unavailable)
-            || matches!(entry.target, Some(TreeEntryTarget::Tree { .. }))
-        {
-            continue;
-        }
-        let actual = after
-            .get(entry.path.as_str())
-            .ok_or_else(|| invalid("rebase checkout map incomplete"))?;
-        let expected = match &entry.target {
-            Some(TreeEntryTarget::File { file_id }) => Some((file_id, entry.executable)),
-            None if entry.state == EntryState::Absent => None,
-            _ => return Err(invalid("rebase target is not a regular file leaf")),
-        };
-        if actual.as_ref().map(|f| (&f.file_id, f.executable)) != expected {
-            if !entry.writable {
-                return Err(invalid("rebase would change read-only path"));
-            }
-            changes += 1;
-            total = total
-                .checked_add(actual.as_ref().map_or(0, |f| f.bytes))
-                .ok_or_else(|| invalid("rebase capture size overflow"))?;
-        }
-    }
-    if changes > 1024 || total > MAX_CAPTURE_BYTES {
-        return Err(invalid("rebase exceeds capture budget"));
-    }
-    Ok(())
-}
-fn exact_current_capture(
+/// The capture `sequence`, if it is the last one and was made on `current`.
+fn latest_capture(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     current: &VersionedProjection,
     sequence: u64,
-    scan: &capture::scan::Scan,
 ) -> Result<CapturedPatch> {
     let latest: Option<u64> =
         c.query_row("SELECT MAX(sequence) FROM projection_captures", [], |r| {
             r.get(0)
         })?;
-    if latest != Some(sequence) {
-        return Err(invalid("rebase capture is not the latest"));
-    }
-    let patch = capture::storage::load(c, store, sequence)?;
-    if patch.projection_generation != current.generation
+    let patch = capture::storage::load(c, held, sequence)?;
+    if latest != Some(sequence)
+        || patch.projection_generation != current.generation
         || patch.projection_digest != current.digest
-        || patch.changes != scan.changes
     {
-        return Err(invalid("rebase capture no longer matches current checkout"));
+        return Err(invalid(
+            "the rebase capture is not the latest one of this projection",
+        ));
     }
     Ok(patch)
 }

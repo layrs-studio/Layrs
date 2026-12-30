@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Filter, Redo2, RotateCcw, Undo2 } from "lucide-react";
 import {
   Badge,
@@ -8,13 +8,14 @@ import {
   EmptyState,
   Loading,
   PageHeader,
+  RowGroups,
   SelectField,
   Tabs,
   TechnicalId,
   TextField,
-  formatDateTime,
-  formatRelativeTime,
+  When,
   useLocation,
+  useStableCallback,
 } from "@layrs/ui";
 import { useWorkspace } from "../app/workspace";
 import { shortStep } from "../merge/model";
@@ -24,6 +25,7 @@ import { LimitedHistory } from "./limited/LimitedHistory";
 type Tab = "captures" | "operations";
 type Step = { stepId: string; parentStepIds: string[] };
 type Observation = { observationId: string; observedAt: string; actorId: string | null; captureReason: string };
+type Identity = { actorId: string; displayName: string | null };
 type OperationRow = { operationId: string; summary: string; createdAt: string };
 type Page = { anchor: string; operations?: OperationRow[]; steps?: Step[]; observations?: Record<string, Observation[]>; next: unknown | null };
 type Query = { action: string; [key: string]: unknown };
@@ -40,7 +42,7 @@ export function HistoryPage() {
   return kind === "projection" ? <LimitedHistory /> : <CompleteHistory />;
 }
 
-/** P07/P08 on Desktop: captures and local operations, restore through a preview. */
+/** On Desktop: captures and local operations, restore through a preview. */
 function CompleteHistory() {
   const workspace = useWorkspace();
   const { data, busy } = workspace;
@@ -56,14 +58,14 @@ function CompleteHistory() {
           <>
             <Button
               icon={<Undo2 aria-hidden size={16} />}
-              disabledReason={locked ? "Opération en cours" : (data?.operations.length ?? 0) < 2 ? "Rien à annuler." : undefined}
+              disabledReason={locked ? "Opération en cours" : !data?.canUndo ? "Rien à annuler." : undefined}
               onClick={() => void workspace.run({ action: "undo" }, "Annulation…")}
             >
               Annuler
             </Button>
             <Button
               icon={<Redo2 aria-hidden size={16} />}
-              disabledReason={locked ? "Opération en cours" : data?.state.operation.kind !== "undo" ? "Rien à rétablir." : undefined}
+              disabledReason={locked ? "Opération en cours" : !data?.canRedo ? "Rien à rétablir." : undefined}
               onClick={() => void workspace.run({ action: "redo", operation: null }, "Rétablissement…")}
             >
               Rétablir
@@ -114,7 +116,12 @@ function usePagedHistory(root: string) {
       } catch (cause) {
         if (version === generation.current) {
           setError(String(cause));
-          setPage(null);
+          // Without its page, the list would say that the history ends there.
+          if (!more) {
+            setPage(null);
+            setSteps([]);
+            setOperations([]);
+          }
         }
       } finally {
         if (version === generation.current) setLoading(false);
@@ -134,8 +141,10 @@ function CaptureHistory({ initialPath, locked }: { initialPath: string; locked: 
   const [actor, setActor] = useState("");
   const [since, setSince] = useState("");
   const [until, setUntil] = useState("");
-  const [me, setMe] = useState<{ actorId: string; displayName: string | null } | null>(null);
+  const [me, setMe] = useState<Identity | null>(null);
   const history = usePagedHistory(workspace.root);
+  // Relabels every row: typing the path goes first.
+  const wholeProject = useDeferredValue(!path.trim());
   const selector = reference.trim() || (layer ? `@layer:${layer}` : "");
 
   const request = useCallback(
@@ -159,7 +168,7 @@ function CaptureHistory({ initialPath, locked }: { initialPath: string; locked: 
 
   useEffect(() => {
     let active = true;
-    nativeWorkspace<{ identity: { actorId: string; displayName: string | null } | null }>(workspace.root, { action: "localIdentity" })
+    nativeWorkspace<{ identity: Identity | null }>(workspace.root, { action: "localIdentity" })
       .then((result) => active && setMe(result.identity))
       .catch(() => undefined);
     return () => {
@@ -167,58 +176,14 @@ function CaptureHistory({ initialPath, locked }: { initialPath: string; locked: 
     };
   }, [workspace.root]);
 
-  function restore(stepId: string) {
+  const restore = useStableCallback((stepId: string) => {
     const target = path.trim() || null;
     void workspace.inspect(
       { action: "previewRestore", step: stepId, path: target },
       { action: "restore", step: stepId, path: target },
       target ? `Restaurer ${target}` : "Restaurer le projet",
     );
-  }
-
-  const automatic = (step: Step) => history.observations[step.stepId]?.some((item) => item.captureReason === "automatic_idle") === true;
-  const groups: Step[][] = [];
-  for (const step of history.steps) {
-    const previous = groups.at(-1);
-    if (automatic(step) && previous && automatic(previous[0])) previous.push(step);
-    else groups.push([step]);
-  }
-  const actorName = (id: string | null) => (!id ? "Acteur non renseigné" : id === me?.actorId ? `Vous${me.displayName ? ` (${me.displayName})` : ""}` : id);
-
-  const row = (step: Step) => {
-    const seen = history.observations[step.stepId] ?? [];
-    const first = seen[0];
-    return (
-      <li key={step.stepId} className="history-row">
-        <div className="history-row__text">
-          <p className="history-row__title">
-            Capture {shortStep(step.stepId)}
-            {automatic(step) && <Badge tone="info">Automatique</Badge>}
-            {step.parentStepIds.length > 1 && <Badge tone="accent">Fusion de {step.parentStepIds.length} captures</Badge>}
-          </p>
-          {first ? (
-            <p className="history-row__meta">
-              <time dateTime={first.observedAt} title={formatDateTime(first.observedAt)}>
-                {formatRelativeTime(first.observedAt)}
-              </time>{" "}
-              · {actorName(first.actorId)}
-              {seen.length > 1 && ` · ${seen.length} observations`}
-            </p>
-          ) : (
-            <p className="history-row__meta">Aucune observation locale</p>
-          )}
-          <details className="merge__technical">
-            <summary>Identifiants</summary>
-            <TechnicalId value={step.stepId} label="Copier la capture" />
-            {seen.map((item) => item.actorId && <code key={item.observationId}>{item.actorId}</code>)}
-          </details>
-        </div>
-        <Button size="sm" icon={<RotateCcw aria-hidden size={14} />} disabledReason={locked ? "Opération en cours" : undefined} onClick={() => restore(step.stepId)}>
-          {path.trim() ? "Restaurer ce chemin…" : "Restaurer…"}
-        </Button>
-      </li>
-    );
-  };
+  });
 
   return (
     <div className="history">
@@ -273,20 +238,7 @@ function CaptureHistory({ initialPath, locked }: { initialPath: string; locked: 
         <Loading label="Lecture de l’historique…" />
       ) : history.steps.length ? (
         <Card>
-          <div className="history-list-wrap" aria-label="Captures" role="region">
-            {groups.map((group) =>
-              group.length > 1 ? (
-                <details key={group[0].stepId} className="history-group">
-                  <summary>{group.length} captures automatiques successives</summary>
-                  <ol className="history-rows">{group.map(row)}</ol>
-                </details>
-              ) : (
-                <ol key={group[0].stepId} className="history-rows">
-                  {row(group[0])}
-                </ol>
-              ),
-            )}
-          </div>
+          <CaptureList steps={history.steps} observations={history.observations} me={me} locked={locked} wholeProject={wholeProject} onRestore={restore} />
           <footer className="history-footer">
             <p>Dates et acteurs proviennent des observations de cet ordinateur ; ils ne prouvent pas l’auteur d’une capture. Les renommages ne sont pas déduits.</p>
             <Button size="sm" disabledReason={!history.page?.next ? "Fin de l’historique." : undefined} busy={history.loading} onClick={() => void history.load(null, true)}>
@@ -303,6 +255,80 @@ function CaptureHistory({ initialPath, locked }: { initialPath: string; locked: 
     </div>
   );
 }
+
+const none: Observation[] = [];
+const automatic = (seen: Observation[]) => seen.some((item) => item.captureReason === "automatic_idle");
+
+type CaptureActions = { me: Identity | null; locked: boolean; wholeProject: boolean; onRestore: (stepId: string) => void };
+
+/** Successive automatic captures are folded together. */
+const CaptureList = memo(function CaptureList({ steps, observations, me, locked, wholeProject, onRestore }: CaptureActions & { steps: Step[]; observations: Record<string, Observation[]> }) {
+  const groups = useMemo(() => {
+    const groups: { automatic: boolean; steps: Step[] }[] = [];
+    for (const step of steps) {
+      const previous = groups.at(-1);
+      const own = automatic(observations[step.stepId] ?? none);
+      if (own && previous?.automatic) previous.steps.push(step);
+      else groups.push({ automatic: own, steps: [step] });
+    }
+    return groups;
+  }, [steps, observations]);
+  const row = useCallback(
+    (step: Step) => <CaptureRow key={step.stepId} step={step} seen={observations[step.stepId] ?? none} me={me} locked={locked} wholeProject={wholeProject} onRestore={onRestore} />,
+    [observations, me, locked, wholeProject, onRestore],
+  );
+  const group = useCallback(
+    ({ steps }: { steps: Step[] }) =>
+      steps.length > 1 ? (
+        <details key={steps[0].stepId} className="history-group">
+          <summary>{steps.length} captures automatiques successives</summary>
+          <ol className="history-rows"><RowGroups items={steps} row={row} /></ol>
+        </details>
+      ) : (
+        <ol key={steps[0].stepId} className="history-rows">
+          {row(steps[0])}
+        </ol>
+      ),
+    [row],
+  );
+  return (
+    <div className="history-list-wrap" aria-label="Captures" role="region">
+      <RowGroups items={groups} row={group} />
+    </div>
+  );
+});
+
+const CaptureRow = memo(function CaptureRow({ step, seen, me, locked, wholeProject, onRestore }: CaptureActions & { step: Step; seen: Observation[] }) {
+  const first = seen[0];
+  const actorName = (id: string | null) => (!id ? "Acteur non renseigné" : id === me?.actorId ? `Vous${me.displayName ? ` (${me.displayName})` : ""}` : id);
+  return (
+    <li className="history-row">
+      <div className="history-row__text">
+        <p className="history-row__title">
+          Capture {shortStep(step.stepId)}
+          {automatic(seen) && <Badge tone="info">Automatique</Badge>}
+          {step.parentStepIds.length > 1 && <Badge tone="accent">Fusion de {step.parentStepIds.length} captures</Badge>}
+        </p>
+        {first ? (
+          <p className="history-row__meta">
+            <When value={first.observedAt} /> · {actorName(first.actorId)}
+            {seen.length > 1 && ` · ${seen.length} observations`}
+          </p>
+        ) : (
+          <p className="history-row__meta">Aucune observation locale</p>
+        )}
+        <details className="merge__technical">
+          <summary>Identifiants</summary>
+          <TechnicalId value={step.stepId} label="Copier la capture" />
+          {seen.map((item) => item.actorId && <code key={item.observationId}>{item.actorId}</code>)}
+        </details>
+      </div>
+      <Button size="sm" icon={<RotateCcw aria-hidden size={14} />} disabledReason={locked ? "Opération en cours" : undefined} onClick={() => onRestore(step.stepId)}>
+        {wholeProject ? "Restaurer…" : "Restaurer ce chemin…"}
+      </Button>
+    </li>
+  );
+});
 
 function RestoreByReference({ locked }: { locked: boolean }) {
   const workspace = useWorkspace();
@@ -392,9 +418,7 @@ function OperationHistory({ locked }: { locked: boolean }) {
                 <div className="history-row__text">
                   <p className="history-row__title">{item.summary}</p>
                   <p className="history-row__meta">
-                    <time dateTime={item.createdAt} title={formatDateTime(item.createdAt)}>
-                      {formatRelativeTime(item.createdAt)}
-                    </time>
+                    <When value={item.createdAt} />
                   </p>
                   <details className="merge__technical">
                     <summary>Identifiant</summary>

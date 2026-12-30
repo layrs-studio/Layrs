@@ -13,6 +13,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{OnceLock, atomic::AtomicBool},
 };
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -22,7 +23,8 @@ pub const HOST_VERSION: &str = "1";
 const WIRE: &str = "layrs.wasm-lens-worker.v1";
 
 pub fn module_digest() -> String {
-    sha256_digest(MODULE)
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| sha256_digest(MODULE)).clone()
 }
 pub fn manifest(lens: NativeLens) -> LensManifest {
     let mut manifest = native_manifest(lens);
@@ -194,8 +196,6 @@ pub struct WasmHost {
     profile: EnforcedProfile,
     packages: BTreeMap<String, PackageModule>,
     catalogue: BTreeMap<String, LensManifest>,
-    associations: BTreeMap<String, String>,
-    project_selection: bool,
 }
 impl WasmHost {
     /// Expected digest is a trusted deployment input. Do not accept executable
@@ -214,23 +214,12 @@ impl WasmHost {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let (executable, image) = worker::linux::pin_image(executable, expected_worker_digest)?;
-            Ok(Self {
+            Ok(Self::pinned(
                 executable,
-                _pinned: vec![image],
-                profile: EnforcedProfile {
-                    module_digest: module_digest(),
-                    worker_digest: expected_worker_digest.into(),
-                    limits,
-                    packages: vec![],
-                    catalogue_pins: vec![],
-                    associations: BTreeMap::new(),
-                    project_selection: false,
-                },
-                packages: BTreeMap::new(),
-                catalogue: BTreeMap::new(),
-                associations: BTreeMap::new(),
-                project_selection: false,
-            })
+                vec![image],
+                expected_worker_digest,
+                limits,
+            ))
         }
         #[cfg(windows)]
         {
@@ -277,23 +266,31 @@ impl WasmHost {
             if digest != expected_worker_digest {
                 return Err(protocol("worker image digest mismatch"));
             }
-            Ok(Self {
-                executable,
-                _pinned: pinned,
-                profile: EnforcedProfile {
-                    module_digest: module_digest(),
-                    worker_digest: digest,
-                    limits,
-                    packages: vec![],
-                    catalogue_pins: vec![],
-                    associations: BTreeMap::new(),
-                    project_selection: false,
-                },
-                packages: BTreeMap::new(),
-                catalogue: BTreeMap::new(),
+            Ok(Self::pinned(executable, pinned, &digest, limits))
+        }
+    }
+    /// A host of the built-in Lenses alone, whose worker `pinned` holds.
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    fn pinned(
+        executable: PathBuf,
+        pinned: Vec<File>,
+        worker_digest: &str,
+        limits: SandboxLimits,
+    ) -> Self {
+        Self {
+            executable,
+            _pinned: pinned,
+            profile: EnforcedProfile {
+                module_digest: module_digest(),
+                worker_digest: worker_digest.into(),
+                limits,
+                packages: vec![],
+                catalogue_pins: vec![],
                 associations: BTreeMap::new(),
                 project_selection: false,
-            })
+            },
+            packages: BTreeMap::new(),
+            catalogue: BTreeMap::new(),
         }
     }
     pub(crate) fn profile(&self) -> EnforcedProfile {
@@ -439,28 +436,27 @@ impl WasmHost {
             return Err(protocol("package does not support assigned extension"));
         }
         if self
+            .profile
             .associations
             .insert(extension.into(), lens_id.into())
             .is_some()
         {
             return Err(protocol("duplicate package extension"));
         }
-        self.profile.associations = self.associations.clone();
         Ok(self)
     }
 
     pub fn restrict_to_project(mut self) -> Self {
-        self.project_selection = true;
         self.profile.project_selection = true;
         self
     }
 
     pub(crate) fn allows_native(&self) -> bool {
-        !self.project_selection
+        !self.profile.project_selection
     }
 
     pub(crate) fn selected_package(&self, path: &str) -> Option<&LensManifest> {
-        let lens_id = project_lens_id(path, &self.catalogue, &self.associations)?;
+        let lens_id = project_lens_id(path, &self.catalogue, &self.profile.associations)?;
         self.packages.get(lens_id).map(|package| &package.manifest)
     }
 
@@ -476,10 +472,27 @@ impl WasmHost {
                     .then_some(self.profile.module_digest.as_str())
             })
     }
+    /// Fails once `cancelled` is set, with its process killed and reaped.
     pub fn reconcile(
         &self,
         request: &LensReconcileRequest,
         policy: FileMergePolicy,
+        cancelled: &AtomicBool,
+    ) -> Result<FileMergePlan, WorkerError> {
+        self.execute(request, policy, cancelled).or_else(|error| {
+            let reason = kept_whole(&error, policy).ok_or(error)?;
+            Ok(FileMergePlan {
+                request: request.clone(),
+                policy,
+                outcome: FileMergeOutcome::Structural(reason),
+            })
+        })
+    }
+    fn execute(
+        &self,
+        request: &LensReconcileRequest,
+        policy: FileMergePolicy,
+        cancelled: &AtomicBool,
     ) -> Result<FileMergePlan, WorkerError> {
         request.validate().map_err(protocol)?;
         layrs_core::scm::RepoPath::parse(&request.path).map_err(protocol)?;
@@ -529,23 +542,48 @@ impl WasmHost {
         if bytes.len() > limits.process.input_bytes {
             return Err(WorkerError::InputLimit);
         }
-        let response =
-            worker::run_process(&self.executable, &["--wasm-v1"], &bytes, limits.process)?;
+        let response = worker::run_process(
+            &self.executable,
+            &["--wasm-v1"],
+            &bytes,
+            limits.process,
+            cancelled,
+        )?;
         let output = decode_reply(&response, &implementation_digest, limits)?;
-        let inner: worker::Reply = serde_json::from_slice(&output).map_err(protocol)?;
+        let inner: worker::Reply = serde_json::from_slice(&output).map_err(lens_failure)?;
         if worker::canonical(&inner)? != output || inner.protocol != worker::PROTOCOL {
-            return Err(protocol("guest response is not canonical"));
+            return Err(WorkerError::LensFailure);
         }
         let mut plan = inner.result.map_err(WorkerError::Reconciliation)?;
         if plan.request != native_request || plan.policy != policy {
-            return Err(protocol("guest changed exact input or policy"));
+            return Err(WorkerError::LensFailure);
         }
         if let FileMergeOutcome::Semantic(result) = &plan.outcome {
-            result.validate().map_err(protocol)?;
+            result.validate().map_err(lens_failure)?;
         }
         plan.request = request.clone();
         Ok(plan)
     }
+}
+
+/// Why the file of a failed call is kept whole, if `policy` lets it. Only for
+/// what the same module, input and limits always do again: a deadline, a killed
+/// process or a wrong pin tells nothing about the file.
+fn kept_whole(error: &WorkerError, policy: FileMergePolicy) -> Option<FallbackReason> {
+    use FileMergeError::{InvalidOutput, Rejected};
+    let reason = match error {
+        WorkerError::InputLimit
+        | WorkerError::Reconciliation(Rejected(FallbackReason::InputLimit)) => {
+            FallbackReason::InputLimit
+        }
+        WorkerError::OutputLimit => FallbackReason::OutputLimit,
+        WorkerError::FuelLimit | WorkerError::WasmGrowthLimit => FallbackReason::ExecutionLimit,
+        WorkerError::LensFailure | WorkerError::Reconciliation(InvalidOutput(_)) => {
+            FallbackReason::LensFailure
+        }
+        _ => return None,
+    };
+    (policy.action(reason) == FailureAction::StructuralFallback).then_some(reason)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -582,6 +620,7 @@ enum SandboxFailure {
     Growth,
     Input,
     Output,
+    Lens,
 }
 impl SandboxFailure {
     fn from_error(error: WorkerError) -> Result<Self, WorkerError> {
@@ -590,6 +629,7 @@ impl SandboxFailure {
             WorkerError::WasmGrowthLimit => Ok(Self::Growth),
             WorkerError::InputLimit => Ok(Self::Input),
             WorkerError::OutputLimit => Ok(Self::Output),
+            WorkerError::LensFailure => Ok(Self::Lens),
             other => Err(other),
         }
     }
@@ -599,6 +639,7 @@ impl SandboxFailure {
             Self::Growth => WorkerError::WasmGrowthLimit,
             Self::Input => WorkerError::InputLimit,
             Self::Output => WorkerError::OutputLimit,
+            Self::Lens => WorkerError::LensFailure,
         }
     }
 }
@@ -633,11 +674,15 @@ pub fn serve(input: impl Read, mut output: impl Write) -> Result<(), WorkerError
     if request.protocol != WIRE || worker::canonical(&request)? != bytes {
         return Err(protocol("sandbox request identity mismatch"));
     }
-    let module = request.module.as_deref().unwrap_or(MODULE);
-    validate_guest_module(module, &request.module_digest)?;
-    if request.module.is_none() && request.module_digest != module_digest() {
-        return Err(protocol("built-in module identity mismatch"));
-    }
+    let module = match &request.module {
+        Some(module) => {
+            validate_guest_module(module, &request.module_digest)?;
+            module
+        }
+        // Compiled in with this worker: `execute_module` checks its ABI.
+        None if request.module_digest == module_digest() => MODULE,
+        None => return Err(protocol("built-in module identity mismatch")),
+    };
     let input = worker::canonical(&request.request)?;
     if input.len()
         > request
@@ -687,8 +732,12 @@ fn execution_error(error: wasmi::Error) -> WorkerError {
     match error.as_trap_code() {
         Some(wasmi::core::TrapCode::OutOfFuel) => WorkerError::FuelLimit,
         Some(wasmi::core::TrapCode::GrowthOperationLimited) => WorkerError::WasmGrowthLimit,
-        _ => protocol(error),
+        _ => WorkerError::LensFailure,
     }
+}
+
+fn lens_failure(_: impl std::error::Error) -> WorkerError {
+    WorkerError::LensFailure
 }
 
 /// Check the only executable ABI this host can admit. The SDK's `wasi`
@@ -765,7 +814,7 @@ fn execute_module(
     let linker = Linker::<StoreLimits>::new(&engine);
     let instance = linker
         .instantiate(&mut store, &module)
-        .map_err(protocol)?
+        .map_err(execution_error)?
         .ensure_no_start(&mut store)
         .map_err(protocol)?;
     let memory = instance
@@ -781,17 +830,17 @@ fn execute_module(
         .call(&mut store, input.len() as u32)
         .map_err(execution_error)?;
     if pointer == 0 {
-        return Err(protocol("guest allocation refused"));
+        return Err(WorkerError::LensFailure);
     }
     memory
         .write(&mut store, pointer as usize, input)
-        .map_err(protocol)?;
+        .map_err(lens_failure)?;
     let packed = reconcile
         .call(&mut store, (pointer, input.len() as u32))
         .map_err(execution_error)?;
     let (pointer, length) = ((packed >> 32) as usize, (packed as u32) as usize);
     if pointer == 0 || length == 0 {
-        return Err(protocol("guest rejected request"));
+        return Err(WorkerError::LensFailure);
     }
     if length > limits.process.output_bytes {
         return Err(WorkerError::OutputLimit);
@@ -799,7 +848,7 @@ fn execute_module(
     let mut output = vec![0; length];
     memory
         .read(&store, pointer, &mut output)
-        .map_err(protocol)?;
+        .map_err(lens_failure)?;
     Ok(output)
 }
 

@@ -6,6 +6,7 @@ type Invocation = { command: string; args?: Record<string, unknown> };
 declare global {
   interface Window {
     __layrsInvocations?: Invocation[];
+    __layrsEdit?: (text: string) => void;
   }
 }
 
@@ -81,6 +82,61 @@ test("keeps an automatically captured document visible and cannot capture it twi
   await page.reload();
   await expect(page.getByRole("region", { name: "Fichiers de la dernière capture" }).getByText("test.txt", { exact: true })).toBeVisible();
   expect(await workspaceActions(page)).toContainEqual(expect.objectContaining({ action: "stepDiff" }));
+});
+
+test("a long list and a long diff are complete, scroll, and keep the focus when a file appears", async ({ page }) => {
+  await page.addInitScript(({ initial, root }) => {
+    const textDiff = Array.from({ length: 250 }, (_, line) => ({ op: "insert", text: `ligne ${line}\n` }));
+    const file = (n: number) => ({ ...initial.changes[0], path: `src/fichier-${n}.txt`, status: "added", beforeBytes: null, textDiff });
+    window.__layrsInvocations = [];
+    window.__TAURI_INTERNALS__ = { invoke: async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      window.__layrsInvocations!.push({ command, args });
+      if (command === "native_checkout_kind") return "complete" as T;
+      if (command !== "native_workspace") throw new Error("No server configured in this test");
+      const added = document.documentElement.dataset.added ? [file(120)] : [];
+      return { ...initial, changes: [...added, ...Array.from({ length: 120 }, (_, n) => file(n))], state: { ...initial.state, worktree: { ...initial.state.worktree, checkoutRoot: root } } } as T;
+    } };
+  }, { initial: status, root });
+  await page.goto(projectRoute);
+  const rows = page.getByRole("region", { name: "Fichiers modifiés" }).getByRole("listitem");
+  await expect(rows).toHaveCount(120);
+  const lines = page.getByRole("region", { name: "Comparaison" }).getByRole("row");
+  await expect(lines).toHaveCount(250);
+  await expect(lines.last()).toContainText("ligne 249");
+  await lines.first().hover();
+  await page.mouse.wheel(0, 10_000);
+  await expect(lines.last()).toBeInViewport();
+  await rows.nth(48).getByRole("button").click();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("heading", { name: "src/fichier-49.txt" })).toBeVisible();
+  await page.evaluate(() => { document.documentElement.dataset.added = "1"; });
+  await expect(rows).toHaveCount(121);
+  await expect(rows.nth(50)).toContainText("fichier-49.txt");
+  await expect(rows.nth(50).getByRole("button")).toHaveAttribute("aria-current", "true");
+  await expect(rows.nth(50).getByRole("button")).toBeFocused();
+});
+
+test("warnings leave the changes readable in the smallest window", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  await installWorkStub(page, { conflicted: true, needsRepair: true });
+  await page.goto(projectPath("changes"));
+  await expect(page.getByText("Une écriture a été interrompue")).toBeVisible();
+  const files = page.getByRole("region", { name: "Fichiers modifiés" });
+  expect((await files.boundingBox())!.height).toBeGreaterThan(200);
+  await files.hover();
+  await page.mouse.wheel(0, 10_000);
+  await expect(page.getByRole("button", { name: "Créer une capture", exact: true })).toBeInViewport({ ratio: 1 });
+});
+
+test("a page whose code cannot be loaded says so and opens once reloaded", async ({ page }) => {
+  let offline = true;
+  await page.route("**/src/pages/GitPage.tsx*", (route) => (offline ? route.abort() : route.continue()));
+  await installWorkStub(page, {});
+  await page.goto(projectPath("git-assistant"));
+  await expect(page.getByText("Cette page n’a pas pu être chargée")).toBeVisible();
+  offline = false;
+  await page.getByRole("button", { name: "Recharger Studio" }).click();
+  await expect(page.getByRole("heading", { name: "Git", exact: true })).toBeVisible();
 });
 
 test("a received capture is not presented as a local automatic capture", async ({ page }) => {
@@ -225,8 +281,73 @@ test("shows local changes side by side and captures them", async ({ page }) => {
   expect(actions).toEqual(["capture"]);
 });
 
+test("captures automatically after polls that brought nothing new", async ({ page }) => {
+  // Paused: only `runFor` brings the next poll, however slow the machine is.
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(1);
+  await page.addInitScript((snapshot) => {
+    const invocations: Invocation[] = [];
+    window.__layrsInvocations = invocations;
+    const settings = { automaticCapture: true, automaticCaptureIdleMs: 2000 };
+    let current = { ...snapshot, state: { ...snapshot.state, layers: [{ ...snapshot.state.layers[0], settings }] } };
+    current.state.view.worktrees[0].status = "ready";
+    let digest = "first";
+    window.__layrsEdit = (text) => {
+      const [change] = current.changes;
+      current = { ...current, changes: [{ ...change, textDiff: [{ op: "insert", text }] }] };
+      digest = text;
+    };
+    window.__TAURI_INTERNALS__ = {
+      invoke: async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        invocations.push({ command, args });
+        if (command === "native_checkout_kind") return "complete" as T;
+        const request = (args?.request ?? {}) as { action?: string; known?: string };
+        if (command === "native_workspace" && request.action === "captureAutomatic") {
+          current = { ...current, changes: [] };
+          digest = "captured";
+          return current as T;
+        }
+        if (command === "native_workspace" && request.action === "status") {
+          if (request.known === undefined) return current as T;
+          return (request.known === digest ? { unchanged: true, digest } : { ...current, digest }) as T;
+        }
+        throw new Error(`renderer stub: ${command} ${request.action ?? ""}`);
+      },
+    };
+  }, status);
+  const polls = () =>
+    page.evaluate(() =>
+      (window.__layrsInvocations ?? [])
+        .map((call) => call.args?.request as { action: string; known?: string } | undefined)
+        .filter((request) => request !== undefined)
+        .map((request) => [request.action, request.known].filter((part) => part !== undefined).join(":")),
+    );
+  const comparison = page.getByRole("region", { name: "Comparaison" });
+  await page.goto(projectRoute);
+  await expect(comparison.getByText("hello world")).toBeVisible();
+
+  await page.clock.runFor(1500);
+  await page.clock.runFor(1500);
+  await expect.poll(polls).toEqual(["status", "status:", "status:first"]);
+  await expect(comparison.getByText("hello world")).toBeVisible();
+  // An edit is shown, and the quiet period starts again from it.
+  await page.evaluate(() => window.__layrsEdit?.("second"));
+  await page.clock.runFor(1500);
+  await expect(comparison.getByText("second")).toBeVisible();
+  await page.clock.runFor(1500);
+  await expect.poll(polls).toEqual(["status", "status:", "status:first", "status:first", "status:second"]);
+  await page.clock.runFor(1500);
+  await expect.poll(polls).toContain("captureAutomatic");
+  await expect(page.getByText("Votre travail local est capturé dans main")).toBeVisible();
+  // The answer of a capture has no digest: the next poll asks for everything.
+  await page.clock.runFor(1500);
+  await expect.poll(polls).toEqual([
+    "status", "status:", "status:first", "status:first", "status:second", "status:second", "captureAutomatic", "status:",
+  ]);
+});
+
 test("connects Desktop with the device flow, then publishes and cancels from the top-bar panel", async ({ page }) => {
-  await installWorkStub(page, { publish: "hold" });
+  await installWorkStub(page, { publish: "hold", credentialStore: "private-file" });
   await page.goto(projectPath("changes"));
 
   const trigger = page.getByRole("button", { name: /^Synchronisation/ });
@@ -247,6 +368,7 @@ test("connects Desktop with the device flow, then publishes and cancels from the
   await page.getByRole("button", { name: "Vérifier maintenant" }).click();
   await expect(page.getByRole("heading", { name: "Desktop est connecté" })).toBeVisible();
   await expect(page.getByText("Alice Démo")).toBeVisible();
+  await expect(page.getByText(/dans un fichier privé de cet ordinateur, non chiffré/).first()).toBeVisible();
   await page.getByRole("button", { name: "Revenir au projet" }).click();
 
   await expect(page.getByRole("heading", { name: "Changements" })).toBeVisible();
@@ -292,6 +414,77 @@ test("keeps an unconfirmed publication distinct from a failure", async ({ page }
   await expect(page.getByText("À confirmer", { exact: true })).toBeVisible();
 });
 
+test("a publication goes on, and can be cancelled, once its project was left and opened again", async ({ page }) => {
+  await installWorkStub(page, { origin: "https://layrs.example.test", signedIn: true, publish: "hold" });
+  await page.goto(projectPath("sync"));
+  await page.getByRole("button", { name: "Publier", exact: true }).click();
+  const transfer = page.getByRole("region", { name: "Transfert en cours" });
+  await expect(transfer).toBeVisible();
+  await page.evaluate(() => { window.location.hash = "/projects"; });
+  await expect(page.getByRole("heading", { name: "Vos projets" })).toBeVisible();
+  await page.goBack();
+  await expect(transfer).toBeVisible();
+  await expect(page.getByText(/Layrs s’est arrêté/)).toHaveCount(0);
+  await transfer.getByRole("button", { name: "Annuler le transfert" }).click();
+  await expect.poll(async () => (await remoteActions(page)).map((action) => action.action)).toContain("cancelTransfer");
+  await page.evaluate(() => window.__layrsRelease?.("cancelled"));
+  await expect(page.getByText("Annulé", { exact: true })).toBeVisible();
+  await expect(transfer).toHaveCount(0);
+});
+
+test("a limited copy that could not be made leaves the memory of its folder alone", async ({ page }) => {
+  await installWorkStub(page, { origin: "https://layrs.example.test", signedIn: true, target: { layerId: "layer:team" } });
+  await page.goto(projectPath("sync"));
+  await expect(page.getByRole("main").getByText("Connecté", { exact: true })).toBeVisible();
+  const kept = () => page.evaluate(() => {
+    const { targets, projects } = JSON.parse(localStorage.getItem("layrs.desktop.servers.v1")!);
+    const recents = JSON.parse(localStorage.getItem("layrs.desktop.recents.v1") ?? "[]") as { root: string; kind: string }[];
+    return { targets, projects, recents: recents.map(({ root, kind }) => ({ root, kind })) };
+  });
+  const before = await kept();
+  await page.getByText("Passer en accès limité").click();
+  await page.getByRole("button", { name: "Préparer l’accès limité…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Passer en accès limité" });
+  await dialog.getByLabel("Dossier vide de destination").fill(root);
+  await dialog.getByRole("button", { name: "Créer l’accès limité et conserver ce dossier" }).click();
+  await expect(dialog.getByText("La réception n’a pas abouti.")).toBeVisible();
+  expect(await kept()).toEqual(before);
+});
+
+test("a refused creation says why in its dialog, which covers the page", async ({ page }) => {
+  await installWorkStub(page, {});
+  for (const [view, open, field, create] of [
+    ["layers", "Nouveau Layer", "Nom", "Créer depuis le travail courant"],
+    ["versions", "Nouvelle version", "Nom ou version", "Créer une release"],
+  ]) {
+    await page.goto(projectPath(view));
+    await page.getByRole("button", { name: open }).click();
+    const dialog = page.getByRole("dialog", { name: open });
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+    await dialog.getByLabel(field).fill("1.0.0");
+    await dialog.getByRole("button", { name: create }).click();
+    await expect(dialog.getByRole("alert")).toContainText("L’opération n’a pas abouti.");
+  }
+});
+
+test("older captures that cannot be read are not the end of the history", async ({ page }) => {
+  await installWorkStub(page, { olderCapturesFail: true });
+  await page.goto(projectPath("history"));
+  const older = page.getByRole("button", { name: "Captures plus anciennes" });
+  await older.click();
+  await expect(page.getByText("L’historique n’a pas pu être lu.")).toBeVisible();
+  await expect(older).toBeEnabled();
+  await expect(page.getByText("Fin de l’historique.")).toHaveCount(0);
+});
+
+test("a virtual Room is named as such, not opened as a project", async ({ page }) => {
+  await installWorkStub(page, { kind: "vfs" });
+  await page.goto(projectPath("changes"));
+  await expect(page.getByText("Ce dossier est une Room virtuelle")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Historique", exact: true })).toHaveCount(0);
+  expect(await workspaceActions(page)).toEqual([]);
+});
+
 test("resolves a conflict in the merge workspace through a preview bound to the engine state", async ({ page }) => {
   await installWorkStub(page, { conflicted: true });
   await page.goto(projectPath("changes"));
@@ -314,6 +507,35 @@ test("resolves a conflict in the merge workspace through a preview bound to the 
 
   const applied = (await workspaceActions(page)).find((request) => request.action === "applyResolution");
   expect(applied).toMatchObject({ layer: "layer:main", choices: { "conflict:code": "term:topic" }, expectedOperation: "op:1", expectedStep: hash("9") });
+});
+
+test("the final text taken from an executable variant stays executable", async ({ page }) => {
+  await installWorkStub(page, { conflicted: true });
+  await page.goto(projectPath("merge"));
+  const variant = page.getByRole("listitem", { name: "Variante 1" });
+  await variant.getByRole("button", { name: "Lire le contenu" }).click();
+  await variant.getByRole("button", { name: "Utiliser comme texte final" }).click();
+  await expect(page.getByRole("checkbox", { name: "Fichier exécutable (Unix)" })).toBeChecked();
+});
+
+test("a passage that cannot be read shows the reason of the engine", async ({ page }) => {
+  await installWorkStub(page, { conflicted: true });
+  await page.goto(projectPath("merge"));
+  await page.getByRole("button", { name: /^Passage 1/ }).click();
+  await page.getByRole("listitem", { name: "Base du passage 1" }).getByRole("button", { name: "Lire ce passage" }).click();
+  await expect(page.getByText("block display exceeds 1 MiB")).toBeVisible();
+});
+
+test("a merge that ends once its page was left does not bring it back", async ({ page }) => {
+  await installWorkStub(page, { conflicted: true, holdConflicts: true });
+  await page.goto(projectPath("merge"));
+  await page.getByRole("listitem", { name: "Variante 1" }).getByRole("button", { name: "Prévisualiser cette variante" }).click();
+  await page.getByRole("region", { name: "Aperçu de fusion" }).getByRole("button", { name: "Appliquer cet aperçu" }).click();
+  await expect.poll(() => page.evaluate(() => Boolean(window.__layrsReleaseConflicts))).toBe(true);
+  await page.getByRole("link", { name: "Historique", exact: true }).click();
+  await page.evaluate(() => window.__layrsReleaseConflicts?.());
+  await expect(page.getByText("Fusion terminée")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Historique", exact: true })).toBeVisible();
 });
 
 test("refuses a merge preview that became stale and keeps the conflicts", async ({ page }) => {
@@ -350,6 +572,14 @@ test("opens a limited-access folder in the same shell with its real capabilities
     await expect(page.getByText("Page indisponible pour un accès limité")).toBeVisible();
     expect(await page.evaluate(() => (window.__layrsInvocations ?? []).some((call) => call.command === "native_git"))).toBe(false);
   }
+});
+
+test("a limited-access history that cannot be read is not presented as empty", async ({ page }) => {
+  await installWorkStub(page, { kind: "projection", limitedHistoryFails: true });
+  await page.goto(projectPath("history"));
+  await expect(page.getByRole("alert")).toContainText("history unavailable");
+  await expect(page.getByRole("heading", { name: "Captures locales" })).toBeVisible();
+  await expect(page.getByText("Aucune capture locale")).toHaveCount(0);
 });
 
 test("a limited-access file created outside Studio is a file in Files right after its capture", async ({ page }) => {

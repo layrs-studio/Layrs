@@ -1,75 +1,17 @@
 //! Deterministic cancellation while a real authenticated TLS download is in flight.
-use axum::{
-    Router,
-    extract::Request,
-    middleware::{self, Next},
-};
+use crate::{endpoint::applied, gate::Gate};
 use layrs_client_core::native_scm::{
     NativeRemote, NativeRemoteError, NativeTransferCancelStatus, NativeTransferControl,
     NativeWorkspace,
 };
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use layrs_sync::v3::LayerMutationMode;
+use std::path::Path;
 
-pub struct Probe {
-    armed: AtomicBool,
-    hit: AtomicBool,
-    release: tokio::sync::Semaphore,
+/// Holds the next download of new Steps at `gate`.
+fn hold_download(gate: &Gate) {
+    gate.arm(axum::http::Method::POST, "/step-closures");
 }
-impl Probe {
-    fn arm(&self) {
-        self.hit.store(false, Ordering::Release);
-        self.armed.store(true, Ordering::Release);
-    }
-    fn wait(&self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !self.hit.load(Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "client did not reach an actual download"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    fn resume(&self) {
-        self.release.add_permits(1);
-    }
-}
-pub fn wrap(app: Router) -> (Router, Arc<Probe>) {
-    let probe = Arc::new(Probe {
-        armed: AtomicBool::new(false),
-        hit: AtomicBool::new(false),
-        release: tokio::sync::Semaphore::new(0),
-    });
-    let state = probe.clone();
-    let app = app.layer(middleware::from_fn(move |request: Request, next: Next| {
-        let state = state.clone();
-        async move {
-            if request.method() == axum::http::Method::GET
-                && request.uri().path() == "/v3/transfers/downloads"
-                && state.armed.swap(false, Ordering::AcqRel)
-            {
-                state.hit.store(true, Ordering::Release);
-                if let Ok(Ok(permit)) =
-                    tokio::time::timeout(Duration::from_secs(25), state.release.acquire()).await
-                {
-                    permit.forget();
-                }
-            }
-            next.run(request).await
-        }
-    }));
-    (app, probe)
-}
-
-pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe) {
+pub fn run(remote: &NativeRemote, root: &Path, gate: &Gate) {
     let source_root = root.join("cancel-source");
     let dest = root.join("cancel-destination");
     std::fs::create_dir_all(&source_root).unwrap();
@@ -77,27 +19,21 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe) {
     std::fs::write(source_root.join("contents.txt"), b"before cancellation").unwrap();
     let source = NativeWorkspace::initialize(&source_root, "Cancellation fixture").unwrap();
     let project = remote
-        .provision(&source, "cancellation", "cancellation")
+        .provision(&source, "cancellation", "cancellation", None)
         .unwrap();
-    assert_eq!(
-        remote
-            .publish(&source, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&source, LayerMutationMode::Advance));
     let control = NativeTransferControl::new();
-    probe.arm();
+    hold_download(gate);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             remote.clone_into_cancellable(&dest, &project.space_id, "Clone cancellation", &control)
         });
-        probe.wait();
+        gate.wait("client did not reach an actual download");
         assert_eq!(
             control.request_cancel(),
             NativeTransferCancelStatus::CancelRequested
         );
-        probe.resume();
+        gate.resume();
         assert!(matches!(
             worker.join().unwrap(),
             Err(NativeRemoteError::Cancelled)
@@ -118,24 +54,18 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe) {
         .unwrap();
     std::fs::write(source_root.join("contents.txt"), b"after cancellation").unwrap();
     source.capture().unwrap();
-    assert_eq!(
-        remote
-            .publish(&source, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&source, LayerMutationMode::Advance));
     let before = destination.state().unwrap();
     let control = NativeTransferControl::new();
-    probe.arm();
+    hold_download(gate);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| remote.receive_cancellable(&destination, &control));
-        probe.wait();
+        gate.wait("client did not reach an actual download");
         assert_eq!(
             control.request_cancel(),
             NativeTransferCancelStatus::CancelRequested
         );
-        probe.resume();
+        gate.resume();
         assert!(matches!(
             worker.join().unwrap(),
             Err(NativeRemoteError::Cancelled)
@@ -152,12 +82,12 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe) {
     );
     // User edits made during download must be refused before any capture/commit.
     let control = NativeTransferControl::new();
-    probe.arm();
+    hold_download(gate);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| remote.receive_cancellable(&destination, &control));
-        probe.wait();
+        gate.wait("client did not reach an actual download");
         std::fs::write(dest.join("contents.txt"), b"user edit during HTTP").unwrap();
-        probe.resume();
+        gate.resume();
         assert!(matches!(
             worker.join().unwrap(),
             Err(NativeRemoteError::Invalid(_))
@@ -192,22 +122,16 @@ pub fn run(remote: &NativeRemote, root: &Path, probe: &Probe) {
     // to replace that new user Operation after regaining its journal lock.
     std::fs::write(source_root.join("contents.txt"), b"third server revision").unwrap();
     source.capture().unwrap();
-    assert_eq!(
-        remote
-            .publish(&source, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&source, LayerMutationMode::Advance));
     let control = NativeTransferControl::new();
-    probe.arm();
+    hold_download(gate);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| remote.receive_cancellable(&destination, &control));
-        probe.wait();
+        gate.wait("client did not reach an actual download");
         std::fs::write(dest.join("local.txt"), b"concurrent local capture").unwrap();
         destination.capture().unwrap();
         let operation = destination.state().unwrap().operation.id().clone();
-        probe.resume();
+        gate.resume();
         assert!(worker.join().unwrap().is_err());
         assert_eq!(destination.state().unwrap().operation.id(), &operation);
     });

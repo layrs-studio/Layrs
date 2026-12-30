@@ -1,19 +1,8 @@
 //! Two-database acceptance: protect first, accept a private claim second.
 //! A failed/ambiguous acceptance leaks protection rather than losing bytes.
 use super::*;
-#[cfg(windows)]
-mod cancellation;
 mod staging;
 use crate::secure_fs::PinnedFile;
-#[cfg(windows)]
-pub(in crate::projection) use cancellation::{
-    LocalCaptureCancellation, LocalRestoreScope, RestoreCancellationData,
-    cancel_admitted_with_access, restore_cancellation_preflight,
-};
-#[cfg(all(windows, test))]
-pub(in crate::projection) use cancellation::{
-    RestoreCancellationPoint, cancel_admitted_with_faults,
-};
 use layrs_core::scm::{FileId, FileManifest, FileManifestId};
 use rusqlite::{Connection, OptionalExtension, params};
 pub(super) use staging::{accept_staging, require_no_staging, track_directory, track_file};
@@ -33,27 +22,12 @@ CREATE TABLE projection_imports(singleton INTEGER PRIMARY KEY CHECK(singleton=1)
 CREATE TABLE projection_conversion(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=16777216),ready INTEGER NOT NULL CHECK(ready IN (0,1))) STRICT;
 "#;
 
+/// What the claims of a checkout protect.
+pub(super) type Protected = BTreeMap<FileManifestId, FileManifest>;
+
 #[cfg(test)]
 #[path = "retention/exact_tests.rs"]
 mod exact_tests;
-
-/// Largest budget `reserve_checkout_with_scope` can request for one restore:
-/// three file classes of `checkout_requirements` (changed result, preimages,
-/// replacements), each <=1024 files and <=4GiB, plus old+new staging bytes.
-pub(in crate::projection) const MAX_RESTORE_BUDGET_BYTES: u64 = 65536
-    + 2 * MAX_CAPTURE_BYTES
-    + 3 * (MAX_CAPTURE_BYTES
-        + 1024 * (2048 + 256)
-        + MAX_CAPTURE_BYTES.div_ceil(CAPTURE_CHUNK_BYTES as u64) * 256);
-
-/// Validate the one restore prejournal row against its owning operation.
-#[cfg(windows)]
-pub(in crate::projection) fn require_restore_staging(
-    c: &Connection,
-    operation: &str,
-) -> Result<bool> {
-    Ok(staging::read_restore(c, Some(operation))?.is_some())
-}
 
 pub(super) fn budget_for(files: &[CapturedFile], extra: u64) -> Result<u64> {
     let mut ids = BTreeSet::new();
@@ -77,29 +51,18 @@ pub(super) fn budget_for(files: &[CapturedFile], extra: u64) -> Result<u64> {
 }
 pub(super) fn reserve(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     operation: &str,
     witness: &str,
     files: &[CapturedFile],
     extra: u64,
 ) -> Result<()> {
-    reserve_with_scope(c, store, operation, witness, files, extra, None)
-}
-pub(super) fn reserve_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    operation: &str,
-    witness: &str,
-    files: &[CapturedFile],
-    extra: u64,
-    scope: Option<&format::ContentScope<'_>>,
-) -> Result<()> {
-    let family = format::content_family(c, store, scope)?;
-    let Some(lease) = family.as_ref() else {
+    held.validate(c)?;
+    let Some(lease) = &held.family else {
         return Ok(());
     };
-    settle_with_lease(c, store, Some(lease))?;
-    if fs2::available_space(&store.root)? < extra.saturating_add(65536) {
+    settle(c, held)?;
+    if fs2::available_space(&held.store.root)? < extra.saturating_add(65536) {
         return Err(invalid(
             "partial_store_quota: insufficient checkout staging space",
         ));
@@ -128,7 +91,7 @@ pub(super) fn reserve_with_scope(
         }
         return Ok(());
     }
-    let reservation = lease.reserve(&store.identity().worktree_id, operation, budget)?;
+    let reservation = lease.reserve(&held.store.identity().worktree_id, operation, budget)?;
     c.execute(
         "INSERT INTO projection_budgets VALUES(1,?1,?2,?3,?4,'active')",
         params![operation, reservation, budget, witness],
@@ -142,8 +105,8 @@ pub(super) fn active_budget(c: &Connection) -> Result<String> {
         |r| r.get(0),
     )?)
 }
-pub(super) fn finish_budget(c: &Connection, store: &ProjectionStore) -> Result<()> {
-    if store.marker.shared.is_some() {
+pub(super) fn finish_budget(c: &Connection, held: &format::Held) -> Result<()> {
+    if held.store.marker.shared.is_some() {
         c.execute(
             "UPDATE projection_budgets SET state='committed' WHERE singleton=1",
             [],
@@ -151,28 +114,9 @@ pub(super) fn finish_budget(c: &Connection, store: &ProjectionStore) -> Result<(
     }
     Ok(())
 }
-pub(super) fn settle(c: &Connection, store: &ProjectionStore) -> Result<()> {
-    let lease = shared::for_store(store)?;
-    settle_with_lease(c, store, lease.as_ref())
-}
-
-/// The caller retains its admitted owner scope and existing typed family lease.
-/// Never rediscover a generic ordinary lease while that owner is held.
-pub(super) fn settle_with_lease(
-    c: &Connection,
-    store: &ProjectionStore,
-    lease: Option<&shared::Lease>,
-) -> Result<()> {
-    settle_with_lease_after_release(c, store, lease, || Ok(()))
-}
-
-fn settle_with_lease_after_release(
-    c: &Connection,
-    store: &ProjectionStore,
-    lease: Option<&shared::Lease>,
-    after_release: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let Some(lease) = lease else {
+/// Gives back the reservation of an operation that has committed.
+pub(super) fn settle(c: &Connection, held: &format::Held) -> Result<()> {
+    let Some(lease) = &held.family else {
         return Ok(());
     };
     let id: Option<String> = c
@@ -183,8 +127,7 @@ fn settle_with_lease_after_release(
         )
         .optional()?;
     if let Some(id) = id {
-        lease.release_reservation(&id, &store.identity().worktree_id)?;
-        after_release()?;
+        lease.release_reservation(&id, &held.store.identity().worktree_id)?;
         c.execute(
             "DELETE FROM projection_budgets WHERE singleton=1 AND state='committed'",
             [],
@@ -194,14 +137,15 @@ fn settle_with_lease_after_release(
 }
 pub(super) fn accept_claim(
     c: &Connection,
-    store: &ProjectionStore,
-    lease: &shared::Lease,
+    held: &format::Held,
     kind: &str,
     owner: &str,
     manifests: &[FileManifest],
 ) -> Result<String> {
     let operation = format!("{kind}:{owner}");
-    let (id, digest) = lease.protect(&store.marker, &operation, manifests)?;
+    let (id, digest) = held
+        .lease()?
+        .protect(&held.store.marker, &operation, manifests)?;
     c.execute(
         "INSERT INTO projection_claims VALUES(?1,?2,?3,?4) ON CONFLICT(root_id) DO NOTHING",
         params![id, digest, kind, owner],
@@ -228,13 +172,13 @@ pub(super) fn accept_claim(
 }
 pub(super) fn transfer(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     from_kind: &str,
     from_owner: &str,
     kind: &str,
     owner: &str,
 ) -> Result<()> {
-    if store.marker.shared.is_some() {
+    if held.store.marker.shared.is_some() {
         c.execute(
             "UPDATE projection_claims SET kind=?1,owner=?2 WHERE kind=?3 AND owner=?4",
             params![kind, owner, from_kind, from_owner],
@@ -242,29 +186,18 @@ pub(super) fn transfer(
     }
     Ok(())
 }
+/// `protected` is read once for all the files of an operation.
 pub(super) fn retain_pinned(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
+    protected: &Protected,
     pinned: &PinnedFile,
     file: &CapturedFile,
     kind: &str,
     owner: &str,
 ) -> Result<()> {
-    retain_pinned_with_scope(c, store, pinned, file, kind, owner, None)
-}
-pub(super) fn retain_pinned_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    pinned: &PinnedFile,
-    file: &CapturedFile,
-    kind: &str,
-    owner: &str,
-    scope: Option<&format::ContentScope<'_>>,
-) -> Result<()> {
-    let family = format::content_family(c, store, scope)?;
-    let lease = family
-        .as_ref()
-        .ok_or_else(|| invalid("shared content requires format4"))?;
+    held.validate(c)?;
+    let lease = held.lease()?;
     let mut input = pinned.file();
     input.seek(SeekFrom::Start(0))?;
     if input.metadata()?.len() != file.bytes
@@ -273,25 +206,33 @@ pub(super) fn retain_pinned_with_scope(
         return Err(invalid("shared source size or mode changed"));
     }
     let reservation = active_budget(c)?;
-    let manifest = if let Some(retained) = lookup(c, store, lease, &file.file_id)? {
+    let manifest = if let Some(retained) = lookup(c, held, &file.file_id, protected)? {
         lease.retain_existing_representation(&mut input, file, &reservation, &retained)?
     } else {
         lease.install_file(&mut input, file, &reservation)?
     };
     pinned.verify_parent()?;
-    accept_claim(c, store, lease, kind, owner, &[manifest])?;
+    accept_claim(c, held, kind, owner, &[manifest])?;
     Ok(())
 }
-pub(super) fn manifest_with_scope(
+/// The manifest this checkout accepted for `file`, whose bytes are intact.
+pub(super) fn manifest(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     file: &CapturedFile,
-    scope: Option<&format::ContentScope<'_>>,
 ) -> Result<FileManifest> {
-    let family = format::content_family(c, store, scope)?;
-    let lease = family
-        .as_ref()
-        .ok_or_else(|| invalid("shared representation requires format4"))?;
+    let manifest = accepted_manifest(c, held, file)?;
+    held.lease()?.verify_manifest(&manifest)?;
+    Ok(manifest)
+}
+/// The same, for a caller that verifies the bytes it reads.
+pub(super) fn accepted_manifest(
+    c: &Connection,
+    held: &format::Held,
+    file: &CapturedFile,
+) -> Result<FileManifest> {
+    held.validate(c)?;
+    let lease = held.lease()?;
     let id: String = c.query_row(
         "SELECT manifest_id FROM projection_content WHERE file_id=?1 AND bytes=?2",
         params![file.file_id.as_str(), file.bytes],
@@ -301,23 +242,13 @@ pub(super) fn manifest_with_scope(
     if manifest.file_id() != &file.file_id || manifest.byte_length() != file.bytes {
         return Err(invalid("private representation mismatch"));
     }
-    lease.verify_manifest(&manifest)?;
     Ok(manifest)
 }
 pub(super) fn lookup(
     c: &Connection,
-    store: &ProjectionStore,
-    lease: &shared::Lease,
+    held: &format::Held,
     file: &FileId,
-) -> Result<Option<FileManifest>> {
-    let roots = root_metadata(c, store, lease)?;
-    lookup_with_roots(c, lease, file, &roots)
-}
-pub(super) fn lookup_with_roots(
-    c: &Connection,
-    lease: &shared::Lease,
-    file: &FileId,
-    roots: &BTreeMap<FileManifestId, FileManifest>,
+    protected: &Protected,
 ) -> Result<Option<FileManifest>> {
     let bounds: Option<(u64, u64)> = c
         .query_row(
@@ -327,7 +258,7 @@ pub(super) fn lookup_with_roots(
         )
         .optional()?;
     let Some((id_bytes, declared_bytes)) = bounds else {
-        if roots.values().any(|m| m.file_id() == file) {
+        if protected.values().any(|m| m.file_id() == file) {
             return Err(invalid("protected file lost its private representation"));
         }
         return Ok(None);
@@ -341,11 +272,12 @@ pub(super) fn lookup_with_roots(
         |r| r.get(0),
     )?;
     let id = FileManifestId::parse(id).map_err(invalid)?;
+    let lease = held.lease()?;
     let manifest = resolve_private_manifest(
         file,
         &id,
         declared_bytes,
-        roots,
+        protected,
         lease.manifest_optional(&id)?,
     )?;
     if let Some(manifest) = &manifest {
@@ -358,11 +290,11 @@ fn resolve_private_manifest(
     file: &FileId,
     id: &FileManifestId,
     declared_bytes: u64,
-    roots: &BTreeMap<FileManifestId, FileManifest>,
+    protected: &Protected,
     manifest: Option<FileManifest>,
 ) -> Result<Option<FileManifest>> {
     let Some(manifest) = manifest else {
-        if roots.contains_key(id) {
+        if protected.contains_key(id) {
             return Err(invalid(
                 "protected representation missing from shared index",
             ));
@@ -373,7 +305,7 @@ fn resolve_private_manifest(
     {
         return Err(invalid("private representation changed after resolution"));
     }
-    if roots
+    if protected
         .get(id)
         .is_some_and(|protected| protected != &manifest)
     {
@@ -381,18 +313,18 @@ fn resolve_private_manifest(
     }
     Ok(Some(manifest))
 }
-pub(super) fn root_metadata(
-    c: &Connection,
-    store: &ProjectionStore,
-    lease: &shared::Lease,
-) -> Result<BTreeMap<FileManifestId, FileManifest>> {
+/// Nothing for a checkout alone, which has no claims.
+pub(super) fn protected(c: &Connection, held: &format::Held) -> Result<Protected> {
+    let mut result = Protected::new();
+    let Some(lease) = &held.family else {
+        return Ok(result);
+    };
     let mut query = c.prepare("SELECT root_id,digest FROM projection_claims ORDER BY root_id")?;
     let roots = query
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut result = BTreeMap::new();
     for (root, digest) in roots {
-        for manifest in lease.verify_protection_metadata(&store.marker, &root, &digest)? {
+        for manifest in lease.verify_protection_metadata(&held.store.marker, &root, &digest)? {
             if result
                 .insert(manifest.id().clone(), manifest.clone())
                 .is_some_and(|old| old != manifest)
@@ -403,16 +335,9 @@ pub(super) fn root_metadata(
     }
     Ok(result)
 }
-pub(super) fn fsck(c: &Connection, store: &ProjectionStore) -> Result<()> {
-    fsck_with_scope(c, store, None)
-}
-pub(super) fn fsck_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    scope: Option<&format::ContentScope<'_>>,
-) -> Result<()> {
-    let family = format::content_family(c, store, scope)?;
-    let Some(lease) = family.as_ref() else {
+pub(super) fn fsck(c: &Connection, held: &format::Held) -> Result<()> {
+    held.validate(c)?;
+    let Some(lease) = &held.family else {
         return Ok(());
     };
     let mut query = c.prepare("SELECT root_id,digest FROM projection_claims")?;
@@ -420,70 +345,37 @@ pub(super) fn fsck_with_scope(
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, digest) in roots {
-        lease.verify_protection(&store.marker, &id, &digest)?;
+        lease.verify_protection(&held.store.marker, &id, &digest)?;
     }
     Ok(())
 }
-
 /// Includes every final dirty replacement, not just the selected restore/move.
 /// Checkout witness and budget are durable before staging or moving any leaf.
 pub(super) fn reserve_checkout(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     operation: &str,
     snapshot: &ProjectionSnapshot,
     changes: &BTreeMap<String, Option<CapturedFile>>,
 ) -> Result<()> {
-    reserve_checkout_with_scope(c, store, operation, snapshot, changes, None)
-}
-pub(super) fn reserve_checkout_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    operation: &str,
-    snapshot: &ProjectionSnapshot,
-    changes: &BTreeMap<String, Option<CapturedFile>>,
-    scope: Option<&format::ContentScope<'_>>,
-) -> Result<()> {
-    reserve_checkout_against_with_scope(c, store, operation, snapshot, snapshot, changes, scope)
+    reserve_checkout_against(c, held, operation, snapshot, snapshot, changes)
 }
 pub(super) fn reserve_checkout_against(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     operation: &str,
     snapshot: &ProjectionSnapshot,
     resulting_base: &ProjectionSnapshot,
     changes: &BTreeMap<String, Option<CapturedFile>>,
 ) -> Result<()> {
-    reserve_checkout_against_with_scope(
-        c,
-        store,
-        operation,
-        snapshot,
-        resulting_base,
-        changes,
-        None,
-    )
-}
-pub(super) fn reserve_checkout_against_with_scope(
-    c: &Connection,
-    store: &ProjectionStore,
-    operation: &str,
-    snapshot: &ProjectionSnapshot,
-    resulting_base: &ProjectionSnapshot,
-    changes: &BTreeMap<String, Option<CapturedFile>>,
-    scope: Option<&format::ContentScope<'_>>,
-) -> Result<()> {
-    if store.marker.shared.is_none() {
-        format::content_family(c, store, scope)?;
+    if held.store.marker.shared.is_none() {
         return Ok(());
     }
-    let scan = capture::scan::scan_with_scope(store, c, snapshot, false, scope)?;
+    let scan = capture::scan::scan(c, held, snapshot)?;
     let witness = shared::digest(&scan.files)?;
     let (files, staging) = checkout_requirements(&scan.files, resulting_base, changes)?;
-    reserve_with_scope(c, store, operation, &witness, &files, staging, scope)?;
-    if shared::digest(&capture::scan::scan_with_scope(store, c, snapshot, false, scope)?.files)?
-        != witness
-    {
+    reserve(c, held, operation, &witness, &files, staging)?;
+    if shared::digest(&capture::scan::scan(c, held, snapshot)?.files)? != witness {
         return Err(invalid(
             "checkout changed during whole-capture quota preflight",
         ));
@@ -502,20 +394,13 @@ pub(super) fn checkout_requirements(
     }
     let mut files = Vec::new();
     for (path, file) in &after {
-        let expected = resulting_base
-            .entries
-            .iter()
-            .find(|e| e.path.as_str() == path)
-            .and_then(|e| match &e.target {
-                Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => {
-                    Some((file_id, e.executable))
-                }
-                _ => None,
-            });
-        if file.as_ref().map(|f| (&f.file_id, f.executable)) != expected {
-            if let Some(file) = file {
-                files.push(file.clone());
-            }
+        let entries = &resulting_base.entries;
+        let expected = match entries.binary_search_by(|e| e.path.as_str().cmp(path)) {
+            Ok(n) => capture::expected(&entries[n])?,
+            Err(_) => None,
+        };
+        if file.as_ref().map(CapturedFile::content) != expected {
+            files.extend(file.clone());
         }
     }
     let mut staging = 0u64;
@@ -537,11 +422,11 @@ pub(super) fn checkout_requirements(
 }
 
 pub(super) fn capacity_available(
-    store: &ProjectionStore,
-    lease: &shared::Lease,
+    held: &format::Held,
     files: &[CapturedFile],
     extra: u64,
 ) -> Result<bool> {
+    let lease = held.lease()?;
     let mut missing = Vec::new();
     for file in files {
         if let Some(manifest) = lease.manifest_for(&file.file_id)? {
@@ -557,7 +442,7 @@ pub(super) fn capacity_available(
         .checked_add(used.reserved_bytes)
         .and_then(|n| n.checked_add(need))
         .is_some_and(|n| n <= used.limit_bytes)
-        && fs2::available_space(&store.root)? >= extra.saturating_add(65536)
+        && fs2::available_space(&held.store.root)? >= extra.saturating_add(65536)
         && fs2::available_space(lease.family_root())? >= used.reserved_bytes.saturating_add(need))
 }
 
@@ -567,11 +452,12 @@ impl ProjectionStore {
     /// capture, preimage, operation-history and preparation claims are untouched.
     pub fn release_generation_retention(&self, generation: u64) -> Result<u64> {
         if !self.is_shared() {
-            return Err(invalid("generation retention requires format4"));
+            return Err(invalid(
+                "generation retention requires a member of a shared family",
+            ));
         }
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access| {
-            let c = &access.connection;
+        access.run(|c, held| {
             database::require_mutable(c)?;
             let version = offline::snapshot_at(c, generation, None)?;
             if database::current(c)?.generation == generation {
@@ -579,10 +465,7 @@ impl ProjectionStore {
                     "generation is the active base; retain it or advance the Worktree first",
                 ));
             }
-            let lease = access
-                .family
-                .as_ref()
-                .ok_or_else(|| invalid("missing release lease"))?;
+            let lease = held.lease()?;
             let mut q = c.prepare(
                 "SELECT root_id,digest FROM projection_claims WHERE kind='generation' AND owner=?1",
             )?;
@@ -604,111 +487,68 @@ impl ProjectionStore {
                 .query_map([], |r| r.get::<_, u64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(q);
-            let mut historical_ids = BTreeSet::new();
+            let mut historical = BTreeSet::new();
             for dependency in dependencies {
-                historical_ids.extend(
-                    offline::snapshot_at(c, dependency, None)?
-                        .snapshot
-                        .entries
-                        .into_iter()
-                        .filter_map(|e| match e.target {
-                            Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => {
-                                Some(file_id)
-                            }
-                            _ => None,
-                        }),
-                );
+                historical.extend(files(&offline::snapshot_at(c, dependency, None)?.snapshot));
             }
             let current = database::current(c)?;
-            let active_ids = current
-                .snapshot
-                .entries
-                .iter()
-                .filter_map(|e| match &e.target {
-                    Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => {
-                        Some(file_id.clone())
-                    }
-                    _ => None,
-                })
-                .collect::<BTreeSet<_>>();
-            let active = exact
-                .values()
-                .filter(|m| active_ids.contains(m.file_id()))
-                .cloned()
-                .collect::<Vec<_>>();
-            let historical = exact
-                .values()
-                .filter(|m| historical_ids.contains(m.file_id()))
-                .cloned()
-                .collect::<Vec<_>>();
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let active = files(&current.snapshot).collect();
+            let among = |files: &BTreeSet<FileId>| -> Vec<FileManifest> {
+                let manifests = exact.values().filter(|m| files.contains(m.file_id()));
+                manifests.cloned().collect()
+            };
+            let (active, historical) = (among(&active), among(&historical));
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if !active.is_empty() {
-                accept_claim(&tx, self, lease, "generation", &current.digest, &active)?;
+                accept_claim(&tx, held, "generation", &current.digest, &active)?;
             }
             if !historical.is_empty() {
-                accept_claim(
-                    &tx,
-                    self,
-                    lease,
-                    "capture-base",
-                    &version.digest,
-                    &historical,
-                )?;
+                accept_claim(&tx, held, "capture-base", &version.digest, &historical)?;
             }
             let removed = tx.execute(
                 "DELETE FROM projection_claims WHERE kind='generation' AND owner=?1",
                 [&version.digest],
             )? as u64;
             tx.commit()?;
-            access.verify()?;
             Ok(removed)
         })
     }
-    /// Cancel a journal-free operation using exact recorded staging ownership.
-    /// Accepted roots and user checkout files are never removed by cancellation.
-    pub fn cancel_shared_reservation(&self) -> Result<()> {
-        if self.marker.shared.is_none() {
-            return Err(invalid("reservation recovery requires format4"));
-        }
-        cancel_with_access(self, format::cancel_recovery_access(self, None)?)
-    }
 }
 
-pub(super) fn cancel_with_access(store: &ProjectionStore, access: format::Access) -> Result<()> {
-    #[cfg(windows)]
-    if matches!(&access.connection, format::PrivateConnection::Admitted(_)) {
-        return cancel_admitted_with_access(store, access);
-    }
-    access.run(|access| {
-        database::require_mutable(&access.connection)?;
-        if store.marker.shared.is_none() {
-            return Err(invalid("reservation recovery requires format4"));
+fn files(snapshot: &ProjectionSnapshot) -> impl Iterator<Item = FileId> + '_ {
+    snapshot.entries.iter().filter_map(|e| match &e.target {
+        Some(layrs_core::scm::TreeEntryTarget::File { file_id }) => Some(file_id.clone()),
+        _ => None,
+    })
+}
+
+/// Cancel a journal-free operation using exact recorded staging ownership.
+/// Accepted roots and user checkout files are never removed by cancellation.
+pub(super) fn cancel_with_access(access: format::Access) -> Result<()> {
+    access.run(|c, held| {
+        database::require_mutable(c)?;
+        if held.store.marker.shared.is_none() {
+            return Err(invalid(
+                "reservation recovery requires a member of a shared family",
+            ));
         }
-        staging::cancel(&access.connection, store)?;
-        let active: Option<(String, String)> = access
-            .connection
+        staging::cancel(c, held)?;
+        let active: Option<String> = c
             .query_row(
-                "SELECT operation,reservation FROM projection_budgets WHERE state='active'",
+                "SELECT reservation FROM projection_budgets WHERE state='active'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
-        if let Some((operation, reservation)) = active {
-            let _ = operation;
-            let lease = access
-                .family
-                .as_ref()
-                .ok_or_else(|| invalid("missing cancellation lease"))?;
-            lease.cancel_installations(&reservation, &store.identity().worktree_id)?;
-            access.connection.execute(
+        if let Some(reservation) = active {
+            let lease = held.lease()?;
+            lease.cancel_installations(&reservation, &held.store.identity().worktree_id)?;
+            c.execute(
                 "DELETE FROM projection_budgets WHERE singleton=1 AND reservation=?1",
                 [&reservation],
             )?;
-            lease.release_reservation(&reservation, &store.identity().worktree_id)?;
+            lease.release_reservation(&reservation, &held.store.identity().worktree_id)?;
         }
-        settle(&access.connection, store)?;
-        access.verify()
+        settle(c, held)
     })
 }

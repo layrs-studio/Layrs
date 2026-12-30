@@ -1,12 +1,13 @@
 //! Verified local checkout descriptors without materializing every file in RAM.
-use super::*;
-use layrs_core::scm::{FileId, SpaceId, StepId, TreeEntryTarget};
+use super::{references::admitted_step, tree_projection::TreeProjector, *};
+use layrs_core::scm::{FileId, SpaceId, StepId, TreeId};
 use layrs_store::scm::{ScmReader, StoreObjectId};
 use layrs_store_local::scm_v1::checkout::{
     projection_tree_id, CheckoutProjectionContent, CheckoutProjectionEntry,
 };
 use layrs_store_local::scm_v1::NativeScmReader;
-use std::collections::{BTreeMap, BTreeSet};
+use layrs_weave::graph_merge::InstallationBundle;
+use std::collections::BTreeSet;
 
 impl NativeWorkspace {
     /// The Step must be admitted to this Space. Paths, kinds and sizes come
@@ -19,23 +20,9 @@ impl NativeWorkspace {
         self.read_step_projection_with(&store, state.space.id(), step)
     }
 
-    /// `read_step_projection` in a known `space`: a projection this process
-    /// already read needs no Store session.
-    pub(super) fn read_step_projection_in(
-        &self,
-        space: &SpaceId,
-        step: &StepId,
-    ) -> Result<Vec<CheckoutProjectionEntry>> {
-        if let Some(cached) = self.memoized_projection(space, step) {
-            return Ok(cached);
-        }
-        let store = self.session_store()?;
-        self.read_step_projection_with(&store, space, step)
-    }
-
-    /// `read_step_projection_in` for a projection read once (a fast-forward's
-    /// base and target): not kept in this process's memo, whose copy of
-    /// every entry costs more than it saves there.
+    /// `read_step_projection` in a known `space`, for a projection read once (a
+    /// transition's base and target): not kept in this process's memo, whose
+    /// copy of every entry costs more than it saves there.
     pub(super) fn read_step_projection_once_in(
         &self,
         space: &SpaceId,
@@ -82,11 +69,11 @@ impl NativeWorkspace {
         })
     }
 
-    /// Supplies a change index's bound projection (council s3, D1): the
-    /// caller's `base` projection when it is the bound one, else the bound
-    /// Tree's from the projection cache, else rebuilt from the Store's Trees.
-    /// A cache file is replaced only when the rebuilt projection differs from
-    /// it: a digest mismatch alone may be the index's (council s5 r1). Never
+    /// Supplies a change index's bound projection: the caller's `base`
+    /// projection when it is the bound one, else the bound Tree's from the
+    /// projection cache, else rebuilt from the Store's Trees. A cached value is
+    /// replaced only when the rebuilt projection differs from it: on a digest
+    /// mismatch, the index may be the one that is wrong. Never
     /// re-hashes a file; entries it cannot resolve stay untrusted, so their
     /// files are read. Returns whether the index is bound to `base`.
     pub(super) fn resolve_change_index(
@@ -122,11 +109,10 @@ impl NativeWorkspace {
             return false;
         };
         // Only a Tree admitted to this Worktree's Space vouches for its
-        // files' content: an index bound to a capture whose acceptance then
-        // failed (recorded while it was accepted) names content the Store
-        // never received, and its projection may be cached all the same
-        // (council s23 review r3). Its entries stay untrusted: those files
-        // are read again.
+        // files' content: an index recorded while its capture was accepted
+        // names content the Store never received if the acceptance failed,
+        // and its projection may be cached all the same. Its entries stay
+        // untrusted: those files are read again.
         let admitted = reader
             .get_worktree(self.worktree_id())
             .ok()
@@ -152,7 +138,7 @@ impl NativeWorkspace {
                 return false;
             }
         }
-        let refs = reader.file_record_refs().ok().flatten();
+        let refs = reader.file_record_refs().ok();
         let refs = refs
             .as_ref()
             .map(|refs| refs as &dyn projection_cache::FileRefs);
@@ -167,7 +153,7 @@ impl NativeWorkspace {
         index.resolve(&projection);
         if cached.as_ref() != Some(&projection) {
             match projection_tree_id(&projection) {
-                // A wrong value is replaced in one write (council s12 r1).
+                // In one write: a busy database cannot leave the wrong value.
                 Ok(projection_tree) if cached.is_some() => projection_cache::replace(
                     self.store_root(),
                     &tree,
@@ -201,25 +187,39 @@ impl NativeWorkspace {
         // admissions or CAS objects), so an admitted Step's projection is the
         // same for the life of the process: one transition reads the same
         // base and target several times.
-        let key = (
-            self.store_identity().to_owned(),
-            self.metadata_identity().to_owned(),
-            space.clone(),
-            step.clone(),
-        );
         if let Some(cached) = self.memoized_projection(space, step) {
             return Ok(cached);
         }
         let reader = NativeScmReader::new(store)?;
         let projection =
             read_admitted_step_projection(&reader, space, step, Some(store.layout().root()))?;
+        self.memoize_projection(space, step, projection.clone());
+        Ok(projection)
+    }
+
+    /// Keeps the projection of an admitted Step for this process's next
+    /// reads of it.
+    pub(super) fn memoize_projection(
+        &self,
+        space: &SpaceId,
+        step: &StepId,
+        projection: Vec<CheckoutProjectionEntry>,
+    ) {
+        let key = (
+            self.store_identity().to_owned(),
+            self.metadata_identity().to_owned(),
+            space.clone(),
+            step.clone(),
+        );
         if let Ok(mut cache) = projection_cache().lock() {
+            if cache.iter().any(|(known, _)| *known == key) {
+                return;
+            }
             if cache.len() >= 4 {
                 cache.remove(0);
             }
-            cache.push((key, std::sync::Arc::new(projection.clone())));
+            cache.push((key, std::sync::Arc::new(projection)));
         }
-        Ok(projection)
     }
 
     /// Full content verification of exactly the files a transition from
@@ -255,7 +255,7 @@ impl NativeWorkspace {
     }
 }
 
-pub(super) fn verify_changed_content(
+fn verify_changed_content(
     reader: &NativeScmReader<'_>,
     before: &[CheckoutProjectionEntry],
     after: &[CheckoutProjectionEntry],
@@ -265,49 +265,10 @@ pub(super) fn verify_changed_content(
     let _span = layrs_store_local::perf::span("transition.verify_changed_content");
     // Target side: the bytes this transition writes. Base side: the Store copy
     // of every file the transition moves to backups or replaces must be intact
-    // too, otherwise the backup would become its only copy. Both projections
-    // are sorted by path: one merge walk finds the entries that differ.
-    debug_assert!(before.is_sorted_by(|x, y| x.path < y.path));
-    debug_assert!(after.is_sorted_by(|x, y| x.path < y.path));
-    let mut changed: Vec<&CheckoutProjectionEntry> = Vec::new();
-    let (mut old, mut new) = (before.iter().peekable(), after.iter().peekable());
-    loop {
-        match (old.peek(), new.peek()) {
-            (None, None) => break,
-            (Some(prior), None) => {
-                changed.push(prior);
-                old.next();
-            }
-            (None, Some(next)) => {
-                if target_side {
-                    changed.push(next);
-                }
-                new.next();
-            }
-            (Some(prior), Some(next)) => match prior.path.cmp(&next.path) {
-                std::cmp::Ordering::Less => {
-                    changed.push(prior);
-                    old.next();
-                }
-                std::cmp::Ordering::Greater => {
-                    if target_side {
-                        changed.push(next);
-                    }
-                    new.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    if prior.content != next.content {
-                        if target_side {
-                            changed.push(next);
-                        }
-                        changed.push(prior);
-                    }
-                    old.next();
-                    new.next();
-                }
-            },
-        }
-    }
+    // too, otherwise the backup would become its only copy.
+    let changed = diff::changes(before, after)
+        .flat_map(|(old, new)| [new.filter(|_| target_side), old])
+        .flatten();
     let mut verified = BTreeSet::new();
     for entry in changed {
         if let CheckoutProjectionContent::File { file_id, .. } = &entry.content {
@@ -329,28 +290,56 @@ pub(super) fn verify_changed_content(
     Ok(())
 }
 
+const UNREPRESENTABLE: &str = "result Tree cannot be represented by a checkout";
+
+/// The checkout of a result that is not in the Store yet, without conflicts:
+/// `before`, the checkout of the Step `base`, with what the result changes.
+pub(super) fn proposed_projection(
+    reader: &NativeScmReader<'_>,
+    result: &InstallationBundle,
+    base: &StepId,
+    before: &[CheckoutProjectionEntry],
+) -> Result<Vec<CheckoutProjectionEntry>> {
+    let base = reader
+        .get_step(base)?
+        .ok_or(NativeClientError::Missing("Step"))?;
+    let root = result.step.root_tree_id();
+    let [replaced, changed] =
+        TreeProjector::with_result(reader, result).differences(Some(base.root_tree_id()), root)?;
+    let stays = |entry: &&CheckoutProjectionEntry| {
+        replaced
+            .binary_search_by(|gone| gone.path.cmp(&entry.path))
+            .is_err()
+    };
+    let mut after: Vec<_> = before.iter().filter(stays).cloned().collect();
+    after.extend(changed);
+    after.sort_by(|a, b| a.path.cmp(&b.path));
+    if &projection_tree_id(&after)? != root {
+        return Err(NativeClientError::InvalidState(UNREPRESENTABLE));
+    }
+    Ok(after)
+}
+
 type ProjectionKey = (String, String, SpaceId, StepId);
 
 /// Last few admitted Step projections read by this process (see
 /// `read_step_projection`).
-#[allow(clippy::type_complexity)]
-fn projection_cache(
-) -> &'static std::sync::Mutex<Vec<(ProjectionKey, std::sync::Arc<Vec<CheckoutProjectionEntry>>)>> {
-    #[allow(clippy::type_complexity)]
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Vec<(ProjectionKey, std::sync::Arc<Vec<CheckoutProjectionEntry>>)>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+type ProjectionCache = Vec<(ProjectionKey, std::sync::Arc<Vec<CheckoutProjectionEntry>>)>;
+
+fn projection_cache() -> &'static std::sync::Mutex<ProjectionCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProjectionCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
-/// Maintenance (council s36, A): reads the projection of each Step a
-/// Worktree or Room stands on (`bases`, by Space) through the persistent
-/// cache, so that a value the maintenance made unreadable (a consolidation
-/// retires the packs it names files in) is rebuilt there, not by the next
-/// command. Best effort: a failure leaves the next command to rebuild it.
-/// The first `KEPT_COMPLETE` bases only, each in a Store session of its own
-/// (council s37): the cache keeps no more complete projections, and a later
-/// one would evict one warmed before; other commands wait for no warm-up.
+/// After a maintenance, reads the projection of each Step a Worktree or Room
+/// stands on (`bases`, by Space) through the persistent cache, so that a value
+/// the maintenance made unreadable (a consolidation retires the packs it names
+/// files in) is rebuilt here, not by the next command. Best effort: a failure
+/// leaves the next command to rebuild it.
+/// The first `KEPT_COMPLETE` bases only: the cache keeps no more complete
+/// projections, and a later one would evict one warmed before. Each has a
+/// Store session of its own: other commands wait for no warm-up.
 pub fn warm_step_projections(store_root: &std::path::Path, bases: &[(SpaceId, StepId)]) {
     let _span = layrs_store_local::perf::span("projection.warm");
     for (space, step) in bases
@@ -378,17 +367,12 @@ pub(super) fn read_admitted_step_projection(
     cache: Option<&std::path::Path>,
 ) -> Result<Vec<CheckoutProjectionEntry>> {
     let _span = layrs_store_local::perf::span("projection.read_step");
-    if !reader.object_admitted_to_space(&StoreObjectId::Step(step.clone()), space)? {
-        return Err(NativeClientError::Missing("Step admitted to this Space"));
-    }
-    let step = reader
-        .get_step(step)?
-        .ok_or(NativeClientError::Missing("Step"))?;
+    let step = admitted_step(reader, space, step)?;
     let root_tree = step.root_tree_id();
     use layrs_store_local::scm_v1::projection_cache;
     // Derived data only: without them, cached projections that name files
     // by their pack records are not read, and new ones name files by id.
-    let refs = cache.and_then(|_| reader.file_record_refs().ok()).flatten();
+    let refs = cache.and_then(|_| reader.file_record_refs().ok());
     let refs = refs
         .as_ref()
         .map(|refs| refs as &dyn projection_cache::FileRefs);
@@ -400,9 +384,9 @@ pub(super) fn read_admitted_step_projection(
             }
             let computed = match project_tree(reader, root_tree) {
                 Ok(computed) => computed,
-                // A registered pack is unreadable (council s17, B1a): the
-                // check cannot be made; the cached projection, validated
-                // when it was written, answers.
+                // A registered pack is unreadable: the check cannot be made,
+                // and the cached projection, validated when it was written,
+                // answers.
                 Err(NativeClientError::Store(layrs_store::scm::StoreError::Corruption {
                     ..
                 })) if reader.catalog_damaged().unwrap_or(false) => {
@@ -415,8 +399,7 @@ pub(super) fn read_admitted_step_projection(
                 layrs_store_local::perf::count("projection_cache.sampled_ok", 1);
             } else {
                 layrs_store_local::perf::count("projection_cache.mismatch", 1);
-                // Replaced in one write (council s12 r1): a busy database
-                // cannot leave the wrong value answering.
+                // In one write: a busy database cannot leave the wrong value.
                 match projection_tree_id(&computed) {
                     Ok(projection) => {
                         projection_cache::replace(root, root_tree, &projection, &computed, refs)
@@ -455,99 +438,13 @@ fn sample_cache_hit() -> bool {
     mixed >> 58 == 0
 }
 
-/// Walks a Tree into its checkout projection (metadata only).
+/// Everything a Tree puts in a checkout.
 fn project_tree(
     reader: &NativeScmReader<'_>,
-    root_tree: &layrs_core::scm::TreeId,
+    root_tree: &TreeId,
 ) -> Result<Vec<CheckoutProjectionEntry>> {
     let _span = layrs_store_local::perf::span("projection.walk");
-    let mut pending = vec![(String::new(), root_tree.clone(), 0usize)];
-    let mut seen = BTreeSet::new();
-    let mut files = BTreeMap::<FileId, u64>::new();
-    let mut result = Vec::new();
-    let mut total = 0u64;
-    while let Some((prefix, id, depth)) = pending.pop() {
-        if depth > 128
-            || seen.len() + result.len() + pending.len() >= layrs_core::scm::MAX_CHECKOUT_ENTRIES
-        {
-            return Err(NativeClientError::InvalidState(
-                "checkout projection exceeds limits",
-            ));
-        }
-        if !seen.insert((prefix.clone(), id.clone())) {
-            return Err(NativeClientError::InvalidState(
-                "duplicate checkout Tree placement",
-            ));
-        }
-        let tree = reader
-            .get_tree(&id)?
-            .ok_or(NativeClientError::Missing("Tree"))?;
-        // Metadata only: a projection names files and sizes. Bytes are
-        // verified where they are used (materialization's VerifiedWriter,
-        // readers). One batched query per Tree, not two per file.
-        let unknown: Vec<&FileId> = tree
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry.target() {
-                TreeEntryTarget::File { file_id } if !files.contains_key(file_id) => Some(file_id),
-                _ => None,
-            })
-            .collect();
-        if !unknown.is_empty() {
-            files.extend(reader.file_lengths_metadata(unknown)?);
-        }
-        for entry in tree.entries() {
-            let path = if prefix.is_empty() {
-                entry.name().as_str().to_owned()
-            } else {
-                format!("{prefix}/{}", entry.name().as_str())
-            };
-            let content = match entry.target() {
-                TreeEntryTarget::Tree { tree_id } => {
-                    pending.push((path, tree_id.clone(), depth + 1));
-                    continue;
-                }
-                TreeEntryTarget::File { file_id } => {
-                    let length = *files
-                        .get(file_id)
-                        .ok_or(NativeClientError::Missing("File"))?;
-                    CheckoutProjectionContent::File {
-                        file_id: file_id.clone(),
-                        byte_length: length,
-                        executable: entry.executable(),
-                    }
-                }
-                TreeEntryTarget::Symlink { symlink_id } => CheckoutProjectionContent::Symlink {
-                    target: reader
-                        .get_symlink(symlink_id)?
-                        .ok_or(NativeClientError::Missing("Symlink"))?
-                        .target()
-                        .to_owned(),
-                },
-                TreeEntryTarget::Tombstone { .. } => continue,
-                TreeEntryTarget::Conflict { .. } => {
-                    return Err(NativeClientError::InvalidState(
-                        "unresolved conflict cannot be projected",
-                    ))
-                }
-            };
-            total = total
-                .checked_add(match &content {
-                    CheckoutProjectionContent::File { byte_length, .. } => *byte_length,
-                    CheckoutProjectionContent::Symlink { target } => target.len() as u64,
-                })
-                .ok_or(NativeClientError::InvalidState(
-                    "checkout projection size overflow",
-                ))?;
-            result.push(CheckoutProjectionEntry { path, content });
-            if result.len() + pending.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-                return Err(NativeClientError::InvalidState(
-                    "checkout projection exceeds limits",
-                ));
-            }
-        }
-    }
-    result.sort_by(|a, b| a.path.cmp(&b.path));
-    projection_tree_id(&result)?;
-    Ok(result)
+    let [_, entries] = TreeProjector::new(reader).differences(None, root_tree)?;
+    projection_tree_id(&entries)?;
+    Ok(entries)
 }

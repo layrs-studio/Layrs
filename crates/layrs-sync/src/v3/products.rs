@@ -455,6 +455,41 @@ impl ProductEnvelope {
         Ok(ObjectId::parse(format!("blake3:{digest}")).expect("BLAKE3 is a valid ObjectId"))
     }
 
+    /// This Product under the identity of its record.
+    pub fn identified(mut self) -> Result<Self, ProductIdentityError> {
+        let id = self.computed_object_id()?;
+        match &mut self {
+            Self::Layer {
+                product_object_id, ..
+            }
+            | Self::Marker {
+                product_object_id, ..
+            }
+            | Self::Release {
+                product_object_id, ..
+            }
+            | Self::Proof {
+                product_object_id, ..
+            }
+            | Self::GateDefinition {
+                product_object_id, ..
+            }
+            | Self::GateEvaluation {
+                product_object_id, ..
+            }
+            | Self::Policy {
+                product_object_id, ..
+            }
+            | Self::Weave {
+                product_object_id, ..
+            }
+            | Self::Decision {
+                product_object_id, ..
+            } => *product_object_id = id,
+        }
+        Ok(self)
+    }
+
     pub fn verify_identity(&self) -> Result<(), ProductIdentityError> {
         let computed = self.computed_object_id()?;
         if &computed != self.object_id() {

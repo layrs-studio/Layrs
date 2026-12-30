@@ -104,6 +104,7 @@ Cela évite d'activer des droits auparavant inaccessibles à un compte extérieu
 Lors de la première migration, l'opérateur conserve le mode multi-organisation
 si des organisations existent. Il peut ensuite utiliser la bascule explicite
 dans Administration pour choisir l'organisation principale et suspendre les autres.
+Les anciens processus serveur doivent être remplacés avant la bascule.
 La suppression et le transfert automatique des organisations ne font pas partie
 de cette migration.
 

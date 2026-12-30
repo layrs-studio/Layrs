@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub type GcResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub type GcError = Box<dyn std::error::Error + Send + Sync>;
+pub type GcResult<T> = Result<T, GcError>;
 pub const MIN_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 pub const MAX_CANDIDATES: usize = 1_000;
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -24,6 +25,12 @@ pub struct Candidate {
     pub object_id: String,
     pub identity: Identity,
     pub raw_sha256: String,
+}
+#[cfg(target_os = "linux")]
+impl Candidate {
+    pub(crate) fn is(&self, (identity, raw_sha256): &(Identity, String)) -> bool {
+        self.identity == *identity && self.raw_sha256 == *raw_sha256
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

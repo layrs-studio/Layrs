@@ -65,7 +65,7 @@ fn exact_snapshot_can_select_another_worktrees_admitted_step_but_not_a_foreign_s
             .any(|heads| heads.step_ids().contains(&step))
     );
     let destination = temp.0.join("explicit-foreign-worktree.git");
-    let report = export_workspace(
+    let report = export(
         &first,
         &destination,
         ExportMode::Snapshot {
@@ -102,7 +102,7 @@ fn exact_snapshot_can_select_another_worktrees_admitted_step_but_not_a_foreign_s
         .unwrap()
         .clone();
     let refused = temp.0.join("foreign-space.git");
-    let error = export_workspace(
+    let error = export(
         &first,
         &refused,
         ExportMode::Snapshot {
@@ -127,11 +127,12 @@ fn corrupt_bare_resume_inside_another_repo_never_mutates_the_enclosing_repo() {
     let native = NativeWorkspace::initialize(temp.directory("native"), "native").unwrap();
     let destination = outer.join("export.git");
     assert!(matches!(
-        export_workspace_with_progress(
+        export_workspace(
             &native,
             &destination,
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |e| e.phase != BridgePhase::ExportCommits || e.completed < 1
         ),
         Err(BridgeError::Cancelled)
@@ -141,11 +142,12 @@ fn corrupt_bare_resume_inside_another_repo_never_mutates_the_enclosing_repo() {
     let refs = outer_git.run(&["show-ref"], None, 4096).unwrap();
     let objects = outer_git.run(&["count-objects", "-v"], None, 4096).unwrap();
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &destination,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -201,10 +203,7 @@ fn import_requires_the_explicit_repo_root_and_accepts_a_linked_worktree() {
     assert!(linked.join(".git").is_file());
     let original = scan_git(&source, GitBridgeLimits::default()).unwrap();
     let linked_plan = scan_git(&linked, GitBridgeLimits::default()).unwrap();
-    assert_eq!(
-        original.canonical_objects(),
-        linked_plan.canonical_objects()
-    );
+    assert_eq!(original.objects, linked_plan.objects);
     assert_eq!(
         canonical_json(original.report()).unwrap(),
         canonical_json(linked_plan.report()).unwrap()
@@ -217,10 +216,7 @@ fn import_requires_the_explicit_repo_root_and_accepts_a_linked_worktree() {
     )
     .unwrap();
     let relative_plan = scan_git(&linked, GitBridgeLimits::default()).unwrap();
-    assert_eq!(
-        original.canonical_objects(),
-        relative_plan.canonical_objects()
-    );
+    assert_eq!(original.objects, relative_plan.objects);
 
     let mut changed = false;
     assert!(
@@ -252,13 +248,15 @@ fn acquisition_keeps_the_binding_validated_before_source_replacement() {
     std::fs::rename(&source, temp.0.join("retained-source")).unwrap();
     std::fs::rename(&replacement, &source).unwrap();
     assert!(
-        import::acquire_with(
-            &bound,
-            &ImportSelection::AllLocalReferences,
-            GitBridgeLimits::default(),
-            &mut |_| true
-        )
-        .is_err()
+        objects::ObjectReader::open(&bound)
+            .and_then(|mut objects| import::acquire(
+                &bound,
+                &mut objects,
+                &ImportSelection::AllLocalReferences,
+                GitBridgeLimits::default(),
+                &mut Progress::start(&mut |_| true)
+            ))
+            .is_err()
     );
     // The replacement is valid, so recapturing here would have silently changed
     // the source selected by the caller's earlier outside-source validation.
@@ -316,11 +314,12 @@ fn marker_only_export_resumes_initialization_in_the_exact_destination() {
     }))
     .unwrap();
     std::fs::write(destination.join("layrs-export.incomplete"), checkpoint).unwrap();
-    let report = resume_export_workspace(
+    let report = export_workspace(
         &native,
         &destination,
         ExportMode::History,
         GitBridgeLimits::default(),
+        true,
         &mut |_| true,
     )
     .unwrap();
@@ -400,12 +399,13 @@ fn authority_creation_change_and_removal_invalidate_review_without_operation_cha
         assert!(plan.install_expected(&workspace, &expected).is_err());
         let destination = temp.0.join(format!("export-{index}"));
         assert!(
-            export_workspace_expected(
+            export_workspace_reviewed(
                 &workspace,
                 &expected,
-                &destination,
+                &review_export_destination(&destination, GitBridgeLimits::default()).unwrap(),
                 ExportMode::History,
                 GitBridgeLimits::default(),
+                false,
                 &mut |_| true
             )
             .is_err()
@@ -424,7 +424,7 @@ fn prepared_import_rechecks_secondary_checkout_and_locator_at_acceptance() {
         let expected = ExpectedBridgeState::capture(&workspace).unwrap();
         let before = state(&workspace);
         let root = workspace.checkout_root().unwrap();
-        let result = plan.install_expected_with(&workspace, &expected, |batch| {
+        let result = plan.install_expected_with(&workspace, &expected, |batch, contents| {
             if replace_directory {
                 let locator = std::fs::read(root.join(".layrs")).unwrap();
                 std::fs::rename(&root, temp.0.join("retained-original-checkout")).unwrap();
@@ -433,7 +433,7 @@ fn prepared_import_rechecks_secondary_checkout_and_locator_at_acceptance() {
             } else {
                 std::fs::write(root.join(".layrs"), b"changed locator").unwrap();
             }
-            expected.apply_batch(&workspace, batch)
+            expected.apply_batch(&workspace, batch, contents, |id| plan.contents.read(id))
         });
         assert!(result.is_err());
         assert_eq!(state(&workspace), before);
@@ -455,17 +455,22 @@ fn import_guard_rechecks_policy_at_commit_and_rolls_back_references() {
     let workspace = NativeWorkspace::initialize(temp.directory("native"), "test").unwrap();
     let expected = ExpectedBridgeState::capture(&workspace).unwrap();
     let before = state(&workspace);
-    let result = plan(&temp, "source").install_expected_with(&workspace, &expected, |batch| {
+    let plan = plan(&temp, "source");
+    let result = plan.install_expected_with(&workspace, &expected, |batch, contents| {
         NativeScmRepository::with_fault_injector(
             workspace.store_root(),
             std::sync::Arc::new(ChangeAuthority(
                 workspace.store_root().join("native-remote.json"),
             )),
         )
-        .with_store_identity(workspace.store_identity())
-        .with_metadata_identity(workspace.metadata_identity())
+        .with_identities(workspace.store_identity(), workspace.metadata_identity())
         .with_store_id(expected.state().worktree.store_id().clone())
-        .apply_batch_guarded(batch, || expected.accept_guard())
+        .apply_batch_with_chunks_guarded(
+            batch,
+            contents,
+            |id| plan.contents.read(id),
+            || expected.accept_guard(),
+        )
         .map_err(invalid)
     });
     assert!(result.is_err());
@@ -489,6 +494,7 @@ fn export_parent_replacement_and_copied_resume_directory_write_nothing() {
             &reviewed,
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |_| true
         )
         .is_err()
@@ -497,7 +503,7 @@ fn export_parent_replacement_and_copied_resume_directory_write_nothing() {
     assert!(!temp.0.join("original-parent/out.git").exists());
 
     assert!(
-        export_workspace(
+        export(
             &workspace,
             &destination,
             ExportMode::History,
@@ -519,12 +525,13 @@ fn export_parent_replacement_and_copied_resume_directory_write_nothing() {
     }
     let before = super::expected_state::contents(&destination);
     assert!(
-        resume_export_workspace_reviewed(
+        export_workspace_reviewed(
             &workspace,
             &expected,
             &reviewed,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()

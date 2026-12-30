@@ -100,6 +100,36 @@ impl SpaceEvent {
             | Self::PolicyRootChanged { sequence, .. } => *sequence,
         }
     }
+
+    pub fn event_id(&self) -> &EventId {
+        match self {
+            Self::StepsAccepted { event_id, .. }
+            | Self::ProductsAccepted { event_id, .. }
+            | Self::LayerDefinitionChanged { event_id, .. }
+            | Self::RepositoryViewChanged { event_id, .. }
+            | Self::PolicyRootChanged { event_id, .. } => event_id,
+        }
+    }
+
+    pub fn actor(&self) -> &EventActor {
+        match self {
+            Self::StepsAccepted { actor, .. }
+            | Self::ProductsAccepted { actor, .. }
+            | Self::LayerDefinitionChanged { actor, .. }
+            | Self::RepositoryViewChanged { actor, .. }
+            | Self::PolicyRootChanged { actor, .. } => actor,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::StepsAccepted { .. } => "steps.accepted",
+            Self::ProductsAccepted { .. } => "products.accepted",
+            Self::LayerDefinitionChanged { .. } => "layer.definition_changed",
+            Self::RepositoryViewChanged { .. } => "repository_view.changed",
+            Self::PolicyRootChanged { .. } => "policy.root_changed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

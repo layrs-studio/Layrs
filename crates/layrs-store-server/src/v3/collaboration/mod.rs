@@ -43,13 +43,12 @@ pub use space_catalog::{
 mod types;
 mod webhooks;
 use super::*;
-use bytes::Bytes;
-use futures_util::stream;
 use layrs_core::scm::{ObjectId, SpaceId, Timestamp};
-use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
+use layrs_sync::v3::{ObjectKind, evidence_object_id};
 pub use releases::*;
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
+use std::collections::BTreeSet;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub use types::*;
 
@@ -69,7 +68,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         if !super::transaction_choose::administrator(&mut tx, principal, space).await? {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -93,16 +92,10 @@ impl PgCollaborationStore {
     }
     /// Current authority tuple of a ready Space; no authorization is implied.
     async fn current_authority(&self, space: &SpaceId) -> V3StoreResult<SpaceAuthority> {
-        let row=sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch,next_event_sequence FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'").bind(space.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
-        Ok(SpaceAuthority {
-            space_id: space.clone(),
-            repository_view_id: parse(row.get::<String, _>("current_repository_view_id"))?,
-            repository_view_generation: row.get::<i64, _>("current_repository_view_generation")
-                as u64,
-            policy_set_id: parse(row.get::<String, _>("current_policy_set_id"))?,
-            authorization_epoch: row.get::<i64, _>("authorization_epoch") as u64,
-            watermark_sequence: row.get::<i64, _>("next_event_sequence") as u64 - 1,
-        })
+        match load_authority(self.repository.pool(), space).await {
+            Err(V3StoreError::InvalidCapability) => Err(V3StoreError::NotFound),
+            authority => authority,
+        }
     }
     /// The injected policy authorizer's Space-level decision for `action`.
     async fn decide(
@@ -113,45 +106,48 @@ impl PgCollaborationStore {
     ) -> V3StoreResult<AuthorizationDecision> {
         self.repository
             .authorizer()
-            .authorize(&AuthorizationCheck {
-                principal: principal.clone(),
-                action,
-                target: AuthorizationTarget::Space(authority.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
+            .authorize(&authority.check(principal, action))
             .await
     }
-    async fn locked<'a>(
-        &'a self,
+    /// A transaction in which the Space stays as `authority` says.
+    async fn locked(
+        &self,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
-    ) -> V3StoreResult<Transaction<'a, Postgres>> {
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id).await?;
-        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE").bind(authority.space_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-            || row.get::<String, _>("current_repository_view_id")
-                != authority.repository_view_id.as_str()
-        {
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'_, Postgres>)> {
+        let (writer, tx, _) = self.lock(principal, authority, false).await?;
+        Ok((writer, tx))
+    }
+    /// As `locked`, and the reviewers of the Space stay what they are too.
+    async fn locked_with_reviewers(
+        &self,
+        principal: &PrincipalContext,
+        authority: &SpaceAuthority,
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'_, Postgres>, BTreeSet<String>)> {
+        self.lock(principal, authority, true).await
+    }
+    async fn lock(
+        &self,
+        principal: &PrincipalContext,
+        authority: &SpaceAuthority,
+        reviewers: bool,
+    ) -> V3StoreResult<(BudgetWriter, Transaction<'_, Postgres>, BTreeSet<String>)> {
+        let (writer, mut tx) = self.repository.begin_writer().await?;
+        let reviewers = if reviewers {
+            gates::lock_reviewers(&mut tx, &authority.space_id).await?
+        } else {
+            BTreeSet::new()
+        };
+        let current = lock_authority(&mut tx, principal, &authority.space_id).await?;
+        if !current.is_still(authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        Ok(tx)
+        Ok((writer, tx, reviewers))
     }
     async fn evidence<T: Serialize>(&self, value: &T) -> V3StoreResult<PreparedCasObject> {
         let bytes = serde_jcs::to_vec(value).map_err(bad)?;
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"layrs-evidence-v1\0");
-        hash.update(&bytes);
-        self.prepare(
-            ObjectKind::Evidence,
-            parse(format!("blake3:{}", hash.finalize().to_hex()))?,
-            bytes,
-        )
-        .await
+        self.prepare(ObjectKind::Evidence, evidence_object_id(&bytes), bytes)
+            .await
     }
     async fn prepare(
         &self,
@@ -159,21 +155,7 @@ impl PgCollaborationStore {
         id: ObjectId,
         bytes: Vec<u8>,
     ) -> V3StoreResult<PreparedCasObject> {
-        let descriptor = ObjectDescriptor {
-            kind,
-            object_id: id,
-            canonical_byte_len: bytes.len() as u64,
-            encoded_byte_len: bytes.len() as u64,
-            compression: Compression::Identity,
-        };
-        self.repository
-            .cas()
-            .put_if_absent(
-                &descriptor,
-                Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) })),
-            )
-            .await?;
-        self.repository.cas().verify_existing(&descriptor).await
+        self.repository.cas().store_canonical(kind, id, bytes).await
     }
     async fn install(
         &self,
@@ -181,11 +163,27 @@ impl PgCollaborationStore {
         space: &SpaceId,
         object: &PreparedCasObject,
     ) -> V3StoreResult<()> {
-        let catalog = PgCatalogStore::new(self.repository.clone());
-        catalog.install_prepared(tx, object).await?;
-        catalog
-            .make_available(tx, space, &object.descriptor.object_id)
-            .await?;
+        PgCatalogStore::new(self.repository.clone())
+            .install(tx, space, &[object])
+            .await
+    }
+    /// Installs a record with an edge to each object it names, which keeps
+    /// them as long as the record stands.
+    async fn install_naming<'n>(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        space: &SpaceId,
+        record: &PreparedCasObject,
+        named: impl IntoIterator<Item = &'n str>,
+    ) -> V3StoreResult<()> {
+        self.install(tx, space, record).await?;
+        let named: Vec<_> = named
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) SELECT $1,ordinal-1,'evidence',target FROM UNNEST($2::TEXT[]) WITH ORDINALITY AS named(target,ordinal) ON CONFLICT DO NOTHING")
+            .bind(record.descriptor.object_id.as_str()).bind(named).execute(&mut **tx).await?;
         Ok(())
     }
     async fn notify(
@@ -197,7 +195,7 @@ impl PgCollaborationStore {
         subject: &str,
         id: &ObjectId,
     ) -> V3StoreResult<()> {
-        sqlx::query("INSERT INTO layrs_collaboration.notifications(space_id,actor_principal_id,event_kind,subject_id,evidence_object_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(principal.principal_id.as_str()).bind(kind).bind(subject).bind(id.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+        sqlx::query("INSERT INTO layrs_collaboration.notifications(space_id,actor_principal_id,event_kind,subject_id,evidence_object_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING").bind(space.as_str()).bind(principal.principal_id.as_str()).bind(kind).bind(subject).bind(id.as_str()).execute(&mut **tx).await?;
         Ok(())
     }
 }
@@ -213,7 +211,7 @@ fn jcs<T: Serialize>(value: &T) -> V3StoreResult<String> {
 fn digest<T: Serialize>(value: &T) -> V3StoreResult<String> {
     Ok(blake3::hash(jcs(value)?.as_bytes()).to_hex().to_string())
 }
-fn now() -> V3StoreResult<Timestamp> {
+pub(super) fn now() -> V3StoreResult<Timestamp> {
     Timestamp::parse(OffsetDateTime::now_utc().format(&Rfc3339).map_err(bad)?).map_err(bad)
 }
 fn key_id(prefix: &str, principal: &PrincipalContext, space: &SpaceId, key: &str) -> String {

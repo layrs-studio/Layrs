@@ -1,8 +1,10 @@
 use super::*;
 use crate::reconciliation::{FailureAction, FileMergeLimits};
+mod ahead;
 mod blocks;
 mod lazy;
 mod renames;
+mod replay;
 
 fn policy() -> FileMergePolicy {
     FileMergePolicy {
@@ -10,6 +12,16 @@ fn policy() -> FileMergePolicy {
         quota: FailureAction::Reject,
         limits: FileMergeLimits::default(),
     }
+}
+/// A merge with `InProcess`, whose File content `source` holds.
+fn merge_from(
+    objects: &MergeObjects,
+    source: Option<&dyn MergeFileSource>,
+    heads: [&[StepId]; 2],
+    policy: FileMergePolicy,
+    limits: GraphMergeLimits,
+) -> MergeResult<GraphMergePlan> {
+    plan_with(Some(&InProcess), objects, source, heads, policy, limits)
 }
 fn file(objects: &mut MergeObjects, name: &str, bytes: &[u8]) -> TreeEntry {
     let id = FileId::from_bytes(bytes);
@@ -32,8 +44,35 @@ fn file_step(objects: &mut MergeObjects, bytes: &[u8], parents: &[StepId]) -> St
     let entry = file(objects, "code.ts", bytes);
     step(objects, vec![entry], parents)
 }
+fn merge(
+    objects: &MergeObjects,
+    source: &[StepId],
+    target: &[StepId],
+    policy: FileMergePolicy,
+    limits: GraphMergeLimits,
+) -> MergeResult<GraphMergePlan> {
+    merge_from(objects, None, [source, target], policy, limits)
+}
+fn resolve_terms(
+    objects: &MergeObjects,
+    parent: &StepId,
+    terms: &BTreeMap<ConflictId, ObjectId>,
+    limits: GraphMergeLimits,
+) -> MergeResult<InstallationBundle> {
+    let choices = ConflictChoices::Terms(terms);
+    resolve_conflicts(objects, None, parent, choices, limits)
+}
+fn resolve_replacements(
+    objects: &MergeObjects,
+    parent: &StepId,
+    replacements: &BTreeMap<ConflictId, ConflictReplacement>,
+    limits: GraphMergeLimits,
+) -> MergeResult<InstallationBundle> {
+    let choices = ConflictChoices::Replacements(replacements);
+    resolve_conflicts(objects, None, parent, choices, limits)
+}
 fn plan(objects: &MergeObjects, source: &[StepId], target: &[StepId]) -> GraphMergePlan {
-    plan_graph_merge(
+    merge(
         objects,
         source,
         target,
@@ -59,15 +98,15 @@ fn dag_merge_creates_one_canonical_join_and_is_side_order_independent() {
     expected.sort();
     assert_eq!(merged.step().parent_step_ids(), expected);
     assert!(merged.conflicts().is_empty());
-    let root = &merged.trees()[merged.step().root_tree_id()];
+    let root = &merged.trees[merged.step().root_tree_id()];
     assert_eq!(
-        merged.files()[root.entries()[0].target().file_id().unwrap()],
+        merged.files[root.entries()[0].target().file_id().unwrap()],
         b"A\nb\nC\n"
     );
     let reverse = plan(&objects, &[b], &[a]);
     assert_eq!(merged.step(), reverse.step());
-    assert_eq!(merged.trees(), reverse.trees());
-    assert_eq!(merged.files(), reverse.files());
+    assert_eq!(merged.trees, reverse.trees);
+    assert_eq!(merged.files, reverse.files);
 }
 
 #[test]
@@ -122,7 +161,7 @@ fn conflicts_have_canonical_terms_and_keep_every_original_value() {
     // Only immutable original fragments, never rendered marker text.
     assert!(
         merged
-            .files()
+            .files
             .values()
             .all(|bytes| !bytes.windows(7).any(|w| w == b"<<<<<<<"))
     );
@@ -186,7 +225,7 @@ fn graph_join_is_not_noop_when_tree_is_identical_but_parents_differ() {
     );
     assert_eq!(merged.step().parent_step_ids().len(), 2);
     assert_eq!(
-        plan_graph_merge(
+        merge(
             &objects,
             &[base],
             &[a],
@@ -198,6 +237,25 @@ fn graph_join_is_not_noop_when_tree_is_identical_but_parents_differ() {
     );
 }
 
+#[test]
+fn a_bit_and_a_content_changed_apart_merge_without_a_lens() {
+    let (name, before, after) = ("tool", b"\0before", b"\0after");
+    let mut objects = MergeObjects::default();
+    let entry = file(&mut objects, name, before);
+    let runs = TreeEntry::new(entry.name().clone(), entry.target().clone(), true);
+    let base = step(&mut objects, vec![entry], &[]);
+    let bit = step(&mut objects, vec![runs], std::slice::from_ref(&base));
+    let entry = file(&mut objects, name, after);
+    let content = step(&mut objects, vec![entry.clone()], &[base]);
+    let expected = TreeEntry::new(entry.name().clone(), entry.target().clone(), true);
+    for heads in [[&bit, &content], [&content, &bit]] {
+        let [source, target] = heads.map(std::slice::from_ref);
+        let merged = plan(&objects, source, target);
+        assert!(merged.conflicts.is_empty() && merged.executions.is_empty());
+        let root = &merged.trees[merged.step.root_tree_id()];
+        assert_eq!(root.entries(), std::slice::from_ref(&expected));
+    }
+}
 #[test]
 fn directory_file_symlink_and_binary_conflicts_keep_object_kinds() {
     for kind in ["directory_file", "type", "binary"] {
@@ -262,7 +320,7 @@ fn missing_and_corrupt_objects_reject_before_trivial_tree_reuse() {
     let file_id = objects.files.keys().next().unwrap().clone();
     objects.files.get_mut(&file_id).unwrap().push(42);
     assert!(matches!(
-        plan_graph_merge(
+        merge(
             &objects,
             std::slice::from_ref(&a),
             std::slice::from_ref(&b),
@@ -273,7 +331,7 @@ fn missing_and_corrupt_objects_reject_before_trivial_tree_reuse() {
     ));
     objects.files.remove(&file_id);
     assert!(matches!(
-        plan_graph_merge(&objects, &[a], &[b], policy(), GraphMergeLimits::default()),
+        merge(&objects, &[a], &[b], policy(), GraphMergeLimits::default()),
         Err(GraphMergeError::Missing(_))
     ));
 }
@@ -296,7 +354,7 @@ fn graph_quotas_and_duplicate_heads_reject_without_partial_plan() {
         },
     ] {
         assert!(matches!(
-            plan_graph_merge(
+            merge(
                 &objects,
                 std::slice::from_ref(&a),
                 std::slice::from_ref(&b),
@@ -307,7 +365,7 @@ fn graph_quotas_and_duplicate_heads_reject_without_partial_plan() {
         ));
     }
     assert!(matches!(
-        plan_graph_merge(
+        merge(
             &objects,
             &[a.clone(), a],
             &[b],
@@ -318,28 +376,6 @@ fn graph_quotas_and_duplicate_heads_reject_without_partial_plan() {
     ));
 }
 
-fn profile(plan: &GraphMergePlan) -> layrs_sync::v3::DeterminismProfile {
-    let sha = plan.execution_policy_digest().unwrap();
-    let limits = plan.limits;
-    let mut value = json!({
-        "canonicalization":{"id":"rfc8785", "version":"RFC8785"},
-        "contentHash":{"id":"blake3", "version":"1"},
-        "mergeAlgorithm":{"id":"layrs.native-tree-merge", "version":"1"},
-        "baseAlgorithm":{"id":"layrs.step-dag-bases", "version":"1"},
-        "hostPolicy":{"id":"layrs.native", "version":"1", "digest":sha,
-            "ambientCapabilities":{"network":false,"wallClock":false,"randomness":false,"locale":false,"hostFilesystem":false,"environment":false}},
-        "resolutionPolicy":{"id":"layrs.structural", "version":"1", "digest":sha,
-            "allowedMethods":["select_term"], "automaticSideSelection":false,
-            "absentSemantics":"distinct_from_empty_file", "combineOrder":"term_id_ascii", "manualInput":"forbidden", "renameResolution":"forbidden",
-            "onUnsupportedLens":"structural_fallback", "onUnavailableLens":"reject", "onTimeout":"reject", "onQuotaExceeded":"reject", "onTrap":"reject",
-            "onInvalidOutput":"reject", "onInvalidSignature":"reject", "onDigestMismatch":"reject"},
-        "limits":{"maxMemoryBytes":134217728, "maxExecutionMs":5000, "maxInputBytes":limits.max_input_bytes,
-            "maxOutputBytes":limits.max_output_bytes, "maxFuel":null, "maxBlocks":plan.file_policy.limits.max_blocks,
-            "maxSegments":plan.file_policy.limits.max_segments, "maxPaths":limits.max_paths, "maxRecursionDepth":limits.max_depth}
-    });
-    value["profileId"] = json!(digest("layrs-determinism-profile-v1", &value).unwrap());
-    serde_json::from_value(value).unwrap()
-}
 fn context() -> ReceiptContext {
     ReceiptContext {
         space_id: SpaceId::parse("space:test").unwrap(),
@@ -353,16 +389,17 @@ fn context() -> ReceiptContext {
 fn receipt_hashes_profile_executions_and_result_conflict_closure() {
     let (mut objects, base, a, _) = branches();
     let b = file_step(&mut objects, b"B\nb\nc\n", &[base]);
-    let plan = plan(&objects, &[a], &[b]);
-    let profile = profile(&plan);
-    let receipt = plan
-        .receipt(
-            context(),
-            ReceiptHostAttestation {
-                enforced_profile: profile.clone(),
-            },
-        )
-        .unwrap();
+    let mut plan = plan(&objects, &[a], &[b]);
+    plan.enforced_host = Some(EnforcedProfile {
+        module_digest: wasm_host::module_digest(),
+        worker_digest: "sha256:none".into(),
+        limits: Default::default(),
+        packages: vec![],
+        catalogue_pins: vec![],
+        associations: BTreeMap::new(),
+        project_selection: false,
+    });
+    let receipt = plan.accepted_receipt(context()).unwrap();
     assert_eq!(
         receipt.conflict_ids,
         plan.conflicts.keys().cloned().collect::<Vec<_>>()
@@ -377,27 +414,6 @@ fn receipt_hashes_profile_executions_and_result_conflict_closure() {
     assert_eq!(
         receipt.weave_id,
         digest("layrs-weave-receipt-v1", &value).unwrap()
-    );
-    if let Ok(path) = std::env::var("LAYRS_WEAVE_SCHEMA_FIXTURE") {
-        std::fs::write(
-            path,
-            canonical_json(
-                &json!({"receipt":receipt, "bundle":plan.installation_bundle().unwrap()}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    }
-    let mut bad = profile;
-    bad.limits.max_paths += 1;
-    assert!(
-        plan.receipt(
-            context(),
-            ReceiptHostAttestation {
-                enforced_profile: bad
-            }
-        )
-        .is_err()
     );
 }
 
@@ -414,8 +430,16 @@ fn install(objects: &mut MergeObjects, plan: &GraphMergePlan) {
 fn existing_conflict_can_merge_again_without_losing_any_term() {
     let (mut objects, base, a, _) = branches();
     let b = file_step(&mut objects, b"B\nb\nc\n", std::slice::from_ref(&base));
-    let first =
-        plan_structural_merge(&objects, &[a], &[b], policy(), GraphMergeLimits::default()).unwrap();
+    let first = plan_graph_merge(
+        &objects,
+        None,
+        &[a],
+        &[b],
+        policy(),
+        GraphMergeLimits::default(),
+        MergeMode::Structural,
+    )
+    .unwrap();
     install(&mut objects, &first);
     let another = file_step(&mut objects, b"third\nb\nc\n", &[base]);
     let next = plan(&objects, std::slice::from_ref(first.step.id()), &[another]);
@@ -470,7 +494,7 @@ fn tombstone_is_absent_in_merge_and_missing_tombstone_rejects() {
     );
     objects.tombstones.remove(&id);
     assert!(matches!(
-        plan_graph_merge(&objects, &[a], &[b], policy(), GraphMergeLimits::default()),
+        merge(&objects, &[a], &[b], policy(), GraphMergeLimits::default()),
         Err(GraphMergeError::Missing(_))
     ));
 }
@@ -491,7 +515,7 @@ fn partial_file_resolution_produces_descendant_and_preserves_other_conflicts() {
     install(&mut objects, &merged);
     let conflict = merged.conflicts.values().next().unwrap();
     let term = ObjectId::parse(conflict.0["sides"][0]["termId"].as_str().unwrap()).unwrap();
-    let resolved = resolve_conflict_terms(
+    let resolved = resolve_terms(
         &objects,
         merged.step.id(),
         &BTreeMap::from([(conflict.id(), term)]),
@@ -506,12 +530,46 @@ fn partial_file_resolution_produces_descendant_and_preserves_other_conflicts() {
     assert_eq!(objects.conflicts.len(), 2);
     assert_ne!(resolved.step.root_tree_id(), merged.step.root_tree_id());
     let bundle = merged.installation_bundle().unwrap();
-    let persisted: Value = serde_json::from_slice(&bundle.canonical_bytes().unwrap()).unwrap();
+    let bytes = canonical_json(&bundle).unwrap();
+    assert_eq!(bundle.canonical_len().unwrap(), bytes.len());
+    let persisted: Value = serde_json::from_slice(&bytes).unwrap();
     let recovered: Step = serde_json::from_value(persisted["step"].clone()).unwrap();
     assert_eq!(recovered, merged.step);
     for value in persisted["conflicts"].as_array().unwrap() {
         PlannedConflict::from_canonical_bytes(&canonical_json(value).unwrap()).unwrap();
     }
+}
+
+#[test]
+fn a_resolution_is_bounded_by_the_conflict_and_proposes_no_folder_it_leaves_alone() {
+    let mut objects = MergeObjects::default();
+    let entries = (0..20).map(|n| file(&mut objects, &format!("{n:02}.txt"), b"same"));
+    let folder = Tree::new(entries.collect()).unwrap();
+    let kept = TreeEntry::new(
+        RepoPathComponent::parse("kept").unwrap(),
+        TreeEntryTarget::tree(folder.id().clone()),
+        false,
+    );
+    objects.trees.insert(folder.id().clone(), folder);
+    let version = |objects: &mut MergeObjects, bytes: &[u8], parents: &[StepId]| {
+        let code = file(objects, "code.ts", bytes);
+        step(objects, vec![code, kept.clone()], parents)
+    };
+    let base = version(&mut objects, b"base\n", &[]);
+    let ours = version(&mut objects, b"ours\n", std::slice::from_ref(&base));
+    let theirs = version(&mut objects, b"theirs\n", &[base]);
+    let limits = GraphMergeLimits {
+        max_paths: 10,
+        ..GraphMergeLimits::default()
+    };
+    let merged = merge(&objects, &[theirs], &[ours], policy(), limits).unwrap();
+    install(&mut objects, &merged);
+    let (id, conflict) = merged.conflicts.iter().next().unwrap();
+    let term = conflict.document()["sides"][0]["termId"].as_str().unwrap();
+    let terms = BTreeMap::from([(id.clone(), ObjectId::parse(term).unwrap())]);
+    let resolved = resolve_terms(&objects, merged.step.id(), &terms, limits).unwrap();
+    let proposed: Vec<_> = resolved.trees.iter().map(Tree::id).collect();
+    assert_eq!(proposed, [resolved.step.root_tree_id()]);
 }
 
 #[test]
@@ -527,7 +585,7 @@ fn selected_absent_term_deletes_instead_of_creating_empty_file() {
         .iter()
         .find(|t| t["values"][0]["value"]["kind"] == "absent")
         .unwrap();
-    let resolved = resolve_conflict_terms(
+    let resolved = resolve_terms(
         &objects,
         merged.step.id(),
         &BTreeMap::from([(
@@ -594,7 +652,7 @@ fn conflicts_nested_inside_retained_directory_variants_remain_in_closure() {
         .iter()
         .find(|t| t["values"][0]["value"]["kind"] == "tree")
         .unwrap();
-    let bundle = resolve_conflict_terms(
+    let bundle = resolve_terms(
         &objects,
         merged.step.id(),
         &BTreeMap::from([(
@@ -626,7 +684,7 @@ fn manual_replacements_preserve_exact_bytes_modes_and_parent_conflict() {
                 executable: true,
             },
         )]);
-        let bundle = resolve_conflict_replacements(
+        let bundle = resolve_replacements(
             &objects,
             merged.step.id(),
             &replacements,
@@ -655,7 +713,7 @@ fn manual_replacements_preserve_exact_bytes_modes_and_parent_conflict() {
         assert_eq!(bundle.file_manifests.len(), 1);
         assert_eq!(objects.conflicts[&id], original);
         assert!(
-            resolve_conflict_replacements(
+            resolve_replacements(
                 &objects,
                 merged.step.id(),
                 &replacements,
@@ -669,7 +727,7 @@ fn manual_replacements_preserve_exact_bytes_modes_and_parent_conflict() {
     }
     let unknown = ConflictId::parse(format!("blake3:{}", "0".repeat(64))).unwrap();
     assert!(
-        resolve_conflict_replacements(
+        resolve_replacements(
             &objects,
             merged.step.id(),
             &BTreeMap::from([(

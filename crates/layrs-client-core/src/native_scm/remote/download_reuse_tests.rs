@@ -1,15 +1,12 @@
 //! Counted HTTPS fixture: real plans, ranged responses and native admission.
 use super::*;
+use crate::native_scm::remote::test_server::*;
+use layrs_store_local::scm_v1::checkout::CheckoutProjectionEntry;
 use serde_json::json;
-use std::{
-    net::TcpListener,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread,
-};
+use std::sync::{Arc, Mutex};
+
+#[path = "closure_tests.rs"]
+mod closure_tests;
 
 #[derive(Clone, Debug, Default)]
 struct Counts {
@@ -20,6 +17,11 @@ struct Counts {
     ranges: Vec<(usize, usize)>,
     download_events: Vec<(u16, DownloadCapability)>,
     plan_claims: Vec<(PlanId, Vec<FetchClaim>)>,
+    /// The objects each plan was allowed, and named.
+    plan_objects: Vec<(u16, usize)>,
+    /// For each request, whether it was a plan of any length, and beside
+    /// another request.
+    requests: Vec<(bool, bool)>,
 }
 #[derive(Clone, Copy)]
 enum RenewalDrift {
@@ -46,29 +48,36 @@ struct Server {
     expiry_rejected: bool,
     renewal_drift: RenewalDrift,
     receipt: Option<serde_json::Value>,
+    /// A server may lack this answer.
+    step_closures: Option<closure_tests::StepClosures>,
 }
 struct Fixture {
-    root: PathBuf,
     workspace: NativeWorkspace,
     remote: NativeRemote,
     binding: Binding,
     state: Arc<Mutex<Server>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
+    _service: TestServer,
+    root: TempDir,
 }
 impl Fixture {
     fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("layrs-transfer-reuse-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        let checkout = root.join("checkout");
-        std::fs::create_dir(&checkout).unwrap();
+        Self::after(|_| ()).0
+    }
+    /// The remote is one Step ahead of the project that `prepare` leaves.
+    fn after<T>(prepare: impl FnOnce(&NativeWorkspace) -> T) -> (Self, T) {
+        let root = TempDir::new("transfer-reuse");
+        let checkout = root.directory("checkout");
         for (name, byte) in [("a.bin", 1), ("b.bin", 2), ("c.bin", 3)] {
             std::fs::write(checkout.join(name), vec![byte; 32 * 1024]).unwrap();
         }
         let workspace = NativeWorkspace::initialize(&checkout, "Transfer reuse").unwrap();
+        let prepared = prepare(&workspace);
         let source = workspace.state().unwrap();
-        let mut graph = GraphObjects::local(&workspace, &source).unwrap();
+        let mut graph = whole_graph(&workspace);
+        let chunks = graph.chunk_descriptors();
+        graph
+            .hold(&workspace, chunks.iter().map(|(id, _)| id))
+            .unwrap();
         let base = source.view.layer_heads()[0].step_ids()[0].clone();
         let base_step = graph.steps[&base].clone();
         let CanonicalObject::Tree(tree) =
@@ -94,21 +103,8 @@ impl Fixture {
             .unwrap();
         graph.insert(CanonicalObject::Tree(tree)).unwrap();
         graph.insert(CanonicalObject::Step(step.clone())).unwrap();
-        let view = RepositoryView::new(
-            source.space.id().clone(),
-            vec![
-                LayerHeadSet::new(source.layers[0].id().clone(), vec![step.id().clone()]).unwrap(),
-            ],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        let mut bootstrap: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/contracts/sync-v3/examples/bootstrap.json"
-        )))
-        .unwrap();
+        let view = view(source.space.id(), source.layers[0].id(), step.id());
+        let mut bootstrap = example_bootstrap();
         bootstrap["spaceId"] = json!(source.space.id());
         bootstrap["currentPolicySet"]["record"]["spaceId"] = json!(source.space.id());
         bootstrap["currentRepositoryView"] = json!({"repositoryViewId": view.id(), "record": view});
@@ -116,18 +112,13 @@ impl Fixture {
         bootstrap["graphRootStepIds"] = json!([step.id()]);
         let bootstrap: SpaceBootstrap = serde_json::from_value(bootstrap).unwrap();
         bootstrap.validate_v3().unwrap();
-        let mut objects = BTreeMap::new();
-        for object in graph
-            .objects
-            .values()
-            .cloned()
-            .chain(graph.chunk_objects().map(|object| object.unwrap()))
-        {
-            objects.insert(
-                ObjectId::parse(object.object_id().as_str()).unwrap(),
-                object,
-            );
-        }
+        let objects = by_id(graph.objects.values().cloned().chain(
+            graph.chunk_descriptors().iter().map(|(id, _)| {
+                let bytes = graph.read_chunk(id).unwrap();
+                CanonicalObject::ChunkRaw(Chunk::new(bytes).unwrap())
+            }),
+        ))
+        .collect();
         let state = Arc::new(Mutex::new(Server {
             bootstrap,
             objects,
@@ -147,198 +138,18 @@ impl Fixture {
             expiry_rejected: false,
             renewal_drift: RenewalDrift::None,
             receipt: None,
+            step_closures: None,
         }));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let origin = format!("https://{}/", listener.local_addr().unwrap());
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        let config = Arc::new(config);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = {
+        let service = {
             let state = state.clone();
-            let stop = stop.clone();
-            let origin = origin.clone();
-            thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let (socket, _) = match listener.accept() {
-                        Ok(value) => value,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(2));
-                            continue;
-                        }
-                        Err(e) => panic!("accept: {e}"),
-                    };
-                    // Windows accepted sockets inherit the listener's mode.
-                    socket.set_nonblocking(false).unwrap();
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    socket
-                        .set_write_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    let mut stream = rustls::StreamOwned::new(
-                        rustls::ServerConnection::new(config.clone()).unwrap(),
-                        socket,
-                    );
-                    let mut bytes = vec![];
-                    let mut buffer = [0; 8192];
-                    let end = loop {
-                        let n = stream.read(&mut buffer).unwrap();
-                        assert!(n > 0);
-                        bytes.extend_from_slice(&buffer[..n]);
-                        assert!(bytes.len() < 256 * 1024);
-                        if let Some(i) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
-                            break i + 4;
-                        }
-                    };
-                    let headers = String::from_utf8(bytes[..end].to_vec()).unwrap();
-                    let header = |name: &str| {
-                        headers
-                            .lines()
-                            .filter_map(|l| l.split_once(':'))
-                            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                            .map(|(_, v)| v.trim())
-                    };
-                    let length = header("content-length")
-                        .map(|v| v.parse::<usize>().unwrap())
-                        .unwrap_or(0);
-                    while bytes.len() < end + length {
-                        let n = stream.read(&mut buffer).unwrap();
-                        assert!(n > 0);
-                        bytes.extend_from_slice(&buffer[..n]);
-                    }
-                    let path = headers.split_whitespace().nth(1).unwrap();
-                    let mut state = state.lock().unwrap();
-                    let (status, extra, body) = if path.ends_with("/bootstrap") {
-                        (
-                            "200 OK",
-                            String::new(),
-                            serde_json::to_vec(&state.bootstrap).unwrap(),
-                        )
-                    } else if path == "/v3/auth/whoami" {
-                        (
-                            "200 OK",
-                            String::new(),
-                            serde_json::to_vec(
-                                &json!({"principal_id": state.bootstrap.principal_id}),
-                            )
-                            .unwrap(),
-                        )
-                    } else if path == format!("/v3/spaces/{}/lenses", state.bootstrap.space_id) {
-                        // Successful receive also refreshes the project Lens configuration.
-                        // These counters measure object transfers, not catalog requests.
-                        (
-                            "200 OK",
-                            String::new(),
-                            br#"{"revision":0,"pins":[],"associations":[],"availableCatalog":[]}"#
-                                .to_vec(),
-                        )
-                    } else if path.ends_with("/transactions") {
-                        let receipt = state.receipt.as_ref().unwrap();
-                        (
-                            "200 OK",
-                            String::new(),
-                            serde_json::to_vec(receipt).unwrap(),
-                        )
-                    } else if path.ends_with("/fetch-plans") {
-                        let request: FetchPlanRequest =
-                            serde_json::from_slice(&bytes[end..end + length]).unwrap();
-                        if request.claims.len() > state.snapshot_claims {
-                            (
-                                "413 Payload Too Large",
-                                String::new(),
-                                br#"{"error":{"code":"payload_too_large"}}"#.to_vec(),
-                            )
-                        } else {
-                            let plan = state.plan(request, &origin);
-                            ("200 OK", String::new(), serde_json::to_vec(&plan).unwrap())
-                        }
-                    } else {
-                        assert_eq!(path, "/v3/transfers/downloads");
-                        let cap = state.caps[header("authorization")
-                            .unwrap()
-                            .strip_prefix("Bearer ")
-                            .unwrap()]
-                        .clone();
-                        state.counts.gets += 1;
-                        if let Some(control) = state.cancel.take() {
-                            control.request_cancel();
-                        }
-                        if cap.expires_at.as_str() == "2000-01-01T00:00:00Z" {
-                            state.expiry_rejected = true;
-                            state.counts.download_events.push((404, cap.clone()));
-                            (
-                                "404 Not Found",
-                                String::new(),
-                                br#"{"error":{"code":"transfer_unavailable"}}"#.to_vec(),
-                            )
-                        } else if state.deny_download {
-                            state.counts.download_events.push((403, cap.clone()));
-                            (
-                                "403 Forbidden",
-                                String::new(),
-                                br#"{"error":{"code":"path_denied"}}"#.to_vec(),
-                            )
-                        } else {
-                            let bytes = state.encoded(&cap.descriptor.object_id);
-                            let (status, extra, mut body) = if let Some(range) = header("range") {
-                                let (start, end) = range
-                                    .strip_prefix("bytes=")
-                                    .unwrap()
-                                    .split_once('-')
-                                    .unwrap();
-                                let start: usize = start.parse().unwrap();
-                                let end: usize = end.parse().unwrap();
-                                state.counts.ranges.push((start, end));
-                                (
-                                    "206 Partial Content",
-                                    format!(
-                                        "Content-Range: bytes {start}-{end}/{}\r\n",
-                                        bytes.len()
-                                    ),
-                                    bytes[start..=end].to_vec(),
-                                )
-                            } else {
-                                ("200 OK", String::new(), bytes)
-                            };
-                            if state.corrupt_download {
-                                *body.last_mut().unwrap() ^= 1;
-                            }
-                            state.counts.bytes += body.len();
-                            state.counts.download_events.push((
-                                if status == "206 Partial Content" {
-                                    206
-                                } else {
-                                    200
-                                },
-                                cap.clone(),
-                            ));
-                            (status, extra, body)
-                        }
-                    };
-                    drop(state);
-                    // Cancellation can close the peer before its response arrives.
-                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n", body.len()).and_then(|_| stream.write_all(&body)).and_then(|_| stream.flush());
-                }
-            })
+            // A cancelled client leaves before its response arrives.
+            TestServer::start(true, move |request| state.lock().unwrap().respond(request))
         };
-        let remote =
-            NativeRemote::with_trusted_ca(&origin, "fixture-bearer", &cert.cert.pem().into_bytes())
-                .unwrap()
-                .with_download_cache(root.join("cache"));
+        let remote = service
+            .remote("fixture-bearer")
+            .with_download_cache(root.join("cache"));
         let binding = Binding {
-            origin,
+            origin: service.origin.clone(),
             space_id: source.space.id().clone(),
             client_id: ClientId::parse("client:fixture").unwrap(),
             clone_pending: false,
@@ -346,15 +157,15 @@ impl Fixture {
             pending: None,
             last_receipt: None,
         };
-        Self {
-            root,
+        let fixture = Self {
             workspace,
             remote,
             binding,
             state,
-            stop,
-            worker: Some(worker),
-        }
+            _service: service,
+            root,
+        };
+        (fixture, prepared)
     }
     fn bootstrap(&self) -> SpaceBootstrap {
         self.state.lock().unwrap().bootstrap.clone()
@@ -366,17 +177,42 @@ impl Fixture {
         self.state.lock().unwrap().counts = Counts::default();
     }
     fn graph(&self, reuse: bool) -> RemoteResult<GraphObjects> {
-        self.remote.download_graph_from_store(
+        self.remote.download_graph(
             &self.binding,
             &self.bootstrap(),
             reuse.then_some(&self.workspace),
         )
     }
+    /// What `graph` and the Store place under the current head.
+    fn checkout(&self, graph: &GraphObjects) -> Vec<CheckoutProjectionEntry> {
+        let store = self.workspace.open_store().unwrap();
+        let reader = NativeScmReader::new(&store).unwrap();
+        let head = &self.bootstrap().graph_root_step_ids[0];
+        graph.projection(head, Some(&reader)).unwrap()
+    }
+    fn admitted<'a>(&'a self, bootstrap: &'a SpaceBootstrap) -> Option<local::Admitted<'a>> {
+        Some(local::Admitted {
+            workspace: &self.workspace,
+            bootstrap,
+        })
+    }
     fn bind(&self) {
         save_binding(&self.workspace, &self.binding).unwrap();
     }
-    fn add_remote_alias(&self) {
+    /// The head also places a File that ends with the chunk of `delta.txt`.
+    fn share_remote_chunk(&self) {
+        let chunks = [&b"x".repeat(64)[..], b"small delta"];
+        let chunks = chunks.map(|bytes| Chunk::new(bytes.to_vec()).unwrap());
+        let chunking = ChunkingDescriptor::deterministic_fixed(64).unwrap();
+        let manifest = FileManifest::from_chunks(chunking, &chunks).unwrap();
+        let file = TreeEntryTarget::file(manifest.file_id().clone());
         let mut state = self.state.lock().unwrap();
+        state
+            .objects
+            .extend(by_id(chunks.map(CanonicalObject::ChunkRaw)));
+        state
+            .objects
+            .extend(by_id([CanonicalObject::FileManifest(manifest)]));
         let id = ObjectId::parse(state.bootstrap.graph_root_step_ids[0].as_str()).unwrap();
         let CanonicalObject::Step(step) = &state.objects[&id] else {
             panic!()
@@ -389,42 +225,34 @@ impl Fixture {
         };
         let mut entries = tree.entries().to_vec();
         entries.push(TreeEntry::new(
-            RepoPathComponent::parse("aa.bin").unwrap(),
-            TreeEntryTarget::file(FileId::from_bytes(&vec![1; 32 * 1024])),
+            RepoPathComponent::parse("delta2.txt").unwrap(),
+            file,
             false,
         ));
         let tree = Tree::new(entries).unwrap();
         let step = Step::new(parents, tree.id().clone()).unwrap();
-        state.bootstrap.graph_root_step_ids = vec![step.id().clone()];
-        state.bootstrap.layers[0].head_step_ids = vec![step.id().clone()];
-        let view = RepositoryView::new(
-            state.bootstrap.space_id.clone(),
-            vec![LayerHeadSet::new(
-                state.bootstrap.layers[0].record.id().clone(),
-                vec![step.id().clone()],
-            )
-            .unwrap()],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        state.bootstrap.current_repository_view = RepositoryViewProjection {
-            repository_view_id: view.id().clone(),
-            record: view,
-        };
-        state.objects.insert(
-            ObjectId::parse(tree.id().as_str()).unwrap(),
+        move_head(&mut state.bootstrap, step.id());
+        state.objects.extend(by_id([
             CanonicalObject::Tree(tree),
-        );
-        state.objects.insert(
-            ObjectId::parse(step.id().as_str()).unwrap(),
             CanonicalObject::Step(step),
-        );
-        state.expiry_path = Some("aa.bin".into());
+        ]));
+        state.expiry_path = Some("delta2.txt".into());
     }
     /// Publishes a descendant of the current head that adds `remote.txt`.
     fn advance_remote(&self) {
+        let chunk = Chunk::new(b"remote advance".to_vec()).unwrap();
+        let manifest =
+            FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
+                .unwrap();
+        let file = TreeEntryTarget::file(manifest.file_id().clone());
+        self.state.lock().unwrap().objects.extend(by_id([
+            CanonicalObject::ChunkRaw(chunk),
+            CanonicalObject::FileManifest(manifest),
+        ]));
+        self.add_to_remote("remote.txt", file);
+    }
+    /// Publishes a descendant of the current head that adds `target`.
+    fn add_to_remote(&self, name: &str, target: TreeEntryTarget) {
         let mut state = self.state.lock().unwrap();
         let head = state.bootstrap.graph_root_step_ids[0].clone();
         let CanonicalObject::Step(step) = &state.objects[&ObjectId::parse(head.as_str()).unwrap()]
@@ -436,48 +264,97 @@ impl Fixture {
         else {
             panic!()
         };
-        let chunk = Chunk::new(b"remote advance".to_vec()).unwrap();
-        let manifest =
-            FileManifest::from_chunks(ChunkingDescriptor::single(), std::slice::from_ref(&chunk))
-                .unwrap();
         let mut entries = tree.entries().to_vec();
         entries.push(TreeEntry::new(
-            RepoPathComponent::parse("remote.txt").unwrap(),
-            TreeEntryTarget::file(manifest.file_id().clone()),
+            RepoPathComponent::parse(name).unwrap(),
+            target,
             false,
         ));
         let tree = Tree::new(entries).unwrap();
         let step = Step::new(vec![head], tree.id().clone()).unwrap();
-        let layer = state.bootstrap.layers[0].record.id().clone();
-        let view = RepositoryView::new(
-            state.bootstrap.space_id.clone(),
-            vec![LayerHeadSet::new(layer, vec![step.id().clone()]).unwrap()],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        state.bootstrap.graph_root_step_ids = vec![step.id().clone()];
-        state.bootstrap.layers[0].head_step_ids = vec![step.id().clone()];
+        move_head(&mut state.bootstrap, step.id());
         state.bootstrap.current_repository_view_generation += 1;
-        state.bootstrap.current_repository_view = RepositoryViewProjection {
-            repository_view_id: view.id().clone(),
-            record: view,
-        };
-        for object in [
-            CanonicalObject::ChunkRaw(chunk),
-            CanonicalObject::FileManifest(manifest),
+        state.objects.extend(by_id([
             CanonicalObject::Tree(tree),
             CanonicalObject::Step(step),
-        ] {
-            state.objects.insert(
-                ObjectId::parse(object.object_id().as_str()).unwrap(),
-                object,
-            );
-        }
+        ]));
     }
 }
 impl Server {
+    fn respond(&mut self, request: &Request) -> Answer {
+        let path = request.path.as_str();
+        self.counts.requests.push((false, request.beside));
+        if path.ends_with("/bootstrap") {
+            ok(serde_json::to_vec(&self.bootstrap).unwrap())
+        } else if path == "/v3/auth/whoami" {
+            let whoami = json!({"principal_id": self.bootstrap.principal_id});
+            ok(serde_json::to_vec(&whoami).unwrap())
+        } else if path == format!("/v3/spaces/{}/lenses", self.bootstrap.space_id) {
+            // Successful receive also refreshes the project Lens configuration.
+            // These counters measure object transfers, not catalog requests.
+            ok(br#"{"revision":0,"pins":[],"associations":[],"availableCatalog":[]}"#.to_vec())
+        } else if path.ends_with("/transactions") {
+            ok(serde_json::to_vec(self.receipt.as_ref().unwrap()).unwrap())
+        } else if path.ends_with("/fetch-plans") {
+            let plan: FetchPlanRequest = serde_json::from_slice(&request.body).unwrap();
+            self.counts.requests.last_mut().unwrap().0 = plan.max_objects == 10_000;
+            if plan.claims.len() > self.snapshot_claims {
+                refused("413 Payload Too Large", "payload_too_large")
+            } else {
+                match self.plan(plan, &request.origin) {
+                    Some(plan) => ok(serde_json::to_vec(&plan).unwrap()),
+                    None => refused("413 Payload Too Large", "payload_too_large"),
+                }
+            }
+        } else if path.ends_with("/step-closures") {
+            match &mut self.step_closures {
+                Some(closures) => closures.answer(&self.objects, request),
+                None => refused("404 Not Found", "not_found"),
+            }
+        } else {
+            assert_eq!(path, "/v3/transfers/downloads");
+            self.download(request)
+        }
+    }
+    fn download(&mut self, request: &Request) -> Answer {
+        let bearer = request.header("authorization").unwrap();
+        let cap = self.caps[bearer.strip_prefix("Bearer ").unwrap()].clone();
+        self.counts.gets += 1;
+        if let Some(control) = self.cancel.take() {
+            control.request_cancel();
+        }
+        if cap.expires_at.as_str() == "2000-01-01T00:00:00Z" {
+            self.expiry_rejected = true;
+            self.counts.download_events.push((404, cap));
+            return refused("404 Not Found", "transfer_unavailable");
+        }
+        if self.deny_download {
+            self.counts.download_events.push((403, cap));
+            return refused("403 Forbidden", "path_denied");
+        }
+        let bytes = self.encoded(&cap.descriptor.object_id);
+        let (event, (status, extra, mut body)) = if let Some(range) = request.header("range") {
+            let (start, end) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let start: usize = start.parse().unwrap();
+            let end: usize = end.parse().unwrap();
+            self.counts.ranges.push((start, end));
+            let extra = format!("Content-Range: bytes {start}-{end}/{}\r\n", bytes.len());
+            let part = bytes[start..=end].to_vec();
+            (206, ("206 Partial Content", extra, part))
+        } else {
+            (200, ok(bytes))
+        };
+        if self.corrupt_download {
+            *body.last_mut().unwrap() ^= 1;
+        }
+        self.counts.bytes += body.len();
+        self.counts.download_events.push((event, cap));
+        (status, extra, body)
+    }
     fn encoded(&self, id: &ObjectId) -> Vec<u8> {
         let bytes = encode(&self.objects[id]).unwrap().1;
         match self.compression {
@@ -495,35 +372,22 @@ impl Server {
             compression: self.compression,
         }
     }
-    fn plan(&mut self, request: FetchPlanRequest, origin: &str) -> FetchPlanResponse {
+    /// `None`: the first claim alone names more objects than allowed.
+    fn plan(&mut self, request: FetchPlanRequest, origin: &str) -> Option<FetchPlanResponse> {
         self.counts.plans += 1;
         self.counts.claims.extend(request.claims.clone());
         let plan_id = PlanId::parse(format!("plan:{}", self.counts.plans)).unwrap();
         self.counts
             .plan_claims
             .push((plan_id.clone(), request.claims.clone()));
-        let expiry = Timestamp::parse("2999-01-01T00:00:00Z").unwrap();
         if self.expired_plan.is_none() && request.claims.iter().any(|claim| matches!(claim,
             FetchClaim::File { repo_path, .. } if Some(repo_path.as_str()) == self.expiry_path.as_deref())) {
             self.expired_plan = Some(plan_id.clone());
         }
-        let mut plan = FetchPlanResponse {
-            protocol: SyncV3Protocol::V3,
-            message_type: FetchPlanResponseType::Response,
-            principal_id: self.bootstrap.principal_id.clone(),
-            authorization_epoch: self.bootstrap.authorization_epoch,
-            space_id: request.space_id.clone(),
-            client_id: request.client_id.clone(),
-            request_id: request.request_id.clone(),
-            plan_id: plan_id.clone(),
-            file_manifest_selections: vec![],
-            download_capabilities: vec![],
-            denied_claims: vec![],
-            next_page_cursor: Nullable::null(),
-            has_more: false,
-            expires_at: expiry.clone(),
-        };
-        for claim in request.claims.iter().take(self.page_claims) {
+        let mut plan = empty_plan(&self.bootstrap, &request, plan_id.clone());
+        let most = usize::from(request.max_objects);
+        let mut page_claims = self.page_claims;
+        for (index, claim) in request.claims.iter().enumerate().take(page_claims) {
             if matches!(claim, FetchClaim::File { repo_path, .. } if self.deny_path.as_deref() == Some(repo_path.as_str()))
             {
                 plan.denied_claims.push(DeniedClaim {
@@ -535,14 +399,7 @@ impl Server {
             let descriptors = match claim {
                 FetchClaim::Object { object, .. } => vec![self.descriptor(&object.object_id)],
                 FetchClaim::File { file_id, .. } => {
-                    let manifest = self
-                        .objects
-                        .values()
-                        .find_map(|o| match o {
-                            CanonicalObject::FileManifest(m) if m.file_id() == file_id => Some(m),
-                            _ => None,
-                        })
-                        .unwrap();
+                    let manifest = manifest_of(&self.objects, file_id);
                     let descriptor =
                         self.descriptor(&ObjectId::parse(manifest.id().as_str()).unwrap());
                     let mut chunks: Vec<_> = manifest
@@ -562,41 +419,34 @@ impl Server {
                 }
                 _ => panic!("unsupported fixture claim"),
             };
+            if plan.download_capabilities.len() + descriptors.len() > most {
+                plan.file_manifest_selections.truncate(index);
+                page_claims = index;
+                break;
+            }
             for descriptor in descriptors {
                 let token = format!("fixture-download-capability-token-{}", self.caps.len());
-                let cap = DownloadCapability {
-                    principal_id: plan.principal_id.clone(),
-                    authorization_epoch: plan.authorization_epoch,
-                    space_id: request.space_id.clone(),
-                    client_id: request.client_id.clone(),
-                    request_id: request.request_id.clone(),
-                    plan_id: plan_id.clone(),
-                    claim: claim.clone(),
-                    claim_digest: ObjectId::parse(format!(
-                        "blake3:{}",
-                        blake3::hash(&serde_jcs::to_vec(claim).unwrap()).to_hex()
-                    ))
-                    .unwrap(),
-                    descriptor,
-                    method: DownloadMethod::Get,
-                    download_url: format!("{origin}v3/transfers/downloads"),
-                    token: token.clone(),
-                    expires_at: if self.expired_plan.as_ref() == Some(&plan_id)
-                        && matches!(claim,
-                        FetchClaim::File { repo_path, .. } if Some(repo_path.as_str()) == self.expiry_path.as_deref())
-                    {
-                        Timestamp::parse("2000-01-01T00:00:00Z").unwrap()
-                    } else {
-                        expiry.clone()
-                    },
-                    resume_token: "fixture-resume-token".into(),
-                    accept_ranges: self.accept_ranges,
-                };
+                let mut caps = plan.download_capabilities.iter();
+                let shared = caps.any(|other| other.descriptor == descriptor);
+                let mut cap = capability(&plan, claim, descriptor, &token, origin);
+                cap.accept_ranges = self.accept_ranges;
+                if shared
+                    && self.expired_plan.as_ref() == Some(&plan_id)
+                    && matches!(claim,
+                    FetchClaim::File { repo_path, .. } if Some(repo_path.as_str()) == self.expiry_path.as_deref())
+                {
+                    cap.expires_at = Timestamp::parse("2000-01-01T00:00:00Z").unwrap();
+                }
                 self.caps.insert(token, cap.clone());
                 plan.download_capabilities.push(cap);
             }
         }
-        if request.claims.len() > self.page_claims {
+        let named = plan.download_capabilities.len();
+        self.counts.plan_objects.push((request.max_objects, named));
+        if page_claims == 0 && self.page_claims != 0 {
+            return None;
+        }
+        if request.claims.len() > page_claims {
             plan.has_more = true;
             plan.next_page_cursor = Nullable::some(Cursor::parse("fixture-next-page").unwrap());
         }
@@ -641,19 +491,7 @@ impl Server {
                 self.caps.insert(cap.token.clone(), cap.clone());
             }
         }
-        plan
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let worker = self.worker.take().unwrap().join();
-        if !thread::panicking() {
-            worker.unwrap();
-        }
-        if !thread::panicking() && self.root.parent() == Some(std::env::temp_dir().as_path()) {
-            std::fs::remove_dir_all(&self.root).unwrap();
-        }
+        Some(plan)
     }
 }
 
@@ -665,26 +503,43 @@ fn admitted_small_delta_reuses_bytes_and_batches_exact_path_claims() {
     fixture.reset_counts();
     let warm = fixture.graph(true).unwrap();
     let warm_counts = fixture.counts();
-    let step = fixture.bootstrap().graph_root_step_ids[0].clone();
-    assert_eq!(cold.entries(&step).unwrap(), warm.entries(&step).unwrap());
+    let checkout = fixture.checkout(&cold);
+    assert_eq!(fixture.checkout(&warm), checkout);
+    // Only the Step, the Tree, the manifest and the chunk this Store lacks are
+    // named, authorized and requested, whole.
+    assert_eq!(warm_counts.claims.len(), 3);
+    let mut claims = warm_counts.claims.iter();
+    assert!(claims.all(|claim| cold_counts.claims.contains(claim)));
+    assert_eq!((warm_counts.gets, warm_counts.ranges.len()), (4, 4));
+    let requested: usize = warm_counts.ranges.iter().map(|(a, b)| b - a + 1).sum();
+    assert_eq!(warm_counts.bytes, requested);
     assert!(warm_counts.bytes < cold_counts.bytes / 4);
-    assert!(warm_counts.ranges.iter().filter(|(a, b)| a == b).count() >= 8);
+    assert!(warm_counts.download_events.iter().all(|(status, cap)| {
+        let store = fixture.workspace.open_store().unwrap();
+        let reader = NativeScmReader::new(&store).unwrap();
+        let id = cap.descriptor.object_id.as_str();
+        let id = match cap.descriptor.kind {
+            ObjectKind::Step => StoreObjectId::Step(StepId::parse(id).unwrap()),
+            ObjectKind::Tree => StoreObjectId::Tree(TreeId::parse(id).unwrap()),
+            ObjectKind::Chunk => StoreObjectId::ChunkRaw(ChunkId::parse(id).unwrap()),
+            _ => StoreObjectId::FileManifest(FileManifestId::parse(id).unwrap()),
+        };
+        *status == 206 && !reader.object_admitted_to_space(&id, &cap.space_id).unwrap()
+    }));
     // Compare batching to the original single-claim transport with precisely
     // the same path/Step authorization work and resulting canonical closure.
     fixture.reset_counts();
     let mut sequential = GraphObjects::default();
-    for claim in &warm_counts.claims {
+    for claim in &cold_counts.claims {
         fixture
             .remote
             .fetch_visit(&fixture.binding, claim.clone(), |o| sequential.insert(o))
             .unwrap();
     }
     let before = fixture.counts();
-    assert_eq!(
-        sequential.entries(&step).unwrap(),
-        warm.entries(&step).unwrap()
-    );
-    assert!(warm_counts.plans + warm_counts.gets < before.plans + before.gets);
+    assert_eq!(fixture.checkout(&sequential), checkout);
+    assert!(cold_counts.plans + cold_counts.gets < before.plans + before.gets);
+    assert!(warm_counts.plans + warm_counts.gets < cold_counts.plans + cold_counts.gets);
     println!("small delta, same exact claims: sequential cold plans={} GETs={} object_bytes={}; batched cold plans={} GETs={} object_bytes={}; admitted reuse plans={} GETs={} object_bytes={}", before.plans,before.gets,before.bytes,cold_counts.plans,cold_counts.gets,cold_counts.bytes,warm_counts.plans,warm_counts.gets,warm_counts.bytes);
     fixture.bind();
     fixture.remote.receive(&fixture.workspace).unwrap();
@@ -699,8 +554,8 @@ fn admitted_small_delta_reuses_bytes_and_batches_exact_path_claims() {
     .unwrap();
     assert!(audit.is_clean(), "{:?}", audit.findings);
     assert!(!audit.is_truncated());
-    // A file the Store already holds (whole in format 7) is not stored again
-    // in the v1 form the server holds (council s16 r1).
+    // A file the Store already holds is not stored again in the form the
+    // server holds.
     {
         let store = fixture.workspace.open_store().unwrap();
         let reader = scm_v1::NativeScmReader::new(&store).unwrap();
@@ -732,6 +587,23 @@ fn admitted_bytes_never_override_revocation_or_cancelled_receive() {
     );
     assert_eq!(fixture.counts().gets, 1);
     fixture.state.lock().unwrap().deny_download = false;
+    // A path that is not granted refuses the whole, and so does an access that
+    // no longer covers every path, whatever the Store holds.
+    fixture.state.lock().unwrap().deny_path = Some("delta.txt".into());
+    assert!(fixture.remote.receive(&fixture.workspace).is_err());
+    fixture.state.lock().unwrap().deny_path = None;
+    let restricted = json!({"schemaVersion": "layrs.content-access.v1", "mode": "restricted"});
+    fixture.state.lock().unwrap().bootstrap.content_access =
+        Some(serde_json::from_value(restricted).unwrap());
+    assert!(matches!(
+        fixture.remote.receive(&fixture.workspace),
+        Err(NativeRemoteError::ContentRestricted)
+    ));
+    fixture.state.lock().unwrap().bootstrap.content_access = None;
+    assert_eq!(
+        fixture.workspace.state().unwrap().operation,
+        before.operation
+    );
     let control = NativeTransferControl::new();
     fixture.state.lock().unwrap().cancel = Some(control.clone());
     assert!(matches!(
@@ -774,7 +646,7 @@ fn equal_file_bytes_at_another_path_do_not_share_authorization() {
         .fetch_visit_from_store(
             &fixture.binding,
             &[claim("a.bin"), claim("private.bin")],
-            Some(&fixture.workspace),
+            fixture.admitted(&bootstrap),
             |_| {
                 visits += 1;
                 Ok(())
@@ -789,7 +661,7 @@ fn equal_file_bytes_at_another_path_do_not_share_authorization() {
         .fetch_visit_from_store(
             &fixture.binding,
             &[claim("a.bin"), claim("private.bin")],
-            Some(&fixture.workspace),
+            fixture.admitted(&bootstrap),
             |_| {
                 visits += 1;
                 Ok(())
@@ -797,35 +669,110 @@ fn equal_file_bytes_at_another_path_do_not_share_authorization() {
         )
         .unwrap();
     assert_eq!(visits, 4);
-    assert_eq!(fixture.counts().gets, 4);
+    assert_eq!(fixture.counts().claims.len(), 4);
+    assert_eq!(fixture.counts().gets, 0);
+}
+
+#[test]
+fn versions_of_one_path_share_the_objects_each_step_authorizes() {
+    let fixture = Fixture::new();
+    let base = fixture.workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
+    let head = fixture.bootstrap().graph_root_step_ids[0].clone();
+    let claims = [base, head].map(|step_id| FetchClaim::File {
+        file_id: FileId::from_bytes(&vec![1; 32 * 1024]),
+        preferred_manifest_ids: vec![],
+        root: AuthorizationRoot::Step { step_id },
+        repo_path: RepoPath::parse("a.bin").unwrap(),
+    });
+    let mut visits = 0;
+    let mut fetch = || {
+        fixture
+            .remote
+            .fetch_visit_from_store(&fixture.binding, &claims, None, |_| {
+                visits += 1;
+                Ok(())
+            })
+    };
+    fetch().unwrap();
+    let counts = fixture.counts();
+    assert_eq!((counts.claims.len(), counts.gets), (2, 2));
+    fixture.state.lock().unwrap().deny_path = Some("a.bin".into());
+    assert!(fetch().is_err());
+    assert_eq!(visits, 2);
 }
 
 #[test]
 fn paginated_batches_split_but_denied_or_incomplete_closures_never_succeed() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().page_claims = 1;
-    let graph = fixture.graph(true).unwrap();
-    assert_eq!(
-        graph
-            .entries(&fixture.bootstrap().graph_root_step_ids[0])
-            .unwrap()
-            .len(),
-        4
-    );
+    let graph = fixture.graph(false).unwrap();
+    assert_eq!(fixture.checkout(&graph).len(), 4);
     fixture.state.lock().unwrap().page_claims = 0;
-    assert!(fixture.graph(true).is_err());
+    assert!(fixture.graph(false).is_err());
     fixture.state.lock().unwrap().page_claims = usize::MAX;
     fixture.state.lock().unwrap().snapshot_claims = 1;
-    fixture.graph(true).unwrap();
+    fixture.graph(false).unwrap();
     fixture.state.lock().unwrap().snapshot_claims = 0;
-    assert!(fixture.graph(true).is_err());
+    assert!(fixture.graph(false).is_err());
     fixture.state.lock().unwrap().snapshot_claims = usize::MAX;
     fixture.state.lock().unwrap().omit_capability = true;
-    assert!(fixture.graph(true).is_err());
+    assert!(fixture.graph(false).is_err());
 }
 
 #[test]
-fn compressed_or_nonranged_objects_keep_full_download_verification() {
+fn a_plan_asked_for_beside_others_is_bounded_and_a_longer_one_goes_alone() {
+    let fixture = Fixture::new();
+    let bootstrap = fixture.bootstrap();
+    let parts: Vec<_> = (0..150).map(|n| Chunk::new(vec![n; 16]).unwrap()).collect();
+    let chunking = ChunkingDescriptor::deterministic_fixed(16).unwrap();
+    let large = FileManifest::from_chunks(chunking, &parts).unwrap();
+    let parts = parts.into_iter().map(CanonicalObject::ChunkRaw);
+    let objects = by_id(parts.chain([CanonicalObject::FileManifest(large.clone())]));
+    fixture.state.lock().unwrap().objects.extend(objects);
+    let claim = |file_id: &FileId, step_id: &StepId, path: &str| FetchClaim::File {
+        file_id: file_id.clone(),
+        preferred_manifest_ids: vec![],
+        root: AuthorizationRoot::Step {
+            step_id: step_id.clone(),
+        },
+        repo_path: RepoPath::parse(path).unwrap(),
+    };
+    let base = &fixture.workspace.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
+    let head = &bootstrap.graph_root_step_ids[0];
+    let small = FileId::from_bytes(&vec![1; 32 * 1024]);
+    // A batch with a large file, seven of small files, then a large file alone.
+    let mut claims = vec![claim(large.file_id(), base, "large.bin")];
+    claims.extend((1..8 * 32).map(|n| claim(&small, head, &format!("{n:03}.bin"))));
+    claims.push(claim(large.file_id(), head, "large.bin"));
+    let mut visits = 0;
+    let visit = |_| {
+        visits += 1;
+        Ok(())
+    };
+    let admitted = fixture.admitted(&bootstrap);
+    fixture
+        .remote
+        .fetch_visit_from_store(&fixture.binding, &claims, admitted, visit)
+        .unwrap();
+    assert_eq!(visits, 255 * 2 + 151);
+    let Counts {
+        plan_objects: plans,
+        requests,
+        ..
+    } = fixture.counts();
+    let (alone, beside): (Vec<_>, Vec<_>) = plans.iter().partition(|(most, _)| *most == 10_000);
+    assert_eq!(alone, [(10_000, 31 * 2 + 151), (10_000, 151)]);
+    assert_eq!(beside.len(), 9);
+    assert!(beside
+        .iter()
+        .all(|(most, named)| *named <= 128 && *most == 128));
+    assert!(requests.iter().any(|(_, beside)| *beside));
+    assert!(!requests.contains(&(true, true)));
+    assert!(!requests.windows(2).any(|two| two[0].0 && two[1].1));
+}
+
+#[test]
+fn compressed_or_nonranged_objects_are_downloaded_whole_or_read_in_the_store() {
     let fixture = Fixture::new();
     for (compression, ranges) in [(Compression::Identity, false), (Compression::Zstd, true)] {
         fixture.state.lock().unwrap().compression = compression;
@@ -836,13 +783,17 @@ fn compressed_or_nonranged_objects_keep_full_download_verification() {
         fixture.reset_counts();
         let warm = fixture.graph(true).unwrap();
         let after = fixture.counts();
-        assert_eq!(before.bytes, after.bytes);
+        let whole = |counts: &Counts| -> u64 {
+            let events = counts.download_events.iter();
+            events.map(|(_, cap)| cap.descriptor.encoded_byte_len).sum()
+        };
         assert_eq!(
-            cold.entries(&fixture.bootstrap().graph_root_step_ids[0])
-                .unwrap(),
-            warm.entries(&fixture.bootstrap().graph_root_step_ids[0])
-                .unwrap()
+            (before.bytes as u64, after.bytes as u64),
+            (whole(&before), whole(&after))
         );
+        assert_eq!(after.gets, 4);
+        assert!(before.gets > after.gets);
+        assert_eq!(fixture.checkout(&warm), fixture.checkout(&cold));
     }
 }
 
@@ -915,44 +866,92 @@ fn local_bytes_require_same_space_admission_and_exact_descriptor() {
         .iter()
         .find(|cap| cap.descriptor.kind == ObjectKind::Chunk)
         .unwrap();
-    assert!(local::read(&fixture.workspace, cap).unwrap().is_some());
+    let bootstrap = fixture.bootstrap();
+    let admitted = fixture.admitted(&bootstrap).unwrap();
+    let read = |cap| admitted.read(&plan, std::slice::from_ref(cap));
+    assert!(read(cap).unwrap()[0].is_some());
+    // Neither another epoch or principal, nor a capability that has ended.
+    for change in 0..3 {
+        let (mut other, mut cap) = (plan.clone(), cap.clone());
+        match change {
+            0 => other.authorization_epoch += 1,
+            1 => other.principal_id = PrincipalId::parse("principal:other").unwrap(),
+            _ => cap.expires_at = Timestamp::parse("2000-01-01T00:00:00Z").unwrap(),
+        }
+        assert!(admitted.read(&other, &[cap]).unwrap()[0].is_none());
+    }
     let mut foreign = cap.clone();
     foreign.space_id = SpaceId::parse("space:other").unwrap();
-    assert!(local::read(&fixture.workspace, &foreign).unwrap().is_none());
+    assert!(read(&foreign).unwrap()[0].is_none());
     let mut incorrect = cap.clone();
     incorrect.descriptor.canonical_byte_len += 1;
-    assert!(local::read(&fixture.workspace, &incorrect).is_err());
+    assert!(read(&incorrect).is_err());
     assert_eq!(fixture.counts().gets, 0);
 }
 
 #[test]
 fn local_corruption_and_changed_final_byte_fail_without_admission() {
-    let fixture = Fixture::new();
-    fixture.state.lock().unwrap().corrupt_download = true;
-    assert!(fixture.graph(true).is_err());
-    fixture.state.lock().unwrap().corrupt_download = false;
-    let chunk = Chunk::new(vec![1; 32 * 1024]).unwrap();
-    // The rest corrupts the chunk's own file: format 6 keeps no file per
-    // object (its pack corruption is covered by the Store's format 6 tests).
-    if fixture.workspace.open_store().unwrap().format_version() != 5 {
-        return;
-    }
-    let path = {
-        let store = fixture.workspace.open_store().unwrap();
-        scm_v1::cas::NativeCas::open(&store)
-            .unwrap()
-            .object_path(&StoreObjectId::ChunkRaw(chunk.id().clone()))
-            .unwrap()
+    // A folder that only an older Step has: the project works without it.
+    let bytes = vec![7; 40 * 1024];
+    let (fixture, folder) = Fixture::after(|workspace| {
+        let folder = workspace.checkout_root().unwrap().join("old");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("x.bin"), &bytes).unwrap();
+        workspace.capture().unwrap();
+        let state = workspace.state().unwrap();
+        let graph = whole_graph(workspace);
+        let step = &graph.steps[&state.view.layer_heads()[0].step_ids()[0]];
+        let CanonicalObject::Tree(root) =
+            &graph.objects[&StoreObjectId::Tree(step.root_tree_id().clone())]
+        else {
+            panic!()
+        };
+        std::fs::remove_dir_all(&folder).unwrap();
+        workspace.capture().unwrap();
+        let folder = root.entry_named("old").unwrap().target().tree_id();
+        folder.unwrap().clone()
+    });
+    fixture.bind();
+    fixture.add_to_remote("again", TreeEntryTarget::tree(folder.clone()));
+    let before = fixture.workspace.state().unwrap().operation;
+    let root = fixture.workspace.checkout_root().unwrap();
+    let refused = |what: &str| {
+        let error = fixture.remote.receive(&fixture.workspace).expect_err(what);
+        assert_eq!(fixture.workspace.state().unwrap().operation, before);
+        assert!(!root.join("delta.txt").exists() && !root.join("again").exists());
+        error.to_string()
     };
-    // Same-size corruption must be detected by the safe CAS reader's digest.
-    std::fs::write(path, vec![9; 32 * 1024]).unwrap();
-    assert!(fixture.graph(true).is_err());
-    assert!(!fixture
-        .workspace
-        .checkout_root()
-        .unwrap()
-        .join("delta.txt")
-        .exists());
+    // The user is told which object, and what to do about it.
+    let explained = |object: &str, error: String| {
+        for expected in [
+            &format!("own copy of object {object}"),
+            "`layrs doctor`",
+            "clone the project again",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    };
+    fixture.state.lock().unwrap().corrupt_download = true;
+    refused("download");
+    fixture.state.lock().unwrap().corrupt_download = false;
+    let whole = Chunk::whole(bytes.clone()).unwrap();
+    let file = FileId::from_bytes(&bytes);
+    for (stored, named) in [
+        (StoreObjectId::ChunkRaw(whole.id().clone()), file.as_str()),
+        // Small records share a block: another one may be read first.
+        (StoreObjectId::Tree(folder), "blake3:"),
+    ] {
+        let location = {
+            let store = fixture.workspace.open_store().unwrap();
+            let cas = scm_v1::cas::NativeCas::open(&store).unwrap();
+            cas.locate(&stored).unwrap().unwrap()
+        };
+        location.flip_stored_byte().unwrap();
+        explained(named, refused(&format!("corrupt {stored}")));
+        location.flip_stored_byte().unwrap();
+    }
+    fixture.remote.receive(&fixture.workspace).unwrap();
+    assert_eq!(std::fs::read(root.join("again/x.bin")).unwrap(), bytes);
 }
 
 #[test]
@@ -1017,7 +1016,7 @@ fn secondary_receive_preserves_foreign_operation_and_checkout() {
 #[test]
 fn midway_batch_expiry_renews_equal_descriptors_under_exact_path_authority() {
     let fixture = Fixture::new();
-    fixture.add_remote_alias();
+    fixture.share_remote_chunk();
     fixture.bind();
     fixture
         .remote
@@ -1063,8 +1062,8 @@ fn midway_batch_expiry_renews_equal_descriptors_under_exact_path_authority() {
         .all(|(status, _)| *status == 206));
     let root = fixture.workspace.checkout_root().unwrap();
     assert_eq!(
-        std::fs::read(root.join("a.bin")).unwrap(),
-        std::fs::read(root.join("aa.bin")).unwrap()
+        std::fs::read(root.join("delta2.txt")).unwrap(),
+        [&b"x".repeat(64)[..], b"small delta"].concat()
     );
     assert_eq!(
         std::fs::read(root.join("delta.txt")).unwrap(),
@@ -1076,7 +1075,7 @@ fn midway_batch_expiry_renews_equal_descriptors_under_exact_path_authority() {
 fn midway_batch_renewal_authority_or_closure_drift_never_advances_operation() {
     for drift in [RenewalDrift::Epoch, RenewalDrift::Closure] {
         let fixture = Fixture::new();
-        fixture.add_remote_alias();
+        fixture.share_remote_chunk();
         fixture.bind();
         fixture.state.lock().unwrap().renewal_drift = drift;
         let before = fixture.workspace.state().unwrap();
@@ -1102,7 +1101,7 @@ fn midway_batch_renewal_authority_or_closure_drift_never_advances_operation() {
         assert_eq!(after.operation, before.operation);
         assert_eq!(after.view, before.view);
         let root = fixture.workspace.checkout_root().unwrap();
-        assert!(!root.join("aa.bin").exists());
+        assert!(!root.join("delta2.txt").exists());
         assert!(!root.join("delta.txt").exists());
         let store = fixture.workspace.open_store().unwrap();
         let reader = NativeScmReader::new(&store).unwrap();

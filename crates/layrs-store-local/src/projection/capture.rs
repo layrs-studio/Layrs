@@ -2,12 +2,16 @@
 pub(super) mod scan;
 pub(super) mod storage;
 use super::*;
-use layrs_core::scm::{FileId, FileManifest, RepoPath, canonical_json};
+use layrs_core::{
+    projection::{EntryState, ProjectionEntry},
+    scm::{FileId, FileManifest, RepoPath, TreeEntryTarget, canonical_json},
+};
+use std::collections::BTreeMap;
 
-pub const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CAPTURE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_CAPTURE_BYTES: u64 = 4 * MAX_CAPTURE_FILE_BYTES;
 pub const CAPTURE_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_CHANGES: usize = 1024;
 const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -21,6 +25,70 @@ pub struct CapturedFile {
 pub struct CapturedTarget {
     pub file_id: FileId,
     pub executable: bool,
+}
+/// What tells two versions of a file apart: its bytes and its mode.
+pub(super) type Content<'a> = (&'a FileId, bool);
+impl From<Content<'_>> for CapturedTarget {
+    fn from((file_id, executable): Content) -> Self {
+        Self {
+            file_id: file_id.clone(),
+            executable,
+        }
+    }
+}
+impl CapturedTarget {
+    pub(super) fn content(&self) -> Content<'_> {
+        (&self.file_id, self.executable)
+    }
+}
+impl CapturedFile {
+    pub(super) fn content(&self) -> Content<'_> {
+        (&self.file_id, self.executable)
+    }
+}
+/// The checkout answers for what is at this path.
+fn is_tracked(entry: &ProjectionEntry) -> bool {
+    !matches!(entry.state, EntryState::Reserved | EntryState::Unavailable)
+        && !matches!(entry.target, Some(TreeEntryTarget::Tree { .. }))
+}
+/// A file, or its explicit absence.
+pub(super) fn is_regular(entry: &ProjectionEntry) -> bool {
+    matches!(
+        (&entry.state, &entry.target),
+        (EntryState::Materialized, Some(TreeEntryTarget::File { .. })) | (EntryState::Absent, None)
+    )
+}
+/// The file of a snapshot at the path of `entry`, or None for its absence.
+pub(super) fn expected(entry: &ProjectionEntry) -> Result<Option<Content<'_>>> {
+    match &entry.target {
+        Some(TreeEntryTarget::File { file_id }) => Ok(Some((file_id, entry.executable))),
+        None if entry.state == EntryState::Absent => Ok(None),
+        _ => Err(invalid(format!("{} is not a regular file", entry.path))),
+    }
+}
+/// The checkout can be captured on `snapshot` once an operation leaves these
+/// `files`. This is known before anything durable says that the operation runs.
+pub(super) fn require_budget(
+    snapshot: &ProjectionSnapshot,
+    files: &BTreeMap<String, Option<CapturedFile>>,
+) -> Result<()> {
+    let (mut changes, mut bytes) = (0usize, 0u64);
+    for entry in snapshot.entries.iter().filter(|e| is_tracked(e)) {
+        let file = files
+            .get(entry.path.as_str())
+            .ok_or_else(|| invalid(format!("the checkout says nothing of {}", entry.path)))?;
+        if file.as_ref().map(CapturedFile::content) != expected(entry)? {
+            if !entry.writable {
+                return Err(invalid(format!("{} is read-only", entry.path)));
+            }
+            changes += 1;
+            bytes = bytes.saturating_add(file.as_ref().map_or(0, |f| f.bytes));
+        }
+    }
+    if changes > MAX_CHANGES || bytes > MAX_CAPTURE_BYTES {
+        return Err(invalid("the change would exceed the capture budget"));
+    }
+    Ok(())
 }
 /// Full-file verification witness without an open handle or database lock.
 /// Private fields prevent substituting an unverified manifest.
@@ -86,67 +154,44 @@ impl ProjectionStore {
         expected_generation: u64,
         faults: &dyn CaptureFaults,
     ) -> Result<CapturedPatch> {
-        let access = format::access_for_local_capture(self)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_mutable_with_scope(c, self, scope))?;
-            let state = database::current(&access.connection)?;
+        let access = format::access(self, SessionMode::Exclusive)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let state = database::current(c)?;
             if state.generation != expected_generation {
                 return Err(ProjectionStoreError::Stale {
                     expected: expected_generation,
                     actual: state.generation,
                 });
             }
-            let first = access.with_content(|c, scope| {
-                scan::scan_with_scope(self, c, &state.snapshot, false, Some(scope))
-            })?;
+            let first = scan::scan(c, held, &state.snapshot)?;
             faults.check(CapturePoint::FirstScan)?;
-            let captured = access.with_content(|c, scope| {
-                scan::scan_with_scope(self, c, &state.snapshot, true, Some(scope))
-            })?;
+            let captured = scan::scan(c, held, &state.snapshot)?;
             if first.files != captured.files {
                 return Err(invalid("checkout changed during partial capture; retry"));
             }
-            access.verify()?;
-            let result = access.with_content(|c, scope| {
-                storage::persist_with_scope(c, self, &state, captured, faults, Some(scope))
-            })?;
-            access.verify()?;
-            #[cfg(windows)]
-            if matches!(&access.connection, format::PrivateConnection::Admitted(handle)
-                if handle.admission().data().ready().plan.denial_coverage.is_some())
-            {
-                retention::settle_with_lease(&access.connection, self, access.family.as_ref())?;
-                access.verify()?;
-            }
+            held.validate(c)?;
+            let result = storage::persist(c, held, &state, captured, faults)?;
             Ok(result)
         })
     }
     pub fn captured_patch(&self, sequence: u64) -> Result<CapturedPatch> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let patch = access.with_content(|c, scope| {
-                storage::load_with_scope(c, self, sequence, Some(scope))
-            })?;
-            access.verify()?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let patch = storage::load(c, held, sequence)?;
             Ok(patch)
         })
     }
     pub fn latest_captured_patch(&self) -> Result<Option<CapturedPatch>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let sequence: Option<u64> = access.connection.query_row(
-                "SELECT MAX(sequence) FROM projection_captures",
-                [],
-                |r| r.get(0),
-            )?;
-            let result = access.with_content(|c, scope| {
-                sequence
-                    .map(|n| storage::load_with_scope(c, self, n, Some(scope)))
-                    .transpose()
-            })?;
-            access.verify()?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let sequence: Option<u64> =
+                c.query_row("SELECT MAX(sequence) FROM projection_captures", [], |r| {
+                    r.get(0)
+                })?;
+            let result = sequence.map(|n| storage::load(c, held, n)).transpose()?;
             Ok(result)
         })
     }
@@ -159,22 +204,10 @@ impl ProjectionStore {
         out: &mut dyn io::Write,
     ) -> Result<()> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let patch = access.with_content(|c, scope| {
-                storage::load_with_scope(c, self, sequence, Some(scope))
-            })?;
-            let file = patch
-                .changes
-                .iter()
-                .find(|c| &c.path == path)
-                .and_then(|c| c.replacement.as_ref())
-                .ok_or_else(|| invalid("capture has no replacement file at this path"))?;
-            access.with_content(|c, scope| {
-                storage::stream_file_with_scope(c, self, file, out, Some(scope))
-            })?;
-            access.verify()?;
-            Ok(())
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let patch = storage::load(c, held, sequence)?;
+            storage::stream_file(c, held, replacement(&patch, path)?, out)
         })
     }
     pub fn captured_file_manifest(&self, sequence: u64, path: &RepoPath) -> Result<FileManifest> {
@@ -186,14 +219,11 @@ impl ProjectionStore {
         path: &RepoPath,
     ) -> Result<VerifiedCapturedFile> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let patch = storage::load_metadata(&access.connection, self, sequence)?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let patch = storage::load_metadata(c, held, sequence)?;
             let file = replacement(&patch, path)?;
-            let manifest = access.with_content(|c, scope| {
-                storage::file_manifest_with_scope(c, self, file, Some(scope))
-            })?;
-            access.verify()?;
+            let manifest = storage::file_manifest(c, held, file)?;
             Ok(VerifiedCapturedFile {
                 sequence,
                 path: path.clone(),
@@ -202,16 +232,6 @@ impl ProjectionStore {
             })
         })
     }
-    pub fn read_captured_chunk(
-        &self,
-        sequence: u64,
-        path: &RepoPath,
-        ordinal: usize,
-        out: &mut dyn io::Write,
-    ) -> Result<()> {
-        let verified = self.verify_captured_file(sequence, path)?;
-        self.read_verified_captured_chunk(&verified, ordinal, out)
-    }
     pub fn read_verified_captured_chunk(
         &self,
         verified: &VerifiedCapturedFile,
@@ -219,9 +239,9 @@ impl ProjectionStore {
         out: &mut dyn io::Write,
     ) -> Result<()> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access| {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let patch = storage::load_metadata(&access.connection, self, verified.sequence)?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let patch = storage::load_metadata(c, held, verified.sequence)?;
             let file = replacement(&patch, &verified.path)?;
             if patch.digest != verified.capture_digest
                 || &file.file_id != verified.manifest.file_id()
@@ -234,10 +254,7 @@ impl ProjectionStore {
                 .chunks()
                 .get(ordinal)
                 .ok_or_else(|| invalid("capture chunk ordinal out of range"))?;
-            access.with_content(|c, scope| {
-                storage::read_chunk_with_scope(c, self, file, ordinal, chunk, out, Some(scope))
-            })?;
-            access.verify()?;
+            storage::read_chunk(c, held, file, ordinal, chunk, out)?;
             Ok(())
         })
     }

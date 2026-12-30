@@ -39,12 +39,6 @@ fn checked_rules(bytes: &[u8]) -> RemoteResult<NativePolicyRules> {
     }
     Ok(rules)
 }
-fn evidence_id(bytes: &[u8]) -> RemoteResult<ObjectId> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"layrs-evidence-v1\0");
-    hash.update(bytes);
-    Ok(ObjectId::parse(format!("blake3:{}", hash.finalize()))?)
-}
 pub(super) fn validate_inline(
     preview: &NativePolicyPreview,
     proposed: &PolicySet,
@@ -52,7 +46,7 @@ pub(super) fn validate_inline(
     let inline = preview.inline_rules.as_ref().ok_or_else(invalid)?;
     let bytes = serde_jcs::to_vec(&inline.rules)?;
     checked_rules(&bytes)?;
-    if evidence_id(&bytes)? != inline.object_id
+    if evidence_object_id(&bytes) != inline.object_id
         || inline.base_policy_set.space_id != preview.space_id
         || inline.base_policy_set.policy_set_id != preview.expected_policy_set_id
         || inline.base_policy_set.computed_id()? != preview.expected_policy_set_id
@@ -172,13 +166,13 @@ impl NativeRemote {
         {
             return Err(invalid());
         }
-        let evidence = evidence_id(&serde_jcs::to_vec(&rules)?)?;
+        let evidence = evidence_object_id(&serde_jcs::to_vec(&rules)?);
         let nonce = uuid::Uuid::new_v4();
         let id = PolicyId::parse(format!("policy:{nonce}")).map_err(|_| invalid())?;
         let version =
             PolicyVersionId::parse(format!("policy-version:{nonce}")).map_err(|_| invalid())?;
         let timestamp = MutationStamp::fresh()?.timestamp;
-        let mut product = ProductEnvelope::Policy {
+        let product = ProductEnvelope::Policy {
             product_id: id.clone(),
             product_object_id: evidence.clone(),
             depends_on_step_ids: vec![],
@@ -192,14 +186,10 @@ impl NativeRemote {
                 rules_object_id: evidence.clone(),
                 created_at: timestamp,
             },
-        };
-        let object = product.computed_object_id().map_err(|_| invalid())?;
-        if let ProductEnvelope::Policy {
-            product_object_id, ..
-        } = &mut product
-        {
-            *product_object_id = object.clone();
         }
+        .identified()
+        .map_err(|_| invalid())?;
+        let object = product.object_id().clone();
         let mut set = base.current_policy_set.record.clone();
         set.policy_versions.push(PolicyVersionEntry {
             policy_id: id,
@@ -237,55 +227,17 @@ pub(super) fn upload(
 ) -> RemoteResult<()> {
     let inline = preview.inline_rules.as_ref().ok_or_else(invalid)?;
     let bytes = serde_jcs::to_vec(&inline.rules)?;
-    let descriptor = ObjectDescriptor {
-        kind: ObjectKind::Evidence,
-        object_id: inline.object_id.clone(),
-        canonical_byte_len: bytes.len() as u64,
-        encoded_byte_len: bytes.len() as u64,
-        compression: Compression::Identity,
-    };
-    let request = ObjectPlanRequest {
-        protocol: SyncV3Protocol::V3,
-        message_type: ObjectPlanRequestType::Request,
-        space_id: binding.space_id.clone(),
-        client_id: binding.client_id.clone(),
-        request_id: new_request_id(),
-        objects: vec![descriptor.clone()],
-    };
-    let plan: ObjectPlanResponse = remote.post(
-        &format!("v3/spaces/{}/object-plans", binding.space_id),
-        &request,
+    let descriptor = identity_descriptor(
+        ObjectKind::Evidence,
+        inline.object_id.as_str(),
+        bytes.len() as u64,
     )?;
-    plan.validate_v3().map_err(|_| invalid())?;
-    if plan.space_id != binding.space_id
-        || plan.client_id != binding.client_id
-        || plan.request_id != request.request_id
-        || plan.principal_id != preview.principal_id
-    {
+    let plan = remote.object_plan(binding, vec![descriptor])?;
+    if plan.principal_id != preview.principal_id {
         return Err(invalid());
     }
-    if plan.present_objects == [descriptor.clone()] && plan.missing_objects.is_empty() {
-        return Ok(());
+    match plan.upload_capabilities.first() {
+        Some(capability) => remote.upload(capability, bytes),
+        None => Ok(()),
     }
-    if plan.missing_objects != [descriptor.clone()]
-        || !plan.present_objects.is_empty()
-        || plan.upload_capabilities.len() != 1
-    {
-        return Err(invalid());
-    }
-    let cap = &plan.upload_capabilities[0];
-    if cap.descriptor != descriptor {
-        return Err(invalid());
-    }
-    checked(
-        remote
-            .http
-            .put(remote.transfer_url(&cap.upload_url)?)
-            .timeout(remote.transfer_timeout())
-            .bearer_auth(&cap.token)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(bytes)
-            .send()?,
-    )?;
-    Ok(())
 }

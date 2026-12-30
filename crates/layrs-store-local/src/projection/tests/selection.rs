@@ -40,7 +40,13 @@ fn exclusion_is_distinct_from_unknown_absence_and_rights() {
     let outside = &state.snapshot.entries[1];
     assert_eq!(outside.state, EntryState::Unavailable);
     assert!(outside.target.is_some() && outside.writable);
-    assert!(!store.selection().unwrap().includes(&outside.path));
+    assert!(
+        !store
+            .state_with_selection()
+            .unwrap()
+            .1
+            .includes(&outside.path)
+    );
     assert!(!f.0.join("nested/b.txt").exists());
     let unknown = RepoPath::parse("unknown.txt").unwrap();
     assert!(
@@ -118,7 +124,10 @@ fn capture_and_publication_preserve_excluded_files_targets_and_selection() {
         b"private local bytes"
     );
     assert_eq!(store.captured_patch(capture.sequence).unwrap(), capture);
-    assert_eq!(store.selection().unwrap(), selected(&["a.txt"], &[]));
+    assert_eq!(
+        store.state_with_selection().unwrap().1,
+        selected(&["a.txt"], &[])
+    );
     assert!(
         store
             .capture_patch(after.generation)
@@ -147,7 +156,10 @@ fn expansion_preserves_dirty_files_and_captures_and_rejects_collisions_stale_shr
             ))
             .is_err()
     );
-    assert_eq!(store.selection().unwrap(), selected(&["a.txt"], &[]));
+    assert_eq!(
+        store.state_with_selection().unwrap().1,
+        selected(&["a.txt"], &[])
+    );
     assert_eq!(
         fs::read(f.0.join("nested/b.txt")).unwrap(),
         b"unowned collision"
@@ -182,7 +194,11 @@ fn expansion_preserves_dirty_files_and_captures_and_rejects_collisions_stale_shr
             .is_err()
     );
     assert_eq!(
-        ProjectionStore::open(&f.0).unwrap().selection().unwrap(),
+        ProjectionStore::open(&f.0)
+            .unwrap()
+            .state_with_selection()
+            .unwrap()
+            .1,
         expanded
     );
     let recaptured = store.capture_patch(2).unwrap();
@@ -207,11 +223,13 @@ fn expansion_intent_and_files_recover_together_at_every_durable_boundary() {
                 .is_err()
         );
         if point != InstallPoint::AfterCommit {
-            ProjectionStore::resume_installation(&f.0).unwrap();
+            recovery(&f.0)
+                .and_then(|recovery| recovery.resume_installation())
+                .unwrap();
         }
         let reopened = ProjectionStore::open(&f.0).unwrap();
         assert_eq!(reopened.state().unwrap().generation, 2);
-        assert_eq!(reopened.selection().unwrap(), all);
+        assert_eq!(reopened.state_with_selection().unwrap().1, all);
         assert_eq!(fs::read(f.0.join("nested/b.txt")).unwrap(), b"beta");
         reopened.fsck().unwrap();
     }
@@ -276,60 +294,6 @@ fn selective_rebase_preserves_excluded_entries_and_never_requires_their_bytes() 
 }
 
 #[test]
-fn schema_five_migration_preserves_pending_request_captures_and_snapshot_bytes() {
-    let (f, store) = super::capture::ready(false);
-    fs::write(f.0.join("a.txt"), b"pending durable").unwrap();
-    let capture = store.capture_patch(1).unwrap();
-    let pending = store
-        .begin_publication(capture.sequence, 1, br#"{"request":"keep-exact"}"#)
-        .unwrap();
-    let state = store.state().unwrap();
-    drop(store);
-    let path = f.0.join(".layrs/metadata/projection.sqlite3");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    let snapshot_bytes: Vec<u8> = db
-        .query_row(
-            "SELECT payload FROM projection_snapshots WHERE generation=1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    db.execute_batch("DROP TABLE projection_selections; PRAGMA user_version=5;")
-        .unwrap();
-    drop(db);
-    let reopened = ProjectionStore::open(&f.0).unwrap();
-    assert_eq!(reopened.state().unwrap(), state);
-    assert_eq!(reopened.selection().unwrap(), ProjectionSelection::All);
-    assert_eq!(reopened.pending_publication().unwrap(), Some(pending));
-    assert_eq!(reopened.captured_patch(capture.sequence).unwrap(), capture);
-    let mut db = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
-    );
-    assert!(database::migrate_legacy(&mut db).is_err());
-    assert_eq!(
-        db.query_row(
-            "SELECT payload FROM projection_snapshots WHERE generation=1",
-            [],
-            |r| r.get::<_, Vec<u8>>(0)
-        )
-        .unwrap(),
-        snapshot_bytes
-    );
-    // Exact old schema fingerprint differs; every old open/mutation rejects6.
-    let old = rusqlite::Connection::open_in_memory().unwrap();
-    old.execute_batch(database::SQL).unwrap();
-    assert_eq!(
-        old.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        5
-    );
-    reopened.fsck().unwrap();
-}
-
-#[test]
 fn metadata_only_expansion_is_generation_bound_and_does_not_fabricate_absence() {
     let (_f, store) = ready();
     let before = store.state().unwrap();
@@ -348,7 +312,7 @@ fn metadata_only_expansion_is_generation_bound_and_does_not_fabricate_absence() 
             .iter()
             .any(|e| e.path.as_str() == "future.txt")
     );
-    assert_eq!(store.selection().unwrap(), selected);
+    assert_eq!(store.state_with_selection().unwrap().1, selected);
     let other = ProjectionSelection::All;
     assert!(
         store
@@ -357,62 +321,6 @@ fn metadata_only_expansion_is_generation_bound_and_does_not_fabricate_absence() 
             ))
             .is_err()
     );
-}
-
-#[test]
-fn failed_selection_migration_rolls_back_schema_and_retries() {
-    let mut db = rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch(database::SQL).unwrap();
-    let pages: u64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
-    db.pragma_update(None, "max_page_count", pages).unwrap();
-    assert!(database::migrate(&mut db).is_err());
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        5
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='projection_selections'",
-            [],
-            |r| r.get::<_, u32>(0)
-        )
-        .unwrap(),
-        0
-    );
-    db.pragma_update(None, "max_page_count", pages + 100)
-        .unwrap();
-    database::migrate(&mut db).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
-    );
-}
-
-#[test]
-fn selected_bootstrap_recovery_requires_exact_selection_and_never_adopts_all() {
-    for point in [CreationPoint::MarkerDurable, CreationPoint::DatabaseDurable] {
-        let f = Fixture::new();
-        let (initial, _) = hydration();
-        let selection = selected(&["a.txt"], &[]);
-        assert!(
-            ProjectionStore::create_selected_with_faults(
-                &f.0,
-                identity(),
-                initial.clone(),
-                selection.clone(),
-                &Stop(point)
-            )
-            .is_err()
-        );
-        assert!(ProjectionStore::resume_create(&f.0, &identity(), &initial).is_err());
-        let store =
-            ProjectionStore::resume_create_selected(&f.0, &identity(), &initial, &selection)
-                .unwrap();
-        assert_eq!(store.selection().unwrap(), selection);
-        assert_eq!(store.state().unwrap().generation, 0);
-    }
 }
 
 #[test]
@@ -507,7 +415,10 @@ fn expanding_selection_refuses_platform_alias_in_existing_parent() {
             .is_err()
     );
     assert_eq!(store.state().unwrap(), before);
-    assert_eq!(store.selection().unwrap(), selected(&["a.txt"], &[]));
+    assert_eq!(
+        store.state_with_selection().unwrap().1,
+        selected(&["a.txt"], &[])
+    );
     assert!(f.0.join("NESTED").is_dir());
     assert!(!f.0.join("NESTED/b.txt").exists());
     assert!(

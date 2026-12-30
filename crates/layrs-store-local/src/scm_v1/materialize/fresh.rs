@@ -1,27 +1,20 @@
-//! Fresh checkout (council r5, D2). A Worktree's first materialization into a
-//! folder that holds nothing but its `.layrs` control directory writes every
-//! file in place. Each file is created exclusively relative to its pinned
-//! parent, and its bytes are proven against the FileId while written. Nothing
-//! is staged in the Store and then renamed into place.
+//! A first checkout. A Worktree's folder that holds nothing but its `.layrs`
+//! control directory gets every file in place: each is created exclusively
+//! relative to its pinned parent, and its bytes are proven against its FileId
+//! while they are written.
 //!
-//! There is no original to protect, so the journal records the top-level
-//! entries it creates instead of every path. Recovery of an uncommitted fresh
-//! checkout quarantines every entry but `.layrs` by renaming it into a sibling
-//! folder on the same volume, and never deletes. A committed one is kept: its
-//! files are then the Worktree's working copy, and any difference shows as a
-//! change. Recovery decides by the Worktree's active Operation, so the
-//! metadata commit and the journal completion need not share one transaction:
-//! a committed fresh checkout is never quarantined.
+//! There is no original to protect, so the journal names no path. Until the
+//! metadata and the end of that journal commit, recovery moves every entry but
+//! `.layrs` into a sibling folder on the same volume, and never deletes.
+use super::change_index::{ChangeIndex, IndexEntry, StatKey};
+use super::indexing::Proven;
+use super::quarantine::{quarantine, quarantine_tag};
+use super::sources::{FileJob, file_jobs, write_files};
 use super::*;
-use layrs_core::scm::Worktree;
-use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Payload schema of a fresh checkout journal. An older binary does not
-/// know it, sees a pending checkout journal and refuses: it fails closed.
-pub(super) const SCHEMA: &str = "layrs.fresh-checkout.v1";
-
-/// Upper bound on entries listed when proving a folder fresh.
-const PROBE: usize = 1;
+mod settling;
+use settling::SettlingClose;
 
 /// Names in `root` other than the control directory, listed between two
 /// bindings of the pinned handle to its path (one path check per directory,
@@ -50,901 +43,428 @@ pub(super) fn foreign_entries(
     Ok(names)
 }
 
-/// Whether the pinned checkout is a fresh folder: only `.layrs` inside.
+/// Whether the checkout is a fresh folder: only `.layrs` inside.
 pub(super) fn is_fresh(checkout: &PinnedDirectory, root: &Path) -> io::Result<bool> {
-    Ok(foreign_entries(checkout, root, PROBE)?.is_empty())
+    Ok(foreign_entries(checkout, root, 0)?.is_empty())
 }
 
-/// The first component of every path, sorted and unique: the entries a fresh
-/// checkout creates in its root, and the journal's path rows.
-pub(super) fn top_level<'a>(paths: &[&'a str]) -> Vec<&'a str> {
-    let mut top: Vec<&str> = paths
-        .iter()
-        .map(|path| path.split_once('/').map_or(*path, |(first, _)| first))
-        .collect();
-    top.sort_unstable();
-    top.dedup();
-    top
-}
-
-/// What the journal of an attempt already fixed, shared by every phase.
-pub(super) struct FreshCheckout<'a> {
-    pub store_root: &'a Path,
-    pub store_identity: &'a str,
-    pub metadata_identity: &'a str,
-    pub store_directory: &'a PinnedDirectory,
-    pub metadata_directory: &'a PinnedDirectory,
-    pub worktree_id: &'a WorktreeId,
-    pub checkout_root: &'a str,
-    pub identity: &'a str,
-    pub recovery_id: &'a RecoveryId,
-    pub owner: &'a str,
-    pub old_operation: &'a str,
-    pub new_operation: &'a str,
-    pub batch: &'a WriteBatch,
-    pub faults: &'a dyn MaterializationFaults,
-}
-
-/// Every directory a fresh checkout created, still open, and the metadata of
-/// every file it wrote, taken through the writing handle.
-struct Written<'a> {
-    directories: BTreeMap<String, PinnedDirectory>,
-    files: BTreeMap<&'a str, super::super::change_index::StatKey>,
-    /// Exact children of each directory ("" is the root), `.layrs` included.
-    children: BTreeMap<String, BTreeSet<String>>,
-}
-
-/// Writes the checkout in place, then commits the metadata and completes the
-/// journal. On a write failure the entries created so far are quarantined and
-/// the journal is closed as rolled back; any later failure leaves the journal
-/// for recovery, which decides by the Worktree's active Operation.
-pub(super) fn write(
-    fresh: &FreshCheckout<'_>,
-    paths: &[&str],
-    next: &ByPath<'_>,
+/// Writes the checkout in place, then commits the metadata with the end of the
+/// journal. When the writing fails, what was created is quarantined and the
+/// journal closed; any later failure leaves the journal for recovery.
+pub(super) fn apply(
+    write: &CheckoutWrite<'_>,
     sources: &mut CheckoutSources<'_>,
 ) -> io::Result<ApplyBatchOutcome> {
-    let root = Path::new(fresh.checkout_root);
-    let top = top_level(paths);
-    let checkout = PinnedDirectory::open(root)?;
-    if checkout.identity_token() != fresh.identity {
-        return Err(error("checkout identity changed"));
-    }
-    fresh.store_directory.verify_path_identity()?;
-    fresh.metadata_directory.verify_path_identity()?;
-    // Under the journal, the folder must still be fresh: an entry that
-    // appeared since is someone else's and is left exactly where it is.
-    if !is_fresh(&checkout, root)? {
-        close(
-            fresh,
-            &top,
-            None,
-            false,
-            serde_json::json!({"untouched": true}),
-        )?;
+    journal::create(write, sources)?;
+    write.faults.check(MaterializationPoint::AfterJournal)?;
+    let checkout = write.open_checkout()?;
+    write.store.verify()?;
+    // An entry that appeared before the journal is someone else's: it is left
+    // where it is.
+    if !is_fresh(&checkout, write.root())? {
+        close(write)?;
         return Err(error(
             "the new Worktree folder is no longer empty; nothing was written",
         ));
     }
-    // With a change index on a volume with a fine timestamp margin (NTFS,
-    // ReFS: 100 ms), each written file keeps its handle, which shares no
-    // write access, until that margin has passed since its last write
-    // (council s11 r1): no other process can change it meanwhile, and any
-    // later write stamps another modification time. Its proof is then not
-    // "racy", so the first capture reads none of the files just written,
-    // while every rewrite stays visible to the stat comparison. A coarse
-    // margin would cost seconds: its first capture rereads instead.
-    let indexed =
-        super::super::change_index::ChangeIndex::is_enabled(fresh.store_root, fresh.worktree_id);
-    let margin = super::super::change_index::margin_nanos(root);
-    let settling = (indexed && (0..=250_000_000).contains(&margin)).then(|| {
-        SettlingClose::new(std::time::Duration::from_nanos(
-            u64::try_from(margin).unwrap_or(0),
-        ))
-    });
-    let span = crate::perf::span("fresh.write");
-    let written = write_tree(&checkout, paths, next, sources, settling.as_ref());
-    if let Some(end_staging) = sources.end_staging.as_mut() {
-        end_staging();
-    }
-    let written = match written {
-        Ok(written) => written,
-        Err(failure) => {
-            // Every writer has stopped and every handle is closed (held ones
-            // now, without waiting): what was created is ours, moved aside,
-            // never deleted.
-            if let Some(settling) = settling {
-                settling.end(false);
-            }
-            let rolled_back = quarantine(
-                fresh.checkout_root,
-                fresh.identity,
-                &digest_tag(fresh),
-                &mut || Ok(()),
-            )
-            .and_then(|moved| {
-                close(
-                    fresh,
-                    &top,
-                    None,
-                    false,
-                    serde_json::json!({"writeFailed": true, "quarantine": moved}),
-                )
-            });
-            return Err(match rolled_back {
-                Ok(()) => failure,
-                Err(rollback) => error(format!(
-                    "{failure}; the partial checkout was retained for recovery: {rollback}"
-                )),
-            });
-        }
+    let mut dating = Dating::new(write);
+    let created = create_all(&checkout, &write.change, &dating, sources);
+    sources.end_staging();
+    let created = match created {
+        Ok(created) => created,
+        Err(failure) => return Err(abandon(write, dating, failure)),
     };
-    drop(span);
-    fresh.faults.check(MaterializationPoint::AfterPath)?;
-    // Every created directory is durable before anything relies on it (file
-    // bytes follow the checkout durability contract of `materialize`).
-    {
-        let _span = crate::perf::span("fresh.sync");
-        sync_all(
-            written
-                .directories
-                .values()
-                .chain(std::iter::once(&checkout)),
-        )?;
-    }
-    let leases = prepare_and_claim(fresh, &top, serde_json::json!({"fresh": true}))?;
-    let mut lease = LeaseKeeper::new(
-        fresh.store_root,
-        fresh.store_directory,
-        fresh.metadata_directory,
-        fresh.recovery_id,
-        fresh.owner,
-        leases,
-        fresh.faults,
-    )?;
-    // Every handle held until its margin passed (monotonic waits, at most
-    // the margin after the last write): the proof below is dated after it.
-    // Otherwise (a coarse margin, or a handle that could not be held) each
-    // entry is dated by its own write: it stays racy and the first capture
-    // reads the file again (council s11 r2).
-    let settled = settling.is_some_and(|settling| {
-        let _span = crate::perf::span("fresh.settle");
-        settling.end(true)
-    });
-    let proven_at = super::super::change_index::now();
-    let proven = {
-        let _span = crate::perf::span("fresh.verify");
-        verify(
-            &checkout,
-            root,
-            &written,
-            next,
-            settled.then_some(proven_at),
-            &mut || lease.tick(),
-        )?
-    };
-    drop(written);
-    fresh.faults.check(MaterializationPoint::BeforeMetadata)?;
-    let metadata = crate::perf::span("materialize.metadata_and_complete");
+    write.faults.check(MaterializationPoint::AfterPath)?;
+    let proven = std::thread::scope(|scope| {
+        // Every created directory is durable before the metadata commits (the
+        // bytes of files are not: see `staging`). The check below reads nothing
+        // that the syncs change.
+        let syncing = scope.spawn(|| {
+            let _span = crate::perf::span("fresh.sync");
+            let directories: Vec<_> = created.directories.values().chain([&checkout]).collect();
+            crate::in_parallel(&directories, 1, |directory| directory.sync())
+        });
+        let proven_at = dating.settle();
+        let proven = check_created(&checkout, write.root(), &created, &write.change, proven_at);
+        let synced = syncing.join();
+        let synced = synced.map_err(|_| error("checkout worker panicked"));
+        synced.and_then(|synced| synced).and(proven)
+    })?;
+    drop(created);
+    let mut lease = LeaseKeeper::new(&write.store, claim(write)?, write.faults);
+    write.faults.check(MaterializationPoint::BeforeMetadata)?;
     lease.tick()?;
-    let outcome = NativeScmRepository::for_materialization(
-        fresh.store_root,
-        fresh.recovery_id.as_str(),
-        fresh.owner,
-    )
-    .with_store_identity(fresh.store_identity)
-    .with_metadata_identity(fresh.metadata_identity)
-    .apply_batch_with_chunks(fresh.batch, sources.chunks, &mut sources.read_chunk)
-    .map_err(io::Error::other)?;
-    fresh.faults.check(MaterializationPoint::AfterMetadata)?;
-    lease.tick()?;
-    close(
-        fresh,
-        &top,
-        Some(&lease.leases),
-        true,
-        serde_json::json!({
-            "oldOperation": fresh.old_operation,
-            "newOperation": fresh.new_operation,
-            "verified": true,
-            "fresh": true,
-        }),
-    )?;
-    drop(metadata);
-    if indexed {
-        // A cache: failing to record it only makes the next capture read more.
-        let _span = crate::perf::span("materialize.change_index");
-        if let Some(mut index) =
-            super::super::change_index::ChangeIndex::load(fresh.store_root, fresh.worktree_id)
-        {
-            for (path, entry) in proven {
-                index.insert(path, entry);
-            }
-            if index.save(fresh.store_root).is_err() {
-                crate::perf::count("materialize.change_index_unsaved", 1);
-            }
-        }
-    }
+    let (store_root, worktree) = (write.store.root, write.worktree.id());
+    let outcome = write.commit(&lease.lease, None, sources, || {
+        indexing::record_first(store_root, worktree, proven);
+    })?;
+    write.faults.check(MaterializationPoint::AfterMetadata)?;
     Ok(outcome)
+}
+
+/// Claims the journal, held by nobody while the files are written.
+fn claim(write: &CheckoutWrite<'_>) -> io::Result<RecoveryLease> {
+    let mut session = write.store.open_exclusive()?;
+    let (id, owner) = (journal::recovery_id(write)?, journal::owner(write));
+    let now_ms = write.faults.lease_time_ms()?;
+    NativeRecovery::new(&mut session)
+        .and_then(|mut journal| journal.claim(&id, &owner, now_ms))
+        .map_err(error)
+}
+
+/// Ends the journal of a checkout that wrote nothing, or whose files are
+/// quarantined.
+fn close(write: &CheckoutWrite<'_>) -> io::Result<()> {
+    recover::complete(&write.store, &claim(write)?, write.faults)
+}
+
+/// After a failed write: every writer has stopped, so what was created is ours
+/// and moves aside.
+fn abandon(write: &CheckoutWrite<'_>, dating: Dating, failure: io::Error) -> io::Error {
+    drop(dating);
+    let quarantined = journal::recovery_id(write).and_then(|id| {
+        quarantine(
+            write.worktree.checkout_root(),
+            write.worktree.filesystem_identity(),
+            &quarantine_tag(&write.batch.request_digest().to_string(), &id),
+            &mut || Ok(()),
+        )
+    });
+    match quarantined.and_then(|()| close(write)) {
+        Ok(()) => failure,
+        Err(kept) => error(format!(
+            "{failure}; the partial checkout was retained for recovery: {kept}"
+        )),
+    }
+}
+
+/// How the files of a new checkout become proven for its change index, so that
+/// the first capture reads none of them. An entry verified within the volume's
+/// timestamp margin of its last write is "racy", and read again.
+///
+/// - On Unix each file is dated before the margin, then read back: any write
+///   since stamps another date, so the bytes read back are those of the
+///   metadata taken before.
+/// - On Windows, where a handle keeps other writers out, each file stays open
+///   until the margin has passed since its last write. A coarse margin would
+///   cost seconds: its entries stay racy.
+struct Dating {
+    started: i64,
+    dated: Option<std::time::SystemTime>,
+    /// The volume refused the date of some file: none is proven.
+    refused: AtomicBool,
+    settling: Option<SettlingClose>,
+}
+
+impl Dating {
+    /// The coarsest margin worth waiting for (NTFS, ReFS: 100 ms).
+    const LONGEST_SETTLING_NANOS: i64 = 250_000_000;
+
+    fn new(write: &CheckoutWrite<'_>) -> Self {
+        let indexed = ChangeIndex::is_enabled(write.store.root, write.worktree.id());
+        let margin = change_index::margin_nanos(write.root());
+        let started = change_index::now();
+        let before_margin = u64::try_from(started.saturating_sub(margin.saturating_mul(2)));
+        let settles = (0..=Self::LONGEST_SETTLING_NANOS).contains(&margin);
+        let nanos = std::time::Duration::from_nanos;
+        Self {
+            started,
+            dated: before_margin
+                .ok()
+                .filter(|_| cfg!(unix) && indexed)
+                .map(|before| std::time::UNIX_EPOCH + nanos(before)),
+            refused: AtomicBool::new(false),
+            settling: (cfg!(windows) && indexed && settles)
+                .then(|| SettlingClose::new(nanos(margin.unsigned_abs()))),
+        }
+    }
+
+    /// Takes the stamp of a file whose bytes were just proven, through its
+    /// writing handle, then closes it here, on its writer thread: the scan an
+    /// antivirus runs at close overlaps the other writes.
+    fn finish(&self, job: &FileJob<'_>, file: fs::File) -> io::Result<StatKey> {
+        let stamp = self
+            .stamp(job, &file)?
+            .ok_or_else(|| error("fresh checkout file has no usable metadata"))?;
+        if let Some(settling) = &self.settling {
+            settling.close_later(file);
+        }
+        Ok(stamp)
+    }
+
+    #[cfg(not(windows))]
+    fn stamp(&self, job: &FileJob<'_>, file: &fs::File) -> io::Result<Option<StatKey>> {
+        let dated = self.dated.is_some_and(|dated| self.date(file, dated));
+        let metadata = file.metadata()?;
+        if metadata.len() != job.length {
+            return Err(error("fresh checkout file length changed"));
+        }
+        if dated {
+            read_back(file, job)?;
+        }
+        Ok(StatKey::of(&metadata))
+    }
+
+    /// The verified writer proved exactly `job.length` bytes through this
+    /// handle, which shares no write access: one basic query completes the
+    /// stamp.
+    #[cfg(windows)]
+    fn stamp(&self, job: &FileJob<'_>, file: &fs::File) -> io::Result<Option<StatKey>> {
+        let (created, written, attributes) = crate::secure_fs::basic_times(file)?;
+        Ok(StatKey::from_listing(
+            job.length, written, created, attributes,
+        ))
+    }
+
+    /// Whether `file` took the date. One refused leaves the file its own: the
+    /// checkout is as sound without the proof.
+    #[cfg(not(windows))]
+    fn date(&self, file: &fs::File, dated: std::time::SystemTime) -> bool {
+        let taken = file.set_modified(dated).is_ok();
+        if !taken {
+            self.refused.store(true, Ordering::Relaxed);
+        }
+        taken
+    }
+
+    /// Waits for what still settles. Returns when every file was proven; none
+    /// when each is only as sure as the date of its own write.
+    fn settle(&mut self) -> Option<i64> {
+        if self.dated.is_some() && !self.refused.load(Ordering::Relaxed) {
+            return Some(self.started);
+        }
+        let _span = crate::perf::span("fresh.settle");
+        let settled = self.settling.take().is_some_and(|open| open.end(true));
+        settled.then(change_index::now)
+    }
+}
+
+/// Proves again, from the file, the bytes its writer proved.
+#[cfg(not(windows))]
+fn read_back(file: &fs::File, job: &FileJob<'_>) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let _span = crate::perf::span("fresh.read_back");
+    let mut sink = io::sink();
+    let mut verified =
+        crate::verified_writer::VerifiedWriter::new(&mut sink, job.file_id, job.length);
+    let mut buffer = vec![0; job.length.min(256 * 1024) as usize];
+    let mut offset = 0;
+    while offset < job.length {
+        let part = buffer.len().min((job.length - offset) as usize);
+        file.read_exact_at(&mut buffer[..part], offset)?;
+        verified.write_all(&buffer[..part])?;
+        offset += part as u64;
+    }
+    verified.finish()
+}
+
+/// Everything a first checkout created.
+struct Created<'a> {
+    /// Still open; the root is not among them.
+    directories: BTreeMap<&'a str, PinnedDirectory>,
+    /// The stamp of every file, taken through its writing handle.
+    files: BTreeMap<&'a str, StatKey>,
+    /// Exactly what each directory holds (`""` is the root), `.layrs` included.
+    children: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+/// The names in every directory of a checkout that holds `paths`.
+fn children<'a>(paths: &[&'a str]) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let mut children: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    children.entry("").or_default().insert(".layrs");
+    for path in paths {
+        let mut path = *path;
+        loop {
+            let (directory, name) = split(path);
+            let known = !children.entry(directory).or_default().insert(name);
+            if known || directory.is_empty() {
+                break;
+            }
+            path = directory;
+        }
+    }
+    children
 }
 
 /// Creates every directory in order, then every file concurrently, each
 /// exclusively and relative to its pinned parent.
-fn write_tree<'a>(
+fn create_all<'a>(
     checkout: &PinnedDirectory,
-    paths: &[&'a str],
-    next: &ByPath<'a>,
+    change: &Change<'a>,
+    dating: &Dating,
     sources: &mut CheckoutSources<'_>,
-    settling: Option<&SettlingClose>,
-) -> io::Result<Written<'a>> {
-    let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    children
-        .entry(String::new())
-        .or_default()
-        .insert(".layrs".into());
-    let mut folders = BTreeSet::new();
-    for path in paths {
-        let mut parent = String::new();
-        let mut components = path.split('/').peekable();
-        while let Some(component) = components.next() {
-            children
-                .entry(parent.clone())
-                .or_default()
-                .insert(component.to_owned());
-            if components.peek().is_some() {
-                parent = if parent.is_empty() {
-                    component.to_owned()
-                } else {
-                    format!("{parent}/{component}")
-                };
-                folders.insert(parent.clone());
-            }
-        }
+) -> io::Result<Created<'a>> {
+    let _span = crate::perf::span("fresh.write");
+    let children = children(&change.paths);
+    let mut directories: BTreeMap<&str, PinnedDirectory> = BTreeMap::new();
+    // Sorted: every directory after the one that holds it.
+    for directory in children.keys().filter(|path| !path.is_empty()) {
+        let (parent, name) = split(directory);
+        let parent = directories.get(parent).unwrap_or(checkout);
+        let created = parent.create_new_child_unsynced(name.as_ref())?;
+        directories.insert(directory, created);
     }
-    let mut directories: BTreeMap<String, PinnedDirectory> = BTreeMap::new();
-    {
-        let _span = crate::perf::span("fresh.directories");
-        // Sorted: every parent precedes its children.
-        for folder in &folders {
-            let (parent, name) = folder.rsplit_once('/').unwrap_or(("", folder));
-            let created = match parent {
-                "" => checkout.create_new_child_unsynced(name.as_ref())?,
-                parent => directories[parent].create_new_child_unsynced(name.as_ref())?,
-            };
-            directories.insert(folder.clone(), created);
-        }
-    }
-    let parent_of = |path: &str| -> (&PinnedDirectory, String) {
-        match path.rsplit_once('/') {
-            Some((parent, name)) => (&directories[parent], name.to_owned()),
-            None => (checkout, path.to_owned()),
-        }
-    };
-    let jobs: Vec<sources::StageJob<'_>> = paths
-        .iter()
-        .enumerate()
-        .filter_map(|(index, path)| match next.get(path).copied() {
-            Some(CheckoutProjectionContent::File {
-                file_id,
-                byte_length,
-                ..
-            }) => Some(sources::StageJob {
-                index,
-                path,
-                file_id,
-                length: *byte_length,
-            }),
-            _ => None,
-        })
-        .collect();
-    let create = |job: &sources::StageJob<'_>| {
-        let (parent, name) = parent_of(job.path);
-        parent.create_file_held_lean(name.as_ref())
-    };
-    // Once its bytes are proven, each file's metadata is taken through the
-    // writing handle, which is then closed on its writer thread: the scan an
-    // antivirus runs at close overlaps the other writes. The final check
-    // compares the listing to these stamps, as the change index does later.
-    let finish = |job: &sources::StageJob<'_>, file: fs::File| {
-        let executable = matches!(
-            next.get(job.path).copied(),
-            Some(CheckoutProjectionContent::File {
-                executable: true,
-                ..
-            })
-        );
-        set_executable(&file, executable)?;
-        // The verified writer proved exactly `job.length` bytes through this
-        // handle, which shares no write access: one basic query completes the
-        // stamp (the listing check later compares the actual length too).
-        #[cfg(windows)]
-        let stat = {
-            let (created, written, attributes) = crate::secure_fs::basic_times(&file)?;
-            super::super::change_index::stat_from_basic(job.length, created, written, attributes)
-        };
-        #[cfg(not(windows))]
-        let stat = {
-            let metadata = file.metadata()?;
-            if metadata.len() != job.length {
-                return Err(error("fresh checkout file length changed"));
-            }
-            super::super::change_index::StatKey::of(&metadata)
-        };
-        let stat = stat.ok_or_else(|| error("fresh checkout file has no usable metadata"))?;
-        // Closed now, or held until its timestamp margin has passed.
-        match settling {
-            Some(settling) => settling.close_later(file),
-            None => drop(file),
-        }
-        Ok(stat)
-    };
-    let mut created = sources::write_files(&create, &finish, &jobs, sources)?;
+    let parent_of = |path: &str| directories.get(split(path).0).unwrap_or(checkout);
+    let jobs = file_jobs(change);
+    let mut stamps = write_files(
+        &|job| parent_of(job.path).create_file_held_lean(split(job.path).1.as_ref()),
+        &|job, file| {
+            leaves::set_executable(&file, job.executable)?;
+            dating.finish(job, file)
+        },
+        &jobs,
+        sources,
+    )?;
     let mut files = BTreeMap::new();
-    for (index, path) in paths.iter().enumerate() {
-        match next.get(path).copied() {
-            Some(CheckoutProjectionContent::File { .. }) => {
-                let stat = created
-                    .remove(&index)
-                    .ok_or_else(|| error("fresh checkout file is missing"))?;
-                files.insert(*path, stat);
-            }
-            Some(CheckoutProjectionContent::Symlink { target }) => {
-                let (parent, name) = parent_of(path);
-                // Created exclusively and its target read back.
-                parent.create_symlink(name.as_ref(), target)?;
-            }
-            None => {}
+    for job in &jobs {
+        let stamp = stamps.remove(&job.index);
+        let stamp = stamp.ok_or_else(|| error("fresh checkout file is missing"))?;
+        files.insert(job.path, stamp);
+    }
+    for path in &change.paths {
+        if let Some(CheckoutProjectionContent::Symlink { target }) = change.next.get(path) {
+            // Created exclusively and its target read back.
+            parent_of(path).create_symlink(split(path).1.as_ref(), target)?;
         }
     }
-    Ok(Written {
+    Ok(Created {
         directories,
         files,
         children,
     })
 }
 
-/// Final check before the commit, by enumeration: every directory holds
-/// exactly what was created in it, and the listing shows every file with the
-/// metadata its writing handle had right after its bytes were proven (the
-/// trust the change index gives a stat later; `drop` still reads every
-/// byte). Returns the change index entries those checks vouch for.
-fn verify(
+fn changed_meanwhile() -> io::Error {
+    error("the new Worktree folder changed while it was written; it is kept for recovery")
+}
+
+/// The last check before the commit, by listing: every directory holds exactly
+/// what was created in it, and every file has the stamp its writing handle took
+/// once its bytes were proven, which is what the change index trusts later.
+/// Returns the index entries this vouches for, dated `proven_at` or, without it,
+/// by each file's own write: racy until a capture reads the file again.
+fn check_created(
     checkout: &PinnedDirectory,
     root: &Path,
-    written: &Written<'_>,
-    next: &ByPath<'_>,
+    created: &Created<'_>,
+    change: &Change<'_>,
     proven_at: Option<i64>,
-    tick: &mut dyn FnMut() -> io::Result<()>,
-) -> io::Result<Vec<(String, super::super::change_index::IndexEntry)>> {
-    let changed =
-        || error("the new Worktree folder changed while it was written; it is kept for recovery");
-    let mut proven = Vec::with_capacity(written.files.len());
-    for (folder, expected) in &written.children {
-        tick()?;
-        let (handle, disk) = if folder.is_empty() {
-            (checkout, root.to_path_buf())
-        } else {
-            (&written.directories[folder], root.join(folder))
-        };
-        handle.verify_path_identity()?;
-        let mut listed = BTreeMap::new();
-        for entry in fs::read_dir(&disk)? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| error("checkout filename is not UTF-8"))?;
-            // From the enumeration itself on Windows: no open per entry.
-            listed.insert(name, entry.metadata()?);
-            if listed.len() > expected.len() {
-                return Err(changed());
-            }
-        }
-        handle.verify_path_identity()?;
-        if !listed.keys().eq(expected.iter()) {
-            return Err(changed());
-        }
-        for (name, metadata) in &listed {
-            let path = if folder.is_empty() {
-                name.clone()
-            } else {
-                format!("{folder}/{name}")
+) -> io::Result<Proven> {
+    let _span = crate::perf::span("fresh.verify");
+    let directories: Vec<_> = created.children.iter().collect();
+    let check = |(directory, names): &(&&str, &BTreeSet<&str>)| {
+        let handle = created.directories.get(**directory).unwrap_or(checkout);
+        let mut proven = Proven::with_capacity(names.len());
+        for (name, metadata) in list(handle, &root.join(directory), names)? {
+            let path = match **directory {
+                "" => name,
+                directory => format!("{directory}/{name}"),
             };
-            let Some(stat) = written.files.get(path.as_str()) else {
+            let Some(stamp) = created.files.get(path.as_str()) else {
                 continue;
             };
-            let Some(CheckoutProjectionContent::File {
-                file_id,
-                byte_length,
-                executable,
-            }) = next.get(path.as_str()).copied()
-            else {
-                return Err(error("fresh checkout file is not a projected file"));
-            };
-            if super::super::change_index::StatKey::of(metadata).as_ref() != Some(stat)
-                || stat.length != *byte_length
-            {
-                return Err(changed());
+            if StatKey::of(&metadata).as_ref() != Some(stamp) {
+                return Err(changed_meanwhile());
             }
-            proven.push((
-                path,
-                super::super::change_index::IndexEntry {
-                    file_id: file_id.clone(),
-                    length: *byte_length,
-                    executable: *executable,
-                    stat: *stat,
-                    // Without a settled proof, dated by the file's own
-                    // write: racy until a capture reads it again.
-                    verified_at: proven_at.unwrap_or(stat.modified),
-                    native: None,
-                },
-            ));
+            let entry = index_entry(change, &path, *stamp, proven_at.unwrap_or(stamp.modified))?;
+            proven.push((path, entry));
         }
-    }
-    if proven.len() != written.files.len() {
-        return Err(changed());
+        Ok(proven)
+    };
+    let proven: Proven = crate::in_parallel(&directories, 1, check)?
+        .into_iter()
+        .flatten()
+        .collect();
+    if proven.len() != created.files.len() {
+        return Err(changed_meanwhile());
     }
     Ok(proven)
 }
 
-/// Syncs every directory, a few at a time.
-fn sync_all<'a>(directories: impl Iterator<Item = &'a PinnedDirectory>) -> io::Result<()> {
-    let directories: Vec<&PinnedDirectory> = directories.collect();
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(directories.len().max(1));
-    let per = directories.len().div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = directories
-            .chunks(per)
-            .map(|chunk| scope.spawn(move || chunk.iter().try_for_each(|d| d.sync())))
-            .collect();
-        workers.into_iter().try_for_each(|worker| {
-            worker
-                .join()
-                .map_err(|_| error("directory sync worker panicked"))?
-        })
+/// The entries of a directory, which must be exactly `names`.
+fn list(
+    handle: &PinnedDirectory,
+    path: &Path,
+    names: &BTreeSet<&str>,
+) -> io::Result<BTreeMap<String, fs::Metadata>> {
+    handle.verify_path_identity()?;
+    let mut listed = BTreeMap::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| error("checkout filename is not UTF-8"))?;
+        // From the enumeration itself on Windows: no open per entry.
+        listed.insert(name, entry.metadata()?);
+        if listed.len() > names.len() {
+            return Err(changed_meanwhile());
+        }
+    }
+    handle.verify_path_identity()?;
+    if !listed.keys().map(String::as_str).eq(names.iter().copied()) {
+        return Err(changed_meanwhile());
+    }
+    Ok(listed)
+}
+
+fn index_entry(
+    change: &Change<'_>,
+    path: &str,
+    stat: StatKey,
+    verified_at: i64,
+) -> io::Result<IndexEntry> {
+    let Some(CheckoutProjectionContent::File {
+        file_id,
+        byte_length,
+        executable,
+    }) = change.next.get(path)
+    else {
+        return Err(error("fresh checkout file is not a projected file"));
+    };
+    if stat.length != *byte_length {
+        return Err(changed_meanwhile());
+    }
+    Ok(IndexEntry {
+        file_id: file_id.clone(),
+        length: *byte_length,
+        executable: *executable,
+        stat,
+        verified_at,
+        native: None,
     })
 }
 
-/// Prepares (when still pending) and claims the journal, returning its leases.
-fn prepare_and_claim(
-    fresh: &FreshCheckout<'_>,
-    top: &[&str],
-    evidence: serde_json::Value,
-) -> io::Result<Vec<ResourceLease>> {
-    let mut store = open_exclusive(fresh.store_root)
-        .map_err(error)?
-        .with_filesystem_identity(fresh.store_identity)?
-        .with_metadata_identity(fresh.metadata_identity)?;
-    let mut journal = NativeRecovery::new(&mut store).map_err(error)?;
-    let rows = top
-        .iter()
-        .map(|path| PathEvidence::new(*path, RecoveryPathRole::Materialized, evidence.clone()))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)?;
-    journal
-        .prepare(
-            fresh.recovery_id,
-            &RecoveryPreparation::new(evidence, rows).map_err(error)?,
-            fresh.faults.lease_time_ms()?,
-        )
-        .map_err(error)?;
-    Ok(journal
-        .claim(
-            fresh.recovery_id,
-            fresh.owner,
-            fresh.faults.lease_time_ms()?,
-            LEASE_MS,
-        )
-        .map_err(error)?
-        .leases)
-}
-
-/// Completes the journal: applied when committed, rolled back otherwise.
-/// Without leases the journal is still pending and is prepared first.
-fn close(
-    fresh: &FreshCheckout<'_>,
-    top: &[&str],
-    leases: Option<&[ResourceLease]>,
-    committed: bool,
-    evidence: serde_json::Value,
-) -> io::Result<()> {
-    let leases = match leases {
-        Some(leases) => leases.to_vec(),
-        None => prepare_and_claim(fresh, top, evidence.clone())?,
-    };
-    let mut store = open_exclusive(fresh.store_root)
-        .map_err(error)?
-        .with_filesystem_identity(fresh.store_identity)?
-        .with_metadata_identity(fresh.metadata_identity)?;
-    let results = top
-        .iter()
-        .map(|path| {
-            RecoveryPathResult::new(
-                *path,
-                RecoveryPathRole::Materialized,
-                if committed {
-                    RecoveryPathState::Applied
-                } else {
-                    RecoveryPathState::RolledBack
-                },
-                serde_json::json!({"verified": true, "fresh": true}),
-            )
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)?;
-    NativeRecovery::new(&mut store)
-        .map_err(error)?
-        .complete(
-            fresh.recovery_id,
-            fresh.owner,
-            &leases,
-            evidence,
-            &results,
-            fresh.faults.lease_time_ms()?,
-        )
-        .map_err(error)?;
-    Ok(())
-}
-
-/// A short, stable tag of the attempt for its quarantine folder name.
-fn digest_tag(fresh: &FreshCheckout<'_>) -> String {
-    tag_of(
-        &fresh.batch.request_digest().to_string(),
-        fresh.recovery_id.as_str(),
-    )
-}
-
-fn tag_of(batch_digest: &str, recovery_id: &str) -> String {
-    let digest: String = batch_digest
-        .rsplit(':')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .take(12)
-        .collect();
-    let attempt = recovery_id.rsplit(':').next().unwrap_or("0");
-    format!("{digest}-{attempt}")
-}
-
-/// Moves every entry of the checkout but `.layrs` into the sibling folder
-/// `.<name>.layrs-abandoned-<tag>` on the same volume, never deleting.
-/// Idempotent: a rerun moves what an interrupted run left. Returns the
-/// quarantine folder name, or null when nothing had to move.
-fn quarantine(
-    checkout_root: &str,
-    identity: &str,
-    tag: &str,
-    tick: &mut dyn FnMut() -> io::Result<()>,
-) -> io::Result<serde_json::Value> {
-    let root = Path::new(checkout_root);
-    let checkout = PinnedDirectory::open(root)?;
-    if checkout.identity_token() != identity {
-        return Err(error("checkout identity changed"));
-    }
-    let names = foreign_entries(&checkout, root, usize::MAX - 1)?;
-    if names.is_empty() {
-        return Ok(serde_json::Value::Null);
-    }
-    let (Some(parent_path), Some(name)) = (root.parent(), root.file_name()) else {
-        return Err(error(
-            "the Worktree folder has no parent for its quarantine",
-        ));
-    };
-    let name = name
-        .to_str()
-        .ok_or_else(|| error("checkout folder name is not UTF-8"))?;
-    let folder = format!(".{name}.layrs-abandoned-{tag}");
-    let parent = PinnedDirectory::open(parent_path)?;
-    let destination = parent.ensure_child(folder.as_ref())?;
-    if !destination.same_volume(&checkout) {
-        return Err(error("quarantine folder is on another volume"));
-    }
-    for entry in &names {
-        tick()?;
-        checkout.verify_path_identity()?;
-        let full = root.join(entry);
-        let kind = fs::symlink_metadata(&full)?.file_type();
-        let collided = if kind.is_dir() {
-            let identity = checkout
-                .open_child_for_traversal(entry.as_ref())?
-                .identity_token();
-            checkout.move_child_directory(
-                entry.as_ref(),
-                &identity,
-                &destination,
-                entry.as_ref(),
-            )?
-        } else {
-            checkout
-                .open_leaf(entry.as_ref())?
-                .rename_to(&destination, entry.as_ref())?
-        };
-        if collided {
-            return Err(error(format!(
-                "quarantine folder {folder} already holds {entry}; both are kept"
-            )));
-        }
-    }
-    checkout.sync()?;
-    destination.sync()?;
-    if !is_fresh(&checkout, root)? {
-        return Err(error(
-            "the Worktree folder gained entries during its quarantine",
-        ));
-    }
-    Ok(serde_json::Value::String(folder))
-}
-
-/// Recovers one pending fresh checkout journal of `worktree`, under the
-/// caller's checkout lock: kept when its metadata committed, quarantined
-/// otherwise.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn recover(
-    store_root: &Path,
-    store_identity: &str,
-    metadata_identity: &str,
-    store_directory: &PinnedDirectory,
-    metadata_directory: &PinnedDirectory,
-    worktree: &Worktree,
-    record: &RecoveryRecord,
-    faults: &dyn MaterializationFaults,
-) -> io::Result<()> {
-    if record.payload["checkoutRoot"].as_str() != Some(worktree.checkout_root())
-        || record.payload["filesystemIdentity"].as_str() != Some(worktree.filesystem_identity())
-    {
-        return Err(error("recovery checkout identity differs from Worktree"));
-    }
-    let active = worktree.active_operation_id().as_str();
-    let committed = record.payload["newOperation"].as_str() == Some(active);
-    if !committed && record.payload["oldOperation"].as_str() != Some(active) {
-        return Err(error("Worktree moved beyond pending recovery"));
-    }
-    let owner = record
-        .owner_token
-        .clone()
-        .unwrap_or_else(|| format!("recovery-owner:{}", record.id));
-    let top: Vec<&str> = record.paths.iter().map(|p| p.path.as_str()).collect();
-    let leases = {
-        let mut store = open_exclusive(store_root)
-            .map_err(error)?
-            .with_filesystem_identity(store_identity)?
-            .with_metadata_identity(metadata_identity)?;
-        let mut journal = NativeRecovery::new(&mut store).map_err(error)?;
-        if record.state == RecoveryState::Pending {
-            let evidence = serde_json::json!({"fresh": true, "recovering": true});
-            let rows = top
-                .iter()
-                .map(|path| {
-                    PathEvidence::new(*path, RecoveryPathRole::Materialized, evidence.clone())
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(error)?;
-            journal
-                .prepare(
-                    &record.id,
-                    &RecoveryPreparation::new(evidence, rows).map_err(error)?,
-                    faults.lease_time_ms()?,
-                )
-                .map_err(error)?;
-        }
-        journal
-            .claim(&record.id, &owner, faults.lease_time_ms()?, LEASE_MS)
-            .map_err(error)?
-            .leases
-    };
-    let mut lease = LeaseKeeper::new(
-        store_root,
-        store_directory,
-        metadata_directory,
-        &record.id,
-        &owner,
-        leases,
-        faults,
-    )?;
-    let moved = if committed {
-        serde_json::Value::Null
-    } else {
-        let digest = record.payload["batchDigest"]
-            .as_str()
-            .ok_or_else(|| error("missing recovery digest"))?;
-        let moved = quarantine(
-            worktree.checkout_root(),
-            worktree.filesystem_identity(),
-            &tag_of(digest, record.id.as_str()),
-            &mut || lease.tick(),
-        )?;
-        faults.check(MaterializationPoint::AfterBackup)?;
-        moved
-    };
-    lease.force()?;
-    let results = top
-        .iter()
-        .map(|path| {
-            RecoveryPathResult::new(
-                *path,
-                RecoveryPathRole::Materialized,
-                if committed {
-                    RecoveryPathState::Applied
-                } else {
-                    RecoveryPathState::RolledBack
-                },
-                serde_json::json!({"verified": true, "fresh": true}),
-            )
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)?;
-    let mut store = open_exclusive(store_root)
-        .map_err(error)?
-        .with_filesystem_identity(store_identity)?
-        .with_metadata_identity(metadata_identity)?;
-    NativeRecovery::new(&mut store)
-        .map_err(error)?
-        .complete(
-            &record.id,
-            &owner,
-            &lease.leases,
-            serde_json::json!({"committed": committed, "recovered": true, "quarantine": moved}),
-            &results,
-            faults.lease_time_ms()?,
-        )
-        .map_err(error)?;
-    Ok(())
-}
-
-/// Closes written files once a timestamp margin has passed since their last
-/// write (council s11 r1). Each handle shares no write access, so until it
-/// is closed no other process can change the file; a write after the close
-/// stamps a later modification time. A few threads close them as they come
-/// due (closing is where an antivirus scans a new file), overlapping the
-/// other writes.
-struct SettlingClose {
-    sender: std::sync::Mutex<Option<std::sync::mpsc::Sender<(std::time::Instant, fs::File)>>>,
-    /// Set to close every remaining handle at once (a failed write).
-    now: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Some handle was closed before its margin passed (no closing thread
-    /// could take it): the proofs are not settled.
-    unsettled: std::sync::atomic::AtomicBool,
-    workers: Vec<std::thread::JoinHandle<()>>,
-    margin: std::time::Duration,
-}
-
-impl SettlingClose {
-    fn new(margin: std::time::Duration) -> Self {
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(2, 8);
-        Self::with_threads(margin, threads)
-    }
-
-    /// `threads` closing threads (tests start none: as if none could be
-    /// spawned).
-    fn with_threads(margin: std::time::Duration, threads: usize) -> Self {
-        let (sender, receiver) = std::sync::mpsc::channel::<(std::time::Instant, fs::File)>();
-        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
-        let now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let workers: Vec<std::thread::JoinHandle<()>> = (0..threads)
-            .filter_map(|_| {
-                let receiver = std::sync::Arc::clone(&receiver);
-                let now = std::sync::Arc::clone(&now);
-                std::thread::Builder::new()
-                    .spawn(move || {
-                        loop {
-                            let next = match receiver.lock() {
-                                Ok(receiver) => receiver.recv(),
-                                Err(_) => return,
-                            };
-                            let Ok((due, file)) = next else {
-                                return;
-                            };
-                            let wait = due.saturating_duration_since(std::time::Instant::now());
-                            if !wait.is_zero() && !now.load(std::sync::atomic::Ordering::Acquire) {
-                                std::thread::sleep(wait);
-                            }
-                            drop(file);
-                        }
-                    })
-                    .ok()
-            })
-            .collect();
-        let unsettled = std::sync::atomic::AtomicBool::new(workers.is_empty());
-        Self {
-            sender: std::sync::Mutex::new(Some(sender)),
-            now,
-            unsettled,
-            workers,
-            margin,
-        }
-    }
-
-    /// Holds `file` until the margin has passed from now (its last write
-    /// was just before); closes it at once if no closer is running.
-    fn close_later(&self, file: fs::File) {
-        let due = std::time::Instant::now() + self.margin;
-        let sent = self
-            .sender
-            .lock()
-            .ok()
-            .and_then(|sender| sender.as_ref().map(|sender| sender.send((due, file))));
-        match sent {
-            Some(Ok(())) => {}
-            Some(Err(std::sync::mpsc::SendError((_, file)))) => {
-                self.unsettled
-                    .store(true, std::sync::atomic::Ordering::Release);
-                drop(file);
-            }
-            None => self
-                .unsettled
-                .store(true, std::sync::atomic::Ordering::Release),
-        }
-    }
-
-    /// Every handle closed: as each comes due (`wait`), or at once. Whether
-    /// every one was held until its margin passed.
-    fn end(mut self, wait: bool) -> bool {
-        self.finish(wait);
-        wait && !self.unsettled.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn finish(&mut self, wait: bool) {
-        if !wait {
-            self.now.store(true, std::sync::atomic::Ordering::Release);
-        }
-        if let Ok(mut sender) = self.sender.lock() {
-            sender.take();
-        }
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
-
-impl Drop for SettlingClose {
-    fn drop(&mut self) {
-        // An early return: nothing waits on these proofs any more.
-        self.finish(false);
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
-    /// Without a closing thread no handle is held through its margin: the
-    /// proofs are reported unsettled, so entries stay racy (council s11 r2).
-    #[test]
-    fn handles_not_held_through_their_margin_leave_proofs_unsettled() {
-        let dir = std::env::temp_dir().join(format!("layrs-settle-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let file = || fs::File::create(dir.join("f")).unwrap();
-        let none = SettlingClose::with_threads(std::time::Duration::from_millis(1), 0);
-        none.close_later(file());
-        assert!(!none.end(true));
-        let held = SettlingClose::with_threads(std::time::Duration::from_millis(1), 2);
-        held.close_later(file());
-        assert!(held.end(true));
-        let aborted = SettlingClose::with_threads(std::time::Duration::from_millis(1), 2);
-        aborted.close_later(file());
-        assert!(!aborted.end(false));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     use super::*;
 
+    /// A volume that refuses the date (here, a handle that only names the
+    /// file) leaves the file its own, and no entry of the Room proven.
     #[test]
-    fn top_level_entries_are_sorted_and_unique() {
-        assert_eq!(
-            top_level(&["b/x", "a", "b/y/z", "c/d", "a2"]),
-            vec!["a", "a2", "b", "c"]
-        );
-    }
-
-    #[test]
-    fn quarantine_tag_is_short_and_names_the_attempt() {
-        assert_eq!(
-            tag_of("blake3:0123456789abcdef0123", "recovery:x:attempt:3"),
-            "0123456789ab-3"
-        );
+    fn a_refused_date_is_noted_and_fails_nothing() {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_PATH: i32 = 0o10_000_000;
+        let path = std::env::temp_dir().join(format!("layrs-undated-{}", std::process::id()));
+        let file = fs::File::create(&path).unwrap();
+        let named = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(&path)
+            .unwrap();
+        let own = file.metadata().unwrap().modified().unwrap();
+        let mut dating = Dating {
+            started: 7,
+            dated: Some(std::time::UNIX_EPOCH),
+            refused: AtomicBool::new(false),
+            settling: None,
+        };
+        assert!(dating.date(&file, std::time::UNIX_EPOCH));
+        assert_eq!(dating.settle(), Some(7));
+        file.set_modified(own).unwrap();
+        assert!(!dating.date(&named, std::time::UNIX_EPOCH));
+        assert_eq!(named.metadata().unwrap().modified().unwrap(), own);
+        assert_eq!(dating.settle(), None);
+        fs::remove_file(&path).unwrap();
     }
 }

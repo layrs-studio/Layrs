@@ -1,8 +1,6 @@
 # 0027 — Fichiers de toute taille
 
-Date : 5 novembre 2026. Statut : implémenté le 5 novembre 2026 (non commité).
-Demandé par l'utilisateur le 5 novembre 2026 (« ajoute le support des fichiers
-de n'importe quelle taille »).
+Date : 5 novembre 2026. Statut : accepté.
 
 ## Problème
 
@@ -42,7 +40,7 @@ Les tailles de fichier et de capture ne sont plus bornées : seul le disque les
 borne.
 
 - Les nombres d'objets restent bornés :
-  - 100 000 entrées par checkout ;
+  - 4 000 000 d'entrées par checkout ;
   - 262 144 objets par lot ;
   - 2^24 morceaux par fichier.
 - La taille maximale d'un objet canonique reste 64 Mio, ce qui donne environ
@@ -76,7 +74,7 @@ Avant ce changement, l'admission relisait et re-hachait tout le contenu admis :
 - **Admission d'un manifeste prouvé** : son FileId n'est pas relu. La clôture
   exige toujours la présence et l'admission de chaque morceau.
 - **Présence d'un morceau** (`ScmReader::chunk_present_metadata`) : elle est
-  lue sur la ligne `objects` vérifiée. Les octets d'un morceau sont vérifiés à
+  lue dans l'index du pack, ou sur la ligne de l'objet séparé. Les octets d'un morceau sont vérifiés à
   l'installation et à chaque lecture.
 - **Spool** : les morceaux déjà admis à l'Espace en sont retirés avant le lot
   (les parties inchangées d'un fichier modifié). Ils ne sont ni relus, ni
@@ -120,13 +118,13 @@ Fichier aléatoire de 1,5 Gio, édition de 64 Kio :
 Le parcours complet passe à 1,5 Gio et à 5 Gio, avec un contenu vérifié par
 SHA-1 à chaque étape : `init`, `status`, `step`, Room virtuelle (lecture,
 step, fusion), Room physique, `drop` et `diff`. Le Store fait 5,0 Gio après la
-fusion à 5 Gio. Script : `bigfile_e2e.sh`.
+fusion à 5 Gio.
 
 ## Risques et suites
 
 - **Serveur** : la vérification d'un fichier coûte sa taille logique. Les
-  quotas d'envoi bornent les octets uniques, pas l'amplification d'un
-  manifeste qui répète un morceau. Il faudra un budget d'amplification.
+  quotas d'envoi bornent les octets uniques ; un budget de 4 Gio par
+  transaction borne les manifestes qui répètent leurs morceaux plus de 64 fois.
 - **Mémoire de capture** : jusqu'à 16 Mio par morceau, multipliés par les
   4 workers et le canal, soit environ 200 Mio au pire.
 - **Spool sur TEMP** : il est encore dans le dossier temporaire, et non sur le

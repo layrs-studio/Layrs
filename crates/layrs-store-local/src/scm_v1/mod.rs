@@ -1,8 +1,7 @@
-//! Fresh local-store baseline for the native SCM model.
+//! The local Store of the native SCM model.
 //!
-//! This module is intentionally independent from the development V1/V2
-//! layout. Detection is read-only and initialization never imports, migrates,
-//! deletes, or rewrites an unsupported store.
+//! Detection is read-only, and initialization never imports, migrates,
+//! deletes or rewrites a Store it does not support.
 
 mod acquisition;
 pub use acquisition::{open_for_read_with_retry, open_for_registration_with_retry};
@@ -15,6 +14,9 @@ mod checkout_paths;
 pub mod compaction;
 mod consolidation;
 mod derived_cache;
+pub mod durable_file;
+mod entity_tables;
+mod forced;
 mod format;
 pub mod fsck;
 mod guarded_vfs;
@@ -30,7 +32,10 @@ mod repository;
 pub mod schema;
 mod sqlite;
 pub mod status_view;
+mod varint;
 pub mod vfs_recovery;
+#[cfg(windows)]
+mod volume;
 pub mod worktree_audit;
 pub mod worktrees;
 mod write_batch;
@@ -39,54 +44,52 @@ mod write_batch;
 pub use admission::existence_proofs_on_this_thread;
 pub use admission::{CompositeAdmissionResolver, preflight_batch_budgets};
 pub use cas::{
-    CasError, CasFaultInjector, CasFaultPoint, CasLocation, CasResult, CasScrubIssue,
-    CasScrubReport, InstallOutcome, NativeCas, NativeCasAudit, NativeCasWriter, PackFileHold,
-    PreparedObject, PutItem,
+    CasError, CasFaultInjector, CasFaultPoint, CasResult, InstallOutcome, NativeCas,
+    NativeCasWriter, PackFileHold, PutItem,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use cas::{
-    blocks_read_on_this_thread, forget_loaded_packs, held_pack_files, set_cluster_max_raw,
-    set_consolidation_budget, set_history_key_bytes, set_inline_pack_limit,
+    CasLocation, blocks_read_on_this_thread, forget_loaded_packs, held_pack_files,
+    set_history_key_bytes,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use consolidation::maintain_with_pause;
 pub use consolidation::{
     MaintenanceOutcome, MetadataRewrite, ProjectionTrim, maintain, maintain_explicit,
     maintenance_paused, maintenance_running, rewrite_metadata, take_maintenance_due,
     trim_projections,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use consolidation::{maintain_with_pause, set_vacuum_min_pages};
+pub use forced::{set_consolidation_budget, set_inline_pack_limit, set_vacuum_min_pages};
 pub use fsck::{
-    FsckError, FsckFinding, FsckFindingCode, FsckOptions, FsckReport, FsckSeverity, GcReachability,
-    NativeFsck, ProjectionAction, ProjectionRebuildPlan, fsck, fsck_existing,
+    FsckError, FsckFinding, FsckFindingCode, FsckOptions, FsckReport, GcReachability,
+    ProjectionAction, ProjectionRebuildPlan, fsck, fsck_existing,
 };
 
 pub use format::{
-    COMPACT_FORMAT_VERSION, FORMAT_MAGIC, FORMAT_SCHEMA, FORMAT_VERSION, FormatMarker, FormatState,
-    HISTORY_FORMAT_VERSION, NEWEST_FORMAT_VERSION, NativeStoreError, NativeStoreInspection,
-    PACKED_FORMAT_VERSION, SharedReadLock, SharedReadLocks, WHOLE_FILES_FORMAT_VERSION,
-    creation_format_version, init, init_with_format, inspect, keeps_whole_files, open, open_audit,
-    open_exclusive, remove_owned_folder, supported_format,
+    FORMAT_MAGIC, FORMAT_SCHEMA, FORMAT_VERSION, FormatMarker, FormatState, INTERRUPTED_CREATION,
+    NativeStoreError, NativeStoreInspection, abandon_creation, init, inspect, open, open_audit,
+    open_exclusive, other_format_message,
 };
 pub use layout::{
     FORMAT_FILE_NAME, LOCK_FILE_NAME, METADATA_DIR_NAME, NativeStoreAudit, NativeStoreExclusive,
     NativeStoreLayout, NativeStoreOpen, OBJECTS_DIR_NAME, REPAIR_BACKUPS_DIR_NAME,
-    SQLITE_FILE_NAME, STAGING_DIR_NAME, STAGING_LEASE_FILE_NAME,
+    SQLITE_FILE_NAME, STAGING_DIR_NAME, SharedReadLock, SharedReadLocks,
 };
 pub use read::{
     FileRecordRefs, NativeScmReader, NativeStoreReading, NativeTransactionalScmReader,
     ObservationProjection, ObservationSnapshot,
 };
 pub use recovery::{
-    ClaimOutcome, MutationOutcome, NativeRecovery, PathEvidence, RecoveryDecision, RecoveryError,
-    RecoveryFaultInjector, RecoveryFaultPoint, RecoveryFinding, RecoveryFindingCode,
-    RecoveryHandler, RecoveryId, RecoveryPathPlan, RecoveryPathRecord, RecoveryPathResult,
-    RecoveryPathRole, RecoveryPathState, RecoveryPlan, RecoveryPreparation, RecoveryRecord,
-    RecoveryReport, RecoveryResult, RecoveryState, RecoveryTransition, RecoveryType, ResourceLease,
+    LeafStamp, NativeRecovery, PathEvidence, RecoveryError, RecoveryId, RecoveryLease,
+    RecoveryPath, RecoveryPlan, RecoveryRecord, RecoveryResult,
 };
 pub use repository::NativeScmRepository;
+#[cfg(any(test, feature = "test-support"))]
+pub use repository::plant_records;
 pub use schema::{
-    BASELINE_NAME, REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC, SCHEMA_SQL,
-    SCHEMA_VERSION, schema_checksum,
+    REQUIRED_TABLES, SCHEMA_CHECKSUM, SCHEMA_FINGERPRINT, SCHEMA_MAGIC, SCHEMA_SQL, SCHEMA_VERSION,
+    schema_checksum,
 };
 pub use sqlite::ScmSchemaError;
 pub use write_batch::{RepositoryFaultInjector, RepositoryFaultPoint};

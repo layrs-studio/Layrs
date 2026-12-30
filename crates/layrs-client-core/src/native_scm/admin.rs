@@ -1,6 +1,7 @@
 //! Explicit administration routes. Secrets have no Debug implementation and
 //! flow only to the requesting interface, never the OS session credential slot.
-use super::{remote::RemoteResult, NativeRemote, NativeRemoteError};
+use super::remote::{is_digest, is_plain, RemoteResult};
+use super::{NativeRemote, NativeRemoteError};
 use layrs_core::scm::{LayerId, SpaceId};
 use layrs_sync::v3::PrincipalId;
 use reqwest::Method;
@@ -191,335 +192,188 @@ impl AdministrationCommand {
         )
     }
 }
-pub(super) fn execute(
-    remote: &NativeRemote,
-    space: Option<&SpaceId>,
-    command: AdministrationCommand,
-) -> RemoteResult<Value> {
-    let base = match space {
-        Some(space) => format!("v3/spaces/{space}"),
-        None if command.needs_space() => {
-            return Err(NativeRemoteError::Invalid(
-                "space required for administration",
-            ));
-        }
-        None => String::new(),
-    };
-    let (method, path, body) = match command {
-        AdministrationCommand::OrganisationSettings => {
-            (Method::GET, "v3/admin/organisations/settings".into(), None)
-        }
-        AdministrationCommand::ConfigureOrganisations { request } => (
-            Method::PUT,
-            "v3/admin/organisations/settings".into(),
-            Some(request),
-        ),
-        AdministrationCommand::RetireLens { pin } => (
-            Method::POST,
-            lens_state_path(&pin, "retire")?,
-            Some(json!({})),
-        ),
-        AdministrationCommand::RevokeLens { pin } => (
-            Method::POST,
-            lens_state_path(&pin, "revoke")?,
-            Some(json!({})),
-        ),
-        AdministrationCommand::ListLenses => (Method::GET, "v3/lenses".into(), None),
-        AdministrationCommand::LensCatalog => (Method::GET, "v3/lenses/catalog".into(), None),
-        AdministrationCommand::InstallLens { request } => {
-            (Method::POST, "v3/lenses".into(), Some(request))
-        }
-        AdministrationCommand::ProjectLenses => (Method::GET, format!("{base}/lenses"), None),
-        AdministrationCommand::FilePreview { request } => {
-            (Method::POST, format!("{base}/preview"), Some(request))
-        }
-        AdministrationCommand::ConfigureLenses { request } => {
-            (Method::PUT, format!("{base}/lenses"), Some(request))
-        }
-        AdministrationCommand::LensPacket { pin } => {
-            if pin.lens_id.is_empty()
-                || pin.lens_id.len() > 160
-                || !pin
-                    .lens_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                || pin.version.is_empty()
-                || pin.version.len() > 80
-                || !pin
-                    .version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".+_-".contains(&b))
-            {
-                return Err(NativeRemoteError::Invalid("invalid Lens pin"));
+
+impl NativeRemote {
+    pub(super) fn administer(
+        &self,
+        space: Option<&SpaceId>,
+        command: AdministrationCommand,
+    ) -> RemoteResult<Value> {
+        let base = match space {
+            Some(space) => format!("v3/spaces/{space}"),
+            None if command.needs_space() => {
+                return Err(invalid("space required for administration"));
             }
-            let digest = pin.digest.as_str();
-            if !digest.starts_with("sha256:")
-                || digest.len() != 71
-                || !digest[7..]
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
-                return Err(NativeRemoteError::Invalid("invalid Lens digest"));
-            }
-            (
-                Method::GET,
-                format!("{base}/lenses/{}/{}/{}", pin.lens_id, pin.version, digest),
-                None,
-            )
+            None => String::new(),
+        };
+        let (method, path, body) = route(&base, command)?;
+        if body
+            .as_ref()
+            .is_some_and(|body| body.to_string().len() > 1024 * 1024)
+        {
+            return Err(invalid("administration request too large"));
         }
-        AdministrationCommand::ListTeams {} => (Method::GET, format!("{base}/teams"), None),
-        AdministrationCommand::ListOrganisationTeams => {
-            (Method::GET, format!("{base}/organisation-teams"), None)
-        }
-        AdministrationCommand::CreateOrganisationTeam { request } => (
-            Method::POST,
-            format!("{base}/organisation-teams"),
-            Some(request),
+        self.admin_request(method, &path, body.as_ref())
+    }
+}
+
+type Route = (Method, String, Option<Value>);
+fn get(path: impl Into<String>) -> Route {
+    (Method::GET, path.into(), None)
+}
+fn post(path: impl Into<String>, body: impl Serialize) -> Route {
+    (Method::POST, path.into(), Some(json!(body)))
+}
+fn put(path: impl Into<String>, body: impl Serialize) -> Route {
+    (Method::PUT, path.into(), Some(json!(body)))
+}
+
+/// The request of each command; `base` is the path of its Space.
+fn route(base: &str, command: AdministrationCommand) -> RemoteResult<Route> {
+    use AdministrationCommand::*;
+    Ok(match command {
+        OrganisationSettings => get("v3/admin/organisations/settings"),
+        ConfigureOrganisations { request } => put("v3/admin/organisations/settings", request),
+        ListLenses => get("v3/lenses"),
+        LensCatalog => get("v3/lenses/catalog"),
+        InstallLens { request } => post("v3/lenses", request),
+        RetireLens { pin } => post(format!("v3/lenses/{}/retire", lens(&pin)?), json!({})),
+        RevokeLens { pin } => post(format!("v3/lenses/{}/revoke", lens(&pin)?), json!({})),
+        ProjectLenses => get(format!("{base}/lenses")),
+        ConfigureLenses { request } => put(format!("{base}/lenses"), request),
+        LensPacket { pin } => get(format!("{base}/lenses/{}", lens(&pin)?)),
+        FilePreview { request } => post(format!("{base}/preview"), request),
+        ListOrganisationTeams => get(format!("{base}/organisation-teams")),
+        CreateOrganisationTeam { request } => post(format!("{base}/organisation-teams"), request),
+        UpdateOrganisationTeam { team, request } => put(
+            format!("{base}/organisation-teams/{}", org_team(&team)?),
+            request,
         ),
-        AdministrationCommand::UpdateOrganisationTeam { team, request } => {
-            organisation_team_identifier(&team)?;
-            (
-                Method::PUT,
-                format!("{base}/organisation-teams/{team}"),
-                Some(request),
-            )
-        }
-        AdministrationCommand::ArchiveOrganisationTeam { team, request } => {
-            organisation_team_identifier(&team)?;
-            (
-                Method::POST,
-                format!("{base}/organisation-teams/{team}/archive"),
-                Some(request),
-            )
-        }
-        AdministrationCommand::AssignOrganisationTeam { team, request } => {
-            organisation_team_identifier(&team)?;
-            (
-                Method::PUT,
-                format!("{base}/organisation-teams/{team}/assignment"),
-                Some(request),
-            )
-        }
-        AdministrationCommand::PolicyManagement {} => {
-            (Method::GET, format!("{base}/policy-management"), None)
-        }
-        AdministrationCommand::EligibleTeamMembers {} => {
-            (Method::GET, format!("{base}/teams/eligible-members"), None)
-        }
-        AdministrationCommand::TeamHistory {
-            team,
+        ArchiveOrganisationTeam { team, request } => post(
+            format!("{base}/organisation-teams/{}/archive", org_team(&team)?),
+            request,
+        ),
+        AssignOrganisationTeam { team, request } => put(
+            format!("{base}/organisation-teams/{}/assignment", org_team(&team)?),
+            request,
+        ),
+        PolicyManagement {} => get(format!("{base}/policy-management")),
+        ListTeams {} => get(format!("{base}/teams")),
+        EligibleTeamMembers {} => get(format!("{base}/teams/eligible-members")),
+        TeamHistory {
+            team: id,
             after,
             limit,
             anchor,
         } => {
-            team_identifier(&team)?;
             if !(1..=100).contains(&limit)
                 || after > 1000
                 || anchor.is_some_and(|a| a > 1000 || a < after)
             {
-                return Err(NativeRemoteError::Invalid("invalid team history page"));
+                return Err(invalid("invalid team history page"));
             }
-            (
-                Method::GET,
-                format!(
-                    "{base}/teams/{team}/history?after={after}&limit={limit}{}",
-                    anchor.map(|v| format!("&anchor={v}")).unwrap_or_default()
-                ),
-                None,
-            )
+            let anchor = anchor.map(|a| format!("&anchor={a}")).unwrap_or_default();
+            let page = format!("after={after}&limit={limit}{anchor}");
+            get(format!("{base}/teams/{}/history?{page}", team(&id)?))
         }
-        AdministrationCommand::CreateTeam { request } => {
-            (Method::POST, format!("{base}/teams"), Some(json!(request)))
+        CreateTeam { request } => post(format!("{base}/teams"), request),
+        UpdateTeam { team: id, request } => put(format!("{base}/teams/{}", team(&id)?), request),
+        ArchiveTeam { team: id, request } => {
+            post(format!("{base}/teams/{}/archive", team(&id)?), request)
         }
-        AdministrationCommand::UpdateTeam { team, request } => {
-            team_identifier(&team)?;
-            (
-                Method::PUT,
-                format!("{base}/teams/{team}"),
-                Some(json!(request)),
-            )
-        }
-        AdministrationCommand::ArchiveTeam { team, request } => {
-            team_identifier(&team)?;
-            (
-                Method::POST,
-                format!("{base}/teams/{team}/archive"),
-                Some(json!(request)),
-            )
-        }
-        AdministrationCommand::Metrics {} => (Method::GET, "v3/admin/metrics".into(), None),
-        AdministrationCommand::InvitationInbox { after } => {
-            (Method::GET, format!("v3/invitations?after={after}"), None)
-        }
-        AdministrationCommand::ListInvitations { after } => (
-            Method::GET,
-            format!("{base}/invitations?after={after}"),
-            None,
-        ),
-        AdministrationCommand::InviteMember { request } => {
-            (Method::POST, format!("{base}/invitations"), Some(request))
-        }
-        AdministrationCommand::DecideInvitation {
+        Metrics {} => get("v3/admin/metrics"),
+        InvitationInbox { after } => get(format!("v3/invitations?after={after}")),
+        ListInvitations { after } => get(format!("{base}/invitations?after={after}")),
+        InviteMember { request } => post(format!("{base}/invitations"), request),
+        DecideInvitation {
             invitation,
             decision,
         } => {
-            if invitation.len() != 75
-                || !invitation.starts_with("invitation:")
-                || !invitation[11..].bytes().all(|b| b.is_ascii_hexdigit())
+            if !is_digest(&invitation, "invitation:")
                 || !matches!(decision.as_str(), "accept" | "reject" | "revoke")
             {
-                return Err(NativeRemoteError::Invalid("invalid invitation decision"));
+                return Err(invalid("invalid invitation decision"));
             }
-            (
-                Method::POST,
+            post(
                 format!("v3/invitations/{invitation}/actions"),
-                Some(json!({"action":decision})),
+                json!({"action":decision}),
             )
         }
-        AdministrationCommand::StorageBudget { space } => {
-            let query = space
-                .map(|space| {
-                    format!(
-                        "?{}",
-                        url::form_urlencoded::Serializer::new(String::new())
-                            .append_pair("spaceId", space.as_str())
-                            .finish()
-                    )
-                })
-                .unwrap_or_default();
-            (Method::GET, format!("v3/admin/storage-budget{query}"), None)
+        StorageBudget { space: None } => get("v3/admin/storage-budget"),
+        StorageBudget { space: Some(space) } => {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("spaceId", space.as_str())
+                .finish();
+            get(format!("v3/admin/storage-budget?{query}"))
         }
-        AdministrationCommand::ListAccounts => (Method::GET, "v3/auth/accounts".into(), None),
-        AdministrationCommand::CreateAccount { request } => {
-            (Method::POST, "v3/auth/accounts".into(), Some(request))
+        ListAccounts => get("v3/auth/accounts"),
+        CreateAccount { request } => post("v3/auth/accounts", request),
+        RevokeAccount { principal_id } => post(
+            "v3/auth/accounts/revoke",
+            json!({"principalId":principal_id}),
+        ),
+        CreateService { request } => post("v3/auth/service-accounts", request),
+        RotateService { request } => post("v3/auth/service-accounts/rotate", request),
+        ListTokens => get("v3/auth/tokens"),
+        RevokeToken { token_id } => post("v3/auth/tokens/revoke", json!({"tokenId":token_id})),
+        GrantMember { request } => post(format!("{base}/members"), request),
+        Protection { layer } => get(format!("{base}/layers/{layer}/protection")),
+        ConfigureProtection { layer, request } => {
+            put(format!("{base}/layers/{layer}/protection"), request)
         }
-        AdministrationCommand::RevokeAccount { principal_id } => (
-            Method::POST,
-            "v3/auth/accounts/revoke".into(),
-            Some(json!({"principalId":principal_id})),
-        ),
-        AdministrationCommand::CreateService { request } => (
-            Method::POST,
-            "v3/auth/service-accounts".into(),
-            Some(request),
-        ),
-        AdministrationCommand::RotateService { request } => (
-            Method::POST,
-            "v3/auth/service-accounts/rotate".into(),
-            Some(request),
-        ),
-        AdministrationCommand::ListTokens => (Method::GET, "v3/auth/tokens".into(), None),
-        AdministrationCommand::RevokeToken { token_id } => (
-            Method::POST,
-            "v3/auth/tokens/revoke".into(),
-            Some(json!({"tokenId":token_id})),
-        ),
-        AdministrationCommand::GrantMember { request } => {
-            (Method::POST, format!("{base}/members"), Some(request))
+        ListWebhooks => get(format!("{base}/webhooks")),
+        CreateWebhook { request } => post(format!("{base}/webhooks"), request),
+        WebhookDeliveries { webhook: id } => {
+            get(format!("{base}/webhooks/{}/deliveries", webhook(&id)?))
         }
-        AdministrationCommand::Protection { layer } => (
-            Method::GET,
-            format!("{base}/layers/{layer}/protection"),
-            None,
+        RotateWebhook { webhook: id } => post(
+            format!("{base}/webhooks/{}/rotate", webhook(&id)?),
+            json!({}),
         ),
-        AdministrationCommand::ConfigureProtection { layer, request } => (
-            Method::PUT,
-            format!("{base}/layers/{layer}/protection"),
-            Some(request),
+        DisableWebhook { webhook: id } => post(
+            format!("{base}/webhooks/{}/disable", webhook(&id)?),
+            json!({}),
         ),
-        AdministrationCommand::ListWebhooks => (Method::GET, format!("{base}/webhooks"), None),
-        AdministrationCommand::CreateWebhook { request } => {
-            (Method::POST, format!("{base}/webhooks"), Some(request))
-        }
-        AdministrationCommand::WebhookDeliveries { webhook } => (
-            Method::GET,
-            format!("{base}/webhooks/{}/deliveries", segment(&webhook)?),
-            None,
-        ),
-        AdministrationCommand::RotateWebhook { webhook } => (
-            Method::POST,
-            format!("{base}/webhooks/{}/rotate", segment(&webhook)?),
-            Some(json!({})),
-        ),
-        AdministrationCommand::DisableWebhook { webhook } => (
-            Method::POST,
-            format!("{base}/webhooks/{}/disable", segment(&webhook)?),
-            Some(json!({})),
-        ),
-        AdministrationCommand::ReplayWebhook {
-            webhook,
+        ReplayWebhook {
+            webhook: id,
             delivery_id,
-        } => (
-            Method::POST,
-            format!("{base}/webhooks/{}/replay", segment(&webhook)?),
-            Some(json!({"deliveryId":delivery_id})),
+        } => post(
+            format!("{base}/webhooks/{}/replay", webhook(&id)?),
+            json!({"deliveryId":delivery_id}),
         ),
-        AdministrationCommand::Notifications { after } => (
-            Method::GET,
-            format!("{base}/notifications?after={after}"),
-            None,
-        ),
-        AdministrationCommand::MarkNotificationsRead { last_sequence } => (
-            Method::POST,
+        Notifications { after } => get(format!("{base}/notifications?after={after}")),
+        MarkNotificationsRead { last_sequence } => post(
             format!("{base}/notifications/read"),
-            Some(json!({"lastSequence":last_sequence})),
+            json!({"lastSequence":last_sequence}),
         ),
-    };
-    if body.as_ref().is_some_and(|body| {
-        serde_json::to_vec(body).map_or(true, |bytes| bytes.len() > 1024 * 1024)
-    }) {
-        return Err(NativeRemoteError::Invalid(
-            "administration request too large",
-        ));
-    }
-    remote.admin_request(method, &path, body.as_ref())
+    })
 }
-fn segment(value: &str) -> RemoteResult<&str> {
-    if !value.starts_with("webhook:")
-        || value.len() > 128
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b))
-    {
-        return Err(NativeRemoteError::Invalid("invalid webhook identifier"));
+
+fn lens(pin: &layrs_lens_sdk::LensPin) -> RemoteResult<String> {
+    pin.validate().map_err(|_| invalid("invalid Lens pin"))?;
+    // SDK identifiers/version syntax contains no URL separators or query characters.
+    Ok(format!("{}/{}/{}", pin.lens_id, pin.version, pin.digest))
+}
+fn org_team(value: &str) -> RemoteResult<&str> {
+    if !is_digest(value, "org-team:") {
+        return Err(invalid("invalid organisation team identifier"));
     }
     Ok(value)
 }
-
-fn lens_state_path(pin: &layrs_lens_sdk::LensPin, action: &str) -> RemoteResult<String> {
-    pin.validate()
-        .map_err(|_| NativeRemoteError::Invalid("invalid Lens pin"))?;
-    // SDK identifiers/version syntax contains no URL separators or query characters.
-    Ok(format!(
-        "v3/lenses/{}/{}/{}/{action}",
-        pin.lens_id, pin.version, pin.digest
-    ))
-}
-
-fn organisation_team_identifier(value: &str) -> RemoteResult<()> {
-    let suffix = value.strip_prefix("org-team:").unwrap_or_default();
-    if suffix.len() != 64
-        || !suffix
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(NativeRemoteError::Invalid(
-            "invalid organisation team identifier",
-        ));
+fn team(value: &str) -> RemoteResult<&str> {
+    if !is_digest(value, "team:") {
+        return Err(invalid("invalid team identifier"));
     }
-    Ok(())
+    Ok(value)
 }
-
-fn team_identifier(value: &str) -> RemoteResult<()> {
-    if value.len() != 69
-        || !value.starts_with("team:")
-        || !value[5..]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(NativeRemoteError::Invalid("invalid team identifier"));
+fn webhook(value: &str) -> RemoteResult<&str> {
+    if !value.starts_with("webhook:") || !is_plain(value, 8..=128, b"-_:") {
+        return Err(invalid("invalid webhook identifier"));
     }
-    Ok(())
+    Ok(value)
+}
+fn invalid(message: &'static str) -> NativeRemoteError {
+    NativeRemoteError::Invalid(message)
 }
 
 #[cfg(test)]
@@ -541,9 +395,9 @@ mod tests {
         let mut invalid = request;
         invalid["token"] = json!("not-a-secret-storage-field");
         assert!(serde_json::from_value::<NativeTeamRequest>(invalid).is_err());
-        assert!(team_identifier(&format!("team:{}", "a".repeat(64))).is_ok());
-        assert!(team_identifier(&format!("team:{}", "A".repeat(64))).is_err());
-        assert!(team_identifier("team:../other").is_err());
+        assert!(team(&format!("team:{}", "a".repeat(64))).is_ok());
+        assert!(team(&format!("team:{}", "A".repeat(64))).is_err());
+        assert!(team("team:../other").is_err());
     }
     #[test]
     fn metrics_is_an_explicit_global_read_without_project_or_secret_fields() {

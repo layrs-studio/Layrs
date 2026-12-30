@@ -1,0 +1,253 @@
+CREATE TABLE meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    magic TEXT NOT NULL CHECK (length(magic) > 0),
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    schema_checksum TEXT NOT NULL CHECK (length(schema_checksum) = 64),
+    store_id TEXT NOT NULL CHECK (length(store_id) > 0 AND instr(store_id, char(0)) = 0)
+) STRICT;
+
+-- Replay receipts. The request digest is its 32 bytes; the receipt is a
+-- version, the outcome, the four counts as LEB128 and an 8-byte tag binding
+-- it to the row's transaction id and digest. The key is the transaction id:
+-- byte 1 then the 16 bytes of the UUID of `transaction:` plus a canonical
+-- lowercase UUID, else byte 0 then the id's text (1 to 255 bytes of the id
+-- alphabet, no NUL, never that UUID shape: one key per id).
+CREATE TABLE applied_transactions (
+    transaction_key BLOB PRIMARY KEY CHECK (
+        (substr(transaction_key, 1, 1) = x'01' AND length(transaction_key) = 17)
+        OR (
+            substr(transaction_key, 1, 1) = x'00'
+            AND length(transaction_key) BETWEEN 2 AND 256
+            AND instr(substr(transaction_key, 2), x'00') = 0
+            AND CAST(substr(transaction_key, 2) AS TEXT) NOT GLOB '*[^A-Za-z0-9._:-]*'
+            AND CAST(substr(transaction_key, 2) AS TEXT) NOT GLOB 'transaction:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+        )
+    ),
+    request_digest BLOB NOT NULL CHECK (length(request_digest) = 32),
+    receipt BLOB NOT NULL CHECK (length(receipt) BETWEEN 14 AND 50)
+) STRICT, WITHOUT ROWID;
+
+-- Mutable entities: the canonical JSON, and in columns of their own the fields
+-- a query or a foreign key needs (scm_v1/entity_tables.rs).
+CREATE TABLE spaces (
+    space_id TEXT PRIMARY KEY CHECK (length(space_id) > 0 AND instr(space_id, char(0)) = 0),
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json))
+) STRICT;
+
+CREATE TABLE layers (
+    layer_id TEXT PRIMARY KEY CHECK (length(layer_id) > 0 AND instr(layer_id, char(0)) = 0),
+    space_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE layer_parents (
+    layer_id TEXT NOT NULL,
+    parent_layer_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    PRIMARY KEY (layer_id, ordinal),
+    UNIQUE (layer_id, parent_layer_id),
+    CHECK (layer_id <> parent_layer_id),
+    FOREIGN KEY (layer_id) REFERENCES layers(layer_id) ON DELETE CASCADE,
+    FOREIGN KEY (parent_layer_id) REFERENCES layers(layer_id) ON DELETE RESTRICT
+        DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+-- One row per pack, written by the transaction of the batch that published
+-- it. A pack file without a row is never present to any reader; a registered
+-- pack whose metadata blake3 differs from index_digest is corruption. A
+-- sequence number is never reused (bitmaps and caches key by it).
+CREATE TABLE cas_packs (
+    pack_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE CHECK (length(name) = 42 AND name GLOB 'pack-*.pack'),
+    index_digest BLOB NOT NULL CHECK (length(index_digest) = 32)
+) STRICT;
+
+-- A small pack registered inline: its whole image, byte for byte what its
+-- file would hold, committed with its registration. A pack without a row here
+-- is its file under objects/packs.
+CREATE TABLE cas_pack_inline (
+    pack_seq INTEGER PRIMARY KEY REFERENCES cas_packs(pack_seq) ON DELETE RESTRICT,
+    image BLOB NOT NULL CHECK (length(image) BETWEEN 1 AND 1048576)
+) STRICT;
+
+-- The keys of a registered pack, written in the transaction that registers
+-- it: a filter of every key it answers for, read only for a pack found
+-- unreadable (a key it excludes is absent from that pack). The checksum binds
+-- the row to the pack's index_digest.
+CREATE TABLE cas_pack_keys (
+    pack_seq INTEGER PRIMARY KEY REFERENCES cas_packs(pack_seq) ON DELETE RESTRICT,
+    key_count INTEGER NOT NULL CHECK (key_count >= 0),
+    filter BLOB NOT NULL,
+    checksum BLOB NOT NULL CHECK (length(checksum) = 16)
+) STRICT;
+
+-- Exact admission per Space: bit i (LSB first) of bitmap admits logical
+-- object i of the pack. Updates only OR bits in.
+CREATE TABLE space_pack_admissions (
+    space_id TEXT NOT NULL,
+    pack_seq INTEGER NOT NULL,
+    bitmap BLOB NOT NULL CHECK (length(bitmap) > 0),
+    PRIMARY KEY (space_id, pack_seq),
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE,
+    FOREIGN KEY (pack_seq) REFERENCES cas_packs(pack_seq) ON DELETE RESTRICT
+) STRICT, WITHOUT ROWID;
+
+-- Objects over a pack record's limit, each a loose file at its id-derived
+-- path. object_kind: the pack kind code (1 chunk_raw, 2 file_manifest, 3 to
+-- 9 the other kinds). A loose manifest keeps its FileId and file length
+-- here, as a pack does in its FileId section.
+CREATE TABLE loose_objects (
+    object_id BLOB PRIMARY KEY CHECK (length(object_id) = 32),
+    object_kind INTEGER NOT NULL CHECK (object_kind BETWEEN 1 AND 9),
+    byte_length INTEGER NOT NULL CHECK (byte_length > 0),
+    file_id BLOB CHECK (file_id IS NULL OR length(file_id) = 32),
+    file_byte_length INTEGER CHECK (file_byte_length IS NULL OR file_byte_length >= 0),
+    CHECK ((object_kind = 2) = (file_id IS NOT NULL)),
+    CHECK ((object_kind = 2) = (file_byte_length IS NOT NULL))
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE space_loose_admissions (
+    space_id TEXT NOT NULL,
+    object_id BLOB NOT NULL,
+    PRIMARY KEY (space_id, object_id),
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE,
+    FOREIGN KEY (object_id) REFERENCES loose_objects(object_id) ON DELETE RESTRICT
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE worktrees (
+    worktree_id TEXT PRIMARY KEY CHECK (length(worktree_id) > 0),
+    space_id TEXT NOT NULL,
+    active_operation_id TEXT NOT NULL,
+    filesystem_identity TEXT NOT NULL CHECK (length(filesystem_identity) > 0),
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE markers (
+    marker_id TEXT PRIMARY KEY CHECK (length(marker_id) > 0),
+    space_id TEXT NOT NULL,
+    target_step_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE marker_proofs (
+    marker_id TEXT NOT NULL,
+    proof_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    PRIMARY KEY (marker_id, ordinal),
+    UNIQUE (marker_id, proof_id),
+    FOREIGN KEY (marker_id) REFERENCES markers(marker_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE releases (
+    release_id TEXT PRIMARY KEY CHECK (length(release_id) > 0),
+    space_id TEXT NOT NULL,
+    target_step_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE release_proofs (
+    release_id TEXT NOT NULL,
+    proof_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    PRIMARY KEY (release_id, ordinal),
+    UNIQUE (release_id, proof_id),
+    FOREIGN KEY (release_id) REFERENCES releases(release_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE release_publications (
+    release_publication_id TEXT PRIMARY KEY CHECK (length(release_publication_id) > 0),
+    release_id TEXT NOT NULL,
+    space_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+    FOREIGN KEY (release_id) REFERENCES releases(release_id) ON DELETE CASCADE,
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE current_repository_views (
+    space_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    repository_view_id TEXT NOT NULL,
+    updated_by_transaction_id TEXT NOT NULL,
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE operation_heads (
+    space_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    updated_by_transaction_id TEXT NOT NULL,
+    PRIMARY KEY (space_id, ordinal),
+    UNIQUE (space_id, operation_id),
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
+) STRICT;
+
+-- What recovery needs of a checkout write (scm_v1/recovery.rs). The lease of
+-- an unfinished journal is its owner's until it expires; each claim gives it a
+-- new generation. A completed journal numbers the attempts of its batch and
+-- names their folders. attempt_folder: none for a first checkout, which is
+-- written in place.
+CREATE TABLE recovery_journals (
+    recovery_id TEXT PRIMARY KEY CHECK (recovery_id GLOB 'recovery:?*'),
+    worktree_id TEXT NOT NULL,
+    batch_digest TEXT NOT NULL,
+    old_operation_id TEXT NOT NULL,
+    checkout_root TEXT NOT NULL,
+    filesystem_identity TEXT NOT NULL,
+    attempt_folder TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'applying', 'completed')),
+    owner_token TEXT,
+    lease_generation INTEGER NOT NULL CHECK (lease_generation >= 0),
+    lease_expires_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
+    CHECK ((state = 'applying') = (owner_token IS NOT NULL)),
+    CHECK ((state = 'applying') = (lease_expires_at_ms IS NOT NULL)),
+    FOREIGN KEY (worktree_id) REFERENCES worktrees(worktree_id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE INDEX recovery_journals_worktree_idx ON recovery_journals(worktree_id);
+-- At most one unfinished journal per Worktree.
+CREATE UNIQUE INDEX recovery_journals_unfinished_idx
+ON recovery_journals(worktree_id) WHERE state <> 'completed';
+
+-- The paths an unfinished journal changes, each with what recovery recognises
+-- there.
+CREATE TABLE recovery_paths (
+    recovery_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    evidence_json TEXT NOT NULL CHECK (json_valid(evidence_json)),
+    PRIMARY KEY (recovery_id, path),
+    FOREIGN KEY (recovery_id) REFERENCES recovery_journals(recovery_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE products (
+    product_object_id TEXT PRIMARY KEY,
+    product_id TEXT NOT NULL CHECK(length(product_id) > 0)
+) STRICT;
+
+-- Operations and StepObservations are records of the packs; their sequence
+-- comes from this clock, moved by compare-and-set in the transaction that
+-- registers the batch's pack.
+CREATE TABLE history_clock (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    next_sequence INTEGER NOT NULL CHECK (next_sequence >= 1)
+) STRICT;
+
+INSERT INTO history_clock(singleton, next_sequence) VALUES (1, 1);
+
+-- One Initialize per Space, complete beside any unreadable pack.
+CREATE TABLE space_initializers (
+    space_id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL UNIQUE CHECK (length(operation_id) > 0),
+    FOREIGN KEY (space_id) REFERENCES spaces(space_id) ON DELETE CASCADE
+) STRICT;
+
+-- Actors and devices the history names (identity witnesses).
+CREATE TABLE history_identities (
+    identity_kind TEXT NOT NULL CHECK (identity_kind IN ('actor', 'device')),
+    identity_id TEXT NOT NULL CHECK (length(identity_id) > 0),
+    PRIMARY KEY (identity_kind, identity_id)
+) STRICT, WITHOUT ROWID;

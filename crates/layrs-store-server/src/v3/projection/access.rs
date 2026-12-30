@@ -19,18 +19,9 @@ impl PgV3Repository {
         {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        self.access_envelope(principal, authority).await?;
-        let admitted: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
-        )
-        .bind(authority.space_id.as_str())
-        .bind(request.step_id.as_str())
-        .fetch_one(self.pool())
-        .await
-        .map_err(pg_error)?;
-        if !admitted {
-            return Err(V3StoreError::NotFound);
-        }
+        self.check_readable(principal, authority).await?;
+        self.require_step(&authority.space_id, &request.step_id)
+            .await?;
         let mut bytes = 0;
         let step: Step = serde_json::from_slice(
             &self
@@ -47,7 +38,7 @@ impl PgV3Repository {
             return Err(V3StoreError::IdentityMismatch);
         }
         let mut trees = BTreeMap::<TreeId, Tree>::new();
-        let mut entries = Vec::with_capacity(request.paths.len());
+        let mut entries: Vec<ProjectionAccessEntry> = Vec::with_capacity(request.paths.len());
         for path in request.paths {
             let parts: Vec<_> = path.as_str().split('/').collect();
             let mut tree_id = step.root_tree_id().clone();
@@ -57,20 +48,9 @@ impl PgV3Repository {
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     trees.entry(tree_id.clone())
                 {
-                    let tree: Tree = serde_json::from_slice(
-                        &self
-                            .projection_metadata(
-                                authority,
-                                tree_id.as_str(),
-                                ObjectKind::Tree,
-                                &mut bytes,
-                            )
-                            .await?,
-                    )
-                    .map_err(|_| V3StoreError::IdentityMismatch)?;
-                    if tree.id() != &tree_id {
-                        return Err(V3StoreError::IdentityMismatch);
-                    }
+                    let tree = self
+                        .projection_tree(authority, &tree_id, &mut bytes)
+                        .await?;
                     slot.insert(tree);
                 }
                 let entry = trees[&tree_id]
@@ -92,44 +72,27 @@ impl PgV3Repository {
                     ));
                 }
             }
-            let scoped = AuthorizationTarget::ScopedPath {
-                space_id: authority.space_id.clone(),
-                base_step_id: step.id().clone(),
-                root_tree_id: step.root_tree_id().clone(),
-                repo_path: path.clone(),
-            };
-            let mut grants = [false; 2];
-            for (index, action) in [V3Action::ReadProjection, V3Action::ScopedPathWrite]
-                .into_iter()
-                .enumerate()
-            {
-                grants[index] = self
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action,
-                        target: scoped.clone(),
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                    })
-                    .await?
-                    .allowed;
-            }
             entries.push(ProjectionAccessEntry {
-                // Store metadata names can never become application file slots.
-                writable: grants[0]
-                    && grants[1]
-                    && !path.as_str().split('/').any(|part| {
-                        part.eq_ignore_ascii_case(".layrs") || part.eq_ignore_ascii_case(".git")
-                    }),
+                writable: false,
                 path,
                 target: Nullable(target),
                 executable,
-                content_readable: grants[0],
+                content_readable: false,
             });
         }
+        let paths = entries.iter().map(|entry| &entry.path);
+        let grants = self.path_grants(principal, authority, &step, paths).await?;
+        for (entry, [read, write]) in entries.iter_mut().zip(grants) {
+            entry.content_readable = read;
+            // Store metadata names can never become application file slots.
+            entry.writable = read
+                && write
+                && !entry.path.as_str().split('/').any(|part| {
+                    part.eq_ignore_ascii_case(".layrs") || part.eq_ignore_ascii_case(".git")
+                });
+        }
         // Re-read current authority and identity after traversal; no stale grants.
-        self.access_envelope(principal, authority).await?;
+        self.check_readable(principal, authority).await?;
         Ok(ProjectionAccess {
             schema_version: ProjectionAccessSchema::V1,
             principal_id: principal.principal_id.clone(),
@@ -142,30 +105,17 @@ impl PgV3Repository {
         })
     }
 
-    async fn access_envelope(
+    /// Refuses once the Policy or the membership has changed.
+    pub(super) async fn check_readable(
         &self,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
     ) -> V3StoreResult<()> {
         let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready'")
-            .bind(authority.space_id.as_str()).fetch_optional(self.pool()).await.map_err(pg_error)?
+            .bind(authority.space_id.as_str()).fetch_optional(self.pool()).await?
             .ok_or(V3StoreError::NotFound)?;
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(authority.authorization_epoch)?
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadProjection,
-                    target: AuthorizationTarget::Space(authority.space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )
+        authority.recheck(&row)?;
+        self.require(&authority.check(principal, V3Action::ReadProjection))
+            .await
     }
 }

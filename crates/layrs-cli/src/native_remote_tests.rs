@@ -17,6 +17,16 @@ fn request(args: &[&str]) -> Result<PreparedRequest, CliError> {
 }
 
 #[test]
+fn a_partial_migration_goes_to_the_folder_named_from_the_current_one() {
+    let prepared = request(&["migrate-partial", "layer:test", "../checkout"]).unwrap();
+    let current = std::env::current_dir().unwrap();
+    assert_eq!(
+        serde_json::to_value(prepared.action).unwrap()["destination"],
+        json!(current.parent().unwrap().join("checkout"))
+    );
+}
+
+#[test]
 fn selected_clone_keeps_exact_paths_separate_from_history_filter() {
     let step = format!("blake3:{}", "1".repeat(64));
     let prepared = request(&[
@@ -31,7 +41,7 @@ fn selected_clone_keeps_exact_paths_separate_from_history_filter() {
         "b.txt",
     ])
     .unwrap();
-    assert_eq!(prepared.root, PathBuf::from("checkout"));
+    assert_eq!(prepared.root, std::path::absolute("checkout").unwrap());
     assert_eq!(
         serde_json::to_value(prepared.action).unwrap(),
         json!({
@@ -202,4 +212,16 @@ fn only_completed_historical_receipts_bypass_ordinary_publication_refusals() {
         assert!(message.contains("not a completed terminal receipt"));
         assert!(!message.contains("Receive"));
     }
+}
+
+#[test]
+fn a_sign_in_says_where_the_token_is_kept() {
+    let answer = human_answer(&json!({
+        "status": "authorized",
+        "credentialStore": {"provider": "private-file", "message": "NOT ENCRYPTED, in the file x"},
+    }))
+    .unwrap();
+    assert_eq!(answer, "authorized\nNOT ENCRYPTED, in the file x");
+    let answer = human_answer(&json!({"status": "signedOut"})).unwrap();
+    assert_eq!(answer, "signedOut");
 }

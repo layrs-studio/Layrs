@@ -27,7 +27,7 @@ test("Web uses the real native identity, project, review, proof and account serv
   const project=await webOpenProjectByName(page,fixture);
   await expect(page.getByRole("navigation",{name:"Fil d’Ariane"})).toContainText(project.name);
 
-  // P06 — files and access rights, opened by default for a server project.
+  // Files and access rights, opened by default for a server project.
   const files = page.getByRole("region", { name: "Fichiers du projet", exact: true });
   await files.getByRole("button", { name: /^docs/ }).click();
   const readme = files.getByRole("list", { name: "Contenu du dossier" }).getByRole("button", { name: /readme\.txt/ });
@@ -37,30 +37,31 @@ test("Web uses the real native identity, project, review, proof and account serv
   await expect(selection.getByRole("heading", { name: "readme.txt" })).toBeVisible();
   await expect(selection.getByText("docs/readme.txt", { exact: true })).toBeVisible();
 
-  // P07 — history of that path, reached from the file without copying a hash.
+  // History of that path, reached from the file without copying a hash.
   await selection.getByRole("button", { name: "Historique du fichier", exact: true }).click();
   const history = page.getByRole("region", { name: "Historique publié", exact: true });
   await expect(history.getByLabel("Chemin exact", { exact: true })).toHaveValue("docs/readme.txt");
-  const captures = history.getByRole("list", { name: "Captures publiées" });
-  await expect(captures.locator(":scope > li")).toHaveCount(2);
-  await expect(captures.locator(":scope > li").first()).toContainText("Version 0.1.0-ui");
-  await expect(captures.locator(":scope > li").last()).toContainText("Première capture");
-  await captures.locator(":scope > li").last().getByText("Détails techniques", { exact: true }).click();
-  await expect(captures.locator(":scope > li").last().getByText(fixture.firstStepId, { exact: true })).toBeVisible();
+  // The rows come in groups, and hold lists of their own.
+  const captures = history.getByRole("list", { name: "Captures publiées" }).locator(":scope > [role=none] > li");
+  await expect(captures).toHaveCount(2);
+  await expect(captures.first()).toContainText("Version 0.1.0-ui");
+  await expect(captures.last()).toContainText("Première capture");
+  await captures.last().getByText("Détails techniques", { exact: true }).click();
+  await expect(captures.last().getByText(fixture.firstStepId, { exact: true })).toBeVisible();
   if(shared){
     for(const markerName of [shared.markerName,shared.cliMarkerName])
-      await expect(captures.locator(":scope > li").first()).toContainText(`Repère ${markerName}`);
+      await expect(captures.first()).toContainText(`Repère ${markerName}`);
   }
 
-  // P08 on the Web — read-only capture with its comparison to the parent.
-  await captures.locator(":scope > li").first().getByRole("button").first().click();
+  // Read-only capture with its comparison to the parent.
+  await captures.first().getByRole("button").first().click();
   const capture = page.getByRole("region", { name: "Capture publiée", exact: true });
   await expect(capture.getByText("Cette capture publiée est en lecture seule.", { exact: false })).toBeVisible();
   await expect(capture.getByRole("region", { name: "Comparaison du fichier sélectionné" })).toContainText("Modification proposée pour la revue.");
   await capture.getByRole("button", { name: "Retour à l’historique", exact: true }).click();
   await expect(page.getByRole("region", { name: "Historique publié", exact: true }).getByLabel("Chemin exact", { exact: true })).toHaveValue("docs/readme.txt");
 
-  // P12/P13 — open the review by its title, then comment on the exact version.
+  // Open the review by its title, then comment on the exact version.
   await page.getByRole("link", { name: "Revues", exact: true }).click();
   await page.getByRole("list", { name: "Liste des revues" }).getByRole("button", { name: /Vérifier la modification du guide/ }).click();
   await expect(page.getByRole("heading", { name: "Vérifier la modification du guide", exact: true })).toBeVisible();
@@ -160,7 +161,7 @@ test("Web uses the real native identity, project, review, proof and account serv
   await review.getByRole("button", { name: "Commenter", exact: true }).click();
   await expect(review.getByRole("list", { name: "Fil de la revue" }).getByText(kept, { exact: true })).toBeVisible();
 
-  // P14 — release publication refused by the Gate, journal unchanged.
+  // Release publication refused by the Gate, journal unchanged.
   await webReleaseGate(page,fixture);
   if(shared){
     await page.getByRole("tab",{name:/Repères/}).click();

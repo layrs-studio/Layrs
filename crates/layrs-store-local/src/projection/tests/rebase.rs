@@ -120,7 +120,11 @@ fn rebase_refuses_late_equal_replacement_and_recreated_deletion() {
             .unwrap(),
             0
         );
-        assert!(ProjectionStore::resume_rebase(&fixture.0).is_err());
+        assert!(
+            recovery(&fixture.0)
+                .and_then(|recovery| recovery.resume_rebase())
+                .is_err()
+        );
     }
 }
 struct Stop(RebasePoint);
@@ -193,7 +197,9 @@ fn rebase_recovers_each_durable_boundary() {
                 .unwrap()
         } else {
             assert!(ProjectionStore::open(&fixture.0).is_err());
-            ProjectionStore::resume_rebase(&fixture.0).unwrap()
+            recovery(&fixture.0)
+                .and_then(|recovery| recovery.resume_rebase())
+                .unwrap()
         };
         assert_eq!(
             fs::read(fixture.0.join("a.txt")).unwrap(),
@@ -227,7 +233,11 @@ fn incomplete_staging_can_retry_same_operation_id() {
                 .apply_rebase_with_faults(&preview, &mut provide, &Stop(point))
                 .is_err()
         );
-        assert!(ProjectionStore::resume_rebase(&fixture.0).is_err());
+        assert!(
+            recovery(&fixture.0)
+                .and_then(|recovery| recovery.resume_rebase())
+                .is_err()
+        );
         assert_eq!(
             fs::read(fixture.0.join("a.txt")).unwrap(),
             b"local merged bytes"
@@ -249,7 +259,11 @@ fn rebase_recovery_refuses_collision_and_corrupt_staging() {
             .is_err()
     );
     fs::write(fixture.0.join("a.txt"), b"external bytes").unwrap();
-    assert!(ProjectionStore::resume_rebase(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_rebase())
+            .is_err()
+    );
     assert_eq!(
         fs::read(fixture.0.join("a.txt")).unwrap(),
         b"external bytes"
@@ -285,7 +299,11 @@ fn rebase_recovery_refuses_collision_and_corrupt_staging() {
         b"tampered",
     )
     .unwrap();
-    assert!(ProjectionStore::resume_rebase(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_rebase())
+            .is_err()
+    );
     assert_eq!(
         fs::read(fixture.0.join("a.txt")).unwrap(),
         b"local merged bytes"
@@ -293,7 +311,7 @@ fn rebase_recovery_refuses_collision_and_corrupt_staging() {
 }
 
 #[test]
-fn rebase_refuses_protected_collision_and_migrates_schema_four_history() {
+fn rebase_refuses_a_protected_collision_and_records_its_history() {
     let (fixture, store, preview) = plan();
     fs::write(fixture.0.join("private.txt"), b"external protected bytes").unwrap();
     assert!(store.apply_rebase(&preview, &mut provide).is_err());
@@ -308,28 +326,6 @@ fn rebase_refuses_protected_collision_and_migrates_schema_four_history() {
     assert_eq!(
         store.completed_rebase(&preview.operation_id).unwrap(),
         Some(captured)
-    );
-
-    let (fixture, store) = ready(false);
-    fs::write(fixture.0.join("a.txt"), b"schema four local").unwrap();
-    let captured = store.capture_patch(1).unwrap();
-    drop(store);
-    let db =
-        rusqlite::Connection::open(fixture.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
-    db.execute_batch("DROP TABLE projection_selections; DROP TABLE projection_rebase_pending; DROP TABLE projection_rebase_history; DROP TABLE projection_rebase_previews; PRAGMA user_version=4;").unwrap();
-    drop(db);
-    let reopened = ProjectionStore::open(&fixture.0).unwrap();
-    assert_eq!(
-        reopened.captured_patch(captured.sequence).unwrap(),
-        captured
-    );
-    assert_eq!(reopened.fsck().unwrap().rebase_operations, 0);
-    let db =
-        rusqlite::Connection::open(fixture.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
     );
 }
 

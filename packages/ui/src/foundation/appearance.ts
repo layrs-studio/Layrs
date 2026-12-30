@@ -13,7 +13,7 @@ export type Appearance = {
  * Local, non-sensitive preference. The early script in each `index.html`
  * reads the same key before the first paint; keep both in sync.
  */
-export const APPEARANCE_STORAGE_KEY = "layrs.appearance.v1";
+const APPEARANCE_STORAGE_KEY = "layrs.appearance.v1";
 
 const DEFAULT_APPEARANCE: Appearance = { theme: "dark", reduceMotion: false };
 
@@ -37,12 +37,12 @@ function systemTheme(): ResolvedTheme {
   return globalThis.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
 
-export function resolveTheme(theme: ThemePreference): ResolvedTheme {
+function resolveTheme(theme: ThemePreference): ResolvedTheme {
   return theme === "system" ? systemTheme() : theme;
 }
 
 /** Applies the preference to <html>; safe to call repeatedly. */
-export function applyAppearance(appearance: Appearance = current) {
+function applyAppearance(appearance: Appearance = current) {
   const root = globalThis.document?.documentElement;
   if (!root) return;
   root.dataset.theme = resolveTheme(appearance.theme);
@@ -88,12 +88,4 @@ export function useAppearance() {
 
   const update = useCallback((next: Partial<Appearance>) => setAppearance(next), []);
   return { appearance, persisted, setAppearance: update };
-}
-
-/** True when the OS or Layrs asks for reduced motion. */
-export function prefersReducedMotion() {
-  return (
-    current.reduceMotion ||
-    Boolean(globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
-  );
 }

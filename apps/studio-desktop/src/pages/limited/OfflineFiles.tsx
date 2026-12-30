@@ -33,7 +33,7 @@ function OfflineQuery() {
   const [preparation, setPreparation] = useState<offline.Preparation | null>(null);
   const [refreshPreparations, setRefreshPreparations] = useState(0);
   let versions: offline.Version[] = [], historyError: string | undefined;
-  try { versions = [...offline.historyVersions(data, projection.history), ...observations]; }
+  try { versions = [...offline.historyVersions(data, projection.history ?? []), ...observations]; }
   catch (cause) { historyError = String(cause); }
   versions = [...new Map(versions.map(v => [offline.versionKey(v), v])).values()];
   let requestPaths: string[] = [], inputError: string | undefined;
@@ -133,6 +133,6 @@ function OfflineQuery() {
   </>;
 }
 
-export function VersionDetails({ value }: { value: offline.Version }) {
+function VersionDetails({ value }: { value: offline.Version }) {
   return <details><summary>{offline.versionLabel(value)}</summary><dl className="settings-facts">{Object.entries(value).filter(([key]) => key !== "kind").map(([key, item]) => <div key={key}><dt>{({ worktreeId: "Worktree", generation: "Génération", sequence: "Capture", digest: "Empreinte", stepId: "Step", rootTreeId: "Arbre", policySetId: "Politique", authorizationEpoch: "Époque des droits", observationDigest: "Empreinte de l’observation" } as Record<string, string>)[key]}</dt><dd><code>{item}</code></dd></div>)}</dl></details>;
 }

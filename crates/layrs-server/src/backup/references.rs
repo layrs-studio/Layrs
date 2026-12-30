@@ -1,7 +1,74 @@
 //! Typed Product edges. Embedded receipt/profile/execution identities are not
 //! independent objects and free-form names/reasons never create CAS edges.
+use super::BackupResult;
+use layrs_core::scm::{RepositoryView, Step, Tombstone, Tree, TreeEntryTarget};
+use layrs_store_server::v3::conflict_object_references;
 use layrs_sync::v3::*;
+/// The identities an object names. A File has no object of its own, hence no
+/// kind either.
 pub(super) type References = Vec<(String, Option<ObjectKind>)>;
+
+/// What an object other than a Product or a FileManifest names.
+pub(super) fn object_references(kind: ObjectKind, bytes: &[u8]) -> BackupResult<References> {
+    let typed = |id: &str, kind| (id.to_owned(), Some(kind));
+    Ok(match kind {
+        ObjectKind::Tree => {
+            let tree: Tree = serde_json::from_slice(bytes)?;
+            let targets = tree.entries().iter().map(|entry| match entry.target() {
+                TreeEntryTarget::File { file_id } => (file_id.as_str().into(), None),
+                TreeEntryTarget::Tree { tree_id } => typed(tree_id.as_str(), ObjectKind::Tree),
+                TreeEntryTarget::Conflict { conflict_id } => {
+                    typed(conflict_id.as_str(), ObjectKind::Conflict)
+                }
+                TreeEntryTarget::Symlink { symlink_id } => {
+                    typed(symlink_id.as_str(), ObjectKind::Symlink)
+                }
+                TreeEntryTarget::Tombstone { tombstone_id } => {
+                    typed(tombstone_id.as_str(), ObjectKind::Tombstone)
+                }
+            });
+            targets.collect()
+        }
+        ObjectKind::Step => {
+            let step: Step = serde_json::from_slice(bytes)?;
+            let parents = step.parent_step_ids().iter();
+            let mut named = vec![typed(step.root_tree_id().as_str(), ObjectKind::Tree)];
+            named.extend(parents.map(|id| typed(id.as_str(), ObjectKind::Step)));
+            named
+        }
+        ObjectKind::RepositoryView => {
+            let view: RepositoryView = serde_json::from_slice(bytes)?;
+            let heads = view.layer_heads().iter().flat_map(|heads| heads.step_ids());
+            heads
+                .map(|id| typed(id.as_str(), ObjectKind::Step))
+                .collect()
+        }
+        ObjectKind::PolicySet => {
+            let set: PolicySet = serde_json::from_slice(bytes)?;
+            let mut named = References::new();
+            for version in &set.policy_versions {
+                let product = version.policy_product_object_id.as_str();
+                named.push(typed(product, ObjectKind::Product));
+                let dependencies = version.dependency_object_ids.iter();
+                named.extend(dependencies.map(|id| (id.as_str().into(), None)));
+            }
+            named
+        }
+        ObjectKind::Tombstone => {
+            let tombstone: Tombstone = serde_json::from_slice(bytes)?;
+            let previous = tombstone.previous_object_id();
+            previous
+                .map(|id| (id.as_str().into(), None))
+                .into_iter()
+                .collect()
+        }
+        ObjectKind::Conflict => conflict_object_references(bytes)?
+            .into_iter()
+            .map(|(id, kind)| (id.as_str().to_owned(), kind))
+            .collect(),
+        _ => vec![],
+    })
+}
 
 pub(super) fn product_references(product: &ProductEnvelope) -> References {
     let mut out = product

@@ -6,7 +6,7 @@ incident détecté et restauration séparée. Son script et ses validations d'en
 ne constituent pas encore une mise à jour réelle passée ; consulter le rapport
 de la paire précise avant de revendiquer cette compatibilité.
 
-Le protocole réseau est V3 ; le store local natif est au format 2. Les anciennes bases serveur V1/V2 et les stores locaux inconnus sont refusés. Ne pas supprimer le marqueur de format et ne pas attendre une conversion automatique. Une archive comprend CLI/serveur/runner du même build ; utiliser d'abord cette combinaison et les migrations qui y sont embarquées. Une compatibilité entre versions différentes doit être démontrée par des tests, pas déduite du numéro `0.0.0`.
+Le protocole réseau est V3 ; le Store local d'un checkout complet n'a qu'un format, le numéro 8. Les anciennes bases serveur V1/V2 et les Stores locaux d'un autre format sont refusés, sans être modifiés. Avec le Layrs qui a créé un tel Store, publier son travail ou lancer `layrs git export` ; puis cloner ou importer avec le nouveau. Ne pas supprimer le marqueur de format et ne pas attendre une conversion automatique. Une archive comprend CLI/serveur/runner du même build ; utiliser d'abord cette combinaison et les migrations qui y sont embarquées. Une compatibilité entre versions différentes doit être démontrée par des tests, pas déduite du numéro `0.0.0`.
 
 ## Avant modification
 

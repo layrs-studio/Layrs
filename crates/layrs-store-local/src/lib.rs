@@ -9,13 +9,51 @@ mod error;
 mod layout;
 mod lock;
 pub mod perf;
-// Partial projections are a Windows (CFAPI) feature; their portable core is
-// only partly reachable elsewhere. Windows builds still lint it in full.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub mod projection;
+mod rename;
+pub use rename::rename;
 pub mod scm_v1;
-pub use secure_fs::private_spool_file;
+#[cfg(unix)]
+pub use secure_fs::empty_folder;
+pub use secure_fs::{keep_standard_handles_private, private_spool_file, reserve_descriptors};
 mod secure_fs;
+mod verified_writer;
+
+/// The CPUs this process may use, asked once: on Linux each question reads
+/// every cgroup file above the process again.
+pub(crate) fn parallelism() -> usize {
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// What `work` makes of every item, in order, on a few threads that each take
+/// `least` items or more; the first failure in that order.
+pub(crate) fn in_parallel<I: Sync, T: Send, E: Send>(
+    items: &[I],
+    least: usize,
+    work: impl Fn(&I) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    let threads = items.len().div_ceil(least).min(parallelism().min(8));
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|part| scope.spawn(move || part.iter().map(work).collect::<Result<Vec<_>, _>>()))
+            .collect();
+        let mut done = Vec::with_capacity(items.len());
+        for part in parts {
+            done.extend(
+                part.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+            );
+        }
+        Ok(done)
+    })
+}
 
 pub use error::{StoreError, StoreResult};
+pub use layout::{absolute, create_dir_all_durable};
 pub use lock::SessionMode;

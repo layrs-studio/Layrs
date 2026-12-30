@@ -1,22 +1,13 @@
 //! Reversible organisation visibility and administrator ownership of the mode.
-use layrs_server::{
-    config::ServerConfig,
-    identity::{BootstrapRequest, PgIdentity, random_secret},
-    installation,
-};
+#[path = "support/installation.rs"]
+mod installation;
+use installation::Installation;
+use layrs_server::installation::initialize;
 use layrs_store_server::v3::*;
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
-use std::{collections::BTreeMap, str::FromStr, sync::Arc};
 
 fn project(context_id: &str, slug: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         context_id: Some(context_id.to_owned()),
-        workspace_id: None,
-        workspace_slug: None,
-        workspace_name: None,
         space_slug: slug.into(),
         name: slug.into(),
         lens_configuration: None,
@@ -41,46 +32,20 @@ fn update(
 #[tokio::test]
 #[ignore = "requires explicit isolated LAYRS_TEST_DATABASE_URL"]
 async fn reversible_mode_preserves_projects_roles_and_personal_access() {
-    let options =
-        PgConnectOptions::from_str(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let database = format!("layrs_org_mode_{}", uuid::Uuid::new_v4().simple());
-    admin
-        .execute(format!("CREATE DATABASE {database}").as_str())
-        .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.database(&database))
-        .await
-        .unwrap();
-    let root = std::env::temp_dir().join(&database);
-    std::fs::create_dir(&root).unwrap();
-    let config = ServerConfig::parse(&BTreeMap::from([
-        ("LAYRS_PUBLIC_URL".into(), "https://mode.example".into()),
-        ("LAYRS_DATABASE_URL".into(), "postgres://unused".into()),
-        ("LAYRS_CAS_ROOT".into(), root.display().to_string()),
-        (
-            "LAYRS_DEPLOYMENT_ID".into(),
-            "deployment:organisation-mode".into(),
-        ),
-        ("LAYRS_STORE_ID".into(), "store:organisation-mode".into()),
-        ("LAYRS_SIGNING_KEY".into(), random_secret()),
-        ("LAYRS_BOOTSTRAP_SECRET".into(), random_secret()),
-        ("LAYRS_MULTI_ORGANISATION_ENABLED".into(), "true".into()),
-        ("LAYRS_PERSONAL_PROJECTS_ENABLED".into(), "true".into()),
-    ]))
-    .unwrap();
-    installation::initialize(&pool, &config).await.unwrap();
+    let server = Installation::new(
+        "mode",
+        &[
+            ("LAYRS_MULTI_ORGANISATION_ENABLED", "true"),
+            ("LAYRS_PERSONAL_PROJECTS_ENABLED", "true"),
+        ],
+    )
+    .await;
+    let (pool, config) = (&server.maintenance, &server.config);
     // Runtime uses a restricted writer role; the new admin setting must be
     // writable through that role, not only by the migration superuser.
     let writer: String =
         sqlx::query_scalar("SELECT writer_role_name FROM schema_metadata WHERE singleton_id=1")
-            .fetch_one(&pool)
+            .fetch_one(pool)
             .await
             .unwrap();
     assert!(
@@ -97,45 +62,17 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
     sqlx::query("UPDATE layrs_collaboration.deployment_project_contexts SET mode_revision=mode_revision WHERE deployment_id=$1")
         .bind(&config.deployment_id).execute(&mut *writer_tx).await.unwrap();
     writer_tx.rollback().await.unwrap();
-    let identity = PgIdentity::new(
-        pool.clone(),
-        config.deployment_id.clone(),
-        config.public_url.as_str().into(),
-    )
-    .await
-    .unwrap();
-    let alice = identity
-        .bootstrap(BootstrapRequest {
-            secret: config.bootstrap_secret.clone().unwrap(),
-            login: "alice@example.com".into(),
-            password: "Mode test password 2026".into(),
-            display_name: "Alice".into(),
-        })
-        .await
-        .unwrap();
-    let alice = load_principal_context(&pool, &alice.principal_id)
-        .await
-        .unwrap();
+    let alice = server.bootstrap().await;
+    let alice = server.principal(&alice.principal_id).await;
     let bob_id = format!("principal:{}", uuid::Uuid::new_v4());
     sqlx::query("INSERT INTO principals(principal_id,actor_id,deployment_id,principal_kind,subject_digest,display_name) VALUES($1,$2,$3,'account',$4,'Bob')")
         .bind(&bob_id).bind(format!("actor:{}",uuid::Uuid::new_v4()))
         .bind(&config.deployment_id).bind(format!("subject:{}",uuid::Uuid::new_v4()))
-        .execute(&pool).await.unwrap();
-    let bob = load_principal_context(&pool, &layrs_sync::v3::PrincipalId::parse(bob_id).unwrap())
-        .await
-        .unwrap();
-    let cas = Arc::new(CatalogedFsCas::new(
-        config.store_id.clone(),
-        FsServerCas::open(&root, CasLimits::default())
-            .await
-            .unwrap(),
-    ));
-    let repo = PgV3Repository::new(
-        pool.clone(),
-        cas.clone(),
-        CapabilityCodec::new(&config.signing_key).unwrap(),
-        Arc::new(PgPolicyAuthorizer::new(pool.clone(), cas)),
-    );
+        .execute(pool).await.unwrap();
+    let bob = server
+        .principal(&layrs_sync::v3::PrincipalId::parse(bob_id).unwrap())
+        .await;
+    let repo = server.repository().await;
     let company = repo
         .project_contexts(&alice)
         .await
@@ -182,15 +119,11 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
         .create_project(&alice, &project(&sibling.id, "operations-project"))
         .await
         .unwrap();
-    let sibling_authority = PgBootstrapStore::new(
-        repo.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-    )
-    .load_authority(&sibling_project.space_id)
-    .await
-    .unwrap();
+    let sibling_authority = load_authority(repo.pool(), &sibling_project.space_id)
+        .await
+        .unwrap();
     let memberships_before: Vec<(String,String,String)> = sqlx::query_as("SELECT workspace_id,principal_id,role FROM workspace_memberships WHERE workspace_id=ANY($1) ORDER BY workspace_id,principal_id")
-        .bind(vec![company.as_str(),org.id.as_str(),sibling.id.as_str()]).fetch_all(&pool).await.unwrap();
+        .bind(vec![company.as_str(),org.id.as_str(),sibling.id.as_str()]).fetch_all(pool).await.unwrap();
     let before = repo.organisation_mode_settings(&alice).await.unwrap();
     assert_eq!(before.organisations.len(), 3);
     assert!(matches!(
@@ -238,13 +171,9 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
             .default_context_id,
         org.id
     );
-    let company_authority = PgBootstrapStore::new(
-        repo.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-    )
-    .load_authority(&company_project.space_id)
-    .await
-    .unwrap();
+    let company_authority = load_authority(repo.pool(), &company_project.space_id)
+        .await
+        .unwrap();
     let hidden_decision = repo
         .authorizer()
         .authorize(&AuthorizationCheck {
@@ -288,7 +217,7 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
     )
     .bind(&org.id)
     .bind(alice.principal_id.as_str())
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(role, "owner");
@@ -297,11 +226,11 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
     )
     .bind(&org.id)
     .bind(bob.principal_id.as_str())
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(foreign_members, 0);
-    installation::initialize(&pool, &config).await.unwrap();
+    initialize(pool, config).await.unwrap();
     assert!(
         !repo
             .organisation_mode_settings(&alice)
@@ -340,13 +269,9 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
         .await
         .unwrap();
     assert!(sibling_restored.allowed);
-    let sibling_authority_after = PgBootstrapStore::new(
-        repo.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-    )
-    .load_authority(&sibling_project.space_id)
-    .await
-    .unwrap();
+    let sibling_authority_after = load_authority(repo.pool(), &sibling_project.space_id)
+        .await
+        .unwrap();
     assert_eq!(
         sibling_authority_after.policy_set_id,
         sibling_authority.policy_set_id
@@ -356,7 +281,7 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
         sibling_authority.authorization_epoch
     );
     let memberships_after: Vec<(String,String,String)> = sqlx::query_as("SELECT workspace_id,principal_id,role FROM workspace_memberships WHERE workspace_id=ANY($1) ORDER BY workspace_id,principal_id")
-        .bind(vec![company.as_str(),org.id.as_str(),sibling.id.as_str()]).fetch_all(&pool).await.unwrap();
+        .bind(vec![company.as_str(),org.id.as_str(),sibling.id.as_str()]).fetch_all(pool).await.unwrap();
     assert_eq!(memberships_after, memberships_before);
     assert!(
         repo.project_contexts(&alice)
@@ -377,10 +302,9 @@ async fn reversible_mode_preserves_projects_roles_and_personal_access() {
             org_project.space_id.as_str(),
             sibling_project.space_id.as_str(),
         ])
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
     assert_eq!(projects, 3);
-    pool.close().await;
-    admin.close().await;
+    server.close().await;
 }

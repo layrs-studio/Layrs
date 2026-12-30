@@ -1,8 +1,10 @@
+use super::schema_check::schema_catalog;
 use super::*;
 use crate::scm_v1::schema::{REQUIRED_TABLES, SCHEMA_FINGERPRINT, SCHEMA_VERSION};
 use rusqlite::TransactionBehavior;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -10,20 +12,14 @@ fn test_store_id() -> StoreId {
     StoreId::parse("store:sqlite-test").unwrap()
 }
 
-#[test]
-fn rfc3339_epoch_millis_is_exact_and_offset_independent() {
-    assert_eq!(
-        rfc3339_to_epoch_millis("1970-01-01T00:00:00.1239Z").unwrap(),
-        123
-    );
-    assert_eq!(
-        rfc3339_to_epoch_millis("1969-12-31T23:59:59.9999Z").unwrap(),
-        -1
-    );
-    assert_eq!(
-        rfc3339_to_epoch_millis("1970-01-01T01:00:00.1239+01:00").unwrap(),
-        123
-    );
+fn insert_space(connection: &Connection, id: &str) -> rusqlite::Result<usize> {
+    connection.execute("INSERT INTO spaces VALUES (?1, '{}')", [id])
+}
+
+fn count_spaces(connection: &Connection) -> u32 {
+    connection
+        .query_row("SELECT count(*) FROM spaces", [], |row| row.get(0))
+        .unwrap()
 }
 
 struct TempDirectory(PathBuf);
@@ -79,7 +75,7 @@ fn fresh_bootstrap_is_complete_and_publishes_no_partial_file() {
     assert!(path.is_file());
     assert!(!staged_database_path(&path).unwrap().exists());
     assert_eq!(schema_fingerprint(&connection).unwrap(), SCHEMA_FINGERPRINT);
-    let actual: BTreeSet<_> = table_names(&connection).unwrap().into_iter().collect();
+    let actual: BTreeSet<_> = schema_catalog(&connection).unwrap().0.into_iter().collect();
     let expected: BTreeSet<_> = REQUIRED_TABLES
         .iter()
         .map(|name| (*name).to_owned())
@@ -93,7 +89,8 @@ fn fresh_bootstrap_is_complete_and_publishes_no_partial_file() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(sql.ends_with("STRICT"), "{table} is not STRICT: {sql}");
+        let options = sql.rsplit(')').next().unwrap_or_default();
+        assert!(options.contains("STRICT"), "{table} is not STRICT: {sql}");
     }
     let violations: u32 = connection
         .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
@@ -131,14 +128,7 @@ fn reopen_validates_identity_and_read_only_open_does_not_mutate() {
 
     let before = directory_snapshot(&temporary.0);
     let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
-    assert!(
-        reader
-            .execute(
-                "INSERT INTO applied_transactions VALUES ('x', 'x', '{}', 0)",
-                [],
-            )
-            .is_err()
-    );
+    assert!(insert_space(&reader, "space:read-only").is_err());
     drop(reader);
     assert_eq!(directory_snapshot(&temporary.0), before);
 
@@ -174,15 +164,7 @@ fn a_finished_writer_session_leaves_no_frame_and_no_shared_memory_file() {
             synchronous, 1,
             "NORMAL: the checkpoint is the durability point"
         );
-        writer
-            .execute(
-                "INSERT INTO applied_transactions VALUES (?1, ?2, '{}', 0)",
-                [
-                    format!("transaction:{round}"),
-                    format!("blake3:{}", "0".repeat(64)),
-                ],
-            )
-            .unwrap();
+        insert_space(&writer, &format!("space:{round}")).unwrap();
         // During the session the WAL holds the commit, and no -shm exists.
         assert!(has_uncheckpointed_wal(&path).unwrap());
         assert!(!sidecar_path(&path, "-shm").exists());
@@ -191,12 +173,7 @@ fn a_finished_writer_session_leaves_no_frame_and_no_shared_memory_file() {
         assert!(!sidecar_path(&path, "-shm").exists());
         // An immutable reader sees the commit without any WAL.
         let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
-        let count: u32 = reader
-            .query_row("SELECT count(*) FROM applied_transactions", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(count, round + 1);
+        assert_eq!(count_spaces(&reader), round + 1);
     }
 }
 
@@ -216,22 +193,12 @@ fn a_writer_dropped_without_finishing_still_checkpoints_at_close() {
         .pragma_query_value(None, "synchronous", |row| row.get(0))
         .unwrap();
     assert_eq!(synchronous, 2, "FULL unless the session finishes checked");
-    writer
-        .execute(
-            "INSERT INTO applied_transactions VALUES ('transaction:dropped', ?1, '{}', 0)",
-            [format!("blake3:{}", "0".repeat(64))],
-        )
-        .unwrap();
+    insert_space(&writer, "space:dropped").unwrap();
     drop(writer);
     assert!(!has_uncheckpointed_wal(&path).unwrap());
     assert!(!sidecar_path(&path, "-shm").exists());
     let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
-    let count: u32 = reader
-        .query_row("SELECT count(*) FROM applied_transactions", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count_spaces(&reader), 1);
 }
 
 #[test]
@@ -316,7 +283,9 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
 
     let index_path = temporary.database("missing-index.sqlite3");
     let index = create_fresh(&index_path, Duration::from_millis(50), &test_store_id()).unwrap();
-    index.execute("DROP INDEX objects_kind_idx", []).unwrap();
+    index
+        .execute("DROP INDEX recovery_journals_worktree_idx", [])
+        .unwrap();
     drop(index);
     assert!(matches!(
         open_existing(&index_path, Duration::from_millis(50)),
@@ -325,7 +294,7 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
 
     let table_path = temporary.database("missing-table.sqlite3");
     let table = create_fresh(&table_path, Duration::from_millis(50), &test_store_id()).unwrap();
-    table.execute("DROP TABLE gc_roots", []).unwrap();
+    table.execute("DROP TABLE products", []).unwrap();
     drop(table);
     assert!(matches!(
         open_existing(&table_path, Duration::from_millis(50)),
@@ -341,14 +310,12 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
     .unwrap();
     constraint
         .execute_batch(
-            "ALTER TABLE applied_transactions RENAME TO applied_transactions_old;
+            "DROP TABLE applied_transactions;
                  CREATE TABLE applied_transactions (
-                     transaction_id TEXT PRIMARY KEY,
-                     request_digest TEXT NOT NULL,
-                     receipt_json TEXT NOT NULL,
-                     applied_at_ms INTEGER NOT NULL
-                 ) STRICT;
-                 DROP TABLE applied_transactions_old;",
+                     transaction_key BLOB PRIMARY KEY,
+                     request_digest BLOB NOT NULL,
+                     receipt BLOB NOT NULL
+                 ) STRICT, WITHOUT ROWID;",
         )
         .unwrap();
     drop(constraint);
@@ -359,7 +326,7 @@ fn metadata_foreign_and_real_schema_tampering_are_refused() {
 }
 
 #[test]
-fn begin_immediate_is_atomic_and_observes_writer_timeout() {
+fn a_writer_waits_out_its_timeout_for_another() {
     let temporary = TempDirectory::new("immediate");
     let path = temporary.database("layrs.sqlite3");
     let mut first = create_fresh(&path, Duration::from_millis(25), &test_store_id()).unwrap();
@@ -379,56 +346,9 @@ fn begin_immediate_is_atomic_and_observes_writer_timeout() {
     );
     drop(first_transaction);
     drop(first);
-    let mut second = open_existing(&path, Duration::from_millis(25)).unwrap();
-
-    with_immediate_transaction(&mut second, |transaction| {
-        transaction.execute(
-            "INSERT INTO applied_transactions( \
-                     transaction_id, request_digest, receipt_json, applied_at_ms \
-                 ) VALUES ('transaction:test', ?1, ?2, 0)",
-            params![
-                format!("blake3:{}", "0".repeat(64)),
-                canonical_receipt_json(&serde_json::json!({
-                    "requestDigest": format!("blake3:{}", "0".repeat(64))
-                }))?
-            ],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    let count: u32 = second
-        .query_row("SELECT COUNT(*) FROM applied_transactions", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 1);
-}
-
-#[test]
-fn applied_transaction_receipt_boundary_requires_canonical_jcs() {
-    let canonical = canonical_receipt_json(&serde_json::json!({
-        "requestDigest": format!("blake3:{}", "0".repeat(64)),
-        "result": {"generation": 1, "viewId": "view:test"}
-    }))
-    .unwrap();
-    assert_eq!(
-        validate_canonical_receipt_json(&canonical).unwrap(),
-        serde_json::from_str::<serde_json::Value>(&canonical).unwrap()
-    );
-
-    let noncanonical = format!(
-        "{{ \"result\": {{\"viewId\":\"view:test\", \"generation\":1}}, \
-             \"requestDigest\":\"blake3:{}\" }}",
-        "0".repeat(64)
-    );
-    assert!(matches!(
-        validate_canonical_receipt_json(&noncanonical),
-        Err(ScmSchemaError::InvalidMetadata(_))
-    ));
-    assert!(matches!(
-        validate_canonical_receipt_json("{not-json}"),
-        Err(ScmSchemaError::InvalidMetadata(_))
-    ));
+    let second = open_existing(&path, Duration::from_millis(25)).unwrap();
+    insert_space(&second, "space:test").unwrap();
+    assert_eq!(count_spaces(&second), 1);
 }
 
 #[test]
@@ -449,7 +369,7 @@ fn a_writer_never_replays_a_planted_journal_nor_writes_through_a_link() {
         assert_eq!(mode, "delete");
         plain.pragma_update(None, "synchronous", "OFF").unwrap();
         plain
-            .execute_batch("BEGIN; DELETE FROM stores; PRAGMA user_version = 99;")
+            .execute_batch("BEGIN; DELETE FROM meta; PRAGMA user_version = 99;")
             .unwrap();
         let planted = fs::read(sidecar_path(&copy, "-journal")).unwrap();
         plain.execute_batch("ROLLBACK").unwrap();
@@ -473,15 +393,7 @@ fn a_writer_never_replays_a_planted_journal_nor_writes_through_a_link() {
             WriterDurability::CheckedFinish,
         )
         .unwrap();
-        writer
-            .execute(
-                "INSERT INTO applied_transactions VALUES (?1, ?2, '{}', 0)",
-                [
-                    format!("transaction:{round}"),
-                    format!("blake3:{}", "0".repeat(64)),
-                ],
-            )
-            .unwrap();
+        insert_space(&writer, &format!("space:{round}")).unwrap();
         finish_writer(writer, &path).unwrap();
         checkpoint_orphaned_wal(&path, Duration::from_millis(100)).unwrap();
     }
@@ -499,18 +411,17 @@ fn a_writer_never_replays_a_planted_journal_nor_writes_through_a_link() {
     fs::write(sidecar_path(&control, "-journal"), &planted).unwrap();
     {
         let plain = Connection::open(&control).unwrap();
-        let stores: i64 = plain
-            .query_row("SELECT count(*) FROM stores", [], |row| row.get(0))
+        let meta: i64 = plain
+            .query_row("SELECT count(*) FROM meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(stores, 1);
+        assert_eq!(meta, 1);
     }
     assert_eq!(header(&control), (1, 1));
 }
 
-/// A database or empty WAL name with another link (a hard-link backup) is
-/// given a file of its own before a writer opens it: the other link keeps
-/// its bytes, as with git. A linked WAL holding frames is refused (council
-/// s15 r1).
+/// A database or empty WAL name with another link (a hard-link backup) is given
+/// a file of its own before a writer opens it: the other link keeps its bytes,
+/// as with git. A linked WAL holding frames is refused.
 #[test]
 fn a_writer_takes_back_a_linked_database_and_never_writes_through_it() {
     let temporary = TempDirectory::new("linked-writer");
@@ -533,12 +444,7 @@ fn a_writer_takes_back_a_linked_database_and_never_writes_through_it() {
         WriterDurability::CheckedFinish,
     )
     .unwrap();
-    writer
-        .execute(
-            "INSERT INTO applied_transactions VALUES ('transaction:linked', ?1, '{}', 0)",
-            [format!("blake3:{}", "0".repeat(64))],
-        )
-        .unwrap();
+    insert_space(&writer, "space:linked").unwrap();
     finish_writer(writer, &path).unwrap();
     assert_eq!(fs::read(&backup).unwrap(), before);
     assert_eq!(fs::read(&backup_wal).unwrap(), b"");
@@ -547,12 +453,7 @@ fn a_writer_takes_back_a_linked_database_and_never_writes_through_it() {
         Some(1)
     );
     let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
-    let count: u32 = reader
-        .query_row("SELECT count(*) FROM applied_transactions", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count_spaces(&reader), 1);
     drop(reader);
     // A linked WAL that holds frames is copied too: the other link keeps
     // its bytes, this Store folds in (here, discards as invalid) its own
@@ -573,8 +474,8 @@ fn a_writer_takes_back_a_linked_database_and_never_writes_through_it() {
     validate_store_identity(&reader, &test_store_id()).unwrap();
 }
 
-/// Unix: a linked database taken back keeps its mode (a `0600` database
-/// never becomes readable by others, council s15 r2).
+/// Unix: a linked database taken back keeps its mode (a `0600` database never
+/// becomes readable by others).
 #[cfg(unix)]
 #[test]
 fn a_linked_database_taken_back_keeps_its_mode() {
@@ -604,9 +505,9 @@ fn a_linked_database_taken_back_keeps_its_mode() {
     );
 }
 
-/// Unix: a name whose resolution follows a link is refused (SQLite's
-/// NOFOLLOW), and an empty `-wal` linked to a file outside never has its
-/// mode changed by SQLite's Unix VFS (council s15 r1).
+/// Unix: a name whose resolution follows a link is refused (SQLite's NOFOLLOW),
+/// and an empty `-wal` linked to a file outside never has its mode changed by
+/// SQLite's Unix VFS.
 #[cfg(unix)]
 #[test]
 fn unix_links_are_refused_before_sqlite_touches_them() {
@@ -650,12 +551,7 @@ fn unix_links_are_refused_before_sqlite_touches_them() {
         WriterDurability::EachCommit,
     )
     .unwrap();
-    writer
-        .execute(
-            "INSERT INTO applied_transactions VALUES ('transaction:unix', ?1, '{}', 0)",
-            [format!("blake3:{}", "0".repeat(64))],
-        )
-        .unwrap();
+    insert_space(&writer, "space:unix").unwrap();
     drop(writer);
     let mode = fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);

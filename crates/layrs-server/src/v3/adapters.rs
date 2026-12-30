@@ -1,9 +1,9 @@
-use layrs_core::scm::{ObjectId, SpaceId};
+use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
-    ClientId, FetchPlanRequest, FetchPlanResponse, IdempotencyKey, ObjectPlanRequest,
-    ObjectPlanResponse, PrincipalId, RequestId, SpaceBootstrap, SpaceEventPage,
-    SpaceEventPageRequest, SyncTransactionReceipt, SyncTransactionRequest, SyncV3Protocol,
-    TransactionRequestType, ValidateV3,
+    ClientId, FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse,
+    PrincipalId, RequestId, SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest,
+    StepClosureRequest, SyncTransactionReceipt, SyncTransactionRequest, SyncV3Protocol,
+    TransactionReference, TransactionRequestType, ValidateV3,
 };
 
 use super::{error::V3HttpError, state::AuthenticatedPrincipal};
@@ -19,6 +19,12 @@ impl SpaceBoundWireRequest for ObjectPlanRequest {
 }
 
 impl SpaceBoundWireRequest for FetchPlanRequest {
+    fn space_id(&self) -> &SpaceId {
+        &self.space_id
+    }
+}
+
+impl SpaceBoundWireRequest for StepClosureRequest {
     fn space_id(&self) -> &SpaceId {
         &self.space_id
     }
@@ -98,24 +104,6 @@ impl From<&FetchPlanRequest> for PlanCorrelation {
     }
 }
 
-pub struct TransactionCorrelation {
-    pub space_id: SpaceId,
-    pub client_id: ClientId,
-    pub idempotency_key: IdempotencyKey,
-    pub request_digest: ObjectId,
-}
-
-impl From<&SyncTransactionRequest> for TransactionCorrelation {
-    fn from(request: &SyncTransactionRequest) -> Self {
-        Self {
-            space_id: request.space_id.clone(),
-            client_id: request.client_id.clone(),
-            idempotency_key: request.idempotency_key.clone(),
-            request_digest: request.request_digest.clone(),
-        }
-    }
-}
-
 pub struct EventCorrelation {
     pub space_id: SpaceId,
 }
@@ -170,7 +158,7 @@ pub fn validate_fetch_plan_response(
 
 pub fn validate_transaction_response(
     principal: &AuthenticatedPrincipal,
-    request: &TransactionCorrelation,
+    request: &TransactionReference,
     response: &SyncTransactionReceipt,
 ) -> Result<(), V3HttpError> {
     response

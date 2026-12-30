@@ -1,12 +1,8 @@
 //! Nonmutating discovery and explicit, typed SQLite rollback recovery.
 use super::*;
 use rusqlite::OptionalExtension;
-#[cfg(windows)]
-mod admitted;
 mod handle;
-pub(super) use handle::verify_binding;
 pub use handle::{ProjectionRecovery, RecoveryBinding};
-pub(in crate::projection) use handle::{access, cancel_access, restore_access};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,21 +39,19 @@ impl ProjectionStore {
     ) -> Result<ProjectionRecovery> {
         ProjectionRecovery::open(root.as_ref(), expected)
     }
-    /// Legacy unshared worktrees retain explicit private database recovery.
-    /// Shared private or family hot journals cannot prove their backend and
-    /// staged content state without rollback, so this entry refuses them.
-    pub fn recover_databases(
-        root: impl AsRef<Path>,
-        expected: &RecoveryBinding,
-    ) -> Result<ProjectionInspection> {
-        inspect(root.as_ref(), true, Some(expected))
+}
+
+/// The checkout at `root`, pinned as the caller named it. Relative spelling and
+/// Windows case aliases are accepted only for the exact root of its marker.
+fn located(root: &Path) -> Result<(PinnedDirectory, ProjectionStore)> {
+    let root = std::path::absolute(root)?;
+    let caller = PinnedDirectory::open(&root)?;
+    let marker = read_marker(&root)?;
+    if caller.identity_token() != marker.checkout_identity {
+        return Err(invalid("projection checkout identity changed"));
     }
-    pub fn resume_initialization(
-        root: impl AsRef<Path>,
-        expected: &RecoveryBinding,
-    ) -> Result<ProjectionInspection> {
-        Self::open_bound_recovery(root, expected)?.resume_initialization()
-    }
+    let root = PathBuf::from(&marker.checkout_root);
+    Ok((caller, ProjectionStore { root, marker }))
 }
 
 fn inspect(
@@ -65,190 +59,62 @@ fn inspect(
     recover: bool,
     expected: Option<&RecoveryBinding>,
 ) -> Result<ProjectionInspection> {
-    if let Some(expected) = expected {
-        expected.validate()?;
-    }
-    let requested = std::path::absolute(root)?;
-    let requested_pin = PinnedDirectory::open(&requested)?;
-    let marker = read_marker(&requested)?;
-    if requested_pin.identity_token() != marker.checkout_identity {
-        return Err(invalid("projection checkout identity changed"));
-    }
-    // Relative spelling and Windows case aliases are accepted only for the
-    // exact pinned root. The original bound path must still name that root.
-    let store = ProjectionStore {
-        root: PathBuf::from(&marker.checkout_root),
-        marker,
-    };
-    let family = shared::for_store_discovery(&store)?;
-    let path = store.marker.metadata_path(&store.root);
-    let _lock = StoreLock::acquire_existing(
-        &path.join("layrs.lock"),
+    let (caller, store) = located(root)?;
+    // All filesystem boundaries, including both database inodes, precede any
+    // SQLite query and therefore any classification of its typed error.
+    let held = Held::open(
+        &store,
         if recover {
             SessionMode::Exclusive
         } else {
             SessionMode::Shared
         },
-    )
-    .map_err(invalid)?;
-    let metadata = PinnedDirectory::open(&path)?;
-    let pin = super::super::file::DatabasePin::open(&path.join(DATABASE))?;
-    let boundaries = preliminary_pins(&store.root, &store.marker, &metadata, &pin)?;
-    let binding = RecoveryBinding::from_parts(&store.marker, &pin, family.as_ref())?;
-    let verify = || -> Result<()> {
-        requested_pin.verify_path_identity()?;
-        verify_binding(
-            &store.root,
-            &store.marker,
-            &pin,
-            family.as_ref(),
-            expected.unwrap_or(&binding),
-        )?;
-        if read_marker(&requested)? != store.marker || read_marker(&store.root)? != store.marker {
-            return Err(invalid("projection identity changed during inspection"));
-        }
-        boundaries.verify(&store.root, &store.marker)?;
-        metadata.verify_path_identity()?;
-        pin.verify(&path.join(DATABASE))?;
-        if let Some(binding) = &store.marker.shared {
-            if pin.identity() != binding.database_identity {
-                return Err(invalid("shared Worktree database replaced"));
-            }
-        }
-        if let Some(family) = &family {
-            family.verify()?;
-        }
-        Ok(())
+    )?;
+    let binding = match expected {
+        Some(expected) => expected.require(&held)?.clone(),
+        None => RecoveryBinding::of(&held)?,
     };
-    // All filesystem boundaries, including both database inodes, precede any
-    // SQLite query and therefore any classification of its typed error.
-    verify()?;
-    #[cfg(windows)]
-    if has_admitted_header(&pin)? {
-        if recover {
-            return Err(invalid(
-                "admitted recovery does not grant SQLite rollback recovery",
-            ));
-        }
-        let access = admitted::inspection_access(
-            &store,
-            family,
-            _lock,
-            metadata,
-            pin,
-            boundaries,
-            binding.clone(),
-        )?;
-        return access.run(|access| {
-            requested_pin.verify_path_identity()?;
-            if read_marker(&requested)? != store.marker || read_marker(&store.root)? != store.marker
-            {
-                return Err(invalid(
-                    "projection identity changed during admitted inspection",
-                ));
-            }
-            let reasons = admitted::inspection_reasons(access)?;
-            access.verify()?;
-            requested_pin.verify_path_identity()?;
-            Ok(result(&store, binding, reasons))
-        });
-    }
-    if recover && family.is_some() {
-        // Establish ordinary ownership from the complete private database on
-        // a strictly read-only connection, while the bound owner/lifecycle
-        // locks and both filesystem pins are held. A private hot journal cannot
-        // reveal its backend and must refuse before any writable fallback.
-        // Family catalog admission itself also refuses hot journals because
-        // their version and exact-installation state cannot be read safely.
-        // Nonshared legacy worktrees have no provider backend and retain their
-        // explicit recovery path.
-        drop(database::read_owner_readonly(
-            &path.join(DATABASE),
-            &store.marker,
-            &pin,
-        )?);
+    database::require_known_file(&held.database)?;
+    let verify = || -> Result<()> {
+        caller.verify_path_identity()?;
+        held.verify()
+    };
+    if recover && held.family.is_some() {
+        // Validate the complete private database on a strictly read-only
+        // connection, while the bound owner/lifecycle locks and both filesystem
+        // pins are held. A hot journal hides the schema version and staged
+        // content, privately and in the family catalog, so both refuse before
+        // any writable fallback. Only a checkout alone has an explicit
+        // rollback path.
+        database::validate(&held.connect(false)?, &store.marker)?;
         verify()?;
     }
     let mut reasons = Vec::new();
-    if let Some(lease) = &family {
-        let catalog = match lease.inspection_catalog(recover) {
-            Err(e) if !recover && database::readonly_rollback(&e) => {
-                verify()?;
-                return Ok(result(
-                    &store,
-                    binding.clone(),
-                    vec![ProjectionRecoveryReason::FamilyRollback],
-                ));
-            }
-            other => other?,
-        };
-        let (bytes, state, registered_path, identity): (Vec<u8>, String, String, String) =
-            catalog.connection.query_row(
-                "SELECT marker,state,metadata_path,database_identity FROM worktrees WHERE id=?1 AND length(marker)<=65536",
-                [store.identity().worktree_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-        if bytes != store.marker.bytes()?
-            || Path::new(&registered_path) != path
-            || identity != pin.identity()
-            || !matches!(state.as_str(), "ready" | "initializing")
-        {
-            return Err(invalid("Worktree registration differs from locator"));
-        }
-        if state == "initializing" {
-            reasons.push(ProjectionRecoveryReason::Initializing);
-        }
-    }
-    let read = || -> Result<rusqlite::Connection> {
-        if recover && family.is_none() {
-            database::read_owner_with_recovery(&path.join(DATABASE), &store.marker, &pin)
-        } else {
-            let c = database::connect(&path.join(DATABASE), false)?;
-            database::validate(&c, &store.marker)?;
-            Ok(c)
-        }
-    };
-    let c = match read() {
+    match held.is_ready() {
+        Ok(true) => {}
+        Ok(false) => reasons.push(ProjectionRecoveryReason::Initializing),
         Err(e) if !recover && database::readonly_rollback(&e) => {
-            reasons.push(ProjectionRecoveryReason::WorktreeRollback);
             verify()?;
-            return Ok(result(&store, binding.clone(), reasons));
+            reasons.push(ProjectionRecoveryReason::FamilyRollback);
+            return Ok(result(&store, binding, reasons));
+        }
+        Err(e) => return Err(e),
+    }
+    let c = match read_owner(&held, &store.marker, recover && held.family.is_none()) {
+        Err(e) if !recover && database::readonly_rollback(&e) => {
+            verify()?;
+            reasons.push(ProjectionRecoveryReason::WorktreeRollback);
+            return Ok(result(&store, binding, reasons));
         }
         other => other?,
     };
-    verify_boundaries(&store.root, &store.marker, &metadata, &pin)?;
-    if store.marker.import_digest.is_some() {
-        let imported: bool =
-            c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
-                r.get(0)
-            })?;
-        let ready: Option<bool> = c
-            .query_row(
-                "SELECT ready FROM projection_conversion WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if imported {
-            conversion::provenance(&c, &store)?;
-            if ready.is_none() { return Err(invalid("conversion receipt missing")); }
-        } else if ready.is_some() || !reasons.contains(&ProjectionRecoveryReason::Initializing)
-            || database::current(&c)?.generation != 0
-            || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_captures) OR EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal)", [], |r| r.get::<_, bool>(0))?
-        {
-            return Err(invalid("unverified conversion bootstrap; retain data and restore backup"));
-        }
-        if ready != Some(true) {
-            reasons.push(ProjectionRecoveryReason::Conversion);
-        }
+    verify()?;
+    if conversion_pending(&c, &store, &reasons)? {
+        reasons.push(ProjectionRecoveryReason::Conversion);
     }
     validate_platform(&database::current(&c)?.snapshot)?;
-    let filesystem: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM projection_install) OR EXISTS(SELECT 1 FROM projection_refresh_pending) OR EXISTS(SELECT 1 FROM projection_namespace_pending) OR EXISTS(SELECT 1 FROM projection_restore_pending) OR EXISTS(SELECT 1 FROM projection_rebase_pending)", [], |r| r.get(0))?;
-    let publication: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_publication_pending)",
-        [],
-        |r| r.get(0),
-    )?;
+    let filesystem = journal::files_pending(&c)?;
+    let publication = journal::publication_pending(&c)?;
     if filesystem {
         reasons.push(ProjectionRecoveryReason::FilesystemOperation);
     }
@@ -259,7 +125,52 @@ fn inspect(
         reasons.push(ProjectionRecoveryReason::Reservation);
     }
     verify()?;
-    Ok(result(&store, binding.clone(), reasons))
+    Ok(result(&store, binding, reasons))
+}
+
+/// Reads the private database; `rollback` first recovers a hot journal.
+fn read_owner(held: &Held, marker: &Marker, rollback: bool) -> Result<rusqlite::Connection> {
+    if rollback {
+        return database::read_owner_with_recovery(&held.database_path(), marker, &held.database);
+    }
+    let c = held.connect(false)?;
+    database::validate(&c, marker)?;
+    Ok(c)
+}
+
+/// Whether a conversion made this checkout and is not finished. Before its
+/// source is copied, the member may hold nothing else.
+fn conversion_pending(
+    c: &rusqlite::Connection,
+    store: &ProjectionStore,
+    reasons: &[ProjectionRecoveryReason],
+) -> Result<bool> {
+    if store.marker.import_digest.is_none() {
+        return Ok(false);
+    }
+    let imported: bool =
+        c.query_row("SELECT EXISTS(SELECT 1 FROM projection_imports)", [], |r| {
+            r.get(0)
+        })?;
+    let ready: Option<bool> = c
+        .query_row(
+            "SELECT ready FROM projection_conversion WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if imported {
+        conversion::provenance(c, store)?;
+        let ready = ready.ok_or_else(|| invalid("conversion receipt missing"))?;
+        return Ok(!ready);
+    }
+    if ready.is_some() || !reasons.contains(&ProjectionRecoveryReason::Initializing)
+        || database::current(c)?.generation != 0
+        || c.query_row("SELECT EXISTS(SELECT 1 FROM projection_captures) OR EXISTS(SELECT 1 FROM projection_claims) OR EXISTS(SELECT 1 FROM projection_preparations) OR EXISTS(SELECT 1 FROM projection_budgets) OR EXISTS(SELECT 1 FROM projection_prejournal)", [], |r| r.get::<_, bool>(0))?
+    {
+        return Err(invalid("unverified conversion bootstrap; retain data and restore backup"));
+    }
+    Ok(true)
 }
 
 /// Discovery only: an outstanding reservation or prejournal is not permission

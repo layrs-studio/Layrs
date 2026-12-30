@@ -1,7 +1,7 @@
-# 0025 — Rooms : espaces de travail légers, virtuels par défaut
+# 0025 — Rooms : espaces de travail légers
 
-Date : 4 novembre 2026. Statut : décision produit acquise, implémentation par
-phases (voir plus bas). Remplace le terme « Worktree » dans le produit.
+Date : 4 novembre 2026, révisé le 25 décembre 2026. Statut : accepté. Remplace le
+terme « Worktree » dans le produit.
 
 ## Nom
 
@@ -21,8 +21,7 @@ particulier une par agent :
   (par défaut la Layer source).
 - **Une Room se présente comme un dossier complet** : l'agent lit, écrit, compile
   et teste normalement. Les outils ne voient jamais un dossier partiel.
-- **Par défaut une Room est physique** (conseil s10, 2026-11-09 ; avant :
-  virtuelle) : un dossier réel complet, lu comme n'importe quel dossier.
+- **Par défaut une Room est physique** : un dossier réel complet, lu comme n'importe quel dossier.
   `--virtual` crée une Room virtuelle (VFS) : ses fichiers apparaissent à la
   lecture, remplis depuis le Store. Chaque ouverture d'un placeholder in-sync
   coûte ~0,04 ms de plus qu'un fichier ordinaire (~0,4 s par lecture de
@@ -33,7 +32,7 @@ particulier une par agent :
 - **Emplacement par défaut hors de l'arbre du projet** : sous Windows
   `%LOCALAPPDATA%\Layrs\rooms\<Space>\<Room>` (hors OneDrive, chemin court, pas
   d'imbrication de racines de synchronisation) ; Linux
-  `$XDG_DATA_HOME/layrs/rooms/…` ; macOS `~/Library/Application Support/Layrs/rooms/…`.
+  `$XDG_DATA_HOME/layrs/rooms/…`.
   Le registre des Rooms vit dans `.layrs/rooms/`. Les outils qui parcourent le
   projet principal ne voient donc jamais les Rooms.
 - **Commandes** : `layrs room new NOM [--virtual]` (affiche le chemin), `room list`,
@@ -46,22 +45,30 @@ particulier une par agent :
 - Les garanties de la ADR 0024 et des contrats de matérialisation restent
   entières : aucun octet servi ou admis sans correspondre à son identifiant de
   contenu ; aucune écriture utilisateur perdue ou déplacée sans preuve.
-- Durabilité « comme git » pour les fichiers projetés depuis le Store (décision
-  du 4 novembre 2026) : un fichier abîmé par une coupure apparaît comme une
+- Durabilité « comme git » pour les fichiers projetés depuis le Store : un fichier abîmé par une coupure apparaît comme une
   modification et se restaure depuis l'historique.
-- Avance rapide sous le contrat de git (décision du 17 novembre 2026,
-  `materialize::direct`) : ni journal ni fsync ; un arrêt brutal peut laisser
+- Avance rapide sous le contrat de git (`materialize::direct`) : ni journal ni fsync ; un arrêt brutal peut laisser
   le dossier en partie à jour, `status` le montre, rien n'est perdu dans le
   Store. Chaque chemin touché a été prouvé égal à sa base avant (vérification
   préalable) ; un original est déplacé de côté puis prouvé de nouveau là, sous
   scellé (identité, longueur, date) ; un original changé entre-temps revient
   à sa place et l'opération refuse ; un refus avant toute installation remet
-  chaque original à sa place et nomme ceux qu'il n'a pas pu remettre (conseil
-  s21).
+  chaque original à sa place et nomme ceux qu'il n'a pas pu remettre.
+  L'écriture suivante remet d'abord en place chaque original que la tentative
+  arrêtée avait déplacé et que rien n'a remplacé. La même avance rapide
+  relancée termine alors le travail : un chemin déjà à son état final ne
+  l'arrête pas ; tout autre contenu est refusé et nommé, comme un fichier suivi
+  que l'utilisateur a supprimé. Du dossier de la tentative arrêtée s'effacent
+  ensuite les originaux que le Store possède, contenu et mode ; tout autre
+  fichier y reste.
 - `room drop` refuse une Room dont des changements ne sont ni capturés ni
   fusionnés, sauf `--force` qui capture d'abord : rien de ce que la capture
-  voit n'est effacé sans avoir été conservé dans le Store. Une réécriture qui
-  garde exactement taille et dates n'est vue, comme dans git, que par
+  voit n'est effacé sans avoir été conservé dans le Store. La réponse donne le
+  dernier Step : le Layer cible de la fusion y mène, ou celui de la Room si
+  rien n'a été fusionné. Si la Room n'est plus dans son dossier (supprimé,
+  déplacé ou remplacé à la main), `--force` la ferme sur son dernier Step
+  capturé et laisse ce qui se trouve à cet endroit. Une réécriture qui garde
+  exactement taille et dates n'est vue, comme dans git, que par
   `room drop --full` (voir « Garde-fous » et « Limites assumées »).
   `--full` ne change que la vérification du contenu capturé : il ne lève
   pas le filtrage de `.layrsignore`. Or le `drop` efface tout le dossier :
@@ -75,8 +82,7 @@ particulier une par agent :
   de contrôle `.layrs` validée est exemptée) ; un hôte plus ancien qui ne le
   dit pas est arrêté puis remplacé, et sans réponse le `drop` refuse.
 - `room merge` fusionne la dernière Step capturée de la Room, lue dans
-  l'Opération active de son Worktree, sans lire ses fichiers (conseil s13 Q4,
-  2026-11-12, comme git fusionne le dernier commit d'une branche) : une
+  l'Opération active de son Worktree, sans lire ses fichiers : une
   modification de la Room qui n'a pas été capturée reste dans la Room et la
   sortie le rappelle ; `room merge --capture` capture d'abord la Room (le
   comportement d'avant). `room drop` continue de protéger ce qui n'est ni
@@ -84,8 +90,7 @@ particulier une par agent :
   `room merge` n'a rien à fusionner mais enregistre cette fusion si la Room
   l'ignorait (fusion interrompue avant d'être notée) ; `--preview`
   n'écrit rien.
-- `room merge` ne capture jamais le dossier du projet (conseil s10,
-  2026-11-09, comme la fusion de git) : une modification de travail sur un
+- `room merge` ne capture jamais le dossier du projet : une modification de travail sur un
   chemin que la fusion n'écrit pas est conservée telle quelle, sans être
   enregistrée ; un chemin que la fusion écrit doit encore avoir son contenu de
   base, prouvé juste avant son remplacement, sinon la fusion refuse avant
@@ -96,7 +101,7 @@ particulier une par agent :
 - Le statut et la capture d'une Room virtuelle sont en O(changements) : un
   fichier jamais modifié reste identique à sa base sans être relu.
 
-## Détection des changements (décision du 4 novembre 2026)
+## Détection des changements
 
 Une Room reconnaît un fichier inchangé **sans le relire**, avec un contrat
 « comme git ». La preuve dépend du type d'entrée :
@@ -114,7 +119,11 @@ Une Room reconnaît un fichier inchangé **sans le relire**, avec un contrat
   ce contenu a été prouvé. Le fichier est inchangé si la clé stat énumérée est
   identique et si sa date de modification précède cet instant d'au moins une
   marge. Sinon il est « racy » comme dans git et il est relu. La marge vaut
-  100 ms sur NTFS/ReFS et 2 s ailleurs.
+  100 ms sur NTFS/ReFS et 2 s ailleurs. Elle doit dépasser la finesse des dates
+  du volume plus un battement d'horloge du noyau (10 ms au plus), dont une
+  date peut retarder. ext4, btrfs, xfs et tmpfs datent à la nanoseconde, mais
+  ext4 date à la seconde quand ses inodes font 128 octets (ext3, petits
+  volumes) : 1 s n'y suffit pas, et rien ne le distingue par son nom.
 - **Tout le reste** est relu et haché comme aujourd'hui.
 
 L'index est un cache :
@@ -123,8 +132,8 @@ L'index est un cache :
   dérivés (`metadata/derived.sqlite3`). Une commande relit ce que la
   précédente vient d'écrire, et sur une machine dont l'antivirus analyse en
   temps réel, ouvrir un fichier de données fraîchement écrit coûte ~5 ms de
-  plus qu'une page de cette base (mesuré en novembre 2026). Contrat de cette
-  base (conseil s12) :
+  plus qu'une page de cette base. Contrat de cette
+  base :
   - chaque valeur garde son encodage, sa liaison et sa somme de contrôle ; la
     base n'est qu'un conteneur. Elle y est rangée compressée (une trame zstd
     qui déclare sa taille, bornée avant d'être décompressée ; version 2 de la
@@ -132,7 +141,7 @@ L'index est un cache :
     tiers ;
   - écritures sans synchronisation, journal en mémoire : ce cache ne crée
     jamais d'autre fichier que la base. Toute connexion passe par un VFS qui
-    n'ouvre que le fichier de base (conseil s13 Q7) : un journal, un `-wal`
+    n'ouvre que le fichier de base : un journal, un `-wal`
     ou un `-shm` posé à côté (planté, ou d'un autre programme) n'est jamais
     vu, rejoué, ouvert ni supprimé. Les lecteurs ouvrent en lecture seule une
     base en mode retour arrière, vérifient le schéma puis lisent dans une
@@ -153,7 +162,7 @@ L'index est un cache :
     vide et remplacée à la prochaine écriture ; un index illisible parce que
     la base est occupée ou plus récente est lu vide et n'est jamais réécrit
     par-dessus ;
-  - la base du Store suit la même règle (conseil s13 Q7) : ses écrivains
+  - la base du Store suit la même règle : ses écrivains
     passent par le même VFS, qui n'ouvre que la base et son `-wal` (chacun à
     un seul lien), ne voit jamais de journal de retour arrière, et prennent
     `locking_mode=EXCLUSIVE` avant leur première lecture (index du WAL en
@@ -162,8 +171,7 @@ L'index est un cache :
     `SQLITE_OPEN_NOFOLLOW` (SQLite refuse un chemin dont la résolution suit
     un lien), et le VFS refuse un nom qui est un lien *avant* que SQLite ne
     l'ouvre (sous Unix, SQLite change le mode d'un `-wal` vide qu'il ouvre ;
-    sous Windows, il crée la cible absente d'un `-wal` lié) (conseil s15
-    r1). Une base ou un `-wal` vide qui partage son fichier avec un autre
+    sous Windows, il crée la cible absente d'un `-wal` lié). Une base ou un `-wal` vide qui partage son fichier avec un autre
     lien (sauvegarde par liens physiques, `cp -al`) reçoit d'abord un
     fichier à lui : la base est copiée, synchronisée et renommée sur son nom,
     le nom du `-wal` vide est retiré, un `-wal` qui contient des trames est
@@ -176,7 +184,7 @@ L'index est un cache :
     la base n'est cohérente que si personne n'écrit par l'autre lien
     pendant ce temps : un tel `-wal` n'existe qu'après un arrêt brutal ou
     pendant qu'un écrivain le tient, et deux Stores liés en écriture en même
-    temps ne sont pas une configuration prise en charge, conseil s16 r3).
+    temps ne sont pas une configuration prise en charge).
     Ces garanties couvrent
     `layrs.sqlite3` et `derived.sqlite3`, pas encore les autres bases ni le
     fichier de verrou. Un `-wal` planté *avec des trames valides*
@@ -192,7 +200,11 @@ L'index est un cache :
   exclusive. Une création à neuf (Room physique) tient chaque fichier écrit
   jusqu'à ce que la marge de dates du volume soit passée, puis compare
   l'énumération aux métadonnées prises par le handle d'écriture : la preuve,
-  datée de ce moment, n'est pas « racy » (conseil s11).
+  datée de ce moment, n'est pas « racy ». Sous Unix, où aucun
+  handle n'exclut les autres écrivains, elle donne à chaque fichier une date de
+  modification antérieure de deux marges au début de l'écriture, prend ses
+  métadonnées, puis relit et hache le fichier : toute écriture ultérieure porte
+  une autre date, et la preuve n'est pas « racy » non plus.
 
 Limites assumées, comme git :
 
@@ -209,7 +221,7 @@ Garde-fous :
   vérification complète (une passe qui retrouve exactement la base suffit,
   sinon deux passes égales). Une
   Room physique fait confiance à son index de changements comme git à son
-  index (conseil s10, 2026-11-09) : une entrée prouvée dont les métadonnées
+  index : une entrée prouvée dont les métadonnées
   sont identiques et qui n'est pas « racy » n'est pas relue ; les autres le
   sont. Une réécriture qui garde exactement taille et dates n'est donc vue,
   comme dans git, que par `room drop --full`, qui relit et hache tout le
@@ -230,20 +242,23 @@ Garde-fous :
   identités du Store et de ses métadonnées) : un autre projet installé à ce
   chemin n'est ni capturé ni supprimé, `--force` compris. L'identité du
   dossier lie ensuite le renommage et la purge à ce dossier-là ;
-- le dossier supprimé est d'abord renommé à côté (instantané), puis listé
-  là : une entrée apparue depuis la capture qu'aucune Step ne garde (fichier
-  ignoré ou nouveau) refuse le `drop`, sauf `--discard-ignored`. Le Worktree
+- le dossier supprimé est d'abord renommé à côté (instantané), puis relu là
+  comme par la capture qui vient de finir : un fichier dont l'index garde les
+  dates et la taille n'est pas rouvert. Un fichier modifié ou créé depuis
+  refuse le `drop`, `--discard-ignored` compris ; une entrée ignorée le
+  refuse aussi, sauf `--discard-ignored`. Le Worktree
   n'est retiré qu'ensuite : un refus remet le dossier à sa place et garde la
   Room. Une retraite publiée puis en échec (synchronisation des métadonnées)
   reste acquise : le dossier reste à côté et le `drop` demande d'être
-  relancé. Le dossier est enfin effacé par un processus détaché, qui vérifie
-  son identité juste avant chaque suppression. Sous Windows, il le tient
-  ouvert sans partage de suppression de cette vérification jusqu'à ce que
-  son contenu soit effacé : il ne peut être ni renommé ni remplacé, et seul
-  un dossier vide est ensuite retiré par son chemin. Unix ne permet pas de
-  retenir le nom d'un dossier : la purge s'y fie au nom privé du dossier mis
-  à côté. Si un handle ouvert empêche
-  le renommage, rien n'est effacé et le `drop` échoue. Un `drop` interrompu
+  relancé. Le dossier est enfin effacé par un processus détaché, qui l'ouvre
+  et vérifie son identité avant d'effacer son contenu. Sous Windows, il le
+  tient ouvert sans partage de suppression : le dossier ne peut être ni
+  renommé ni remplacé. Unix ne permet pas de retenir le nom d'un dossier : le
+  contenu y est effacé par le descripteur vérifié (`openat`, `unlinkat`),
+  jamais par son chemin, et un dossier mis à sa place garde le sien. Dans les
+  deux cas, seul un dossier vide est ensuite retiré par son chemin. Si un
+  handle ouvert empêche le renommage, rien n'est effacé et le `drop` échoue.
+  Un `drop` interrompu
   se reprend en le relançant : un dossier resté à côté revient à sa place ;
   si le Worktree est déjà retiré, le dossier resté à côté qui porte son
   identité est effacé, puis la Room oubliée. Deux `drop` d'une même Room ne
@@ -270,23 +285,32 @@ Conséquences :
   d'une Step garantit déjà que toute sa clôture est présente.
 
 Le dossier principal est un Worktree comme les autres et garde lui aussi un
-index (décision du 4 novembre 2026). Un dossier existant sans index en reçoit
+index. Un dossier existant sans index en reçoit
 un vide, que sa capture suivante remplit. `layrs step --full` et
 `layrs status --full` relisent tout sans confiance dans l'index, après un outil
 qui réécrit des fichiers en conservant leur taille et leurs dates.
 
-## Découpage
+## Écrire dans un dossier
 
-1. **Surface produit** sur l'existant : `room new/list/path/merge/drop`,
-   emplacement par défaut, VFS par défaut (création VFS actuelle) ou
-   `--physical`, retrait propre d'une Room (nouvelle mutation du Store).
-2. **Room virtuelle instantanée** : population à la demande (aujourd'hui la
-   création VFS crée tous les placeholders, ~12 s à 10 000 fichiers), cycle de
-   vie de l'hôte VFS automatique (l'agent ne gère ni ticket ni processus),
-   capture en O(changements) depuis l'état des placeholders.
-3. **Autres plateformes** : Linux (FUSE ou overlay avec copie à la première
-   écriture), macOS (File Provider ou FSKit). Rien n'est annoncé supporté avant
-   qualification.
+- Une matérialisation prépare ses fichiers, écrit un journal durable, remplace les
+  fichiers, puis valide les métadonnées et la fin du journal dans une même
+  transaction. Un arrêt laisse l'ancien état avec un journal à reprendre, ou le
+  nouvel état.
+- Une petite (64 chemins, 16 Mio) tient le Store en exclusif du journal à la
+  validation. Au-delà, un bail couvre tout le dossier : il est relu dans la
+  transaction finale, et un bail expiré ne valide rien.
+- Un dossier vide se remplit avec son propre journal. Une tentative jamais validée
+  est renommée à côté, jamais effacée : elle peut contenir des fichiers de
+  l'utilisateur.
+- Une taille et une date ne prouvent jamais qu'un fichier est inchangé au moment
+  de le remplacer : son contenu est relu.
+- Une fusion en conflit exige un dossier égal à sa base. Sinon, la résoudre ou
+  l'annuler mêlerait les changements de l'utilisateur aux siens.
+- Une Room virtuelle est hybride : ses fichiers d'au plus 64 Kio sont écrits puis
+  convertis, dans un budget (`LAYRS_ROOM_WARM_BYTES`), parce qu'un placeholder
+  coûte plus à ouvrir qu'un petit fichier.
 
-Mesures de référence (10 000 fichiers, Windows, Defender actif, r215) : Room
-physique 11 s, création VFS actuelle 12 s ; 1 000 fichiers : Room physique 1,4 s.
+## À venir
+
+Les Rooms virtuelles hors de Windows : FUSE ou overlay sous Linux, File Provider ou
+FSKit sous macOS. Rien n'est annoncé avant qualification.

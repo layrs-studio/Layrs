@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { launchNativeTauriDesktop } from "./fixtures/nativeTauriDesktop";
 import { seedNativeProof } from "./fixtures/nativeProofSeed";
 import { verifyNativeCloneCancellation } from "./fixtures/nativeTransferCancellation";
-import { approveDevice } from "./fixtures/nativeDesktopConnect";
+import { signInWithDeviceCode } from "./fixtures/nativeDesktopConnect";
 import { fixtureHttp } from "./fixtures/nativeSharedClients";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
@@ -29,19 +29,23 @@ test("Desktop shared collaboration and administration use the real TLS server", 
     // Connect before choosing a destination: the catalogue must receive this session.
     await page.goto(`${desktop.desktopUrl}/#/projects/new?mode=clone`);
     await expect(page.getByLabel("Dossier", { exact: true })).toHaveValue("");
-    await page.getByLabel("Adresse du serveur", { exact: true }).fill(fixture.origin);
-    await page.getByText("Certificat d’entreprise (avancé)", { exact: true }).click();
-    await page.getByLabel("Autorité de certification (PEM)", { exact: true }).fill(fixture.caPem);
-    await page.getByRole("button", { name: "Se connecter", exact: true }).click();
-    const code = page.getByLabel("Code de connexion", { exact: true });
-    await expect(code).toBeVisible();
-    await approveDevice(fixture, (await code.textContent()) ?? "");
+    await signInWithDeviceCode(page, fixture);
     await expect(page.getByRole("list", { name: "Projets de l’équipe", exact: true }).getByRole("button", { name: /Projet de test UI/ })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByLabel("Dossier", { exact: true })).toHaveValue("");
     await page.goto(`${desktop.desktopUrl}/#/projects/${encodeURIComponent(fixture.workspaceRoot)}/changes`);
     await expect(page.getByRole("button", { name: "Créer une capture", exact: true })).toBeVisible();
     const nav = (label: string) => page.getByRole("complementary", { name: "Navigation principale" }).getByRole("link", { name: label, exact: true });
     const tab = (label: string) => page.getByRole("tab", { name: label, exact: true });
+    const restoreTeamManagement = async () => {
+      await nav("Équipe").click();
+      await tab("Équipes").click();
+      await expect(page.getByRole("button", { name: "Nouvelle équipe" })).toBeDisabled();
+      await nav("Réglages serveur").click();
+      await tab("Avancé").click();
+      await page.getByRole("button", { name: "Préparer le retour" }).click();
+      await page.getByRole("dialog", { name: /Revenir à la gestion par équipes/ }).getByRole("button", { name: "Rétablir la gestion par équipes" }).click();
+      await expect(page.getByRole("dialog", { name: /Revenir à la gestion par équipes/ })).toBeHidden();
+    };
 
     // A denied mutation keeps its preview, so another decision can be made.
     await nav("Synchronisation").click();
@@ -269,14 +273,7 @@ test("Desktop shared collaboration and administration use the real TLS server", 
     await expect(storedPreview.getByText(fixture.initialPolicySetId, { exact: true })).toBeVisible();
     await storedPreview.getByRole("button", { name: "Appliquer cette politique" }).click();
     await expect(storedPreview).toBeHidden();
-    await nav("Équipe").click();
-    await tab("Équipes").click();
-    await expect(page.getByRole("button", { name: "Nouvelle équipe" })).toBeDisabled();
-    await nav("Réglages serveur").click();
-    await tab("Avancé").click();
-    await page.getByRole("button", { name: "Préparer le retour" }).click();
-    await page.getByRole("dialog", { name: /Revenir à la gestion par équipes/ }).getByRole("button", { name: "Rétablir la gestion par équipes" }).click();
-    await expect(page.getByRole("dialog", { name: /Revenir à la gestion par équipes/ })).toBeHidden();
+    await restoreTeamManagement();
     await page.getByRole("textbox", { name: "Document JSON des règles" }).fill("{invalid");
     await expect(page.getByRole("textbox", { name: "Document JSON des règles" })).toHaveAttribute("aria-invalid", "true");
     await expect(page.getByRole("paragraph").filter({ hasText: /^JSON invalide\.$/ })).toBeVisible();
@@ -286,14 +283,7 @@ test("Desktop shared collaboration and administration use the real TLS server", 
     await expect(page.getByRole("dialog", { name: /Ajouter une politique/ })).toBeVisible();
     await page.getByRole("dialog", { name: /Ajouter une politique/ }).getByRole("button", { name: "Ajouter la politique" }).click();
     await expect(page.getByRole("dialog", { name: /Ajouter une politique/ })).toBeHidden();
-    await nav("Équipe").click();
-    await tab("Équipes").click();
-    await expect(page.getByRole("button", { name: "Nouvelle équipe" })).toBeDisabled();
-    await nav("Réglages serveur").click();
-    await tab("Avancé").click();
-    await page.getByRole("button", { name: "Préparer le retour" }).click();
-    await page.getByRole("dialog", { name: /Revenir à la gestion par équipes/ }).getByRole("button", { name: "Rétablir la gestion par équipes" }).click();
-    await expect(page.getByRole("dialog", { name: /Revenir à la gestion par équipes/ })).toBeHidden();
+    await restoreTeamManagement();
     await nav("Équipe").click();
     await tab("Équipes").click();
     await expect(page.getByRole("button", { name: "Nouvelle équipe" })).toBeEnabled();

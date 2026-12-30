@@ -1,5 +1,6 @@
 //! Real HTTPS transfer across process death/recreation; credentials remain in
 //! the child process environment, never in the durable cache or diagnostic text.
+use crate::endpoint::Endpoint;
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_core::scm::SpaceId;
 use std::{
@@ -7,10 +8,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-fn client(origin: &str, token: &str, ca: &str, cache: &Path) -> NativeRemote {
-    NativeRemote::with_trusted_ca(origin, token, ca.as_bytes())
-        .unwrap()
-        .with_download_cache(cache)
+fn client(server: &Endpoint, cache: &Path) -> NativeRemote {
+    server.remote().with_download_cache(cache)
 }
 fn records(cache: &Path) -> Vec<PathBuf> {
     let mut paths = vec![];
@@ -29,12 +28,9 @@ fn records(cache: &Path) -> Vec<PathBuf> {
     paths.sort();
     paths
 }
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     root: &Path,
-    origin: &str,
-    token: &str,
-    ca: &str,
+    server: &Endpoint,
     space: &SpaceId,
     interrupted: &AtomicUsize,
     resumed: &AtomicUsize,
@@ -44,7 +40,7 @@ pub fn run(
     std::fs::create_dir(&target).unwrap();
     interrupted.store(4, Ordering::SeqCst);
     assert!(
-        client(origin, token, ca, &cache)
+        client(server, &cache)
             .clone_into(&target, space, "Restart")
             .is_err()
     );
@@ -56,6 +52,7 @@ pub fn run(
     );
     let saved = records(&cache);
     assert!(!saved.is_empty());
+    let token = &server.token;
     let before = saved
         .iter()
         .map(|p| std::fs::read(p).unwrap())
@@ -66,7 +63,7 @@ pub fn run(
             .any(|part| part == token.as_bytes())
     }));
     assert!(
-        client(origin, "invalid-bearer-token", ca, &cache)
+        client(&server.with_token("invalid-bearer-token"), &cache)
             .clone_into(&target, space, "Unauthorized")
             .is_err()
     );
@@ -89,9 +86,9 @@ pub fn run(
         ])
         .env("LAYRS_DURABLE_CHILD_ROOT", &target)
         .env("LAYRS_DURABLE_CHILD_CACHE", &cache)
-        .env("LAYRS_DURABLE_CHILD_ORIGIN", origin)
+        .env("LAYRS_DURABLE_CHILD_ORIGIN", &server.origin)
         .env("LAYRS_DURABLE_CHILD_TOKEN", token)
-        .env("LAYRS_DURABLE_CHILD_CA", ca)
+        .env("LAYRS_DURABLE_CHILD_CA", &server.ca)
         .env("LAYRS_DURABLE_CHILD_SPACE", space.as_str())
         .output()
         .unwrap();
@@ -110,7 +107,7 @@ pub fn run(
     std::fs::create_dir(&corrupt_target).unwrap();
     interrupted.store(4, Ordering::SeqCst);
     assert!(
-        client(origin, token, ca, &cache)
+        client(server, &cache)
             .clone_into(&corrupt_target, space, "Corrupt")
             .is_err()
     );
@@ -119,12 +116,12 @@ pub fn run(
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&saved[0], bytes).unwrap();
     assert!(
-        client(origin, token, ca, &cache)
+        client(server, &cache)
             .clone_into(&corrupt_target, space, "Corrupt")
             .is_err()
     );
     assert_eq!(std::fs::read_dir(&corrupt_target).unwrap().count(), 0);
-    client(origin, token, ca, &cache)
+    client(server, &cache)
         .clone_into(&corrupt_target, space, "Fresh retry")
         .unwrap();
 
@@ -132,28 +129,20 @@ pub fn run(
     std::fs::create_dir(&epoch_target).unwrap();
     interrupted.store(4, Ordering::SeqCst);
     assert!(
-        client(origin, token, ca, &cache)
+        client(server, &cache)
             .clone_into(&epoch_target, space, "Old epoch")
             .is_err()
     );
     let saved = records(&cache);
     assert!(!saved.is_empty());
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .build()
-        .unwrap();
-    let account:serde_json::Value=http.post(format!("{origin}/v3/auth/accounts")).bearer_auth(token)
-        .json(&serde_json::json!({"login":"durable-observer@example.invalid","password":"durable fixture observer password","displayName":"Durable observer"}))
-        .send().unwrap().error_for_status().unwrap().json().unwrap();
-    http.post(format!("{origin}/v3/spaces/{space}/members"))
-        .bearer_auth(token)
-        .json(&serde_json::json!({"principalId":account["principalId"],"role":"auditor"}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    let account = server.account(
+        "durable-observer@example.invalid",
+        "durable fixture observer password",
+        "Durable observer",
+    );
+    server.grant(space, &account, "auditor");
     let start = resumed.load(Ordering::SeqCst);
-    client(origin, token, ca, &cache)
+    client(server, &cache)
         .clone_into(&epoch_target, space, "New epoch")
         .unwrap();
     assert_eq!(
@@ -177,12 +166,12 @@ pub fn child() {
     let value = |name| std::env::var(name).expect("missing durable child configuration");
     let root = value("LAYRS_DURABLE_CHILD_ROOT");
     let cache = value("LAYRS_DURABLE_CHILD_CACHE");
-    let remote = client(
+    let server = Endpoint::new(
         &value("LAYRS_DURABLE_CHILD_ORIGIN"),
         &value("LAYRS_DURABLE_CHILD_TOKEN"),
         &value("LAYRS_DURABLE_CHILD_CA"),
-        Path::new(&cache),
     );
+    let remote = client(&server, Path::new(&cache));
     let space = SpaceId::parse(value("LAYRS_DURABLE_CHILD_SPACE")).unwrap();
     assert!(
         remote.clone_into(root, &space, "After restart").is_ok(),

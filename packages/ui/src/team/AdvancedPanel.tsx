@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "../components/Button";
 import { Badge, Banner, Card, TechnicalId } from "../components/Feedback";
 import { SelectField, TextAreaField, TextField } from "../components/Field";
-import { PolicyChangeDialog, policyWasUncertain, type PreparedPolicyChange } from "./PolicyChangeDialog";
+import { PolicyChangeDialog, alreadySent, policyWasUncertain, type PreparedPolicyChange } from "./PolicyChangeDialog";
 import type { PolicyPreview, PolicyTransport } from "./types";
 import type { Directory } from "./useDirectory";
 import { useTask } from "./useTask";
@@ -10,7 +10,7 @@ import { useTask } from "./useTask";
 const HASH = /^blake3:[0-9a-f]{64}$/;
 
 /**
- * P17 · Avancé: technical references and rare policy operations (return to
+ * Avancé: technical references and rare policy operations (return to
  * team-managed rights, JSON rules, stored policy by reference). Every change
  * is a server-bound preview followed by an explicit confirmation.
  */
@@ -65,7 +65,7 @@ export function AdvancedPanel({
         title: label,
         subject: `Projet ${projectName}`,
         effects: resuming
-          ? ["Une demande identique a déjà été envoyée, mais son reçu n’a pas été confirmé. Rejouez cet aperçu exact pour connaître son résultat ; aucun nouveau changement n’est préparé."]
+          ? [alreadySent]
           : [...effects, "Ce changement peut retirer votre propre accès. Le serveur le refusera si la politique a changé entre-temps."],
         preview,
         confirmLabel,

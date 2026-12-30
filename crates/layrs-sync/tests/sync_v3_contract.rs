@@ -116,13 +116,12 @@ fn product_and_evidence_identity_vectors_are_exact() {
                 expected_byte_length,
                 expected_object_id,
             } => {
-                assert_eq!(domain, EVIDENCE_IDENTITY_DOMAIN, "{name}");
+                assert_eq!(domain, "layrs-evidence-v1", "{name}");
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(input_base64)
                     .unwrap();
-                let identity = hash_evidence_reader(bytes.as_slice()).unwrap();
-                assert_eq!(identity.byte_len, expected_byte_length, "{name}");
-                assert_eq!(identity.object_id, expected_object_id, "{name}");
+                assert_eq!(bytes.len() as u64, expected_byte_length, "{name}");
+                assert_eq!(evidence_object_id(&bytes), expected_object_id, "{name}");
             }
             HashVector::Product {
                 name,
@@ -202,24 +201,16 @@ fn product_identity_reject_vectors_are_enforced() {
 }
 
 #[test]
-fn evidence_streaming_enforces_length_limit_and_claims() {
-    use std::io::Read as _;
-    let too_large = std::io::repeat(0).take(MAX_EVIDENCE_BYTE_LEN + 1);
-    assert!(matches!(
-        hash_evidence_reader(too_large),
-        Err(EvidenceIdentityError::TooLarge { .. })
-    ));
-
-    let wrong = layrs_core::scm::ObjectId::parse(format!("blake3:{}", "f".repeat(64))).unwrap();
-    assert!(matches!(
-        verify_evidence_reader(&b"evidence"[..], &wrong, 8),
-        Err(EvidenceIdentityError::ClaimMismatch { .. })
-    ));
-    let correct = hash_evidence_reader(&b"evidence"[..]).unwrap();
-    assert!(matches!(
-        verify_evidence_reader(&b"evidence"[..], &correct.object_id, 7),
-        Err(EvidenceIdentityError::LengthMismatch { .. })
-    ));
+fn evidence_descriptors_enforce_the_length_limit() {
+    let evidence = |length| ObjectDescriptor {
+        kind: ObjectKind::Evidence,
+        object_id: evidence_object_id(b""),
+        canonical_byte_len: length,
+        encoded_byte_len: length,
+        compression: Compression::Identity,
+    };
+    assert!(evidence(MAX_EVIDENCE_BYTE_LEN).validate_v3().is_ok());
+    assert!(evidence(MAX_EVIDENCE_BYTE_LEN + 1).validate_v3().is_err());
 }
 
 #[test]
@@ -232,6 +223,7 @@ fn contract_examples_decode_into_v3_types() {
     let _: ObjectPlanResponse = parses("object-plan-response.json");
     let _: FetchPlanRequest = parses("fetch-plan-request.json");
     let _: FetchPlanResponse = parses("fetch-plan-response.json");
+    let _: StepClosureRequest = parses("step-closure-request.json");
     let _: SpaceEventPageRequest = parses("event-page-request.json");
     let _: SpaceEventPage = parses("event-page-response.json");
     let _: SpaceEventPage = parses("event-page-policy-response.json");
@@ -425,22 +417,10 @@ fn semantic_rejection_is_a_storable_receipt_without_partial_space_state() {
 }
 
 #[test]
-fn digest_mismatches_are_closed_presemantic_errors_not_receipts() {
-    let error: SyncTransactionError = parses("transaction-error.json");
-    error.validate_v3().unwrap();
-    assert_eq!(error.http_status, 409);
-    assert!(!error.receipt_created);
-
+fn a_digest_mismatch_is_never_a_receipt() {
     let mut receipt: Value = serde_json::from_str(&fixture("rejected-receipt.json")).unwrap();
     receipt["rejections"][0]["code"] = json!("idempotency_digest_mismatch");
     assert!(serde_json::from_value::<SyncTransactionReceipt>(receipt).is_err());
-
-    let mut invalid = error;
-    invalid.code = TransactionErrorCode::RequestDigestMismatch;
-    assert_eq!(
-        invalid.validate_v3().unwrap_err().code,
-        "invalid_transaction_error"
-    );
 }
 
 #[test]
@@ -452,7 +432,6 @@ fn receipt_storage_digest_and_replay_binding_are_exact() {
     .unwrap();
     assert_eq!(receipt.canonical_storage_bytes().unwrap().len(), 1552);
     assert_eq!(receipt.computed_storage_digest().unwrap(), expected);
-    assert!(receipt.verify_storage_digest(&expected).unwrap());
 
     let principal = PrincipalId::parse("principal:alexa").unwrap();
     let client = ClientId::parse("client:desktop-a").unwrap();
@@ -530,10 +509,10 @@ fn request_digest_is_domain_separated_jcs_and_stable() {
     let mut wrong = reordered;
     wrong.request_digest =
         serde_json::from_value(json!(format!("blake3:{}", "f".repeat(64)))).unwrap();
-    let error = wrong.presemantic_digest_error().unwrap().unwrap();
-    assert_eq!(error.code, TransactionErrorCode::RequestDigestMismatch);
-    assert!(!error.receipt_created);
-    error.validate_v3().unwrap();
+    assert_ne!(
+        wrong.computed_request_digest().unwrap(),
+        wrong.request_digest
+    );
 }
 
 #[test]

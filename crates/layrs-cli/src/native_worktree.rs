@@ -1,31 +1,30 @@
-use crate::{args::WorktreeCommand, error::CliError, render::Rendered};
+use crate::{
+    args::WorktreeCommand,
+    error::{CliError, error},
+    input::absolute_text,
+    render::Rendered,
+};
 use layrs_client_core::native_scm::{NativeWorkspace, WorkspaceAction, execute_workspace};
 use std::path::Path;
 
 pub(super) fn run(root: &Path, command: &WorktreeCommand) -> Result<Rendered, CliError> {
-    let path_text = |path: &Path| {
-        path.to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| CliError::usage("Worktree path must be UTF-8"))
-    };
     let action = match command {
         WorktreeCommand::List => WorkspaceAction::ListWorktrees,
         WorktreeCommand::Create { path, layer, step } => WorkspaceAction::CreateWorktree {
-            path: path_text(path)?,
+            path: absolute_text(path)?,
             layer: layer.clone(),
             step: step.clone(),
         },
         WorktreeCommand::Open { path } => WorkspaceAction::OpenWorktree {
-            path: path_text(path)?,
+            path: absolute_text(path)?,
         },
         WorktreeCommand::Resume => WorkspaceAction::ResumeWorktreeCreation,
     };
     let source = if matches!(command, WorktreeCommand::Resume) {
         // An interrupted creation may not yet be registered, so discovery
         // cannot open it. The static resume API validates the durable intent.
-        let absolute = std::path::absolute(root).map_err(error)?;
-        let mut selected = absolute.clone();
-        'ancestors: for directory in absolute.ancestors() {
+        let mut selected = root.to_path_buf();
+        'ancestors: for directory in root.ancestors() {
             for marker in [".layrs", ".layrs.reservation"] {
                 match std::fs::symlink_metadata(directory.join(marker)) {
                     Ok(_) => {
@@ -68,8 +67,4 @@ pub(super) fn run(root: &Path, command: &WorktreeCommand) -> Result<Rendered, Cl
         )
     };
     Ok(Rendered { human, data })
-}
-
-fn error(error: impl std::fmt::Display) -> CliError {
-    CliError::runtime(error.to_string())
 }

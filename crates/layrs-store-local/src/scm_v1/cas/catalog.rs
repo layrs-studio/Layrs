@@ -1,0 +1,594 @@
+//! The registered catalog: content in packs registered in SQLite
+//! (`cas_packs`), records too large for a pack as loose files registered in
+//! `loose_objects`, single-chunk Files as file records with ChunkId and
+//! manifest aliases.
+//!
+//! Committed installation is SQLite's word. A reader only ever looks into
+//! the packs and loose objects of its `RegisteredCatalog`, loaded from one
+//! SQLite snapshot: the Store's immutable read connection, or the batch
+//! transaction. A pack file without a `cas_packs` row is never present; a
+//! registered pack whose metadata digest differs from the registered one is
+//! corruption, never absence: a lookup that does not find an object while a
+//! registered pack is unreadable fails instead of answering "absent".
+use super::pack::{self, Recipe};
+use super::*;
+use layrs_core::scm::FileId;
+use rusqlite::Connection;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
+
+mod admissions;
+mod blocks;
+mod files;
+mod history;
+mod load;
+#[cfg(any(test, feature = "test-support"))]
+mod location;
+
+pub(crate) use admissions::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use blocks::blocks_read_on_this_thread;
+pub(super) use blocks::*;
+pub(crate) use history::*;
+pub(super) use load::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use location::CasLocation;
+
+/// Packs whose file records derived data may name by position
+/// (`file_record_ref`): large ones, which consolidation rarely replaces.
+const REFERENCED_PACK_RECORDS: usize = 4096;
+
+/// What a batch registered before its validation. Its validating reader reads
+/// records that are not content only from earlier registrations: without
+/// `objects` rows, the batch's own Steps and Views would otherwise look
+/// durable.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DurableHorizon {
+    /// The batch's pack: its records, and those of any later pack, are not
+    /// durable.
+    pub(crate) pack_seq: Option<i64>,
+    /// The loose objects the batch registered.
+    pub(crate) loose: HashSet<StoreObjectId>,
+}
+
+/// One copy of an object in a registered catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// Explicit record `ordinal` of registered pack `pack`.
+    Record { pack: usize, ordinal: usize },
+    /// The chunk a file record stands for.
+    Chunk { pack: usize, file: usize },
+    /// The recipe manifest a file record stands for.
+    Manifest { pack: usize, file: usize },
+    /// A loose file registered in `loose_objects`.
+    Loose,
+}
+
+#[derive(Debug)]
+pub(crate) struct RegisteredPack {
+    pub(crate) seq: i64,
+    pub(super) pack: Arc<LoadedPack>,
+}
+
+impl RegisteredPack {
+    /// Its logical objects: the length of an admission bitmap.
+    pub(crate) fn entries(&self) -> u64 {
+        self.pack.index.logical_count()
+    }
+
+    /// Its registered metadata digest.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.pack.index.digest
+    }
+
+    /// Its file name in the packs directory.
+    pub(crate) fn name(&self) -> &OsStr {
+        &self.pack.name
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LooseEntry {
+    pub(super) kind: u8,
+    pub(super) byte_length: u64,
+}
+
+/// The registered packs and loose objects of one SQLite snapshot, and the
+/// content admissions of the Spaces read from it.
+#[derive(Debug)]
+pub(crate) struct RegisteredCatalog {
+    pub(super) packs: Vec<RegisteredPack>,
+    /// Registered packs that cannot be read: (pack_seq, error).
+    pub(super) damaged: Vec<(i64, CasError)>,
+    /// The key filters of the unreadable packs whose keys row is sound.
+    pub(super) damaged_filters: HashMap<i64, super::keys::KeyFilter>,
+    /// Every `cas_packs` row of the snapshot, sound or damaged.
+    pub(super) rows: Vec<RegisteredRow>,
+    pub(super) loose: BTreeMap<[u8; 32], LooseEntry>,
+    /// FileId -> loose manifests (manifests over 1 MiB): raw manifest id and
+    /// file length.
+    loose_by_file: BTreeMap<[u8; 32], Vec<([u8; 32], u64)>>,
+    admissions: Mutex<HashMap<String, Arc<SpaceAdmissions>>>,
+    /// Last decompressed blocks, at most `RECENT_BLOCKS` and
+    /// `RECENT_BYTES`.
+    recent: Mutex<RecentBlocks>,
+    /// Pack files kept open while a bulk read holds this catalog
+    /// (`hold_pack_files`), by pack position, at most `HELD_PACKS_MAX`; closed
+    /// when the last hold ends. Opened for reading only, with every sharing
+    /// mode, so a pack retired meanwhile can still be deleted; its bytes do not
+    /// change (each block is checked against its hash, each record against
+    /// its id).
+    open_packs: Mutex<HashMap<usize, Arc<PinnedFile>>>,
+    /// Bulk reads holding this catalog's pack files.
+    holds: std::sync::atomic::AtomicUsize,
+}
+
+impl RegisteredCatalog {
+    /// The body of explicit record `ordinal` of pack `pack`, unverified.
+    fn explicit_body(&self, cas: &NativeCas, pack: usize, ordinal: usize) -> CasResult<Vec<u8>> {
+        let loaded = &self.packs[pack].pack;
+        let (_, _, location) = loaded.explicit(ordinal)?;
+        let block = self.block(cas, pack, location.block)?;
+        let body = loaded.explicit_body(&block, ordinal, |base| self.block(cas, pack, base))?;
+        Ok(body.into_owned())
+    }
+
+    /// The body of file record `file` of pack `pack`, unverified.
+    fn file_body(&self, cas: &NativeCas, pack: usize, file: usize) -> CasResult<Vec<u8>> {
+        let loaded = &self.packs[pack].pack;
+        let location = loaded.index.files.records[file].location;
+        let block = self.block(cas, pack, location.block)?;
+        Ok(pack::record_body(&block, location, &loaded.path)?.to_vec())
+    }
+
+    pub(crate) fn packs(&self) -> &[RegisteredPack] {
+        &self.packs
+    }
+
+    /// An explicit record `id` from one of the `limit` most recently
+    /// registered packs, without loading the others: its stored length and
+    /// the object, verified against `id`. `None` whenever this cannot
+    /// answer (not in those packs, one of them unreadable, any SQLite
+    /// error): the caller then reads through the whole catalog, which keeps
+    /// every rule of a complete answer. A positive answer needs no other
+    /// pack: the copy is registered and verified against its content address.
+    /// Most reads of a command are of its newest objects (a View, a Step),
+    /// so the large old packs are not even loaded for them.
+    pub(crate) fn read_recent(
+        connection: &Connection,
+        cas: &NativeCas,
+        id: &StoreObjectId,
+        limit: usize,
+    ) -> Option<CanonicalObject> {
+        let _span = crate::perf::span("cas.read_recent");
+        let raw = pack::raw_digest(id).ok()?;
+        let code = pack::kind_code(id.kind());
+        let rows = connection
+            .prepare_cached(
+                "SELECT pack_seq, name, index_digest FROM cas_packs ORDER BY pack_seq DESC LIMIT ?1",
+            )
+            .ok()?
+            .query_map([i64::try_from(limit).ok()?], registration)
+            .ok()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .ok()?;
+        let packs = PacksDirectory::default();
+        for registration in rows {
+            let row = RegisteredRow::read(connection, registration).ok()?;
+            let loaded = row.load(cas, &packs, false).ok()?;
+            let Some(ordinal) = loaded.index.explicit.find(code, &raw) else {
+                continue;
+            };
+            let read = |block| loaded.read_block(cas, block).map(Arc::new);
+            let (_, _, location) = loaded.explicit(ordinal).ok()?;
+            let block = read(location.block).ok()?;
+            let body = loaded.explicit_body(&block, ordinal, read).ok()?;
+            let object = validate_pack_record(id, &body).ok()?;
+            crate::perf::count("cas.read_recent_hit", 1);
+            return Some(object);
+        }
+        None
+    }
+
+    /// The first unreadable registered pack, if any.
+    pub(crate) fn damage(&self) -> Option<&CasError> {
+        self.damaged.first().map(|(_, error)| error)
+    }
+
+    /// `Ok(value)` when the catalog answers exactly about `keys` (the keys the
+    /// question asks): every unreadable registered pack's keys row excludes
+    /// them all. Otherwise a negative or complete answer is refused with that
+    /// pack's error: never absent, never present.
+    fn complete<T>(
+        &self,
+        keys: impl FnOnce() -> CasResult<Vec<super::keys::Key>>,
+        value: T,
+    ) -> CasResult<T> {
+        match self.unknown_to(keys)? {
+            Some(error) => Err(error.clone()),
+            None => Ok(value),
+        }
+    }
+
+    /// The error of the first unreadable pack that may hold one of `keys`
+    /// (built only when a pack is unreadable).
+    pub(crate) fn unknown_to(
+        &self,
+        keys: impl FnOnce() -> CasResult<Vec<super::keys::Key>>,
+    ) -> CasResult<Option<&CasError>> {
+        if self.damaged.is_empty() {
+            return Ok(None);
+        }
+        let keys = keys()?;
+        Ok(self
+            .damaged
+            .iter()
+            .find(|(seq, _)| {
+                self.damaged_filters
+                    .get(seq)
+                    .is_none_or(|filter| keys.iter().any(|key| filter.may_contain(key)))
+            })
+            .map(|(_, error)| error))
+    }
+
+    /// `complete`, or for a `positive` question the answer of the readable
+    /// packs alone: what they prove, where "not found" means "not proven",
+    /// never "absent". A writer then keeps or writes its own copy, and a
+    /// closure only they could prove fails.
+    fn settle<T>(
+        &self,
+        positive: bool,
+        keys: impl FnOnce() -> CasResult<Vec<super::keys::Key>>,
+        value: T,
+    ) -> CasResult<T> {
+        if positive {
+            Ok(value)
+        } else {
+            self.complete(keys, value)
+        }
+    }
+
+    /// Every copy of `id` in this catalog, packs in registration order then
+    /// a loose file.
+    pub(crate) fn placements(&self, id: &StoreObjectId) -> CasResult<Vec<Placement>> {
+        let digest = pack::raw_digest(id)?;
+        let code = pack::kind_code(id.kind());
+        let mut found = Vec::new();
+        for (pack, registered) in self.packs.iter().enumerate() {
+            let loaded = &registered.pack;
+            if let Some(ordinal) = loaded.index.explicit.find(code, &digest) {
+                found.push(Placement::Record { pack, ordinal });
+            }
+            match id.kind() {
+                StoreObjectKind::ChunkRaw => {
+                    if let Some(file) = loaded.index.files.find_chunk(&digest) {
+                        found.push(Placement::Chunk { pack, file });
+                    }
+                }
+                StoreObjectKind::FileManifest => {
+                    for file in loaded.index.files.manifest_candidates(&digest) {
+                        if loaded.alias_manifest_digest(file)? == digest {
+                            found.push(Placement::Manifest { pack, file });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self
+            .loose
+            .get(&digest)
+            .is_some_and(|entry| entry.kind == code)
+        {
+            found.push(Placement::Loose);
+        }
+        Ok(found)
+    }
+
+    /// Whether some copy of `id` is registered (never content proof).
+    pub(crate) fn contains(&self, id: &StoreObjectId) -> CasResult<bool> {
+        self.contains_with(id, false)
+    }
+
+    /// `placements`, but the copies `horizon` excludes.
+    fn durable_placements(
+        &self,
+        id: &StoreObjectId,
+        horizon: &DurableHorizon,
+    ) -> CasResult<Vec<Placement>> {
+        let mut placements = self.placements(id)?;
+        placements.retain(|placement| match placement {
+            Placement::Record { pack, .. }
+            | Placement::Chunk { pack, .. }
+            | Placement::Manifest { pack, .. } => horizon
+                .pack_seq
+                .is_none_or(|seq| self.packs[*pack].seq < seq),
+            Placement::Loose => !horizon.loose.contains(id),
+        });
+        Ok(placements)
+    }
+
+    /// `contains_with`, from the registrations before `horizon`.
+    pub(crate) fn contains_before(
+        &self,
+        id: &StoreObjectId,
+        positive: bool,
+        horizon: &DurableHorizon,
+    ) -> CasResult<bool> {
+        if self.durable_placements(id, horizon)?.is_empty() {
+            return self.settle(positive, || object_keys(id), false);
+        }
+        Ok(true)
+    }
+
+    /// `read_with`, from the registrations before `horizon`.
+    pub(crate) fn read_before(
+        &self,
+        cas: &NativeCas,
+        id: &StoreObjectId,
+        positive: bool,
+        horizon: &DurableHorizon,
+    ) -> CasResult<Option<CanonicalObject>> {
+        let placements = self.durable_placements(id, horizon)?;
+        self.read_placements(cas, id, positive, placements)
+    }
+
+    /// `contains`, `positive` as in `settle`.
+    pub(crate) fn contains_with(&self, id: &StoreObjectId, positive: bool) -> CasResult<bool> {
+        if self.placements(id)?.is_empty() {
+            return self.settle(positive, || object_keys(id), false);
+        }
+        Ok(true)
+    }
+
+    /// Stored byte length of `id`'s first copy, from metadata only: the
+    /// canonical length, except a binary body (a Tree, Step or View), which
+    /// expands when decoded.
+    pub(crate) fn stored_length(&self, id: &StoreObjectId) -> CasResult<Option<u64>> {
+        let Some(placement) = self.placements(id)?.into_iter().next() else {
+            return self.complete(|| object_keys(id), None);
+        };
+        self.placement_length(id, placement).map(Some)
+    }
+
+    fn placement_length(&self, id: &StoreObjectId, placement: Placement) -> CasResult<u64> {
+        Ok(match placement {
+            Placement::Record { pack, ordinal } => {
+                let (_, _, location) = self.packs[pack]
+                    .pack
+                    .index
+                    .explicit
+                    .get(ordinal)
+                    .ok_or_else(|| corruption(id, "pack record vanished"))?;
+                u64::from(location.length)
+            }
+            Placement::Chunk { pack, file } => u64::from(
+                self.packs[pack].pack.index.files.records[file]
+                    .location
+                    .length,
+            ),
+            Placement::Manifest { pack, file } => encode_object(&CanonicalObject::FileManifest(
+                self.packs[pack].pack.alias_manifest(file)?,
+            ))?
+            .len() as u64,
+            Placement::Loose => self
+                .loose
+                .get(&pack::raw_digest(id)?)
+                .map(|entry| entry.byte_length)
+                .ok_or_else(|| corruption(id, "loose object vanished"))?,
+        })
+    }
+
+    /// The body of a pack placement (an explicit record or the chunk a file
+    /// record stands for), unverified; `None` for other placements.
+    pub(super) fn placement_body(
+        &self,
+        cas: &NativeCas,
+        placement: Placement,
+    ) -> CasResult<Option<Vec<u8>>> {
+        match placement {
+            Placement::Record { pack, ordinal } => self.explicit_body(cas, pack, ordinal).map(Some),
+            Placement::Chunk { pack, file } => self.file_body(cas, pack, file).map(Some),
+            Placement::Manifest { .. } | Placement::Loose => Ok(None),
+        }
+    }
+
+    pub(super) fn read_placement(
+        &self,
+        cas: &NativeCas,
+        id: &StoreObjectId,
+        placement: Placement,
+    ) -> CasResult<CanonicalObject> {
+        match placement {
+            Placement::Record { pack, ordinal } => {
+                validate_pack_record(id, &self.explicit_body(cas, pack, ordinal)?)
+            }
+            Placement::Chunk { pack, file } => {
+                let loaded = &self.packs[pack].pack;
+                let record = loaded.index.files.records[file];
+                let (_, chunk_id) = loaded.alias_ids(file)?;
+                let object = validate_file_record_chunk(
+                    chunk_id,
+                    &self.file_body(cas, pack, file)?,
+                    record.recipe,
+                )?;
+                if &object.object_id() != id {
+                    return Err(CasError::IdMismatch {
+                        expected: id.clone(),
+                        actual: object.object_id().to_string(),
+                    });
+                }
+                Ok(object)
+            }
+            Placement::Manifest { pack, file } => {
+                let manifest = self.packs[pack].pack.alias_manifest(file)?;
+                let actual = StoreObjectId::FileManifest(manifest.id().clone());
+                if &actual != id {
+                    return Err(CasError::IdMismatch {
+                        expected: id.clone(),
+                        actual: actual.to_string(),
+                    });
+                }
+                Ok(CanonicalObject::FileManifest(manifest))
+            }
+            Placement::Loose => {
+                let entry = self
+                    .loose
+                    .get(&pack::raw_digest(id)?)
+                    .copied()
+                    .ok_or_else(|| corruption(id, "loose object vanished"))?;
+                let object = cas.read_loose(id).map_err(|error| match error {
+                    CasError::NotFound { .. } => {
+                        corruption(id, "registered loose object is missing")
+                    }
+                    other => other,
+                })?;
+                if encode_object(&object)?.len() as u64 != entry.byte_length {
+                    return Err(corruption(id, "loose object length differs from its row"));
+                }
+                Ok(object)
+            }
+        }
+    }
+
+    /// The first copy of `id` that verifies against `id`. `Ok(None)` when no
+    /// copy is registered (and the catalog is complete); when every copy
+    /// fails, the first error.
+    pub(crate) fn read(
+        &self,
+        cas: &NativeCas,
+        id: &StoreObjectId,
+    ) -> CasResult<Option<CanonicalObject>> {
+        self.read_with(cas, id, false)
+    }
+
+    /// `read`, `positive` as in `settle`.
+    pub(crate) fn read_with(
+        &self,
+        cas: &NativeCas,
+        id: &StoreObjectId,
+        positive: bool,
+    ) -> CasResult<Option<CanonicalObject>> {
+        let placements = self.placements(id)?;
+        self.read_placements(cas, id, positive, placements)
+    }
+
+    fn read_placements(
+        &self,
+        cas: &NativeCas,
+        id: &StoreObjectId,
+        positive: bool,
+        placements: Vec<Placement>,
+    ) -> CasResult<Option<CanonicalObject>> {
+        if placements.is_empty() {
+            return self.settle(positive, || object_keys(id), None);
+        }
+        let mut first_error = None;
+        for placement in placements {
+            match self.read_placement(cas, id, placement) {
+                Ok(object) => return Ok(Some(object)),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| corruption(id, "no readable copy")))
+    }
+
+    /// Streams a verified chunk: a pack copy is verified before `consume`
+    /// sees it; a loose file is streamed and verified as it is read.
+    pub(crate) fn stream_chunk(
+        &self,
+        cas: &NativeCas,
+        chunk_id: &ChunkId,
+        consume: &mut impl FnMut(&[u8]),
+    ) -> CasResult<u64> {
+        let id = StoreObjectId::ChunkRaw(chunk_id.clone());
+        let placements = self.placements(&id)?;
+        if placements.is_empty() {
+            self.complete(|| object_keys(&id), ())?;
+            return Err(CasError::NotFound {
+                kind: StoreObjectKind::ChunkRaw,
+                id: chunk_id.to_string(),
+            });
+        }
+        let mut first_error = None;
+        for placement in placements {
+            if placement == Placement::Loose {
+                return cas.stream_loose_chunk(&id, consume);
+            }
+            match self.read_placement(cas, &id, placement) {
+                Ok(CanonicalObject::ChunkRaw(chunk)) => {
+                    consume(chunk.bytes());
+                    return Ok(chunk.byte_length());
+                }
+                Ok(_) => {
+                    first_error.get_or_insert(corruption(&id, "pack copy is not a chunk"));
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| corruption(&id, "no readable copy")))
+    }
+}
+
+/// The keys a question about object `id` asks of a pack's keys row: its
+/// explicit record, and for a chunk or a manifest the file record aliases
+/// that may stand for it (a whole chunk is named by its FileId).
+pub(super) fn object_keys(id: &StoreObjectId) -> CasResult<Vec<super::keys::Key>> {
+    use super::keys::{self, key};
+    let raw = pack::raw_digest(id)?;
+    let mut asked = vec![keys::explicit_key(pack::kind_code(id.kind()), &raw)];
+    match id.kind() {
+        StoreObjectKind::ChunkRaw => {
+            asked.push(key(keys::CHUNK_ALIAS_TAG, &raw));
+            asked.push(key(keys::FILE_RECORD_TAG, &raw));
+        }
+        StoreObjectKind::FileManifest => asked.push(key(keys::MANIFEST_ALIAS_TAG, &raw)),
+        _ => {}
+    }
+    Ok(asked)
+}
+
+/// The keys a question about File `file_id` (its manifests, its length)
+/// asks: the FileId section and the file records.
+pub(super) fn file_keys(file_id: &FileId) -> Vec<super::keys::Key> {
+    use super::keys::{self, key};
+    let raw = file_id.digest_bytes();
+    vec![
+        key(keys::FILEID_SECTION_TAG, &raw),
+        key(keys::FILE_RECORD_TAG, &raw),
+    ]
+}
+
+/// A file record's body as its chunk: named in the file domain for a `whole`
+/// record, else as any raw chunk.
+pub(super) fn validate_file_record_chunk(
+    chunk_id: ChunkId,
+    body: &[u8],
+    recipe: Recipe,
+) -> CasResult<CanonicalObject> {
+    let id = StoreObjectId::ChunkRaw(chunk_id);
+    if recipe != Recipe::Whole {
+        return validate_stored_bytes(&id, body);
+    }
+    match Chunk::whole(body.to_vec()) {
+        Ok(chunk) if StoreObjectId::ChunkRaw(chunk.id().clone()) == id => {
+            Ok(CanonicalObject::ChunkRaw(chunk))
+        }
+        Ok(chunk) => Err(CasError::IdMismatch {
+            expected: id,
+            actual: chunk.id().to_string(),
+        }),
+        Err(error) => Err(CasError::Corruption {
+            kind: StoreObjectKind::ChunkRaw,
+            id: id.to_string(),
+            reason: format!("invalid whole file chunk: {error}"),
+        }),
+    }
+}
+
+// A whole file is one record of its pack: its largest size is a record's.
+const _: () = assert!(layrs_core::scm::WHOLE_MAX_BYTES as usize <= pack::MAX_RECORD_BYTES);

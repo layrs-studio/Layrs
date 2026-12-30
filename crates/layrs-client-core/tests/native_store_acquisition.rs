@@ -1,6 +1,6 @@
 mod worktree_support;
 use layrs_client_core::native_scm::*;
-use layrs_core::scm::{OperationId, StepId};
+use layrs_core::scm::{OperationId, RepoPath, StepId};
 use layrs_store::scm::{ScmReader, ScmRepository, StoreError, StoreObjectId};
 use layrs_store_local::scm_v1::{
     NativeScmReader, NativeScmRepository, RepositoryFaultInjector, RepositoryFaultPoint,
@@ -79,14 +79,18 @@ fn held_acceptance_worker() {
         .client()
         .capture_base(workspace.worktree_id())
         .unwrap();
-    // In-memory snapshot keeps every Chunk in the batch so the real repository
-    // writer, with its AfterAllCas seam, performs the complete acceptance.
-    let (_, snapshot) = capture_checkout(
-        &root,
-        Some(state.worktree.filesystem_identity()),
-        SnapshotLimits::default(),
-    )
-    .unwrap();
+    // An in-memory snapshot keeps every Chunk in the batch, so the real
+    // repository writer, with its AfterAllCas seam, performs the complete
+    // acceptance. A checkout capture spools them outside the batch.
+    let mut folder = SnapshotBuilder::new(SnapshotLimits::default());
+    folder
+        .add_file(
+            RepoPath::parse("same.txt").unwrap(),
+            &fs::read(root.join("same.txt")).unwrap(),
+            false,
+        )
+        .unwrap();
+    let snapshot = folder.finish().unwrap();
     let CapturePlan::Change(change) = workspace
         .client()
         .prepare_capture(&base, snapshot, MutationStamp::fresh().unwrap())
@@ -98,8 +102,7 @@ fn held_acceptance_worker() {
         workspace.store_root(),
         Arc::new(HoldAfterCas(control.clone())),
     )
-    .with_store_identity(workspace.store_identity())
-    .with_metadata_identity(workspace.metadata_identity())
+    .with_identities(workspace.store_identity(), workspace.metadata_identity())
     .with_store_id(state.worktree.store_id().clone());
     repository.apply_batch(change.batch()).unwrap();
     fs::write(
@@ -145,6 +148,8 @@ fn long_acceptance_reaches_exact_cas_and_read_observes_commit() {
             secondary.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {
@@ -252,6 +257,8 @@ fn long_acceptance_reaches_exact_cas_and_read_observes_commit() {
             secondary.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {

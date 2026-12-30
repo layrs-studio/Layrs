@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import {
   accessLabel,
   captureNames,
+  captureReasonLabel,
   decisionSummary,
   decisionSuperseded,
   explainCollabError,
@@ -16,7 +18,7 @@ import {
 } from "../../packages/ui/src/collab/model";
 import { exactReviewVersion } from "../../packages/ui/src/native-review-context";
 
-// Pure presentation rules of the collaboration pages (P06–P14). Fictional data only.
+// Pure presentation rules of the collaboration pages. Fictional data only.
 const head = `blake3:${"a".repeat(64)}`;
 const second = `blake3:${"b".repeat(64)}`;
 const bootstrap = {
@@ -47,6 +49,13 @@ test("references name captures by Layer, version and marker", () => {
   expect(options.map((option) => option.label)).toContain("Refonte accueil · tête 2 sur 2");
   expect(options.filter((option) => option.group === "Versions")).toEqual([{ stepId: head, label: "Version 1.2.0", group: "Versions" }]);
   expect(projectReferences(null)).toEqual({ layers: [], markers: [], releases: [], restricted: false });
+});
+
+test("every capture reason of the engine has a label", () => {
+  const engine = readFileSync("crates/layrs-core/src/scm/repository.rs", "utf8");
+  const reasons = /pub enum CaptureReason \{([^}]+)\}/.exec(engine)![1].match(/\w+/g)!.map((name) => name.replace(/\B[A-Z]/g, "_$&").toLowerCase());
+  expect(reasons).toContain("automatic_idle");
+  expect(reasons.filter((reason) => captureReasonLabel(reason) === "motif non détaillé")).toEqual([]);
 });
 
 test("people are never invented", () => {

@@ -1,7 +1,8 @@
 //! Client assertions are append-only statements by the authenticated account.
+use super::super::space_steps::SpaceSteps;
+use super::super::transaction_plan::{Checked, refuse, reject};
 use super::*;
 use layrs_sync::v3::{Rejection, RejectionCode, SyncTransactionRequest, client_observation_id};
-use std::collections::BTreeSet;
 
 const MAX_PRINCIPAL: i64 = 10_000;
 const MAX_SPACE: i64 = 100_000;
@@ -12,9 +13,6 @@ pub(crate) struct PreparedAssertion {
     observation: StepObservation,
     canonical: String,
     existing: bool,
-}
-fn reject(code: RejectionCode, message: &str) -> Rejection {
-    super::super::transaction_plan::reject(code, message)
 }
 pub(crate) fn prepare(
     principal: &PrincipalContext,
@@ -36,19 +34,18 @@ pub(crate) fn prepare(
         Ok(PreparedAssertion{observation:observation.clone(),canonical,existing:false})
     }).collect()
 }
-pub(crate) fn validate_steps(
+pub(crate) async fn validate_steps(
     assertions: &[PreparedAssertion],
-    known: &BTreeSet<StepId>,
-) -> Option<Rejection> {
-    assertions
-        .iter()
-        .any(|entry| !known.contains(entry.observation.step_id()))
-        .then(|| {
-            reject(
-                RejectionCode::MissingObject,
-                "observation Step is not admitted in this Space or batch",
-            )
-        })
+    steps: &mut SpaceSteps,
+) -> Checked {
+    let observed = assertions.iter().map(|entry| entry.observation.step_id());
+    if !steps.has(observed).await? {
+        return Err(refuse(
+            RejectionCode::MissingObject,
+            "observation Step is not admitted in this Space or batch",
+        ));
+    }
+    Ok(())
 }
 
 /// Called under identity/Space locks before any accepted effects. Duplicate
@@ -58,16 +55,16 @@ pub(crate) async fn recheck(
     principal: &PrincipalContext,
     space: &SpaceId,
     assertions: &mut [PreparedAssertion],
-) -> V3StoreResult<Option<Rejection>> {
+) -> Checked {
     if assertions.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
     let ids: Vec<_> = assertions
         .iter()
         .map(|a| a.observation.id().as_str())
         .collect();
     let rows=sqlx::query("SELECT o.observation_id,o.space_id,CASE WHEN octet_length(o.canonical_record_jcs)<=4096 THEN o.canonical_record_jcs ELSE NULL END AS canonical_record_jcs,p.principal_id,p.provenance,p.record_digest FROM step_observations o LEFT JOIN layrs_collaboration.published_step_observations p ON p.observation_id=o.observation_id WHERE o.observation_id=ANY($1)")
-        .bind(&ids).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .bind(&ids).fetch_all(&mut **tx).await?;
     let existing: BTreeMap<String, _> = rows
         .into_iter()
         .map(|r| (r.get("observation_id"), r))
@@ -88,10 +85,10 @@ pub(crate) async fn recheck(
                 || row.get::<Option<String>, _>("record_digest").as_deref()
                     != Some(digest(entry.canonical.as_bytes()).as_str())
             {
-                return Ok(Some(reject(
+                return Err(refuse(
                     RejectionCode::ImmutableObjectMismatch,
                     "observation identity already has different bytes or provenance",
-                )));
+                ));
             }
             entry.existing = true;
         } else {
@@ -105,7 +102,7 @@ pub(crate) async fn recheck(
     }
     let step_ids: Vec<_> = added_by_step.keys().map(StepId::as_str).collect();
     let rows=sqlx::query("SELECT step_id,count(*) AS n FROM layrs_collaboration.published_step_observations WHERE space_id=$1 AND provenance='client_assertion' AND step_id=ANY($2) GROUP BY step_id")
-        .bind(space.as_str()).bind(&step_ids).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).bind(&step_ids).fetch_all(&mut **tx).await?;
     for row in rows {
         let step = StepId::parse(row.get::<String, _>("step_id")).map_err(|_| corrupt())?;
         let total = added_by_step.entry(step).or_default();
@@ -114,13 +111,13 @@ pub(crate) async fn recheck(
             .ok_or_else(corrupt)?;
     }
     if added_by_step.values().any(|&n| n > MAX_PER_STEP) {
-        return Ok(Some(reject(
+        return Err(refuse(
             RejectionCode::InvalidRequest,
             "client observation per-Step quota exceeded",
-        )));
+        ));
     }
     let budget=sqlx::query("SELECT count(*) AS total,count(*) FILTER (WHERE p.principal_id=$2) AS actor,COALESCE(sum(octet_length(o.canonical_record_jcs)),0)::bigint AS bytes FROM layrs_collaboration.published_step_observations p JOIN step_observations o ON o.observation_id=p.observation_id WHERE p.space_id=$1 AND p.provenance='client_assertion'")
-        .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).bind(principal.principal_id.as_str()).fetch_one(&mut **tx).await?;
     if budget
         .get::<i64, _>("total")
         .checked_add(count)
@@ -134,12 +131,12 @@ pub(crate) async fn recheck(
             .checked_add(bytes)
             .is_none_or(|v| v > MAX_ASSERTION_BYTES)
     {
-        return Ok(Some(reject(
+        return Err(refuse(
             RejectionCode::InvalidRequest,
             "client observation quota exceeded",
-        )));
+        ));
     }
-    Ok(None)
+    Ok(())
 }
 
 pub(crate) async fn insert(
@@ -153,24 +150,22 @@ pub(crate) async fn insert(
     if assertions.is_empty() {
         return Ok((vec![], vec![]));
     }
-    let received_at = server_timestamp(received_at)?;
-    let mut ordinal:i64=sqlx::query_scalar("SELECT COALESCE(max(ordinal),0) FROM layrs_collaboration.published_step_observations WHERE space_id=$1")
-        .bind(space.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
-    let mut accepted = Vec::with_capacity(assertions.len());
-    let mut inserted = Vec::new();
-    for entry in assertions {
-        let observation = &entry.observation;
-        accepted.push(observation.id().clone());
-        if entry.existing {
-            continue;
-        }
-        ordinal = ordinal.checked_add(1).ok_or_else(corrupt)?;
-        sqlx::query("INSERT INTO step_observations(observation_id,space_id,step_id,canonical_record_jcs,observed_at) VALUES($1,$2,$3,$4,$5::timestamptz)")
-            .bind(observation.id().as_str()).bind(space.as_str()).bind(observation.step_id().as_str()).bind(&entry.canonical).bind(observation.observed_at().as_str()).execute(&mut **tx).await.map_err(pg_error)?;
-        sqlx::query("INSERT INTO layrs_collaboration.published_step_observations(observation_id,space_id,step_id,principal_id,request_digest,record_digest,received_at,ordinal,provenance) VALUES($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,'client_assertion')")
-            .bind(observation.id().as_str()).bind(space.as_str()).bind(observation.step_id().as_str()).bind(principal.principal_id.as_str()).bind(request_digest.as_str()).bind(digest(entry.canonical.as_bytes()).as_str()).bind(received_at.as_str()).bind(ordinal).execute(&mut **tx).await.map_err(pg_error)?;
-        inserted.push(observation.id().clone());
-    }
+    let new: Vec<_> = assertions.iter().filter(|entry| !entry.existing).collect();
+    append(
+        tx,
+        principal,
+        space,
+        request_digest,
+        "client_assertion",
+        &new.iter()
+            .map(|entry| (&entry.observation, entry.canonical.as_str()))
+            .collect::<Vec<_>>(),
+        &server_timestamp(received_at)?,
+    )
+    .await?;
+    let ids = |entry: &PreparedAssertion| entry.observation.id().clone();
+    let mut accepted: Vec<_> = assertions.iter().map(ids).collect();
+    let mut inserted: Vec<_> = new.into_iter().map(ids).collect();
     accepted.sort();
     inserted.sort();
     Ok((accepted, inserted))

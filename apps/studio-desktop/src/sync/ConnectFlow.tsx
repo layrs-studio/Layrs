@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, ExternalLink, KeyRound, LogOut, RefreshCw } from "lucide-react";
 import { Banner, Button, Card, Spinner, TextAreaField, TextField, useToast } from "@layrs/ui";
+import { tokenPlace } from "../app/credentialStore";
 import { useRemote } from "../app/remote";
 import { hostOf, normalizeOrigin } from "../app/serverMemory";
 import { NoticeView } from "./parts";
@@ -16,11 +17,11 @@ function timeOf(timestamp: number) {
 }
 
 /**
- * P02: connect Desktop to a server with the device flow. The browser
+ * Connect Desktop to a server with the device flow. The browser
  * authorizes the device; Desktop follows the same operation. The enterprise
  * certificate lives in an advanced step, never on the daily screens.
  */
-export function ConnectFlow({ onDone, doneLabel = "Revenir au projet" }: { onDone?: () => void; doneLabel?: string }) {
+export function ConnectFlow({ onDone }: { onDone?: () => void }) {
   const remote = useRemote();
   const toast = useToast();
   const { session, login, origin, fixed } = remote;
@@ -114,8 +115,7 @@ export function ConnectFlow({ onDone, doneLabel = "Revenir au projet" }: { onDon
           <div>
             <h2>Desktop est connecté</h2>
             <p>
-              Serveur <strong>{hostOf(origin)}</strong> · compte <strong>{session.displayName || session.principalId}</strong>. Le jeton reste dans le coffre du
-              système.
+              Serveur <strong>{hostOf(origin)}</strong> · compte <strong>{session.displayName || session.principalId}</strong>. {tokenPlace(session.credentialStore)}
             </p>
           </div>
         </div>
@@ -127,7 +127,7 @@ export function ConnectFlow({ onDone, doneLabel = "Revenir au projet" }: { onDon
           {!fixed && <Button onClick={() => setEditing(true)}>Changer de serveur</Button>}
           {onDone && (
             <Button variant="primary" onClick={onDone}>
-              {doneLabel}
+              Revenir au projet
             </Button>
           )}
         </div>
@@ -177,7 +177,7 @@ export function ConnectFlow({ onDone, doneLabel = "Revenir au projet" }: { onDon
         </div>
         <p className="connect__note">
           La connexion se confirme dans votre navigateur, sur la page d’autorisation du serveur. Desktop ne demande pas votre mot de passe et garde le
-          jeton dans le coffre du système.
+          jeton sur cet ordinateur.
         </p>
       </form>
     </Card>

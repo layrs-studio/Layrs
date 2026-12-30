@@ -4,11 +4,12 @@ import { Button } from "../components/Button";
 import { Dialog } from "../components/Dialog";
 import { Avatar, Badge, Banner, EmptyState } from "../components/Feedback";
 import { TextField } from "../components/Field";
+import { When } from "../components/RelativeTime";
 import { SegmentedControl } from "../components/SegmentedControl";
 import { useToast } from "../components/Toast";
 import type { ReviewDraftIdentity } from "../native-review-drafts";
 import { decisionSummary, denied, layerName, personAvatarName, personInSentence, reviewLifecycle } from "./model";
-import { CollabError, DelayedRows, When } from "./parts";
+import { CollabError, DelayedRows } from "./parts";
 import { ProposalForm } from "./ProposalForm";
 import type { CollabCapabilities, CollabTransport, PeopleDirectory, ProjectReferences, ReviewProposal, ReviewSummary } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
@@ -18,7 +19,7 @@ export type ReviewFilter = "open" | "integrated" | "closed" | "all";
 const PAGE_SIZE = 50;
 
 /**
- * P12 — the queue of collective decisions. Counts describe the reviews loaded
+ * The queue of collective decisions. Counts describe the reviews loaded
  * so far and say so; nothing implies an assignment that does not exist.
  */
 export function ReviewList({

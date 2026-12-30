@@ -39,7 +39,8 @@ type ProjectionApi = {
   target: RemoteTarget | null;
   setTarget: (target: RemoteTarget | null) => void;
   candidateId: string;
-  history: NativeCapturedProjectionPatch[];
+  /** Null until it was read. */
+  history: NativeCapturedProjectionPatch[] | null;
   namespacePreview: NamespacePreview | null;
   directoryPreview: DirectoryPreview | null;
   restorePreview: RestorePreview | null;
@@ -83,7 +84,7 @@ export function ProjectionProvider({ children, mode = "ordinary" }: { children: 
   const [notice, setNotice] = useState<ProjectionNotice | null>(null);
   const [target, setTargetState] = useState<RemoteTarget | null>(() => rememberedTarget(root));
   const [candidateId, setCandidateId] = useState("");
-  const [history, setHistory] = useState<NativeCapturedProjectionPatch[]>([]);
+  const [history, setHistory] = useState<NativeCapturedProjectionPatch[] | null>(null);
   const [namespacePreview, setNamespacePreview] = useState<NamespacePreview | null>(null);
   const [directoryPreview, setDirectoryPreview] = useState<DirectoryPreview | null>(null);
   const [restorePreview, setRestorePreview] = useState<RestorePreview | null>(null);
@@ -152,7 +153,7 @@ export function ProjectionProvider({ children, mode = "ordinary" }: { children: 
 
   // Inside `perform` the queue is already held: read directly there.
   const status = useCallback(() => {
-    // Ordinary open can migrate a legacy source. Conversion and Diagnostic
+    // An ordinary open can settle what an interrupted operation left. Conversion and Diagnostic
     // must use read-only inspection, including refreshes after explicit recovery.
     if (modeRef.current === "inspection") return Promise.reject(new Error("Utilisez l’inspection en lecture seule de la source sur cette page."));
     return nativeProjection<NativeProjectionStatus>(root, { action: "status" });
@@ -182,7 +183,7 @@ export function ProjectionProvider({ children, mode = "ordinary" }: { children: 
     setData(null);
     setPatch(null);
     clearPreviews();
-    setHistory([]);
+    setHistory(null);
     setLastRestore("");
     setNotice(null);
     setTargetState(rememberedTarget(root));
@@ -191,7 +192,7 @@ export function ProjectionProvider({ children, mode = "ordinary" }: { children: 
       generation.current++;
     };
     // Changing read mode invalidates ordinary status without replacing the
-    // native queue or permitting inspection routes to open/migrate the source.
+    // native queue or permitting inspection routes to open the source.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [root, mode]);
 

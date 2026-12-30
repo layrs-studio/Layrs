@@ -1,9 +1,14 @@
-//! Shared CLI/Desktop remote actions. Secrets live only in the OS credential
-//! store and process memory. Authentication responses omit bearer/device codes;
+//! Shared CLI/Desktop remote actions. Secrets live only in the user's
+//! `SecretStore` and process memory. Authentication responses omit bearer/device codes;
 //! explicit administration can return newly issued service/webhook secrets once.
-use super::{NativeDevicePoll, NativeRemote, NativeWorkspace};
-use crate::secret_store::{OsSecretStore, SecretStore};
+use super::remote::{is_digest, is_plain};
+use super::{
+    transfer_control, NativeClientError, NativeDevicePoll, NativeRemote, NativeRemoteError,
+    NativeWorkspace, ReceiveReport,
+};
+use crate::secret_store::{OsSecretStore, SecretStore, SecretStoreError};
 use layrs_core::scm::{LayerId, ObjectId, SpaceId, StepId};
+use layrs_store_local::projection::{ProjectionStore, ProjectionStoreError};
 use layrs_sync::v3::LayerMutationMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -246,549 +251,516 @@ fn execute_remote_with_store(
     request: NativeRemoteRequest,
     secrets: &impl SecretStore,
 ) -> Result<Value, String> {
+    dispatch(root, request, secrets).map_err(|refusal| refusal.0)
+}
+
+/// Why an action failed, in the words that the CLI and the Desktop show.
+#[derive(Debug)]
+struct Refusal(String);
+type Answer = Result<Value, Refusal>;
+
+impl From<NativeRemoteError> for Refusal {
+    fn from(error: NativeRemoteError) -> Self {
+        Self(format!("{}: {error}", error.code()))
+    }
+}
+impl From<NativeClientError> for Refusal {
+    fn from(error: NativeClientError) -> Self {
+        Self(format!("{}: {error}", error.code()))
+    }
+}
+impl From<SecretStoreError> for Refusal {
+    fn from(error: SecretStoreError) -> Self {
+        Self(error.to_string())
+    }
+}
+impl From<ProjectionStoreError> for Refusal {
+    fn from(error: ProjectionStoreError) -> Self {
+        Self(error.to_string())
+    }
+}
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Self {
+        Self(message.into())
+    }
+}
+
+fn answer(value: impl Serialize) -> Answer {
+    serde_json::to_value(value).map_err(|_| "remote answer has no JSON form".into())
+}
+
+fn cloned(workspace: &NativeWorkspace) -> Answer {
+    let state = workspace.state()?;
+    Ok(json!({"status":"cloned","conflicted":state.conflicted(),"state":state}))
+}
+
+/// What a receive did, and what it left to do.
+fn received(workspace: &NativeWorkspace, report: &ReceiveReport) -> Answer {
+    let state = workspace.state()?;
+    let mut received = json!(report);
+    received["divergentLayers"] = json!(state.divergent_layers());
+    Ok(json!({"received":received,"conflicted":state.conflicted()}))
+}
+
+fn dispatch(root: &Path, request: NativeRemoteRequest, secrets: &impl SecretStore) -> Answer {
     validate_offline_action(&request.action)?;
     let ca = request.ca_pem.as_deref().map(str::as_bytes);
-    let anonymous = NativeRemote::unauthenticated(&request.origin, ca).map_err(remote_error)?;
-    let key = credential_key(anonymous.origin());
-    let device_key = format!("{key}:pending-device");
+    let server = NativeRemote::unauthenticated(&request.origin, ca)?;
+    let login = Login::new(secrets, server.origin());
     match request.action {
-        NativeRemoteAction::StartLogin => {
-            if !secrets.status().available {
-                return Err("OS credential store unavailable".into());
-            }
-            let device = anonymous
-                .device_start("Layrs CLI / Desktop")
-                .map_err(remote_error)?;
-            secrets
-                .set_token(&device_key, &device.device_code)
-                .map_err(|e| e.to_string())?;
-            return Ok(
-                json!({"status":"pending","userCode":device.user_code,"verificationUri":device.verification_uri,"expiresIn":device.expires_in,"interval":device.interval}),
-            );
-        }
-        NativeRemoteAction::PollLogin => {
-            let code = secrets
-                .get_token(&device_key)
-                .map_err(|e| e.to_string())?
-                .ok_or("No device login in progress for this server")?;
-            return match anonymous.device_poll(&code).map_err(remote_error)? {
-                NativeDevicePoll::Pending { interval } => {
-                    Ok(json!({"status":"pending","interval":interval}))
-                }
-                NativeDevicePoll::Authorized(session) => {
-                    secrets
-                        .set_token(&key, &session.access_token)
-                        .map_err(|e| e.to_string())?;
-                    secrets
-                        .delete_token(&device_key)
-                        .map_err(|e| e.to_string())?;
-                    Ok(
-                        json!({"status":"authorized","principalId":session.principal_id,"expiresIn":session.expires_in}),
-                    )
-                }
-            };
-        }
+        NativeRemoteAction::StartLogin => return login.start(&server),
+        NativeRemoteAction::PollLogin => return login.poll(&server),
         _ => {}
     }
-    let token = secrets
-        .get_token(&key)
-        .map_err(|e| {
-            if request.expected_principal_id.is_some() {
-                format!("remote_identity_check_failed: {e}")
-            } else {
-                e.to_string()
-            }
-        })?
-        .ok_or_else(|| {
-            if request.expected_principal_id.is_some() {
-                "remote_identity_check_failed: Sign in to this server first with remote login"
-            } else {
-                "Sign in to this server first with remote login"
-            }
-        })?;
+    let expected = request.expected_principal_id.as_deref();
+    let token = login.token().map_err(|Refusal(message)| match expected {
+        Some(_) => Refusal(format!("remote_identity_check_failed: {message}")),
+        None => Refusal(message),
+    })?;
     let remote = match ca {
-        Some(ca) => NativeRemote::with_trusted_ca(anonymous.origin(), &token, ca),
-        None => NativeRemote::new(anonymous.origin(), &token),
-    }
-    .map_err(remote_error)?;
+        Some(ca) => NativeRemote::with_trusted_ca(server.origin(), &token, ca)?,
+        None => NativeRemote::new(server.origin(), &token)?,
+    };
     // The OS credential can change between the UI's session check and this
     // request (for example, another CLI login). Check the identity using the
     // exact token already captured for the operation, before dispatching it.
-    if let Some(expected) = request.expected_principal_id.as_deref() {
-        let who = remote
-            .whoami()
-            .map_err(|error| format!("remote_identity_check_failed: {}", remote_error(error)))?;
+    if let Some(expected) = expected {
+        let who = remote.whoami().map_err(|error| {
+            let Refusal(message) = error.into();
+            Refusal(format!("remote_identity_check_failed: {message}"))
+        })?;
         if !principal_matches(expected, &who) {
             return Err(
                 "remote_principal_changed: Recheck the Desktop session before continuing".into(),
             );
         }
     }
-    match request.action {
-        NativeRemoteAction::Whoami => remote.whoami().map_err(remote_error),
-        NativeRemoteAction::ListContexts => remote.list_contexts().map_err(remote_error),
-        NativeRemoteAction::CreateOrganisation { request } => {
-            remote.create_organisation(&request).map_err(remote_error)
+    let session = Session {
+        root,
+        remote,
+        token,
+        login,
+    };
+    session.execute(request.action)
+}
+
+/// The secrets kept for one server: the token of a session, and the code of a
+/// login that waits for its confirmation.
+struct Login<'a, S> {
+    secrets: &'a S,
+    key: String,
+    device_key: String,
+}
+
+impl<'a, S: SecretStore> Login<'a, S> {
+    fn new(secrets: &'a S, canonical_origin: &str) -> Self {
+        let key = credential_key(canonical_origin);
+        Self {
+            secrets,
+            device_key: format!("{key}:pending-device"),
+            key,
         }
-        NativeRemoteAction::CreateProject { request } => {
-            remote.create_project(&request).map_err(remote_error)
+    }
+
+    fn start(&self, server: &NativeRemote) -> Answer {
+        let store = self.secrets.status(&self.device_key);
+        if !store.available {
+            return Err(Refusal(store.message));
         }
-        NativeRemoteAction::ListSpaces {
-            limit,
-            cursor,
-            context_id,
-        } => remote
-            .list_spaces_in_context(limit, cursor.as_deref(), context_id.as_deref())
-            .map_err(remote_error),
-        NativeRemoteAction::SpaceCapabilities { space } => {
-            remote.space_capabilities(&space).map_err(remote_error)
-        }
-        NativeRemoteAction::InspectCloneDestination { space, context_id } => Ok(json!(
-            remote.inspect_clone_destination(root, space.as_ref(), context_id.as_deref())
-        )),
-        NativeRemoteAction::LinkExisting { space } => {
-            let state = remote.link_existing(root, &space).map_err(remote_error)?;
-            Ok(json!({"status":"linked","state":state}))
-        }
-        NativeRemoteAction::Provision {
-            workspace,
-            slug,
-            context_id: Some(context_id),
-            expected_space: Some(expected_space),
-        } => Ok(json!({"provisioned":remote
-            .provision_existing(root, &expected_space, &context_id, &workspace, &slug)
-            .map_err(remote_error)?})),
-        NativeRemoteAction::PrepareExistingPublication { space, context_id } => {
-            let (state, context_id) = remote
-                .prepare_existing_publication(root, &space, &context_id)
-                .map_err(remote_error)?;
-            Ok(
-                json!({"status":"readyToPublish","localSpaceId":space,"name":state.space.name(),"contextId":context_id,"state":state}),
-            )
-        }
-        NativeRemoteAction::CancelTransfer { transfer_id } => Ok(
-            json!({"transferId":transfer_id,"status":super::transfer_control::cancel(&transfer_id,remote.origin(),root,&token).map_err(remote_error)?}),
-        ),
-        NativeRemoteAction::CloneCancellable {
-            space,
-            name,
-            transfer_id,
-        } => {
-            let registration =
-                super::transfer_control::register(&transfer_id, remote.origin(), root, &token)
-                    .map_err(remote_error)?;
-            let workspace = remote
-                .clone_into_cancellable(root, &space, &name, &registration.control)
-                .map_err(remote_error)?;
-            Ok(
-                json!({"status":"cloned","transferId":transfer_id,"state":workspace.state().map_err(|e|e.to_string())?}),
-            )
-        }
-        NativeRemoteAction::Administration { command } => {
-            let space = if command.needs_space() {
-                Some(
-                    NativeWorkspace::discover(root)
-                        .map_err(|e| e.to_string())?
-                        .state()
-                        .map_err(|e| e.to_string())?
-                        .space
-                        .id()
-                        .clone(),
-                )
-            } else {
-                None
-            };
-            super::admin::execute(&remote, space.as_ref(), command).map_err(remote_error)
-        }
-        NativeRemoteAction::Logout => {
-            // Keep the local credential if revocation fails so it can be retried.
-            remote.logout().map_err(remote_error)?;
-            secrets.delete_token(&key).map_err(|e| e.to_string())?;
-            secrets
-                .delete_token(&device_key)
-                .map_err(|e| e.to_string())?;
-            Ok(json!({"status":"signedOut"}))
-        }
-        NativeRemoteAction::Clone { space, name } => {
-            let workspace = remote
-                .clone_into(root, &space, &name)
-                .map_err(remote_error)?;
-            Ok(json!({"status":"cloned","state":workspace.state().map_err(|e|e.to_string())?}))
-        }
-        NativeRemoteAction::CloneProjection { space, step } => {
-            let store = remote
-                .clone_projection_into(root, &space, &step)
-                .map_err(remote_error)?;
-            Ok(
-                json!({"status":"projectionCloned","identity":store.identity(),"projection":store.state().map_err(|e|e.to_string())?}),
-            )
-        }
-        NativeRemoteAction::CloneProjectionSelected {
-            space,
-            step,
-            selection,
-        } => {
-            let store = remote
-                .clone_projection_selected_into(root, &space, &step, &selection)
-                .map_err(remote_error)?;
-            projection::describe(&store, "projectionCloned")
-        }
-        NativeRemoteAction::ExpandProjectionSelection {
-            expected_generation,
-            selection,
-        } => projection::expand(&remote, root, expected_generation, &selection),
-        NativeRemoteAction::ObserveProjectionVersion {
-            expected_generation,
-            step,
-            paths,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            let version = remote
-                .observe_projection_version(&store, expected_generation, &step, &paths)
-                .map_err(remote_error)?;
-            Ok(json!({"status":"projectionVersionObserved", "version":version}))
-        }
-        NativeRemoteAction::PrepareProjectionOffline {
-            expected_generation,
-            request,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            let preparation = remote
-                .prepare_projection_offline(&store, expected_generation, &request)
-                .map_err(remote_error)?;
-            Ok(json!({"status":"projectionOfflinePrepared", "preparation":preparation}))
-        }
-        NativeRemoteAction::ResumeProjectionOffline {
-            expected_generation,
-            preparation_id,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            let preparation = remote
-                .resume_projection_offline(&store, expected_generation, &preparation_id)
-                .map_err(remote_error)?;
-            Ok(json!({"status":"projectionOfflinePrepared", "preparation":preparation}))
-        }
-        NativeRemoteAction::PublishProjection { patch_id, layer_id } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .publish_projection(&store, patch_id, &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid projection publication response".into())
-        }
-        NativeRemoteAction::PublishProjectionCandidate { patch_id, layer_id } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .publish_projection_candidate(&store, patch_id, &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid candidate publication response".into())
-        }
-        NativeRemoteAction::ScopedReview { command } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            if remote.origin().trim_end_matches('/') != store.identity().origin {
-                return Err("projection origin mismatch".into());
+        let device = server.device_start("Layrs CLI / Desktop")?;
+        self.secrets
+            .set_token(&self.device_key, &device.device_code)?;
+        Ok(json!({
+            "status": "pending",
+            "userCode": device.user_code,
+            "verificationUri": device.verification_uri,
+            "expiresIn": device.expires_in,
+            "interval": device.interval
+        }))
+    }
+
+    fn poll(&self, server: &NativeRemote) -> Answer {
+        let code = self
+            .secrets
+            .get_token(&self.device_key)?
+            .ok_or("No device login in progress for this server")?;
+        match server.device_poll(&code)? {
+            NativeDevicePoll::Pending { interval } => {
+                Ok(json!({"status":"pending","interval":interval}))
             }
-            let principal = remote.whoami().map_err(remote_error)?;
-            if principal["principal_id"].as_str() != Some(store.identity().principal_id.as_str()) {
-                return Err("projection review principal changed".into());
+            NativeDevicePoll::Authorized(session) => {
+                self.secrets.set_token(&self.key, &session.access_token)?;
+                self.secrets.delete_token(&self.device_key)?;
+                Ok(json!({
+                    "status": "authorized",
+                    "principalId": session.principal_id,
+                    "expiresIn": session.expires_in,
+                    "credentialStore": self.credential_store()
+                }))
             }
-            remote
-                .scoped_review(&store.identity().space_id, &command)
-                .map_err(remote_error)
         }
-        NativeRemoteAction::PreviewProjectionHistoricalRestore {
-            patch_id,
-            layer_id,
-            selection,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_historical_restore(&store, patch_id, &layer_id, &selection)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid partial historical restoration preview".into())
-        }
-        NativeRemoteAction::PreviewProjectionRebase { patch_id, layer_id } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_rebase(&store, patch_id, &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid partial merge preview".into())
-        }
-        NativeRemoteAction::ApplyProjectionRebase { preview, choices } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .apply_projection_rebase(&store, &preview, &choices)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid partial merge result".into())
-        }
-        NativeRemoteAction::ReceiveProjection { layer_id } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .receive_projection(&store, &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid projection receive response".into())
-        }
-        NativeRemoteAction::MigrateProjection {
-            destination,
-            layer_id,
-        } => {
-            let workspace = NativeWorkspace::discover(root).map_err(|e| e.to_string())?;
-            serde_json::to_value(
-                remote
-                    .migrate_projection_into(&workspace, Path::new(&destination), &layer_id)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid projection migration response".into())
-        }
-        NativeRemoteAction::PreviewProjectionNamespace {
-            expected_generation,
-            mutation,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_namespace(&store, expected_generation, &mutation)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid namespace preview response".into())
-        }
-        NativeRemoteAction::ApplyProjectionNamespace { preview } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .apply_projection_namespace(&store, &preview)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid namespace application response".into())
-        }
-        NativeRemoteAction::PreviewProjectionDirectoryMove {
-            expected_generation,
-            source,
-            destination,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_directory_move(
-                        &store,
-                        expected_generation,
-                        &source,
-                        &destination,
-                    )
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid directory preview response".into())
-        }
-        NativeRemoteAction::ApplyProjectionDirectoryMove { preview } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .apply_projection_directory_move(&store, &preview)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid directory application response".into())
-        }
-        NativeRemoteAction::PreviewProjectionRestore {
-            expected_generation,
-            source,
-        } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .preview_projection_restore(&store, expected_generation, &source)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid restoration preview response".into())
-        }
-        NativeRemoteAction::ApplyProjectionRestore { preview } => {
-            let store = layrs_store_local::projection::ProjectionStore::open(root)
-                .map_err(|e| format!("projection_store_error: {e}"))?;
-            serde_json::to_value(
-                remote
-                    .apply_projection_restore(&store, &preview)
-                    .map_err(remote_error)?,
-            )
-            .map_err(|_| "invalid restoration application response".into())
-        }
-        action => {
-            let workspace = if matches!(
-                &action,
-                NativeRemoteAction::Provision {
-                    expected_space: Some(_),
-                    ..
-                }
-            ) {
-                NativeWorkspace::open(root).map_err(|e| e.to_string())?
+    }
+
+    fn token(&self) -> Result<String, Refusal> {
+        let token = self.secrets.get_token(&self.key)?;
+        Ok(token.ok_or("Sign in to this server first with remote login")?)
+    }
+
+    fn forget(&self) -> Result<(), Refusal> {
+        self.secrets.delete_token(&self.key)?;
+        Ok(self.secrets.delete_token(&self.device_key)?)
+    }
+
+    /// Where the token is kept, so that a user knows when it is not encrypted.
+    fn credential_store(&self) -> Value {
+        let store = self.secrets.status(&self.key);
+        json!({"provider": store.provider, "message": store.message})
+    }
+}
+
+/// A signed-in user, who acts on the folder `root`.
+struct Session<'a, S> {
+    root: &'a Path,
+    remote: NativeRemote,
+    token: String,
+    login: Login<'a, S>,
+}
+
+impl<S: SecretStore> Session<'_, S> {
+    fn register(&self, transfer_id: &str) -> Result<transfer_control::Registration, Refusal> {
+        let origin = self.remote.origin();
+        let registration = transfer_control::register(transfer_id, origin, self.root, &self.token);
+        Ok(registration?)
+    }
+
+    fn projection(&self) -> Result<ProjectionStore, Refusal> {
+        ProjectionStore::open(self.root)
+            .map_err(|error| Refusal(format!("projection_store_error: {error}")))
+    }
+
+    fn execute(&self, action: NativeRemoteAction) -> Answer {
+        use NativeRemoteAction::*;
+        let (root, remote) = (self.root, &self.remote);
+        let checkout = || NativeWorkspace::discover(root);
+        let mode = |integrate| {
+            if integrate {
+                LayerMutationMode::Integrate
             } else {
-                NativeWorkspace::discover(root).map_err(|e| e.to_string())?
-            };
-            match action {
-                NativeRemoteAction::Provision {
-                    workspace: slug,
-                    slug: space,
-                    context_id,
-                    expected_space,
-                } => {
-                    if expected_space.is_some() {
-                        return Err("expectedSpace requires an explicit project context".into());
-                    }
-                    Ok(
-                        json!({"provisioned":remote.provision_in_context(&workspace, &slug, &space, context_id.as_deref()).map_err(remote_error)?}),
-                    )
+                LayerMutationMode::Advance
+            }
+        };
+        match action {
+            StartLogin | PollLogin => unreachable!("they come before the sign-in"),
+            Whoami => {
+                let mut who = remote.whoami()?;
+                if let Some(who) = who.as_object_mut() {
+                    who.insert("credentialStore".into(), self.login.credential_store());
                 }
-                NativeRemoteAction::Publish { integrate } => Ok(
-                    json!({"receipt":remote.publish(&workspace, if integrate {LayerMutationMode::Integrate}else{LayerMutationMode::Advance}).map_err(remote_error)?}),
-                ),
-                NativeRemoteAction::PublishCandidates => Ok(
-                    json!({"receipt": remote.publish_candidates(&workspace).map_err(remote_error)?}),
-                ),
-                NativeRemoteAction::PublishCancellable {
-                    integrate,
-                    transfer_id,
-                } => {
-                    let registration = super::transfer_control::register(
-                        &transfer_id,
-                        remote.origin(),
-                        root,
-                        &token,
-                    )
-                    .map_err(remote_error)?;
-                    let mode = if integrate {
-                        LayerMutationMode::Integrate
-                    } else {
-                        LayerMutationMode::Advance
-                    };
-                    Ok(
-                        json!({"transferId":transfer_id,"receipt":remote.publish_cancellable(&workspace,mode,&registration.control).map_err(remote_error)?}),
-                    )
+                Ok(who)
+            }
+            Logout => {
+                // Keep the local credential if revocation fails so it can be retried.
+                remote.logout()?;
+                self.login.forget()?;
+                Ok(json!({"status":"signedOut"}))
+            }
+            ListContexts => Ok(remote.list_contexts()?),
+            CreateOrganisation { request } => Ok(remote.create_organisation(&request)?),
+            CreateProject { request } => Ok(remote.create_project(&request)?),
+            ListSpaces {
+                limit,
+                cursor,
+                context_id,
+            } => Ok(remote.list_spaces(limit, cursor.as_deref(), context_id.as_deref())?),
+            SpaceCapabilities { space } => Ok(remote.space_capabilities(&space)?),
+            Administration { command } => {
+                let space = if command.needs_space() {
+                    Some(NativeWorkspace::discover(root)?.state()?.space)
+                } else {
+                    None
+                };
+                Ok(remote.administer(space.as_ref().map(|space| space.id()), command)?)
+            }
+            InspectCloneDestination { space, context_id } => answer(
+                remote.inspect_clone_destination(root, space.as_ref(), context_id.as_deref()),
+            ),
+            LinkExisting { space } => {
+                Ok(json!({"status":"linked","state":remote.link_existing(root, &space)?}))
+            }
+            PrepareExistingPublication { space, context_id } => {
+                let (state, context_id) =
+                    remote.prepare_existing_publication(root, &space, &context_id)?;
+                Ok(json!({
+                    "status": "readyToPublish",
+                    "localSpaceId": space,
+                    "name": state.space.name(),
+                    "contextId": context_id,
+                    "state": state
+                }))
+            }
+            Provision {
+                workspace,
+                slug,
+                context_id,
+                expected_space: Some(space),
+            } => {
+                let context =
+                    context_id.ok_or("expectedSpace requires an explicit project context")?;
+                let provisioned =
+                    remote.provision_existing(root, &space, &context, &workspace, &slug)?;
+                Ok(json!({"provisioned":provisioned}))
+            }
+            Clone { space, name } => {
+                let workspace = remote.clone_into(root, &space, &name)?;
+                cloned(&workspace)
+            }
+            CloneCancellable {
+                space,
+                name,
+                transfer_id,
+            } => {
+                let transfer = self.register(&transfer_id)?;
+                let workspace =
+                    remote.clone_into_cancellable(root, &space, &name, &transfer.control)?;
+                let mut answer = cloned(&workspace)?;
+                answer["transferId"] = json!(transfer_id);
+                Ok(answer)
+            }
+            CancelTransfer { transfer_id } => {
+                let origin = remote.origin();
+                let status = transfer_control::cancel(&transfer_id, origin, root, &self.token)?;
+                Ok(json!({"transferId":transfer_id,"status":status}))
+            }
+            CloneProjection { space, step } => {
+                let store = remote.clone_projection_into(root, &space, &step)?;
+                Ok(json!({
+                    "status": "projectionCloned",
+                    "identity": store.identity(),
+                    "projection": store.state()?
+                }))
+            }
+            CloneProjectionSelected {
+                space,
+                step,
+                selection,
+            } => {
+                let store =
+                    remote.clone_projection_selected_into(root, &space, &step, &selection)?;
+                projection::describe(&store, "projectionCloned")
+            }
+            ExpandProjectionSelection {
+                expected_generation,
+                selection,
+            } => projection::expand(remote, &self.projection()?, expected_generation, &selection),
+            ObserveProjectionVersion {
+                expected_generation: generation,
+                step,
+                paths,
+            } => {
+                let store = self.projection()?;
+                let version =
+                    remote.observe_projection_version(&store, generation, &step, &paths)?;
+                Ok(json!({"status":"projectionVersionObserved","version":version}))
+            }
+            PrepareProjectionOffline {
+                expected_generation: generation,
+                request,
+            } => {
+                let store = self.projection()?;
+                let preparation =
+                    remote.prepare_projection_offline(&store, generation, &request)?;
+                Ok(json!({"status":"projectionOfflinePrepared","preparation":preparation}))
+            }
+            ResumeProjectionOffline {
+                expected_generation: generation,
+                preparation_id: id,
+            } => {
+                let preparation =
+                    remote.resume_projection_offline(&self.projection()?, generation, &id)?;
+                Ok(json!({"status":"projectionOfflinePrepared","preparation":preparation}))
+            }
+            PublishProjection { patch_id, layer_id } => {
+                answer(remote.publish_projection(&self.projection()?, patch_id, &layer_id)?)
+            }
+            PublishProjectionCandidate { patch_id, layer_id } => answer(
+                remote.publish_projection_candidate(&self.projection()?, patch_id, &layer_id)?,
+            ),
+            ScopedReview { command } => {
+                let store = self.projection()?;
+                remote.require_owner(&store)?;
+                Ok(remote.scoped_review(&store.identity().space_id, &command)?)
+            }
+            PreviewProjectionHistoricalRestore {
+                patch_id,
+                layer_id,
+                selection,
+            } => answer(remote.preview_projection_historical_restore(
+                &self.projection()?,
+                patch_id,
+                &layer_id,
+                &selection,
+            )?),
+            PreviewProjectionRebase { patch_id, layer_id } => answer(
+                remote.preview_projection_rebase(&self.projection()?, patch_id, &layer_id)?,
+            ),
+            ApplyProjectionRebase { preview, choices } => {
+                answer(remote.apply_projection_rebase(&self.projection()?, &preview, &choices)?)
+            }
+            ReceiveProjection { layer_id } => {
+                answer(remote.receive_projection(&self.projection()?, &layer_id)?)
+            }
+            MigrateProjection {
+                destination,
+                layer_id,
+            } => answer(remote.migrate_projection_into(
+                &NativeWorkspace::discover(root)?,
+                Path::new(&destination),
+                &layer_id,
+            )?),
+            PreviewProjectionNamespace {
+                expected_generation: generation,
+                mutation,
+            } => answer(remote.preview_projection_namespace(
+                &self.projection()?,
+                generation,
+                &mutation,
+            )?),
+            ApplyProjectionNamespace { preview } => {
+                answer(remote.apply_projection_namespace(&self.projection()?, &preview)?)
+            }
+            PreviewProjectionDirectoryMove {
+                expected_generation: generation,
+                source,
+                destination,
+            } => answer(remote.preview_projection_directory_move(
+                &self.projection()?,
+                generation,
+                &source,
+                &destination,
+            )?),
+            ApplyProjectionDirectoryMove { preview } => {
+                answer(remote.apply_projection_directory_move(&self.projection()?, &preview)?)
+            }
+            PreviewProjectionRestore {
+                expected_generation: generation,
+                source,
+            } => answer(remote.preview_projection_restore(
+                &self.projection()?,
+                generation,
+                &source,
+            )?),
+            ApplyProjectionRestore { preview } => {
+                answer(remote.apply_projection_restore(&self.projection()?, &preview)?)
+            }
+            Provision {
+                workspace: team,
+                slug,
+                context_id,
+                expected_space: None,
+            } => {
+                let provisioned =
+                    remote.provision(&checkout()?, &team, &slug, context_id.as_deref())?;
+                Ok(json!({"provisioned":provisioned}))
+            }
+            Publish { integrate } => {
+                Ok(json!({"receipt":remote.publish(&checkout()?, mode(integrate))?}))
+            }
+            PublishCandidates => Ok(json!({"receipt":remote.publish_candidates(&checkout()?)?})),
+            PublishCancellable {
+                integrate,
+                transfer_id,
+            } => {
+                let transfer = self.register(&transfer_id)?;
+                let receipt =
+                    remote.publish_cancellable(&checkout()?, mode(integrate), &transfer.control)?;
+                Ok(json!({"transferId":transfer_id,"receipt":receipt}))
+            }
+            PublishCandidatesCancellable { transfer_id } => {
+                let transfer = self.register(&transfer_id)?;
+                let receipt =
+                    remote.publish_candidates_cancellable(&checkout()?, &transfer.control)?;
+                Ok(json!({"transferId":transfer_id,"receipt":receipt}))
+            }
+            Receive => {
+                let workspace = checkout()?;
+                let report = remote.receive(&workspace)?;
+                received(&workspace, &report)
+            }
+            ReceiveCancellable { transfer_id } => {
+                let transfer = self.register(&transfer_id)?;
+                let workspace = checkout()?;
+                let report = remote.receive_cancellable(&workspace, &transfer.control)?;
+                let mut answer = received(&workspace, &report)?;
+                answer["transferId"] = json!(transfer_id);
+                Ok(answer)
+            }
+            PreviewChoose {
+                layer,
+                chosen_heads,
+                reason,
+            } => {
+                let space = remote.choose_bound_space(&checkout()?)?;
+                let preview = remote.preview_choose(&space, &layer, &chosen_heads, &reason)?;
+                Ok(json!({"preview":preview}))
+            }
+            ApplyChoose { preview } => {
+                if remote.choose_bound_space(&checkout()?)? != preview.space_id {
+                    return Err("choose preview belongs to another workspace Space".into());
                 }
-                NativeRemoteAction::PublishCandidatesCancellable { transfer_id } => {
-                    let registration = super::transfer_control::register(
-                        &transfer_id,
-                        remote.origin(),
-                        root,
-                        &token,
-                    )
-                    .map_err(remote_error)?;
-                    Ok(
-                        json!({"transferId":transfer_id,"receipt":remote.publish_candidates_cancellable(&workspace,&registration.control).map_err(remote_error)?}),
-                    )
-                }
-                NativeRemoteAction::Receive => {
-                    Ok(json!({"received":remote.receive(&workspace).map_err(remote_error)?}))
-                }
-                NativeRemoteAction::ReceiveCancellable { transfer_id } => {
-                    let registration = super::transfer_control::register(
-                        &transfer_id,
-                        remote.origin(),
-                        root,
-                        &token,
-                    )
-                    .map_err(remote_error)?;
-                    Ok(
-                        json!({"transferId":transfer_id,"received":remote.receive_cancellable(&workspace,&registration.control).map_err(remote_error)?}),
-                    )
-                }
-                NativeRemoteAction::PreviewChoose {
-                    layer,
-                    chosen_heads,
-                    reason,
-                } => {
-                    let space = remote
-                        .choose_bound_space(&workspace)
-                        .map_err(remote_error)?;
-                    Ok(
-                        json!({"preview":remote.preview_choose(&space,&layer,&chosen_heads,&reason).map_err(remote_error)?}),
-                    )
-                }
-                NativeRemoteAction::ApplyChoose { preview } => {
-                    let space = remote
-                        .choose_bound_space(&workspace)
-                        .map_err(remote_error)?;
-                    if space != preview.space_id {
-                        return Err("choose preview belongs to another workspace Space".into());
-                    }
-                    Ok(json!({"receipt":remote.apply_choose(&preview).map_err(remote_error)?}))
-                }
-                NativeRemoteAction::PreviewPolicy { policy_set_id } => Ok(
-                    json!({"preview":remote.preview_stored_policy(&workspace, &policy_set_id).map_err(remote_error)?}),
-                ),
-                NativeRemoteAction::PreviewPolicyRules { rules } => Ok(
-                    json!({"preview":remote.preview_policy_rules(&workspace,&serde_json::to_vec(&rules).map_err(|_|"invalid policy rules JSON")?).map_err(remote_error)?}),
-                ),
-                NativeRemoteAction::PreviewReplacePolicyRules { policy_id, rules } => Ok(
-                    json!({"preview":remote.preview_replace_policy_rules(&workspace,&policy_id,&serde_json::to_vec(&rules).map_err(|_|"invalid policy rules JSON")?).map_err(remote_error)?}),
-                ),
-                NativeRemoteAction::ReadPolicyRules {} => serde_json::to_value(
-                    remote.read_policy_rules(&workspace).map_err(remote_error)?,
-                )
-                .map_err(|_| "invalid policy rules response".into()),
-                NativeRemoteAction::ReadPendingPolicy {} => Ok(json!({
-                    "preview": remote.pending_policy_preview(&workspace).map_err(remote_error)?
-                })),
-                NativeRemoteAction::ApplyPolicy { preview } => Ok(
-                    json!({"receipt":remote.apply_policy_preview(&workspace, &preview).map_err(remote_error)?}),
-                ),
-                NativeRemoteAction::ObserveStep {
-                    step,
-                    observed_at,
-                    reason,
-                    idempotency_key,
-                } => Ok(
-                    json!({"receipt":remote.publish_observation(&workspace, &step, &observed_at, reason, &idempotency_key).map_err(remote_error)?}),
-                ),
-                NativeRemoteAction::ReadFile { step, path, output } => {
-                    let (id, length) = remote
-                        .download_remote_file(
-                            &workspace,
-                            &step,
-                            &path,
-                            std::path::Path::new(&output),
-                        )
-                        .map_err(remote_error)?;
-                    Ok(
-                        json!({"fileId":id,"stepId":step,"path":path,"output":output,"byteLength":length}),
-                    )
-                }
-                NativeRemoteAction::Collaboration { command } => super::collaboration::execute(
-                    &remote,
-                    workspace.state().map_err(|e| e.to_string())?.space.id(),
-                    command,
-                )
-                .map_err(remote_error),
-                _ => unreachable!("handled without a checkout"),
+                Ok(json!({"receipt":remote.apply_choose(&preview)?}))
+            }
+            PreviewPolicy { policy_set_id } => {
+                Ok(json!({"preview":remote.preview_stored_policy(&checkout()?, &policy_set_id)?}))
+            }
+            PreviewPolicyRules { rules } => {
+                let rules = rules.to_string();
+                Ok(json!({"preview":remote.preview_policy_rules(&checkout()?, rules.as_bytes())?}))
+            }
+            PreviewReplacePolicyRules { policy_id, rules } => {
+                let rules = rules.to_string();
+                let preview = remote.preview_replace_policy_rules(
+                    &checkout()?,
+                    &policy_id,
+                    rules.as_bytes(),
+                )?;
+                Ok(json!({"preview":preview}))
+            }
+            ReadPolicyRules {} => answer(remote.read_policy_rules(&checkout()?)?),
+            ReadPendingPolicy {} => {
+                Ok(json!({"preview":remote.pending_policy_preview(&checkout()?)?}))
+            }
+            ApplyPolicy { preview } => {
+                Ok(json!({"receipt":remote.apply_policy_preview(&checkout()?, &preview)?}))
+            }
+            ObserveStep {
+                step,
+                observed_at,
+                reason,
+                idempotency_key: key,
+            } => {
+                let receipt =
+                    remote.publish_observation(&checkout()?, &step, &observed_at, reason, &key)?;
+                Ok(json!({"receipt":receipt}))
+            }
+            ReadFile { step, path, output } => {
+                let (file, length) =
+                    remote.download_remote_file(&checkout()?, &step, &path, &output)?;
+                Ok(json!({
+                    "fileId": file,
+                    "stepId": step,
+                    "path": path,
+                    "output": output,
+                    "byteLength": length
+                }))
+            }
+            Collaboration { command } => {
+                Ok(remote.collaborate(checkout()?.state()?.space.id(), command)?)
             }
         }
     }
 }
 
-fn validate_offline_action(action: &NativeRemoteAction) -> Result<(), String> {
+fn validate_offline_action(action: &NativeRemoteAction) -> Result<(), Refusal> {
     use layrs_core::projection::ProjectionVersion;
     let generation = match action {
         NativeRemoteAction::ObserveProjectionVersion {
@@ -805,7 +777,7 @@ fn validate_offline_action(action: &NativeRemoteAction) -> Result<(), String> {
             expected_generation,
             request,
         } => {
-            request.validate().map_err(|e| e.to_string())?;
+            request.validate().map_err(|e| Refusal(e.to_string()))?;
             for version in std::iter::once(&request.version).chain(request.other.as_ref()) {
                 let digest = match version {
                     ProjectionVersion::Generation {
@@ -829,12 +801,8 @@ fn validate_offline_action(action: &NativeRemoteAction) -> Result<(), String> {
                     } => observation_digest,
                 };
                 if matches!(version, ProjectionVersion::Capture { .. }) {
-                    ObjectId::parse(digest).map_err(|e| e.to_string())?;
-                } else if digest.len() != 64
-                    || !digest
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
+                    ObjectId::parse(digest).map_err(|e| Refusal(e.to_string()))?;
+                } else if !is_digest(digest, "") {
                     return Err("invalid projection metadata digest".into());
                 }
             }
@@ -844,12 +812,7 @@ fn validate_offline_action(action: &NativeRemoteAction) -> Result<(), String> {
             expected_generation,
             preparation_id,
         } => {
-            if preparation_id.is_empty()
-                || preparation_id.len() > 128
-                || !preparation_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if !is_plain(preparation_id, 1..=128, b"-") {
                 return Err("invalid offline preparation ID".into());
             }
             expected_generation
@@ -872,16 +835,13 @@ fn credential_key(canonical_origin: &str) -> String {
 fn principal_matches(expected: &str, who: &Value) -> bool {
     !expected.is_empty() && who["principal_id"].as_str() == Some(expected)
 }
-fn remote_error(e: super::NativeRemoteError) -> String {
-    format!("{}: {e}", e.code())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     struct NoCredential;
     impl SecretStore for NoCredential {
-        fn status(&self) -> crate::secret_store::SecretStoreStatus {
+        fn status(&self, _: &str) -> crate::secret_store::SecretStoreStatus {
             crate::secret_store::SecretStoreStatus {
                 available: true,
                 provider: "test",
@@ -910,6 +870,13 @@ mod tests {
         })).unwrap();
         let error = execute_remote_with_store(Path::new("."), request, &NoCredential).unwrap_err();
         assert!(error.starts_with("remote_identity_check_failed: Sign in"));
+    }
+    #[test]
+    fn a_local_failure_keeps_its_code() {
+        let direct = Refusal::from(NativeClientError::NeedsRepair).0;
+        let remote = Refusal::from(NativeRemoteError::Local(NativeClientError::NeedsRepair)).0;
+        assert!(direct.starts_with("worktree_needs_repair: "), "{direct}");
+        assert_eq!(remote, direct);
     }
     #[test]
     fn expected_principal_rejects_a_rotated_credential_identity() {
@@ -1038,12 +1005,12 @@ mod tests {
             (None, Some("a&limit=1")),
         ] {
             assert!(matches!(
-                remote.list_spaces(limit, cursor),
+                remote.list_spaces(limit, cursor, None),
                 Err(super::super::NativeRemoteError::Invalid(_))
             ));
         }
         let too_long = "A".repeat(2049);
-        assert!(remote.list_spaces(None, Some(&too_long)).is_err());
+        assert!(remote.list_spaces(None, Some(&too_long), None).is_err());
         for context in [
             "workspace:",
             "space:wrong",
@@ -1052,7 +1019,7 @@ mod tests {
             "workspace:a?limit=1",
         ] {
             assert!(matches!(
-                remote.list_spaces_in_context(None, None, Some(context)),
+                remote.list_spaces(None, None, Some(context)),
                 Err(super::super::NativeRemoteError::Invalid(_))
             ));
         }

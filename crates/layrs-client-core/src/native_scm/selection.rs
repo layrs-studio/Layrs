@@ -1,5 +1,5 @@
 use super::{NativeClient, NativeClientError, NativeWorkspace, Result};
-use layrs_core::scm::{OperationId, RepositoryViewId, StepId, WorktreeId};
+use layrs_core::scm::{OperationId, RepositoryViewId, Step, StepId, WorktreeId};
 use layrs_graph::scm::{
     ReferenceKind, ReferenceSelector, SelectorError, SelectorSnapshot, StepDag, StepSelector,
 };
@@ -20,6 +20,15 @@ impl NativeWorkspace {
     /// Exact Step ID, or an explicitly typed visible name. No prefix matching
     /// and no precedence that might silently pick one kind of reference.
     pub fn resolve_step_name(&self, input: &str) -> Result<ResolvedStep> {
+        self.resolve_step_name_with(&*self.session_store()?, input)
+    }
+
+    /// `resolve_step_name` on an already open Store.
+    pub(super) fn resolve_step_name_with(
+        &self,
+        store: &layrs_store_local::scm_v1::NativeStoreOpen,
+        input: &str,
+    ) -> Result<ResolvedStep> {
         let selector = if let Some(name) = input.strip_prefix("@layer:") {
             StepSelector::Layer {
                 reference: ReferenceSelector::Name(name.into()),
@@ -32,27 +41,16 @@ impl NativeWorkspace {
         } else {
             StepSelector::Step(StepId::parse(input)?)
         };
-        let store = self.session_store()?;
         self.client()
-            .resolve_step_with(&store, self.worktree_id(), &selector, 100_000)
+            .resolve_step(store, self.worktree_id(), &selector, 100_000)
     }
 }
 
 impl NativeClient {
-    /// Resolves against the Worktree's current Operation under a shared Store
-    /// capability. The authorized closure comes from native Space admissions,
-    /// never from the mere existence of a content-addressed Step.
-    pub fn resolve_step(
-        &self,
-        worktree_id: &WorktreeId,
-        selector: &StepSelector,
-        max_steps: usize,
-    ) -> Result<ResolvedStep> {
-        self.resolve_step_with(&self.open_store()?, worktree_id, selector, max_steps)
-    }
-
-    /// `resolve_step` on an already open Store.
-    pub(super) fn resolve_step_with(
+    /// Resolves against the Worktree's current Operation. The authorized closure
+    /// comes from native Space admissions, never from the mere existence of a
+    /// content-addressed Step.
+    fn resolve_step(
         &self,
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
         worktree_id: &WorktreeId,
@@ -69,6 +67,31 @@ impl NativeClient {
         let view = reader
             .get_repository_view(operation.resulting_view_id())?
             .ok_or(NativeClientError::Missing("View"))?;
+        let admitted = |id: &StepId| -> Result<Step> {
+            if !reader
+                .object_admitted_to_space(&StoreObjectId::Step(id.clone()), worktree.space_id())?
+            {
+                return Err(SelectorError::OutsideSpace {
+                    kind: ReferenceKind::Step,
+                    id: id.to_string(),
+                }
+                .into());
+            }
+            reader
+                .get_step(id)?
+                .ok_or(NativeClientError::Missing("Step"))
+        };
+        let resolved = |step_id| ResolvedStep {
+            step_id,
+            source_operation_id: operation.id().clone(),
+            repository_view_id: view.id().clone(),
+        };
+        // An exact Step depends on no reference, and its admission closed over
+        // its ancestors: a caller that needs them reads them itself.
+        if let StepSelector::Step(id) = selector {
+            admitted(id)?;
+            return Ok(resolved(id.clone()));
+        }
         let mut layers = Vec::new();
         let mut markers = Vec::new();
         let mut releases = Vec::new();
@@ -100,31 +123,17 @@ impl NativeClient {
                 pending.push(id.clone());
             }
         }
-        if let StepSelector::Step(id) = selector {
-            pending.push(id.clone());
-        }
         let mut steps = BTreeMap::new();
         while let Some(id) = pending.pop() {
             if steps.contains_key(&id) {
                 continue;
             }
-            if steps.len() >= max_steps.min(100_000) {
+            if steps.len() >= max_steps {
                 return Err(NativeClientError::InvalidState(
                     "selector Step traversal limit exceeded",
                 ));
             }
-            if !reader
-                .object_admitted_to_space(&StoreObjectId::Step(id.clone()), worktree.space_id())?
-            {
-                return Err(SelectorError::OutsideSpace {
-                    kind: ReferenceKind::Step,
-                    id: id.to_string(),
-                }
-                .into());
-            }
-            let step = reader
-                .get_step(&id)?
-                .ok_or(NativeClientError::Missing("Step"))?;
+            let step = admitted(&id)?;
             pending.extend_from_slice(step.parent_step_ids());
             steps.insert(id, step);
         }
@@ -138,10 +147,33 @@ impl NativeClient {
             &markers,
             &releases,
         )?;
-        Ok(ResolvedStep {
-            step_id: snapshot.resolve(selector)?,
-            source_operation_id: operation.id().clone(),
-            repository_view_id: view.id().clone(),
-        })
+        Ok(resolved(snapshot.resolve(selector)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_not_resolved_past_the_step_limit() {
+        let root = std::env::temp_dir().join(format!("layrs-selection-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let workspace = NativeWorkspace::initialize(&root, "Limit").unwrap();
+        std::fs::write(root.join("file"), b"second Step").unwrap();
+        workspace.capture().unwrap();
+        let store = workspace.open_store().unwrap();
+        let main = StepSelector::Layer {
+            reference: ReferenceSelector::Name("main".into()),
+            head: None,
+        };
+        let resolve = |max_steps| {
+            let client = workspace.client();
+            client.resolve_step(&store, workspace.worktree_id(), &main, max_steps)
+        };
+        assert!(resolve(1).is_err());
+        assert!(resolve(2).is_ok());
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

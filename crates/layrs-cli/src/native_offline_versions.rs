@@ -1,9 +1,9 @@
 use super::error;
-use crate::{args::offline::VersionSelector, error::CliError};
+use crate::{args::offline::VersionSelector, error::CliError, input::read_bounded};
 use layrs_core::projection::ProjectionVersion;
 use layrs_store_local::projection::ProjectionStore;
 use serde_json::Value;
-use std::{io::Read, path::Path};
+use std::path::Path;
 
 pub(super) fn resolve(
     store: &ProjectionStore,
@@ -42,15 +42,7 @@ pub(super) fn read_file(path: &Path) -> Result<ProjectionVersion, CliError> {
             "version file must be a regular file no larger than 64 KiB",
         ));
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(error)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(error)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(CliError::usage("version file exceeds 64 KiB"));
-    }
+    let bytes = read_bounded(path, LIMIT, "version file exceeds 64 KiB")?;
     let document: Value = serde_json::from_slice(&bytes).map_err(error)?;
     let version = if document.get("ok").is_some() {
         if document["ok"] != true {

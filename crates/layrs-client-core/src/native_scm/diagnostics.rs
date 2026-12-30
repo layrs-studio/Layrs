@@ -1,6 +1,6 @@
 //! Read-only diagnosis remains available when normal Store admission fails.
 use super::{NativeClientError, Result};
-use layrs_store_local::scm_v1::{self, FsckOptions, FsckSeverity};
+use layrs_store_local::scm_v1::{self, FsckOptions};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -24,11 +24,11 @@ pub fn diagnose_checkout(root: impl AsRef<Path>) -> Result<Value> {
         "checkedObjects": report.checked_objects, "checkedRows": report.checked_rows,
         "retentionRoots": report.gc_reachability.roots,
         "reachableObjects": report.gc_reachability.reachable_objects,
-        "unreachableObjects": report.gc_reachability.unreachable_objects.len(),
+        "unreachableObjects": report.gc_reachability.unreachable_count,
         "reconstructibleProjections": report.projection_rebuild_plan.actions.len(),
         "findings": report.findings.iter().map(|finding| json!({
             "code": finding.code.as_str(),
-            "severity": match finding.severity { FsckSeverity::Error => "error", FsckSeverity::Warning => "warning", FsckSeverity::Info => "info" },
+            "severity": "error",
             "path": finding.path, "objectId": finding.object_id, "entityId": finding.entity_id,
             "message": finding.message,
         })).collect::<Vec<_>>()

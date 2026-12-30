@@ -1,27 +1,25 @@
 //! Typed, format-gated native SCM reads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use layrs_core::scm::{
     ActorId, Chunk, ChunkId, ConflictId, DeviceId, FileId, FileManifest, FileManifestId, Layer,
     LayerId, Marker, MarkerId, ObservationId, Operation, OperationId, OperationKind, ProofId,
     Release, ReleaseId, ReleasePublication, ReleasePublicationId, RepositoryView, RepositoryViewId,
-    Space, SpaceId, Step, StepId, StepObservation, StoreId, Symlink, SymlinkId, Timestamp,
-    Tombstone, TombstoneId, Tree, TreeId, Worktree, WorktreeId, canonical_json,
+    Space, SpaceId, Step, StepId, StepObservation, StoreId, Symlink, SymlinkId, Tombstone,
+    TombstoneId, Tree, TreeId, Worktree, WorktreeId, canonical_json,
 };
 use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, CurrentRepositoryView, FileAvailability, Result, ScmReader,
-    StoreError, StoreObjectId, StoreObjectKind,
+    StoreError, StoreObjectId,
 };
-use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionState, params};
+use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionState};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 
-use super::sqlite::rfc3339_to_epoch_millis;
+use super::entity_tables::{self, EntityTable};
 use super::{CasError, NativeCas, NativeCasWriter, NativeStoreOpen};
 mod history;
 pub use history::{ObservationProjection, ObservationSnapshot};
@@ -40,12 +38,12 @@ pub struct NativeScmReader<'store> {
     identities: super::identity::IdentityRegistry,
     source: SqlReadSource<'store>,
     cas: CasReadSource<'store>,
-    /// Format 6, transactional reader: the transaction's registered catalog,
-    /// loaded on first use (`compact.rs`).
+    /// Transactional reader: the transaction's registered catalog, loaded on
+    /// first use (`catalog.rs`).
     transaction_catalog: std::sync::OnceLock<std::sync::Arc<super::cas::RegisteredCatalog>>,
     /// A writer's reader (`with_positive_evidence`).
     positive: bool,
-    /// Format 8, a batch's validating reader: what the batch registered
+    /// A batch's validating reader: what the batch registered
     /// (`with_durable_horizon`).
     horizon: Option<super::cas::DurableHorizon>,
 }
@@ -110,8 +108,8 @@ impl<'transaction> NativeTransactionalScmReader<'transaction> {
         self
     }
 
-    /// Format 8: records that are not content are read only from what was
-    /// registered before the batch being validated (council s25).
+    /// Records that are not content are read only from what was registered
+    /// before the batch being validated.
     pub(crate) fn with_durable_horizon(mut self, horizon: super::cas::DurableHorizon) -> Self {
         self.reader.horizon = Some(horizon);
         self
@@ -150,8 +148,8 @@ impl NativeStoreReading {
 
     /// For a bulk read through this session (a checkout's staging): its
     /// catalog keeps the pack files it reads open until the hold is dropped
-    /// (`NativeCas::hold_pack_files`). `None` outside format 6.
-    pub fn hold_pack_files(&self) -> Result<Option<super::PackFileHold>> {
+    /// (`NativeCas::hold_pack_files`).
+    pub fn hold_pack_files(&self) -> Result<super::PackFileHold> {
         self.cas
             .hold_store_pack_files(&self.store)
             .map_err(cas_open_backend)
@@ -185,24 +183,14 @@ impl<'store> NativeScmReader<'store> {
         })
     }
 
-    /// A writer's reader (council s17, B1a): in a format 6 Store with an
-    /// unreadable registered pack, its content answers are those of the
-    /// readable packs, positive evidence only. "Not found" then means "not
-    /// proven", never "absent": a writer keeps or writes its own copy, and
-    /// a closure only the lost pack could prove fails its batch. A sound
-    /// catalog answers exactly as before.
+    /// A writer's reader: in a Store with an unreadable registered pack, its
+    /// answers are those of the readable packs, positive evidence only. "Not
+    /// found" then means "not proven", never "absent": a writer keeps or writes
+    /// its own copy, and a closure only the lost pack could prove fails its
+    /// batch. With every pack readable, it changes no answer.
     pub fn with_positive_evidence(mut self) -> Self {
         self.positive = true;
         self
-    }
-
-    pub fn store(&self) -> &'store NativeStoreOpen {
-        match self.source {
-            SqlReadSource::Ready(store) => store,
-            SqlReadSource::Transaction(_) => {
-                unreachable!("transactional readers do not expose a Ready Store handle")
-            }
-        }
     }
 
     fn transactional(
@@ -254,82 +242,51 @@ impl<'store> NativeScmReader<'store> {
         }
     }
 
-    fn root(&self) -> &Path {
-        match self.source {
-            SqlReadSource::Ready(store) => store.layout().root(),
-            SqlReadSource::Transaction(_) => self.cas.root(),
-        }
-    }
-
-    fn read_object(&self, id: &StoreObjectId) -> Result<Option<CanonicalObject>> {
-        if self.compact() {
-            return self.read_object_compact(id);
-        }
-        let connection = self.connection()?;
-        let row: Option<(String, String, i64, i64)> = connection
-            .query_row(
-                "SELECT object_kind, storage_path, byte_length, verified \
-                 FROM objects WHERE object_id = ?1",
-                [id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()
-            .map_err(sqlite_backend)?;
-        drop(connection);
-        let Some((kind, storage_path, byte_length, verified)) = row else {
-            return Ok(None);
+    /// `read`, unless this session already read and verified `id` (see
+    /// `NativeStoreOpen::verified_trees`); a transaction reads again.
+    fn once_per_session<K, V>(
+        &self,
+        memo: fn(&NativeStoreOpen) -> &super::layout::SessionMemo<K, V>,
+        id: &K,
+        weight: fn(&V) -> usize,
+        read: impl FnOnce() -> Result<Option<V>>,
+    ) -> Result<Option<V>>
+    where
+        K: Clone + Eq + std::hash::Hash,
+        V: Clone,
+    {
+        let memo = match self.source {
+            SqlReadSource::Ready(store) => memo(store),
+            SqlReadSource::Transaction(_) => return read(),
         };
-        if kind != kind_name(id.kind()) || verified != 1 || byte_length <= 0 {
-            return Err(corruption(format!(
-                "objects row for {id} disagrees with requested kind or verification state"
-            )));
+        if let Some(value) = memo.get(id) {
+            // The session's own identity guard still runs (`connection`).
+            drop(self.connection()?);
+            return Ok(Some((*value).clone()));
         }
-        let expected_path = self.cas.object_path(id).map_err(cas_read_error)?;
-        let expected_relative = expected_path
-            .strip_prefix(self.root())
-            .map_err(|_| corruption(format!("CAS path for {id} escapes Store root")))?;
-        if normalize_storage_path(expected_relative) != storage_path.replace('\\', "/") {
-            return Err(corruption(format!(
-                "objects.storage_path for {id} does not match its canonical CAS path"
-            )));
+        let value = read()?;
+        if let Some(value) = &value {
+            memo.remember(id, value, weight(value));
         }
-        // A separate file or a pack member (ADR 0026); either is verified
-        // against its content address by the read below.
-        let location = self
-            .cas
-            .locate(id)
-            .map_err(cas_read_error)?
-            .ok_or_else(|| corruption(format!("verified CAS object {id} is missing")))?;
-        if location.length() != u64::try_from(byte_length).unwrap_or_default() {
-            return Err(corruption(format!(
-                "objects.byte_length for {id} does not match stored bytes"
-            )));
-        }
-        self.cas.read(id).map(Some).map_err(cas_read_error)
+        Ok(value)
     }
 
-    /// Format 8: whether Operations and StepObservations are pack records
-    /// (council s27).
-    pub(super) fn history_in_packs(&self) -> bool {
-        !self.cas.object_projections()
-    }
-
-    /// Format 8: a history record's payload, read through the catalog with
-    /// the durable horizon. Complete: a record an unreadable pack may hold is
-    /// an error, never "absent". Its bytes must be the canonical encoding of
-    /// what they decode to; the caller checks the decoded id.
-    pub(super) fn history_payload<T>(
+    /// The history record of `id` (`id_of` names a decoded one), read through
+    /// the catalog with the durable horizon. Complete: a record an
+    /// unreadable pack may hold is an error, never "absent".
+    fn history_record<T>(
         &self,
         code: u8,
         id: &str,
         kind: &'static str,
+        id_of: impl Fn(&T) -> &str,
     ) -> Result<Option<T>>
     where
         T: DeserializeOwned + Serialize,
     {
-        let catalog = self.catalog()?;
         let key = super::cas::history_key(code, id);
-        let Some((body, _)) = catalog
+        let Some((body, _)) = self
+            .catalog()?
             .history_record(&self.cas, code, &key, self.horizon.as_ref())
             .map_err(cas_read_error)?
         else {
@@ -338,116 +295,54 @@ impl<'store> NativeScmReader<'store> {
         let payload = std::str::from_utf8(&body)
             .map_err(|_| corruption(format!("{kind} {id} is not UTF-8")))?;
         let value: T = decode_payload(payload, kind, id)?;
-        if canonical_json(&value).map_err(|error| corruption(error.to_string()))? != body {
-            return Err(corruption(format!("{kind} {id} is not canonical")));
+        let found = id_of(&value);
+        if found == id {
+            return Ok(Some(value));
         }
-        Ok(Some(value))
+        // Keys keep 16 bytes: another id that shares this one's key leaves
+        // it absent; a record filed under another key is corruption.
+        if super::cas::history_key(code, found) == key {
+            return Ok(None);
+        }
+        Err(corruption(format!("{kind} {id} decodes to another id")))
     }
 
-    fn entity_payload<T>(
-        &self,
-        table: &'static str,
-        id_column: &'static str,
-        id: &str,
-        kind: &'static str,
-    ) -> Result<Option<T>>
+    /// Whether some Operation or StepObservation names this `kind` ("actor"
+    /// or "device") of identity.
+    fn history_names(&self, kind: &str, id: &str) -> Result<bool> {
+        self.connection()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM history_identities \
+                 WHERE identity_kind = ?1 AND identity_id = ?2)",
+            )
+            .map_err(sqlite_backend)?
+            .query_row([kind, id], |row| row.get(0))
+            .map_err(sqlite_backend)
+    }
+
+    /// The entity `id` of `table`, checked against the columns and rows kept
+    /// beside its payload.
+    fn entity<T>(&self, table: &EntityTable, id: &str) -> Result<Option<T>>
     where
         T: DeserializeOwned + Serialize,
     {
-        let connection = self.connection()?;
-        let sql = format!("SELECT payload_json FROM {table} WHERE {id_column} = ?1");
-        let payload: Option<String> = connection
-            .query_row(&sql, [id], |row| row.get(0))
-            .optional()
+        let row = table
+            .read(&*self.connection()?, id)
             .map_err(sqlite_backend)?;
-        payload
-            .map(|payload| decode_payload::<T>(&payload, kind, id))
-            .transpose()
-    }
-
-    fn validate_scalar_projections<T: Serialize>(
-        &self,
-        table: &'static str,
-        id_column: &'static str,
-        id: &str,
-        value: &T,
-        projections: &[(&'static str, &'static str)],
-    ) -> Result<()> {
-        let payload = serde_json::to_value(value).map_err(core_corruption)?;
-        let connection = self.connection()?;
-        for (column, field) in projections {
-            let sql = format!("SELECT CAST({column} AS TEXT) FROM {table} WHERE {id_column} = ?1");
-            let projected: Option<Option<String>> = connection
-                .query_row(&sql, [id], |row| row.get(0))
-                .optional()
-                .map_err(sqlite_backend)?;
-            let Some(projected) = projected else {
-                return Err(corruption(format!("missing {table} projection for {id}")));
-            };
-            let expected = projection_text(payload.get(*field));
-            if projected != expected {
-                return Err(corruption(format!(
-                    "{table}.{column} for {id} disagrees with payload field {field}"
-                )));
-            }
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let value: T = decode_payload(&row.payload, table.name, id)?;
+        let payload = serde_json::from_str(&row.payload).map_err(core_corruption)?;
+        match table.divergence(id, &row, &payload) {
+            Some(divergence) => Err(corruption(format!("{} {id}: {divergence}", table.name))),
+            None => Ok(Some(value)),
         }
-        Ok(())
-    }
-
-    fn validate_timestamp_ms(
-        &self,
-        table: &'static str,
-        id_column: &'static str,
-        id: &str,
-        column: &'static str,
-        timestamp: &Timestamp,
-    ) -> Result<()> {
-        let expected = rfc3339_to_epoch_millis(timestamp.as_str()).map_err(|error| {
-            corruption(format!(
-                "invalid payload timestamp {} for {table}.{column} ({id}): {error}",
-                timestamp.as_str()
-            ))
-        })?;
-        let connection = self.connection()?;
-        let sql = format!("SELECT {column} FROM {table} WHERE {id_column} = ?1");
-        let projected: Option<i64> = connection
-            .query_row(&sql, [id], |row| row.get(0))
-            .optional()
-            .map_err(sqlite_backend)?;
-        if projected != Some(expected) {
-            return Err(corruption(format!(
-                "{table}.{column} for {id} disagrees with payload timestamp {}",
-                timestamp.as_str()
-            )));
-        }
-        Ok(())
-    }
-
-    fn ordered_strings(&self, sql: &str, id: &str) -> Result<Vec<String>> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(sql).map_err(sqlite_backend)?;
-        let rows = statement
-            .query_map([id], |row| {
-                Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(sqlite_backend)?
-            .map(|row| row.map_err(sqlite_backend))
-            .collect::<Result<Vec<_>>>()?;
-        let mut values = Vec::with_capacity(rows.len());
-        for (expected, (ordinal, value)) in rows.into_iter().enumerate() {
-            if ordinal != expected as u64 {
-                return Err(corruption(format!(
-                    "non-contiguous projection ordinals for {id}"
-                )));
-            }
-            values.push(value);
-        }
-        Ok(values)
     }
 
     fn tagged_ids(&self, sql: &str, id: &str) -> Result<Vec<(String, String)>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare(sql).map_err(sqlite_backend)?;
+        let mut statement = connection.prepare_cached(sql).map_err(sqlite_backend)?;
         statement
             .query_map([id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -459,9 +354,8 @@ impl<'store> NativeScmReader<'store> {
 }
 
 mod availability;
-mod compact;
-pub use compact::FileRecordRefs;
-mod projections;
+mod catalog;
+pub use catalog::FileRecordRefs;
 mod reader;
 mod transactional;
 
@@ -488,46 +382,6 @@ fn require_write_transaction(connection: &Connection) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn projection_text(value: Option<&Value>) -> Option<String> {
-    match value {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => Some(value.clone()),
-        Some(Value::Number(value)) => Some(value.to_string()),
-        Some(Value::Bool(value)) => Some(if *value { "1" } else { "0" }.to_owned()),
-        Some(value) => Some(value.to_string()),
-    }
-}
-
-fn canonical_text(value: &impl Serialize) -> Result<String> {
-    String::from_utf8(canonical_json(value).map_err(core_corruption)?)
-        .map_err(|error| corruption(error.to_string()))
-}
-
-fn enum_name(value: impl Serialize) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-fn kind_name(kind: StoreObjectKind) -> &'static str {
-    match kind {
-        StoreObjectKind::ChunkRaw => "chunk_raw",
-        StoreObjectKind::FileManifest => "file_manifest",
-        StoreObjectKind::Tree => "tree",
-        StoreObjectKind::Symlink => "symlink",
-        StoreObjectKind::Tombstone => "tombstone",
-        StoreObjectKind::Step => "step",
-        StoreObjectKind::RepositoryView => "repository_view",
-        StoreObjectKind::Conflict => "conflict",
-        StoreObjectKind::Product => "product",
-    }
-}
-
-fn normalize_storage_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }
 
 #[derive(Clone, Copy)]
@@ -592,12 +446,12 @@ fn file_budget_exceeded(resource: &'static str, limit: usize) -> StoreError {
 fn positive_usize(value: i64, kind: &str, id: &impl std::fmt::Display) -> Result<usize> {
     if value <= 0 {
         return Err(corruption(format!(
-            "objects.byte_length for {kind} {id} is not a positive platform length"
+            "stored length of {kind} {id} is not a positive platform length"
         )));
     }
     usize::try_from(value).map_err(|_| {
         corruption(format!(
-            "objects.byte_length for {kind} {id} is not a positive platform length"
+            "stored length of {kind} {id} is not a positive platform length"
         ))
     })
 }
@@ -624,7 +478,7 @@ fn cas_open_backend(error: CasError) -> StoreError {
 
 fn cas_read_error(error: CasError) -> StoreError {
     match error {
-        CasError::Io { .. } | CasError::InjectedFault { .. } | CasError::UnsupportedPublication => {
+        CasError::Io { .. } | CasError::InjectedFault { .. } => {
             backend(format!("CAS read failed: {error}"))
         }
         CasError::InvalidObjectId { .. }
@@ -633,8 +487,7 @@ fn cas_read_error(error: CasError) -> StoreError {
         | CasError::IdMismatch { .. }
         | CasError::Corruption { .. }
         | CasError::ExistingObjectMismatch { .. }
-        | CasError::PackCorruption { .. }
-        | CasError::InvalidStagingPath(_) => corruption(format!("CAS read failed: {error}")),
+        | CasError::PackCorruption { .. } => corruption(format!("CAS read failed: {error}")),
     }
 }
 

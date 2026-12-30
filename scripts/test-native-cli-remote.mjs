@@ -3,7 +3,7 @@
 // Fixture credentials and device codes never appear in output or request files.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, writeFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -29,6 +29,75 @@ function noCredentialFields(value) {
     ensure(!/^(access_?token|refresh_?token|device_?code|password)$/i.test(key), "CLI exposed a credential field");
     noCredentialFields(child);
   }
+}
+
+// A new project goes to the server and comes back in a clone; then each side receives what the other published.
+async function everydayProject(run, name) {
+  const original = path.join(temporary, "original");
+  const copy = path.join(temporary, "copy");
+  for (const folder of [original, copy]) await mkdir(folder);
+  const save = async (space, file, content = file) => {
+    await writeFile(path.join(space, file), content);
+    await run(["step"], { space, local: true });
+  };
+  const publish = async (space, steps, ...how) => {
+    const { receipt } = await run(["publish", ...how], { space });
+    ensure(receipt.status === "applied" && receipt.acceptedStepIds.length === steps, "A publication did not carry the saved Steps");
+    return receipt.viewResult.layerResults[0].resultingHeads;
+  };
+  const receive = async (space, file) => {
+    ensure((await run(["receive"], { space })).received.materialized, "What the other side published did not reach the folder");
+    ensure(await readFile(path.join(space, file), "utf8") === file, "A received file has other content");
+  };
+  const { spaceId } = await run(["init", name], { space: original, local: true });
+  await save(original, "first.txt");
+  await run(["provision", name, name], { space: original });
+  await publish(original, 2);
+  await run(["clone", spaceId, copy], { space: original });
+  ensure(await readFile(path.join(copy, "first.txt"), "utf8") === "first.txt", "The clone lacks the published file");
+  await save(copy, "second.txt");
+  await publish(copy, 1);
+  await receive(original, "second.txt");
+  await save(original, "third.txt");
+  await publish(original, 1);
+  await receive(copy, "third.txt");
+  // The project and its Rooms publish in turn: none moves the Layer of another back, or drops what it never saw.
+  const [bob, alice] = ["bob", "alice"].map((room) => path.join(temporary, room));
+  for (const room of [bob, alice]) await run(["room", "new", path.basename(room), "--physical", "--dir", room], { space: original, local: true });
+  await run(["marker", "create", "first-room"], { space: alice, local: true });
+  for (const [folder, file] of [[alice, "alice.txt"], [bob, "bob.txt"], [original, "fourth.txt"], [bob, "more.txt"]]) {
+    await save(folder, file);
+    await publish(folder, 1);
+  }
+  await receive(copy, "fourth.txt");
+  // Both sides move: the original receives, from a folder in it, and its head joins the other one.
+  await save(copy, "theirs.txt");
+  const [theirs] = await publish(copy, 1);
+  await save(original, "ours.txt");
+  await mkdir(path.join(original, "empty"));
+  const { received } = await run(["receive"], { space: path.join(original, "empty") });
+  ensure(received.divergent && received.divergentLayers.map(layer => layer.label).join() === "main", "A receive hid that both sides moved");
+  ensure((await publish(original, 1, "--integrate")).length === 2, "An integration after a receive lost a head");
+  await run(["weave", theirs, "--target", "main"], { space: original, local: true });
+  ensure((await publish(original, 1)).length === 1, "A merge did not join the two heads");
+  // The copy adds its own to a head it never received.
+  await save(copy, "later.txt");
+  await run(["publish"], { space: copy, expectFailure: true });
+  await run(["publish-candidates"], { space: copy });
+  ensure((await publish(copy, 0, "--integrate")).length === 2, "An integration before a receive lost a head");
+  // Both edit the same file: the conflict that one publishes reaches the other, which is told.
+  await run(["receive"], { space: original });
+  await run(["weave", "main", "--target", "main"], { space: original, local: true });
+  await publish(original, 1);
+  await receive(copy, "later.txt");
+  await save(copy, "first.txt", "theirs");
+  await publish(copy, 1);
+  await save(original, "first.txt", "ours");
+  await run(["receive"], { space: original });
+  await run(["weave", "main", "--target", "main"], { space: original, local: true });
+  await publish(original, 2);
+  ensure((await run(["receive"], { space: copy })).conflicted, "A receive hid the conflict it brought");
+  ensure(await readFile(path.join(copy, "first.txt"), "utf8") === "theirs", "A conflict changed the files of the folder");
 }
 
 async function main() {
@@ -58,7 +127,9 @@ async function main() {
     const timeout = Math.min(options.timeout ?? 20_000, deadline - Date.now());
     ensure(timeout > 0, "CLI remote test exceeded its overall deadline");
     return new Promise((resolve, reject) => {
-      const child = spawn(binary, ["--json", "--space", fixture.workspaceRoot, "remote", ...arguments_, "--endpoint", origin.origin, "--ca", ca], {
+      const target = ["--json", "--space", options.space ?? fixture.workspaceRoot];
+      const command = options.local ? arguments_ : ["remote", ...arguments_, "--endpoint", origin.origin, "--ca", ca];
+      const child = spawn(binary, [...target, ...command], {
         cwd: repository, env: environment, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       });
       let stdout = "";
@@ -100,7 +171,7 @@ async function main() {
           } else {
             const message = String(response.error?.message || "");
             const category = /^(remote_[a-z_]+|native_[a-z_]+|invalid_[a-z_]+):/.exec(message)?.[1]
-              || ["OS credential store unavailable","No device login in progress for this server"].find(value=>message===value)
+              || ["OS credential store unavailable","No device login in progress for this server"].find(value=>message.startsWith(value))
               || /^Windows Credential Manager (?:refused|could not read|could not delete) the Layrs token \(error \d+\)\.$/.exec(message)?.[0];
             const status = /remote HTTP status (\d{3})/.exec(message)?.[1];
             const errorCode = category || status ? ` (${category || "HTTP"}${status ? ` ${status}` : ""})` : "";
@@ -303,8 +374,14 @@ async function main() {
   const metrics = await run(["metrics"]);
   ensure(metrics.http.completed > 0 && metrics.http.statusClasses.length === 5, "Admin metrics are absent or unbounded");
   const chooseRequest = await requestFile("choose-request.json",{layer:fixture.layerId,chosenHeads:[],reason:"Retirer les têtes du projet jetable puis les rétablir"});
-  const candidates = await run(["publish-candidates"]);
-  ensure(candidates.receipt.status === "applied" && !candidates.receipt.viewResult,"Candidate admission moved the remote View");
+  // The project has nothing new: each command succeeds and moves nothing.
+  for (const command of ["receive", "receive"])
+    ensure(!(await run([command])).received.materialized, `Repeated ${command} rewrote the folder`);
+  for (const command of ["publish-candidates", "publish", "publish"]) {
+    const { receipt } = await run([command]);
+    ensure(receipt.status === "applied" && !receipt.viewResult && receipt.acceptedStepIds.length === 0, `Repeated ${command} moved the remote View`);
+  }
+  await everydayProject(run, `cli-${nonce}`);
   const invalidChoose = await requestFile("invalid-choose.json",{layer:fixture.layerId,chosenHeads:[],reason:"Invalid closed request",unexpected:true});
   await run(["choose-preview",invalidChoose],{expectFailure:true});
   const chooseFile = path.join(temporary,"choose-preview.json");

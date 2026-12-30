@@ -1,7 +1,16 @@
-//! Bounded transfer graph; all cached data lives within this one verified closure.
+//! Bounded transfer graph: the objects of one verified closure. What a receive
+//! leaves out of it, because the Store admits it, is read there.
+use super::closure::named_steps;
+use super::download::local::Admitted;
 use super::*;
 use layrs_store_local::scm_v1::checkout::{
     projection_tree_id, CheckoutProjectionContent, CheckoutProjectionEntry,
+};
+use std::borrow::Cow;
+
+mod local;
+pub(super) use local::{
+    content_of, read_admitted, read_object, read_step, v1_equivalent, verify_files, Names,
 };
 
 #[derive(Default)]
@@ -11,32 +20,77 @@ pub(super) struct GraphObjects {
     manifests: BTreeMap<FileId, FileManifestId>,
     chunks: chunk_spool::ChunkSpool,
     pub(super) metadata_bytes: usize,
+    /// Whether these objects leave the Store, rather than come to it.
+    pub(super) published: bool,
 }
 impl GraphObjects {
-    pub(super) fn has_conflicts(&self, step: &StepId) -> RemoteResult<bool> {
-        let step = self
-            .steps
-            .get(step)
-            .ok_or(NativeRemoteError::Invalid("missing Step"))?;
-        let mut pending = vec![step.root_tree_id().clone()];
+    /// The object `id`, from the Store when this graph leaves it out.
+    pub(super) fn object(
+        &self,
+        id: &StoreObjectId,
+        held: Option<&NativeScmReader>,
+    ) -> RemoteResult<Cow<'_, CanonicalObject>> {
+        match (self.objects.get(id), held) {
+            (Some(object), _) => Ok(Cow::Borrowed(object)),
+            (None, Some(reader)) => read_admitted(reader, id).map(Cow::Owned),
+            (None, None) => Err(NativeRemoteError::Invalid("missing object")),
+        }
+    }
+    /// Visits the Trees `roots` and those below them, once each.
+    pub(super) fn visit_trees<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a TreeId>,
+        held: Option<&NativeScmReader>,
+        mut visit: impl FnMut(&Tree),
+    ) -> RemoteResult<()> {
+        let mut pending: Vec<_> = roots.into_iter().cloned().collect();
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let Some(CanonicalObject::Tree(tree)) = self.objects.get(&StoreObjectId::Tree(id))
-            else {
-                return Err(NativeRemoteError::Invalid("missing Tree"));
+            let object = self.object(&StoreObjectId::Tree(id), held)?;
+            let CanonicalObject::Tree(tree) = object.as_ref() else {
+                unreachable!("read by its typed id")
             };
-            for entry in tree.entries() {
-                match entry.target() {
-                    TreeEntryTarget::Conflict { .. } => return Ok(true),
-                    TreeEntryTarget::Tree { tree_id } => pending.push(tree_id.clone()),
-                    _ => (),
-                }
-            }
+            let entries = tree.entries().iter();
+            pending.extend(entries.filter_map(|entry| entry.target().tree_id().cloned()));
+            visit(tree);
         }
-        Ok(false)
+        Ok(())
+    }
+    /// The Conflicts that the Trees `roots` and those below them place.
+    pub(super) fn conflicts_under<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a TreeId>,
+        held: Option<&NativeScmReader>,
+    ) -> RemoteResult<BTreeSet<ConflictId>> {
+        let mut conflicts = BTreeSet::new();
+        self.visit_trees(roots, held, |tree| {
+            let entries = tree.entries().iter();
+            conflicts.extend(entries.filter_map(|entry| entry.target().conflict_id().cloned()));
+        })?;
+        Ok(conflicts)
+    }
+    pub(super) fn has_conflicts(
+        &self,
+        step: &StepId,
+        held: Option<&NativeScmReader>,
+    ) -> RemoteResult<bool> {
+        let step = self.step(step, held)?;
+        let conflicts = self.conflicts_under([step.root_tree_id()], held)?;
+        Ok(!conflicts.is_empty())
+    }
+    pub(super) fn step(
+        &self,
+        id: &StepId,
+        held: Option<&NativeScmReader>,
+    ) -> RemoteResult<Cow<'_, Step>> {
+        match (self.steps.get(id), held) {
+            (Some(step), _) => Ok(Cow::Borrowed(step)),
+            (None, Some(reader)) => read_step(reader, id).map(Cow::Owned),
+            (None, None) => Err(NativeRemoteError::Invalid("missing Step")),
+        }
     }
     pub(super) fn file_bytes(&self, id: &FileId) -> RemoteResult<Vec<u8>> {
         let manifest = self.manifest(id)?;
@@ -58,6 +112,36 @@ impl GraphObjects {
             return Err(NativeRemoteError::Invalid("missing File manifest"));
         };
         Ok(manifest)
+    }
+    /// Refuses a Conflict whose payload does not reconstruct its origins.
+    pub(super) fn verify_conflict_payload(&self, id: &ConflictId) -> RemoteResult<()> {
+        let Some(CanonicalObject::Conflict(conflict)) =
+            self.objects.get(&StoreObjectId::Conflict(id.clone()))
+        else {
+            return Err(NativeRemoteError::Invalid("missing fetched Conflict"));
+        };
+        let parsed = PlannedConflict::from_canonical_bytes(conflict.canonical_json())
+            .map_err(|_| NativeRemoteError::Invalid("invalid Conflict"))?;
+        if parsed
+            .payload_file_ids()
+            .map_err(|_| NativeRemoteError::Invalid("invalid Conflict payload"))?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let mut payload = BTreeMap::new();
+        let mut total = 0u64;
+        for id in conflict_references(conflict)?.files {
+            total = total
+                .checked_add(self.manifest(&id)?.byte_length())
+                .filter(|total| *total <= MAX_TOTAL as u64)
+                .ok_or(NativeRemoteError::Invalid("Conflict payload limit"))?;
+            let bytes = self.file_bytes(&id)?;
+            payload.insert(id, bytes);
+        }
+        parsed.validate_payload(&payload, None).map_err(|_| {
+            NativeRemoteError::Invalid("Conflict payload does not reconstruct its origins")
+        })
     }
     pub(super) fn write_file(
         &self,
@@ -154,7 +238,7 @@ impl GraphObjects {
         Ok(())
     }
     pub(super) fn entries(&self, step: &StepId) -> RemoteResult<Vec<CheckoutEntry>> {
-        let projection = self.projection(step)?;
+        let projection = self.projection(step, None)?;
         let total = projection
             .iter()
             .map(|entry| match &entry.content {
@@ -189,11 +273,12 @@ impl GraphObjects {
             })
             .collect()
     }
-    pub(super) fn projection(&self, step: &StepId) -> RemoteResult<Vec<CheckoutProjectionEntry>> {
-        let step = self
-            .steps
-            .get(step)
-            .ok_or(NativeRemoteError::Invalid("missing target Step"))?;
+    pub(super) fn projection(
+        &self,
+        step: &StepId,
+        held: Option<&NativeScmReader>,
+    ) -> RemoteResult<Vec<CheckoutProjectionEntry>> {
+        let step = self.step(step, held)?;
         let mut entries = Vec::new();
         let mut total = 0u64;
         let mut pending = vec![(String::new(), step.root_tree_id().clone(), 0usize)];
@@ -201,10 +286,11 @@ impl GraphObjects {
             if depth > 128 || entries.len() + pending.len() > MAX_OBJECTS {
                 return Err(NativeRemoteError::Invalid("checkout exceeds limits"));
             }
-            let Some(CanonicalObject::Tree(tree)) = self.objects.get(&StoreObjectId::Tree(id))
-            else {
-                return Err(NativeRemoteError::Invalid("missing Tree"));
+            let tree = self.object(&StoreObjectId::Tree(id), held)?;
+            let CanonicalObject::Tree(tree) = tree.as_ref() else {
+                unreachable!("read by its typed id")
             };
+            let lengths = self.file_lengths(tree, held)?;
             for entry in tree.entries() {
                 let path = if prefix.is_empty() {
                     entry.name().as_str().into()
@@ -218,15 +304,16 @@ impl GraphObjects {
                     }
                     TreeEntryTarget::File { file_id } => CheckoutProjectionContent::File {
                         file_id: file_id.clone(),
-                        byte_length: self.manifest(file_id)?.byte_length(),
+                        byte_length: *lengths
+                            .get(file_id)
+                            .ok_or(NativeRemoteError::Invalid("missing File"))?,
                         executable: entry.executable(),
                     },
                     TreeEntryTarget::Symlink { symlink_id } => {
-                        let Some(CanonicalObject::Symlink(link)) = self
-                            .objects
-                            .get(&StoreObjectId::Symlink(symlink_id.clone()))
-                        else {
-                            return Err(NativeRemoteError::Invalid("missing symlink"));
+                        let link =
+                            self.object(&StoreObjectId::Symlink(symlink_id.clone()), held)?;
+                        let CanonicalObject::Symlink(link) = link.as_ref() else {
+                            unreachable!("read by its typed id")
                         };
                         CheckoutProjectionContent::Symlink {
                             target: link.target().into(),
@@ -252,29 +339,70 @@ impl GraphObjects {
         projection_tree_id(&entries)?;
         Ok(entries)
     }
+    /// The lengths of the Files that `tree` places.
+    fn file_lengths(
+        &self,
+        tree: &Tree,
+        held: Option<&NativeScmReader>,
+    ) -> RemoteResult<BTreeMap<FileId, u64>> {
+        let mut lengths = BTreeMap::new();
+        let mut absent = Vec::new();
+        for id in tree.entries().iter().filter_map(|e| e.target().file_id()) {
+            if self.manifests.contains_key(id) {
+                lengths.insert(id.clone(), self.manifest(id)?.byte_length());
+            } else {
+                absent.push(id);
+            }
+        }
+        if let Some(reader) = held {
+            lengths.extend(reader.file_lengths_metadata(absent)?);
+        }
+        Ok(lengths)
+    }
+    /// Whether one more object fits, of `metadata` bytes unless it is a chunk.
+    fn has_room(&self, metadata: usize) -> bool {
+        self.objects.len() + self.chunks.len() < MAX_OBJECTS
+            && self.metadata_bytes + metadata <= MAX_TOTAL
+    }
+    fn full(&self) -> NativeRemoteError {
+        NativeRemoteError::Invalid(if self.published {
+            "the unpublished Steps hold more than 100000 objects or 256 MiB of folders, the \
+                 most a publication carries: `layrs squash` makes one Step of a linear range, \
+                 without what only its older Steps hold"
+        } else {
+            "this history holds more than 100000 objects or 256 MiB of folders, the most a \
+                 transfer carries: take some of its paths with `layrs remote clone-partial`"
+        })
+    }
     pub(super) fn insert(&mut self, object: CanonicalObject) -> RemoteResult<()> {
+        self.insert_making_room(object, |_| Ok(()))
+    }
+    /// Calls `make_room` before it refuses an object that does not fit.
+    pub(super) fn insert_making_room(
+        &mut self,
+        object: CanonicalObject,
+        make_room: impl FnOnce(&mut Self) -> RemoteResult<()>,
+    ) -> RemoteResult<()> {
         if self.contains(&object.object_id()) {
             return Ok(());
         }
-        if self.objects.len() + self.chunks.len() >= MAX_OBJECTS {
-            return Err(NativeRemoteError::Invalid(
-                "native transfer closure exceeds bounded limits",
-            ));
+        let metadata = match &object {
+            CanonicalObject::ChunkRaw(_) => 0,
+            object => encode(object)?.1.len(),
+        };
+        if !self.has_room(metadata) {
+            make_room(self)?;
+        }
+        if !self.has_room(metadata) {
+            return Err(self.full());
         }
         if let CanonicalObject::ChunkRaw(chunk) = object {
             if chunk.bytes().len() as u64 > MAX_OBJECT {
                 return Err(NativeRemoteError::Invalid("chunk exceeds limit"));
             }
-            self.chunks.insert(&chunk)?;
-            return Ok(());
+            return self.chunks.insert(&chunk);
         }
-        self.metadata_bytes = self
-            .metadata_bytes
-            .checked_add(encode(&object)?.1.len())
-            .filter(|bytes| *bytes <= MAX_TOTAL)
-            .ok_or(NativeRemoteError::Invalid(
-                "closure metadata exceeds limits",
-            ))?;
+        self.metadata_bytes += metadata;
         if let CanonicalObject::Step(step) = &object {
             self.steps.insert(step.id().clone(), step.clone());
         }
@@ -291,9 +419,69 @@ impl GraphObjects {
         self.objects.insert(object.object_id(), object);
         Ok(())
     }
-    #[cfg(test)]
-    pub(super) fn has_manifest(&self, id: &FileId) -> bool {
-        self.manifests.contains_key(id)
+    /// Whether a File is here with all its chunks, or another object.
+    pub(super) fn has(&self, target: &TreeEntryTarget) -> bool {
+        match local::target_object(target) {
+            Some(id) => self.contains(&id),
+            None => target.file_id().is_some_and(|id| self.has_file(id)),
+        }
+    }
+    pub(super) fn has_file(&self, id: &FileId) -> bool {
+        self.manifest(id).is_ok_and(|manifest| {
+            let mut chunks = manifest.chunks().iter();
+            chunks.all(|chunk| self.chunks.contains(chunk.chunk_id()))
+        })
+    }
+    /// Drops what `names` does not contain: a server may send more than was
+    /// asked for.
+    pub(super) fn retain(&mut self, names: &Names) {
+        self.keep(|id, object| names.contains_object(id, object));
+    }
+    /// Drops what the Store holds of the objects `ids`.
+    pub(super) fn drop_held(
+        &mut self,
+        ids: Vec<StoreObjectId>,
+        admitted: Admitted,
+    ) -> RemoteResult<()> {
+        let mut names = Names::default();
+        for id in ids {
+            match self.objects.get(&id) {
+                Some(CanonicalObject::FileManifest(file)) => {
+                    names.files.insert(file.file_id().clone());
+                }
+                Some(_) => drop(names.objects.insert(id)),
+                // A chunk goes with the Files made of it.
+                None => (),
+            }
+        }
+        let held = admitted.held(&names)?;
+        self.keep(|id, object| !held.contains_object(id, object));
+        Ok(())
+    }
+    /// Drops the objects that `kept` refuses, and the chunks no File needs then.
+    fn keep(&mut self, kept: impl Fn(&StoreObjectId, &CanonicalObject) -> bool) {
+        let mut dropped = 0;
+        self.objects.retain(|id, object| {
+            let kept = kept(id, object);
+            if !kept {
+                dropped += encode(object).map_or(0, |(_, bytes)| bytes.len());
+            }
+            kept
+        });
+        self.metadata_bytes -= dropped;
+        let objects = &self.objects;
+        let kept = |id: &StepId| objects.contains_key(&StoreObjectId::Step(id.clone()));
+        self.steps.retain(|id, _| kept(id));
+        self.manifests
+            .retain(|_, id| objects.contains_key(&StoreObjectId::FileManifest(id.clone())));
+        let manifests = objects.values().filter_map(|object| match object {
+            CanonicalObject::FileManifest(manifest) => Some(manifest),
+            _ => None,
+        });
+        let chunks: BTreeSet<_> = manifests
+            .flat_map(|manifest| manifest.chunks().iter().map(|chunk| chunk.chunk_id()))
+            .collect();
+        self.chunks.retain(|id| chunks.contains(id));
     }
     fn contains(&self, id: &StoreObjectId) -> bool {
         match id {
@@ -301,8 +489,38 @@ impl GraphObjects {
             _ => self.objects.contains_key(id),
         }
     }
-    pub(super) fn chunk_objects(&self) -> impl Iterator<Item = RemoteResult<CanonicalObject>> + '_ {
-        self.chunks.iter()
+    /// What a publication uploads, phase by phase: an object only names
+    /// objects of earlier phases or of its own. Steps and Products travel in
+    /// the transaction.
+    pub(super) fn uploads(&self) -> RemoteResult<[BTreeMap<ObjectDescriptor, StoreObjectId>; 3]> {
+        let mut phases = <[BTreeMap<_, _>; 3]>::default();
+        for (id, length) in self.chunks.descriptors() {
+            let descriptor = identity_descriptor(ObjectKind::Chunk, id.as_str(), length)?;
+            phases[0].insert(descriptor, StoreObjectId::ChunkRaw(id));
+        }
+        for (id, object) in &self.objects {
+            let phase = match object {
+                CanonicalObject::Step(_) | CanonicalObject::Product(_) => continue,
+                CanonicalObject::FileManifest(_) => 1,
+                _ => 2,
+            };
+            let (kind, bytes) = encode(object)?;
+            let descriptor = identity_descriptor(kind, id.as_str(), bytes.len() as u64)?;
+            phases[phase].insert(descriptor, id.clone());
+        }
+        Ok(phases)
+    }
+    /// The canonical bytes of one object of this closure.
+    pub(super) fn encoded(&self, id: &StoreObjectId) -> RemoteResult<Vec<u8>> {
+        Ok(match id {
+            StoreObjectId::ChunkRaw(id) => {
+                encode(&CanonicalObject::ChunkRaw(self.chunks.get(id)?))?.1
+            }
+            _ => {
+                let object = self.objects.get(id);
+                encode(object.ok_or(NativeRemoteError::Invalid("missing upload object"))?)?.1
+            }
+        })
     }
     pub(super) fn chunk_descriptors(&self) -> Vec<(ChunkId, u64)> {
         self.chunks.descriptors()
@@ -315,307 +533,28 @@ impl GraphObjects {
                 message: error.to_string(),
             })
     }
-    pub(super) fn merge(&mut self, other: Self) -> RemoteResult<()> {
-        for chunk in other.chunk_objects() {
-            self.insert(chunk?)?;
+    /// Reads from the Store the chunks of `ids` that `unpublished` only named.
+    pub(super) fn hold<'a>(
+        &mut self,
+        workspace: &NativeWorkspace,
+        ids: impl IntoIterator<Item = &'a ChunkId>,
+    ) -> RemoteResult<()> {
+        let named: Vec<_> = ids
+            .into_iter()
+            .filter(|id| !self.chunks.is_spooled(id))
+            .collect();
+        if named.is_empty() {
+            return Ok(());
         }
-        for object in other.objects.into_values() {
-            self.insert(object)?;
-        }
-        Ok(())
-    }
-    pub(super) fn dag(&self) -> RemoteResult<StepDag> {
-        StepDag::from_steps(self.steps.values()).map_err(graph_error)
-    }
-    pub(super) fn local(workspace: &NativeWorkspace, state: &WorkspaceState) -> RemoteResult<Self> {
         let store = workspace.open_store()?;
         let reader = NativeScmReader::new(&store)?;
-        let mut result = Self::default();
-        let mut verified_files = BTreeSet::new();
-        let mut verification_bytes = 0u64;
-        let mut pending: Vec<_> = state
-            .view
-            .layer_heads()
-            .iter()
-            .flat_map(|h| h.step_ids())
-            .cloned()
-            .map(StoreObjectId::Step)
-            .collect();
-        pending.extend(
-            reader
-                .products_in_space(state.space.id())?
-                .into_iter()
-                .map(StoreObjectId::Product),
-        );
-        for id in state.view.marker_ids() {
-            let marker = reader
-                .get_marker(id)?
-                .ok_or(NativeRemoteError::Invalid("missing local Marker"))?;
-            pending.push(StoreObjectId::Step(marker.target_step_id().clone()));
+        for id in named {
+            let chunk = reader
+                .get_chunk(id)?
+                .ok_or(NativeRemoteError::Invalid("missing local chunk"))?;
+            self.chunks.insert(&chunk)?;
         }
-        for id in state.view.release_ids() {
-            let release = reader
-                .get_release(id)?
-                .ok_or(NativeRemoteError::Invalid("missing local Release"))?;
-            pending.push(StoreObjectId::Step(release.target_step_id().clone()));
-        }
-        while let Some(id) = pending.pop() {
-            if result.contains(&id) {
-                continue;
-            }
-            let object = match id {
-                StoreObjectId::Product(id) => {
-                    let product = reader
-                        .get_product(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local Product"))?;
-                    pending.extend(product.direct_dependencies());
-                    CanonicalObject::Product(product)
-                }
-                StoreObjectId::Step(id) => {
-                    let step = reader
-                        .get_step(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local Step"))?;
-                    pending.extend(
-                        step.parent_step_ids()
-                            .iter()
-                            .cloned()
-                            .map(StoreObjectId::Step),
-                    );
-                    pending.push(StoreObjectId::Tree(step.root_tree_id().clone()));
-                    CanonicalObject::Step(step)
-                }
-                StoreObjectId::Tree(id) => {
-                    let tree = reader
-                        .get_tree(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local Tree"))?;
-                    for e in tree.entries() {
-                        match e.target() {
-                            TreeEntryTarget::Tree { tree_id } => {
-                                pending.push(StoreObjectId::Tree(tree_id.clone()))
-                            }
-                            TreeEntryTarget::File { file_id } => {
-                                if !verified_files.insert(file_id.clone()) {
-                                    continue;
-                                }
-                                pending.push(StoreObjectId::FileManifest(Self::local_manifest(
-                                    &reader,
-                                    file_id,
-                                    &mut verification_bytes,
-                                )?));
-                            }
-                            TreeEntryTarget::Symlink { symlink_id } => {
-                                pending.push(StoreObjectId::Symlink(symlink_id.clone()))
-                            }
-                            TreeEntryTarget::Tombstone { tombstone_id } => {
-                                pending.push(StoreObjectId::Tombstone(tombstone_id.clone()))
-                            }
-                            TreeEntryTarget::Conflict { conflict_id } => {
-                                pending.push(StoreObjectId::Conflict(conflict_id.clone()))
-                            }
-                        }
-                    }
-                    CanonicalObject::Tree(tree)
-                }
-                StoreObjectId::FileManifest(id) => {
-                    let m = reader
-                        .get_file_manifest(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local manifest"))?;
-                    // A `whole` file travels as the v1 file of the same
-                    // FileId (council s13 Q5): servers name chunks in the
-                    // chunk domain.
-                    if m.chunks_are_whole() {
-                        let [part] = m.chunks() else {
-                            return Err(NativeRemoteError::Invalid("invalid whole manifest"));
-                        };
-                        let whole = reader
-                            .get_chunk(part.chunk_id())?
-                            .ok_or(NativeRemoteError::Invalid("missing local chunk"))?;
-                        let (chunk, manifest) = v1_file(&whole, m.file_id())?;
-                        result.insert(CanonicalObject::ChunkRaw(chunk))?;
-                        result.insert(CanonicalObject::FileManifest(manifest))?;
-                        continue;
-                    }
-                    pending.extend(
-                        m.chunks()
-                            .iter()
-                            .map(|c| StoreObjectId::ChunkRaw(c.chunk_id().clone())),
-                    );
-                    CanonicalObject::FileManifest(m)
-                }
-                StoreObjectId::ChunkRaw(id) => CanonicalObject::ChunkRaw(
-                    reader
-                        .get_chunk(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local chunk"))?,
-                ),
-                StoreObjectId::Symlink(id) => CanonicalObject::Symlink(
-                    reader
-                        .get_symlink(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local symlink"))?,
-                ),
-                StoreObjectId::Conflict(id) => {
-                    let conflict = reader
-                        .get_conflict(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local Conflict"))?;
-                    let (origins, targets) = conflict_references(&conflict)?;
-                    pending.extend(origins.into_iter().map(StoreObjectId::Step));
-                    for target in targets {
-                        match target {
-                            TreeEntryTarget::Tree { tree_id } => {
-                                pending.push(StoreObjectId::Tree(tree_id))
-                            }
-                            TreeEntryTarget::Symlink { symlink_id } => {
-                                pending.push(StoreObjectId::Symlink(symlink_id))
-                            }
-                            TreeEntryTarget::File { file_id } => {
-                                if !verified_files.insert(file_id.clone()) {
-                                    continue;
-                                }
-                                pending.push(StoreObjectId::FileManifest(Self::local_manifest(
-                                    &reader,
-                                    &file_id,
-                                    &mut verification_bytes,
-                                )?));
-                            }
-                            _ => {
-                                return Err(NativeRemoteError::Invalid(
-                                    "unsupported Conflict term",
-                                ));
-                            }
-                        }
-                    }
-                    CanonicalObject::Conflict(conflict)
-                }
-                StoreObjectId::Tombstone(id) => CanonicalObject::Tombstone(
-                    reader
-                        .get_tombstone(&id)?
-                        .ok_or(NativeRemoteError::Invalid("missing local tombstone"))?,
-                ),
-                _ => return Err(NativeRemoteError::Invalid("unsupported local object")),
-            };
-            result.insert(object)?;
-        }
-        result.dag()?;
-        Ok(result)
-    }
-    fn local_manifest(
-        reader: &NativeScmReader<'_>,
-        id: &FileId,
-        work: &mut u64,
-    ) -> RemoteResult<FileManifestId> {
-        // Logical work only (verification streams); unbounded (ADR 0027).
-        let FileAvailability::Present(file) = reader.file_availability_with_budget(
-            id,
-            MAX_FILE_CHUNKS + 2_048,
-            usize::MAX,
-            128,
-            MAX_FILE_CHUNKS,
-        )?
-        else {
-            return Err(NativeRemoteError::Invalid("missing local File"));
-        };
-        for manifest_id in file.verified_manifest_ids() {
-            let manifest = reader
-                .get_file_manifest(manifest_id)?
-                .ok_or(NativeRemoteError::Invalid("missing local File manifest"))?;
-            if manifest.chunks().len() > MAX_FILE_CHUNKS {
-                return Err(NativeRemoteError::Invalid("file exceeds limit"));
-            }
-            let metadata = serde_jcs::to_vec(&manifest)?.len() as u64;
-            *work = work
-                .saturating_add(manifest.byte_length())
-                .saturating_add(metadata);
-        }
-        Ok(file.verified_manifest_ids()[0].clone())
-    }
-}
-
-/// The v1 file of the same FileId as the `whole` chunk `whole`: its chunk
-/// named in the chunk domain and its `deterministic_fixed` manifest, what a
-/// server holds (council s13 Q5).
-pub(super) fn v1_file(
-    whole: &layrs_core::scm::Chunk,
-    file_id: &FileId,
-) -> RemoteResult<(layrs_core::scm::Chunk, FileManifest)> {
-    // A verified whole chunk is named by its FileId: the bytes are hashed
-    // once more, in the chunk domain, and the FileId is not.
-    if !whole.is_whole() || whole.id() != &ChunkId::of_whole_file(file_id) {
-        return Err(NativeRemoteError::Invalid("whole file identity mismatch"));
-    }
-    let chunk = layrs_core::scm::Chunk::new(whole.bytes().to_vec())?;
-    let length = whole.byte_length();
-    let manifest = FileManifest::new(
-        file_id.clone(),
-        length,
-        layrs_core::scm::fixed_chunking(length),
-        vec![layrs_core::scm::FileChunk::new(
-            chunk.id().clone(),
-            0,
-            length,
-        )?],
-    )?;
-    Ok((chunk, manifest))
-}
-
-/// The object `key` names when it is the v1 chunk or manifest of a File
-/// this Store keeps `whole` and admitted to `space`; `None` otherwise.
-pub(super) fn v1_equivalent(
-    reader: &NativeScmReader<'_>,
-    file_id: &FileId,
-    space: &SpaceId,
-    key: &StoreObjectId,
-) -> RemoteResult<Option<CanonicalObject>> {
-    let chunk_id = ChunkId::of_whole_file(file_id);
-    if !reader.object_admitted_to_space(&StoreObjectId::ChunkRaw(chunk_id.clone()), space)? {
-        return Ok(None);
-    }
-    // Every call reads and verifies this Store's whole chunk: a corrupt one
-    // fails here, as on the admitted path (council s16 r3).
-    let whole = match reader.get_chunk(&chunk_id)? {
-        Some(whole) if whole.is_whole() => whole,
-        _ => return Ok(None),
-    };
-    // The v1 manifest depends on the File's bytes alone, and a receive asks
-    // for it next to the chunk: the last few manifests (never their bytes)
-    // are kept, so the chunk is hashed in its domain once per File.
-    thread_local! {
-        static MANIFESTS: std::cell::RefCell<std::collections::VecDeque<FileManifest>> =
-            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
-    }
-    let cached = MANIFESTS.with(|kept| {
-        kept.borrow()
-            .iter()
-            .find(|manifest| manifest.file_id() == file_id)
-            .cloned()
-    });
-    let remember = |manifest: &FileManifest| {
-        MANIFESTS.with(|kept| {
-            let mut kept = kept.borrow_mut();
-            if kept.len() >= 64 {
-                kept.pop_front();
-            }
-            kept.push_back(manifest.clone());
-        })
-    };
-    match key {
-        StoreObjectId::FileManifest(id) => {
-            let manifest = match cached {
-                Some(manifest) => manifest,
-                None => {
-                    let (_, manifest) = v1_file(&whole, file_id)?;
-                    remember(&manifest);
-                    manifest
-                }
-            };
-            Ok((manifest.id() == id).then_some(CanonicalObject::FileManifest(manifest)))
-        }
-        StoreObjectId::ChunkRaw(id) => {
-            let (chunk, manifest) = v1_file(&whole, file_id)?;
-            if cached.is_none() {
-                remember(&manifest);
-            }
-            Ok((chunk.id() == id).then_some(CanonicalObject::ChunkRaw(chunk)))
-        }
-        _ => Ok(None),
+        Ok(())
     }
 }
 

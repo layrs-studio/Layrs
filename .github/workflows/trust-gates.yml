@@ -113,9 +113,6 @@ jobs:
       - name: Static trust gates
         run: pnpm check
 
-      - name: Lens package contract tests
-        run: pnpm test:packages
-
       # The Node script tests of `pnpm test` (scripts/test-all.mjs).
       - name: Node script tests
         run: pnpm test:node
@@ -125,25 +122,11 @@ jobs:
         run: cargo test --locked --workspace --doc
 
   rust:
-    name: Linux / Rust workspace and PostgreSQL
+    name: Linux / Rust workspace
     needs: plan
     if: needs.plan.outputs.tested != 'true' && needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    services:
-      postgres:
-        image: postgres:16.14-alpine3.23
-        env:
-          POSTGRES_DB: layrs_test
-          POSTGRES_USER: layrs
-          POSTGRES_PASSWORD: layrs
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U layrs -d layrs_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
 
     steps:
       - name: Checkout
@@ -171,15 +154,16 @@ jobs:
       - name: Build supervised native Lens worker
         run: cargo build --locked -p layrs-weave --bin layrs-lens-worker
 
-      # One build, every test binary at once. The server crates share the
-      # PostgreSQL service and run one test at a time (`.config/nextest.toml`).
-      - name: Rust workspace with mandatory PostgreSQL
+      # One build, every test binary at once. The tests that need PostgreSQL are
+      # ignored here and run in the next job.
+      - name: Rust workspace
         run: cargo nextest run --locked --workspace --profile ci
-        env:
-          DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
-          LAYRS_TEST_DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
-          LAYRS_TEST_DATABASE_ISOLATED: "1"
-          LAYRS_REQUIRE_TEST_DATABASE: "1"
+
+      - name: Desktop keyring
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dbus gnome-keyring libsecret-1-0
+          cargo nextest run --locked --workspace --profile ci --run-ignored only -E 'binary(=secret_store)'
 
   native-postgres:
     name: Linux / native PostgreSQL (${{ matrix.part }})
@@ -228,6 +212,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes postgresql-client
+
+      # Starts its own container, from the image the service above already pulled.
+      - name: Published schema baseline on a fresh database, refusals and drift
+        if: matrix.part == 'services'
+        run: node scripts/test-server-schema-v3.mjs
+        env:
+          LAYRS_TEST_POSTGRES_IMAGE: postgres:16.14-alpine3.23
 
       - name: Test native fresh install, extensions and legacy refusal
         if: matrix.part == 'services'
@@ -355,6 +346,12 @@ jobs:
 
       - name: Real native Studio Web over disposable TLS and PostgreSQL
         run: node scripts/test-native-ui-ci.mjs web
+        env:
+          LAYRS_TEST_DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
+          LAYRS_TEST_DATABASE_ISOLATED: "1"
+
+      - name: Real command line over disposable TLS and PostgreSQL
+        run: node scripts/test-native-ui-ci.mjs cli
         env:
           LAYRS_TEST_DATABASE_URL: postgres://layrs:layrs@127.0.0.1:5432/layrs_test
           LAYRS_TEST_DATABASE_ISOLATED: "1"

@@ -149,7 +149,7 @@ pub trait ScmReader: Send + Sync {
     }
     /// The Files of `files` closed in `space` by some durably admitted
     /// manifest, without naming it: the admission closure of a Tree needs
-    /// that one exists, never which (council s13 Q2). Positive answers only;
+    /// that one exists, never which. Positive answers only;
     /// a File left out takes the per-File path. The default proves none.
     fn files_durably_closed_metadata(
         &self,
@@ -162,7 +162,7 @@ pub trait ScmReader: Send + Sync {
     /// Whether a durably admitted manifest proves its File closed by its
     /// admission alone. A writer's reader beside an unreadable pack answers
     /// false: the manifest's chunks may have been in that pack, so they must
-    /// be shown readable (Layrs council s18 r1). The default: true.
+    /// be shown readable. The default: true.
     fn durable_admission_proves_closure(&self) -> Result<bool> {
         Ok(true)
     }

@@ -6,10 +6,11 @@ use std::{
     sync::Mutex,
 };
 
-/// Prepared capture content is accessible only through this private capability.
-/// No pathname is exported or trusted when accepting a prepared mutation.
+/// Prepared content, of a capture or an import, is accessible only through this
+/// private capability. No pathname is exported or trusted when accepting a
+/// prepared mutation.
 #[derive(Debug)]
-pub(crate) struct SnapshotChunkSpool {
+pub struct SnapshotChunkSpool {
     /// The first `MEMORY_BYTES` stay in memory: a capture that reads little
     /// (most captures: a few edited files) creates no file. Created when they
     /// would grow past it, with what memory held.
@@ -25,7 +26,7 @@ pub(crate) struct SnapshotChunkSpool {
 const MEMORY_BYTES: u64 = 4 * 1024 * 1024;
 
 impl SnapshotChunkSpool {
-    pub(crate) fn new() -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         Ok(Self {
             file: Mutex::new(None),
             memory: Vec::new(),
@@ -33,7 +34,7 @@ impl SnapshotChunkSpool {
             length: 0,
         })
     }
-    pub(crate) fn insert(&mut self, chunk: &Chunk) -> io::Result<()> {
+    pub fn insert(&mut self, chunk: &Chunk) -> io::Result<()> {
         if self.entries.contains_key(chunk.id()) {
             return Ok(());
         }
@@ -74,17 +75,29 @@ impl SnapshotChunkSpool {
         self.length = next;
         Ok(())
     }
-    pub(crate) fn descriptors(&self) -> Vec<(ChunkId, u64)> {
+    /// `insert`, unless the chunk is one of `known` (already admitted to the
+    /// target Space).
+    pub(crate) fn insert_unknown(
+        &mut self,
+        chunk: &Chunk,
+        known: Option<&std::collections::BTreeSet<ChunkId>>,
+    ) -> io::Result<()> {
+        if known.is_some_and(|known| known.contains(chunk.id())) {
+            return Ok(());
+        }
+        self.insert(chunk)
+    }
+    pub fn descriptors(&self) -> Vec<(ChunkId, u64)> {
         self.entries
             .iter()
             .map(|(id, (_, len, _))| (id.clone(), *len as u64))
             .collect()
     }
     /// Known (already admitted) chunks are never spooled by a capture.
-    pub(crate) fn contains(&self, id: &ChunkId) -> bool {
+    pub fn contains(&self, id: &ChunkId) -> bool {
         self.entries.contains_key(id)
     }
-    pub(crate) fn read(&self, id: &ChunkId) -> layrs_store::scm::Result<Vec<u8>> {
+    pub fn read(&self, id: &ChunkId) -> layrs_store::scm::Result<Vec<u8>> {
         let result = (|| -> io::Result<Vec<u8>> {
             let (offset, len, whole) = self
                 .entries

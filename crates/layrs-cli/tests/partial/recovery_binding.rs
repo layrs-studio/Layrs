@@ -1,18 +1,15 @@
-//! Recovery entrypoints must inspect legacy schemas without invoking migration.
+//! Recovery refuses the partial checkout of an earlier Layrs, and says what to do.
 use super::*;
 use std::collections::BTreeMap;
 
-fn schema_five() -> (Fixture, PathBuf) {
+fn earlier_schema() -> Fixture {
     let (fixture, store) = Fixture::new();
     drop(store);
-    let database = fixture.root.join(".layrs/metadata/projection.sqlite3");
-    let connection = rusqlite::Connection::open(&database).unwrap();
-    // Genuine pre-selection schema, not just a changed header on a newer schema.
-    connection
-        .execute_batch("DROP TABLE projection_selections; PRAGMA user_version=5;")
+    rusqlite::Connection::open(fixture.root.join(".layrs/metadata/projection.sqlite3"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version=6;")
         .unwrap();
-    drop(connection);
-    (fixture, database)
+    fixture
 }
 
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -40,48 +37,27 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     result
 }
 
-fn assert_unchanged(fixture: &Fixture, database: &Path, before: &BTreeMap<PathBuf, Vec<u8>>) {
-    // Includes byte-for-byte raw DB and marker contents, plus sidecar creation/removal.
-    assert_eq!(&files(&fixture.root), before);
-    let connection =
-        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    assert_eq!(
-        connection
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-            .unwrap(),
-        5
-    );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name='projection_selections'",
-                [],
-                |row| row.get::<_, u32>(0)
-            )
-            .unwrap(),
-        0
-    );
-    drop(connection);
-    assert_eq!(fs::read(fixture.root.join("allowed.txt")).unwrap(), b"base");
-    assert!(!fixture.root.join("private.txt").exists());
-}
-
-fn assert_schema_refusal(result: &Value) {
+fn assert_refused_unchanged(
+    fixture: &Fixture,
+    result: &Value,
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+) {
     let message = result["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("schema") && message.contains("migration"),
+        message.contains("earlier Layrs") && message.contains("publish the work"),
         "{message}"
     );
+    // Every byte of the database and of the marker, and no new file beside them.
+    assert_eq!(&files(&fixture.root), before);
 }
 
 #[test]
-fn schema_five_cancel_reservation_refuses_without_migrating_raw_database() {
-    let (fixture, database) = schema_five();
+fn cancel_reservation_refuses_an_earlier_schema_unchanged() {
+    let fixture = earlier_schema();
     let nested = fixture.root.join("nested");
     fs::create_dir(&nested).unwrap();
     let before = files(&fixture.root);
-    // Exercise cancellation's ancestor discovery: it must not open/migrate normally.
+    // Exercise cancellation's ancestor discovery: it must not open normally.
     let result = fixture.run(
         &[
             "--space",
@@ -92,12 +68,11 @@ fn schema_five_cancel_reservation_refuses_without_migrating_raw_database() {
         ],
         false,
     );
-    assert_schema_refusal(&result);
-    assert_unchanged(&fixture, &database, &before);
+    assert_refused_unchanged(&fixture, &result, &before);
 }
 
 #[test]
-fn schema_five_absent_journal_resumes_refuse_without_migrating_raw_database() {
+fn every_resume_refuses_an_earlier_schema_unchanged() {
     for command in [
         "resume-installation",
         "resume-namespace",
@@ -105,10 +80,9 @@ fn schema_five_absent_journal_resumes_refuse_without_migrating_raw_database() {
         "resume-restore",
         "resume-rebase",
     ] {
-        let (fixture, database) = schema_five();
+        let fixture = earlier_schema();
         let before = files(&fixture.root);
         let result = fixture.run(&["partial", command], false);
-        assert_schema_refusal(&result);
-        assert_unchanged(&fixture, &database, &before);
+        assert_refused_unchanged(&fixture, &result, &before);
     }
 }

@@ -8,11 +8,7 @@ const RESUMES: [&str; 5] = [
     "resumeRestore",
     "resumeRebase",
 ];
-const OFFLINE: [&str; 3] = [
-    "recoverDatabases",
-    "resumeInitialization",
-    "cancelSharedReservation",
-];
+const OFFLINE: [&str; 2] = ["recoverDatabases", "cancelSharedReservation"];
 
 fn requests(expected: &RecoveryBinding) -> Vec<Value> {
     RESUMES
@@ -89,7 +85,7 @@ fn recovery_wire_requires_the_complete_inspected_binding() {
 #[test]
 fn recovery_dispatch_rejects_replaced_checkout_before_sql_or_application_effects() {
     for initialize in [false, true] {
-        let f = Fixture::new();
+        let f = TempDir::new("routing");
         let family_a = recovery::family(&f);
         let root = f.directory("live");
         let a = family_a

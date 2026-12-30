@@ -3,7 +3,7 @@ import { Badge, Banner, Button, EmptyState, Link, PageHeader, StatusDot, formatB
 import { useProjection } from "../../app/projection";
 import { useWorkspace } from "../../app/workspace";
 
-/** P05 for a limited-access folder: same page and landmarks, actions per real capabilities. */
+/** For a limited-access folder: same page and landmarks, actions per real capabilities. */
 export function LimitedChanges() {
   const workspace = useWorkspace();
   const projection = useProjection();
@@ -75,6 +75,7 @@ export function LimitedChanges() {
                   {change.replacement && <span className="changes__file-kind">{formatBytes(change.replacement.bytes)}</span>}
                 </li>
               ))}
+              {patch.changes.length > 1000 && <li className="sync-muted">Affichage limité aux 1 000 premiers chemins ; la capture les contient tous.</li>}
             </ul>
           ) : (
             <EmptyState compact icon={<CheckCircle2 size={22} />} title={patch ? "Aucune modification capturée." : "Aucune capture pour l’instant."}>

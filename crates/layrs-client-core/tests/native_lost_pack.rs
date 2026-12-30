@@ -1,22 +1,15 @@
-//! A registered pack that cannot be read no longer refuses the whole Store
-//! (council s17, B1a): readers answer what a readable copy proves, writers
-//! act only on that, and a full capture brings back from the working tree
-//! the content only the lost pack held.
+//! A registered pack that cannot be read does not refuse the whole Store:
+//! readers answer what a readable copy proves, writers act only on that, and a
+//! full capture brings back from the working tree the content only the lost
+//! pack held.
+mod temp_dir;
+
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
 use layrs_core::scm::CaptureReason;
 use layrs_store_local::scm_v1::checkout::CheckoutContent;
 use std::fs;
 use std::path::PathBuf;
-
-struct Fixture(PathBuf);
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
+use temp_dir::TempDir;
 
 fn base_step(workspace: &NativeWorkspace) -> layrs_core::scm::StepId {
     let state = workspace.state().unwrap();
@@ -40,7 +33,7 @@ fn file_bytes(workspace: &NativeWorkspace, path: &str) -> Vec<u8> {
 }
 
 /// How the pack is lost: deleted, then seen by a new process; or deleted or
-/// truncated while this process holds its cached index (council s23 r3).
+/// truncated while this process holds its cached index.
 #[derive(Clone, Copy)]
 enum Loss {
     DeletedFresh,
@@ -64,24 +57,19 @@ fn a_pack_truncated_under_its_cached_index_is_lost_in_this_process_too() {
 }
 
 fn lost_pack(loss: Loss) {
-    let root = std::env::temp_dir().join(format!("layrs-lost-pack-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(root.join("d")).unwrap();
+    let root = TempDir::best_effort("lost-pack");
+    fs::create_dir(root.join("d")).unwrap();
     fs::write(root.join("a.txt"), b"alpha\n").unwrap();
     fs::write(root.join("d/b.txt"), b"beta\n").unwrap();
-    let fixture = Fixture(root.clone());
     let workspace = NativeWorkspace::initialize(&root, "Lost pack").unwrap();
     let store = workspace.store_root().to_owned();
-    if !layrs_store_local::scm_v1::open(&store).unwrap().compact() {
-        // Formats 2 and 5 keep no registered pack catalog.
-        return;
-    }
-    // Each capture now writes a pack file.
+    // From here on, each capture writes a pack file.
     layrs_store_local::scm_v1::set_inline_pack_limit(&store, Some(0));
     let packs = || -> Vec<PathBuf> {
         fs::read_dir(store.join("objects").join("packs"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "lp2"))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
             .collect()
     };
     fs::write(root.join("c.txt"), b"gamma\n").unwrap();
@@ -127,11 +115,13 @@ fn lost_pack(loss: Loss) {
         CapturePlan::Unchanged { .. }
     ));
     // The capture before a folder is deleted reads every file beside an
-    // unreadable pack, and stores again what the Store can no longer prove
-    // (council s18 r2): the lost content is readable again.
+    // unreadable pack, and stores again what the Store can no longer prove:
+    // the lost content is readable again.
+    let store = workspace.open_store().unwrap();
+    let state = workspace.state_with(&store).unwrap();
     assert!(matches!(
         workspace
-            .capture_before_deletion(CaptureReason::ManualSnapshot)
+            .capture_before_deletion(CaptureReason::ManualSnapshot, store, state)
             .unwrap(),
         CapturePlan::Unchanged { .. }
     ));
@@ -154,7 +144,7 @@ fn lost_pack(loss: Loss) {
     let refused = workspace.capture().unwrap_err().to_string();
     assert!(refused.contains("Step parent"), "{refused}");
     // The refusal names the remedy: a lost Step needs repair, a full
-    // capture cannot bring it back (council s18 r3).
+    // capture cannot bring it back.
     assert!(refused.contains("needs repair"), "{refused}");
-    drop(fixture);
+    drop(root);
 }

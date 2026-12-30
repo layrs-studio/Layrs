@@ -94,16 +94,27 @@ authorization, compare-and-swap behavior and replay.
     other transaction field is excluded.
 14. The idempotency scope is `(spaceId, clientId, idempotencyKey)`. Same key and
     digest returns the exact stored receipt bytes after replay authorization.
-    Another digest returns closed `syncTransactionError` code
-    `idempotency_digest_mismatch` with HTTP 409, creates no receipt/snapshot/event
+    Another digest gets the HTTP error `idempotency_digest_mismatch` (409),
+    creates no receipt/snapshot/event
     or success row, and leaves the original idempotency row and receipt unchanged.
-14a. A claimed `requestDigest` unequal to the canonical request digest is the
-    closed pre-semantic `syncTransactionError` code `request_digest_mismatch`
-    with HTTP 409. It is never a semantic rejection and creates no receipt.
+14a. A claimed `requestDigest` unequal to the canonical request digest gets the
+    HTTP error `request_digest_mismatch` (400). It is never a semantic rejection
+    and creates no receipt.
 14b. `knownEventCursor`, when non-null, is a signed opaque cursor bound to the
     authenticated principal, request Space and authorization epoch. It is an
     event-consistency hint only: it never participates in RepositoryView or
     PolicyRoot compare-and-swap and cannot make an otherwise valid CAS stale.
+14c. A transaction the server has begun runs to its end even when the connection
+    that sent it closes. The same request, sent again by the same principal in
+    the meantime, joins it instead of beginning a second one. A client that sends
+    `Prefer: wait=N` (seconds; the server waits 30 at most) receives HTTP 202
+    `{"status":"running"}` when the transaction needs longer. Without that header
+    the only answers are the receipt or an error.
+14d. `POST /v3/spaces/{spaceId}/transactions/receipt` with exactly `spaceId`,
+    `clientId`, `idempotencyKey` and `requestDigest` asks for the receipt of a
+    transaction sent before, under the rules of 14 and 60b. It answers the stored
+    receipt, HTTP 202 as above, or HTTP 404 `transaction_unknown`: the server then
+    neither stores nor runs it, and the whole request may be sent again.
 
 ## 3. CAS catalog and upload planning
 
@@ -157,14 +168,35 @@ authorization, compare-and-swap behavior and replay.
 ## 5. Fetch, reachability and audit objects
 
 26. CAS bytes and canonical records are downloaded only through a fetch plan and
-    GET capability. Direct digest GET endpoints are forbidden.
+    GET capability, or as part of a step closure (28a). Direct digest GET
+    endpoints are forbidden.
 27. Normal object/file claims identify a visible root and normalized RepoPath;
     the server independently traverses closure and evaluates exact path policy.
+    It follows at most 256 edges below a root: a deeper object is claimed from a
+    nearer Step, and a Step may be its own root.
     File, Chunk, Manifest, Conflict, Symlink and Tombstone bytes require the
     authorized file path.
 28. AuthorizationSnapshot is fetchable only through its dedicated claim and an
     explicit `audit` or `administration` authorization. It is not reachable to a
     normal repository reader merely because its ID appears in a receipt.
+28a. `POST /v3/spaces/{spaceId}/step-closures` answers, in one response, all that
+    `wantedStepIds` and their ancestors name beyond what `heldStepIds` and theirs
+    name. It serves only a principal who may fetch every path of the Space, at
+    the `authorizationEpoch` of the request; both are checked again while the
+    answer is sent, and an access that ends cuts it short. A wanted or held Step
+    that the Space does not know is ignored.
+    The answer is one Zstandard frame of records: a JSON line
+    `{"object":{"kind":…,"byteLength":N}}` and the N canonical bytes of the
+    object, then the line `{"end":{"objects":N}}`, without which the answer was
+    cut short. The same request with `receivedObjects` goes on after so many
+    records. A File longer than 1 MiB, and an object that is not available, are
+    left out: they are claimed through a fetch plan. A few objects the client
+    holds may be sent again.
+    The client takes no completeness from the answer. It verifies every object
+    against its ID, follows what the wanted Steps name down to objects its Store
+    admits, claims what is missing and drops what nothing names, before it admits
+    anything. A server without this route answers 404 `not_found`, as for any
+    unknown route: the client then claims every object.
 29. Every GET capability binds principal, epoch, Space, client, request, plan,
     claim, descriptor/digest, method, expiry and resume token. Epoch change or
     revocation invalidates upload, fetch and cursor capabilities.
@@ -238,7 +270,8 @@ authorization, compare-and-swap behavior and replay.
     head is ancestor-or-equal to a proposed head. Result for that Layer is
     `antichain(proposed)`.
 46. `integrate` may be stale when expected View/generation matches history and
-    each proposed head descends from an observed head. Result is
+    each proposed head descends from an observed head, or every observed head is
+    ancestor-or-equal to a proposed head. Result is
     `antichain(heads(current,L) ∪ heads(proposed,L))`; unrelated concurrent heads
     survive.
 47. `choose` requires expected View/generation equal current, discard
@@ -326,7 +359,9 @@ authorization, compare-and-swap behavior and replay.
     prior unreachable uploads remain leased orphans.
 60a. A well-formed request that reaches semantic evaluation always finalizes a
     stored receipt and server-created AuthorizationSnapshot, including policy,
-    permission, gate, stale-CAS and other semantic rejections. The rejected
+    permission, gate, stale-CAS and other semantic rejections. A limit that the
+    content of the request passes is one of them: `limit_exceeded`, whose message
+    names the resource and the limit. The rejected
     receipt, snapshot and idempotency `(Space, client, key, requestDigest)` row
     commit atomically and byte-identical replay returns that stored receipt.
     Rejection admits no Step, observation, Product, View or PolicySet, changes no
@@ -372,8 +407,9 @@ authorization, compare-and-swap behavior and replay.
     fallback and per-row store selection are outside V3.
 67. V3 rejects V1/V2 and pre-baseline stores. Git is not a canonical identity,
     storage or required service.
-68. Filesystem and S3 backends implement identical streaming, verification,
-    lease, quota and fsck semantics. PostgreSQL `BYTEA` is not production chunks.
+68. The filesystem is the only CAS backend. Another one must keep its streaming,
+    verification, lease, quota, GC fence and fsck semantics, and never replace an
+    object it holds. PostgreSQL `BYTEA` is not production chunks.
 69. Backup uses CAS-before-reference admission, a transaction-consistent DB/event
     watermark, a CAS snapshot at or after it, and a manifest covering Steps,
     RepositoryViews, FileManifests/Chunks, products, PolicySets,

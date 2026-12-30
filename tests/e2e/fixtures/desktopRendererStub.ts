@@ -7,8 +7,9 @@ import type { Page } from "@playwright/test";
 export type Invocation = { command: string; args?: Record<string, unknown> };
 
 export type Scenario = {
-  kind?: "complete" | "projection";
+  kind?: "complete" | "projection" | "vfs";
   conflicted?: boolean;
+  needsRepair?: boolean;
   /** Remembered server of the project. */
   origin?: string;
   lastOrigin?: string;
@@ -21,9 +22,14 @@ export type Scenario = {
   signedIn?: boolean;
   publish?: "hold" | "unconfirmed" | "ok";
   stale?: boolean;
+  /** After an applied resolution, the conflicts are answered once released. */
+  holdConflicts?: boolean;
   bootstrapDenied?: boolean;
+  /** The project of the server can be read, without its details. */
+  bootstrap?: boolean;
   instanceAdmin?: boolean;
   multiContexts?: boolean;
+  credentialStore?: "secret-service" | "private-file";
   personalProjects?: boolean;
   canCreateOrganisation?: boolean;
   destination?: "sameProject" | "otherProject" | "unpublishedProject" | "blocked";
@@ -32,6 +38,10 @@ export type Scenario = {
   target?: { layerId: string; name?: string };
   /** Scoped reviews: rereading a review fails once an action was recorded. */
   reviewRereadFails?: boolean;
+  /** The history has one capture; reading the ones before it fails. */
+  olderCapturesFail?: boolean;
+  /** The local captures of the limited-access folder cannot be read. */
+  limitedHistoryFails?: boolean;
 };
 
 declare global {
@@ -43,6 +53,7 @@ declare global {
     __layrsDispatched?: string[];
     __layrsSetMultiOrganisation?: (enabled: boolean) => void;
     __layrsReleaseDestination?: () => void;
+    __layrsReleaseConflicts?: () => void;
   }
 }
 
@@ -61,6 +72,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
       let credentialPrincipal = "principal:alice";
       window.__layrsRotatePrincipal = (principalId) => { credentialPrincipal = principalId; };
       let signedIn = scenario.signedIn === true;
+      const credentialStore = { provider: scenario.credentialStore ?? "secret-service", message: "" };
       let multiOrganisationEnabled = scenario.multiContexts === true;
       window.__layrsSetMultiOrganisation = (enabled) => { multiOrganisationEnabled = enabled; };
       let polls = 0;
@@ -83,7 +95,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
           ],
           view: { worktrees: [{ worktreeId: "worktree:demo", activeLayerId: "layer:main", status: conflicted ? "conflicted" : "clean" }] },
         },
-        needsRepair: false,
+        needsRepair: scenario.needsRepair === true,
         changes: [],
         operations: [operation],
         markers: [],
@@ -101,6 +113,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                     { termId: "term:main", provenance: { stepId: hash("c") }, values: [] },
                     { termId: "term:topic", provenance: { stepId: hash("d") }, values: [] },
                   ],
+                  blocks: [{ blockId: "block:code", baseValues: [{ termId: "term:base" }], sideValues: [{ termId: "term:main" }, { termId: "term:topic" }], resolution: null }],
                 },
               },
               {
@@ -159,7 +172,10 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
           if (command === "native_projection") {
             if (request.action === "status") return reply(projectionStatus);
             if (request.action === "capture") return reply(capture);
-            if (request.action === "history") return reply({ captures: [] });
+            if (request.action === "history") {
+              if (scenario.limitedHistoryFails) throw new Error("io_error: history unavailable");
+              return reply({ captures: [] });
+            }
             // A draft saved on this computer for another Layer than any test target.
             if (request.action === "rebaseDraft")
               return reply({ layerId: "layer:draft", historical: null, files: [{ path: "docs/allowed.txt", conflict: false, automatic: { fileId: hash("6"), executable: false } }], local: { captureSequence: 3, target: { baseStepId: hash("1") } } });
@@ -170,9 +186,14 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
               case "status":
                 return reply(status());
               case "conflicts":
+                if (scenario.holdConflicts && !conflicted) await new Promise<void>((resolve) => { window.__layrsReleaseConflicts = resolve; });
                 return reply({ conflicts: conflicts() });
               case "compareConflictVariants":
                 return reply({ available: true, beforeTerm: request.before, afterTerm: request.after, changes: [{ path: "code.ts", executableChanged: false, textOmitted: false, textDiff: [{ op: "delete", text: 'const value = "base";\n' }, { op: "insert", text: 'const value = "topic";\n' }] }] });
+              case "conflictVariant":
+                return reply({ value: { kind: "file", executable: true }, byteLength: 10, text: "#!/bin/sh\n" });
+              case "conflictBlockVariant":
+                throw new Error("invalid_worktree_state: invalid Worktree state: block display exceeds 1 MiB");
               case "previewResolution":
                 return reply({ expectedOperation: "op:1", expectedStep: hash("9"), conflicts: [{}] });
               case "applyResolution":
@@ -181,6 +202,9 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                 return reply(status());
               case "localIdentity":
                 return reply({ identity: null });
+              case "stepHistory":
+                if (scenario.olderCapturesFail && !request.cursor) return reply({ steps: [{ stepId: hash("9"), parentStepIds: [hash("8")] }], observations: {}, next: "older" });
+                throw new Error(`renderer stub: workspace ${String(request.action)}`);
               default:
                 throw new Error(`renderer stub: workspace ${String(request.action)}`);
             }
@@ -206,7 +230,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                   await new Promise<void>((resolve) => { releaseWhoami = resolve; });
                 }
                 if (!signedIn) throw new Error("remote_unauthorized: Sign in to this server first with remote login");
-                return reply({ principal_id: "principal:alice", actor_id: "actor:alice", display_name: "Alice Démo", kind: "account", instance_administrator: scenario.instanceAdmin === true });
+                return reply({ principal_id: "principal:alice", actor_id: "actor:alice", display_name: "Alice Démo", kind: "account", instance_administrator: scenario.instanceAdmin === true, credentialStore });
               case "spaceCapabilities":
                 if (scenario.bootstrapDenied) throw new Error("remote_forbidden: project access revoked");
                 throw new Error("renderer stub: spaceCapabilities unavailable");
@@ -237,6 +261,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
               }
               case "collaboration":
                 if (scenario.bootstrapDenied && (action.command as { action?: string })?.action === "projectionContext") throw new Error("remote_forbidden: project access revoked");
+                if (scenario.bootstrap && (action.command as { action?: string })?.action === "projectionContext") return reply({ spaceId: "space:demo", layers: [], markers: [], releases: [] });
                 throw new Error("renderer stub: collaboration unavailable");
               case "administration":
                 if ((action.command as { action?: string })?.action === "listAccounts") return reply({ accounts: [{ principalId: "principal:alice", displayName: "Alice Démo", kind: "account", status: "active" }] });
@@ -248,7 +273,7 @@ export async function installWorkStub(page: Page, scenario: Scenario) {
                 polls++;
                 if (polls < 2) return reply({ status: "pending", interval: 5 });
                 signedIn = true;
-                return reply({ status: "authorized", principalId: "principal:alice" });
+                return reply({ status: "authorized", principalId: "principal:alice", credentialStore });
               case "listSpaces":
                 if ((scenario.personalProjects ?? scenario.multiContexts) && action.contextId === "workspace:personal") return reply({ schemaVersion: "layrs.space-catalog.v1", spaces: [
                   { spaceId: "space:notes", slug: "notes", name: "Notes privées", workspace: { workspaceId: "workspace:personal", slug: "personal", name: "Personnel" }, workspaceRole: "owner", access: "full", lastActivityAt: null },

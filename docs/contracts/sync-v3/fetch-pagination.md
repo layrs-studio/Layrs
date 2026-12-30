@@ -27,11 +27,12 @@ revalider leur état de départ ; aucun renouvellement transparent en cours de
 transfert n'est promis. Cette correction n'ajoute aucune migration ni exception
 aux triggers d'immutabilité.
 
-Le client natif actuel fige le bootstrap et traverse les identités immuables du
-DAG/Tree en demandant un claim par plan. Ce claim est indivisible ; une réponse
-`hasMore` dans ce parcours est donc incohérente et reste refusée. Il vérifie toute
-la fermeture avant installation/Operation locale. Le batching de plusieurs
-claims n'est pas nécessaire à sa complétude et n'est pas ajouté ici.
+Le client natif demande d'abord les nouveaux Steps et leur contenu en une seule
+réponse (invariant 28a), puis ne réclame par plan que ce qu'elle a laissé de
+côté : les fichiers de plus de 1 Mio et les objets indisponibles. Un serveur qui
+ne connaît pas cette route répond 404 : le client réclame alors chaque objet par
+plan. Un claim reste indivisible, et toute la fermeture est vérifiée avant
+l'installation et l'Operation locales.
 
 Qualification : recette HTTPS/PostgreSQL `fetch_pagination_drill.rs`, deux pages,
 octets et StepIds exacts, rejeu, mauvais claim/requestId refusés, vrai changement

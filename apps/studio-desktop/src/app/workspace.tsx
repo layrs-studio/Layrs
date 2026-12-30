@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { nativeCheckoutKind, nativeWorkspace } from "../tauri";
 import type { RewriteSummary } from "./RewriteImpact";
 import { rememberProject } from "./recents";
+import { reuse } from "./reuse";
 
 export type WorkspaceRequest = { action: string; [key: string]: unknown };
 
@@ -50,7 +51,8 @@ export type Snapshot = {
   };
   needsRepair: boolean;
   changes: FileChange[] | null;
-  operations: Operation[];
+  canUndo: boolean;
+  canRedo: boolean;
   markers: NamedPoint[];
   releases: NamedPoint[];
 };
@@ -67,7 +69,8 @@ export type Preview = {
 
 export type PendingPreview = { title: string; data: Preview; apply: WorkspaceRequest };
 
-export type CheckoutKind = "complete" | "projection" | "absent";
+/** `vfs`: a virtual Room, which only the CLI handles. */
+export type CheckoutKind = "complete" | "projection" | "vfs" | "absent";
 
 type WorkspaceApi = {
   root: string;
@@ -123,7 +126,11 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
   const [preview, setPreview] = useState<PendingPreview | null>(null);
   const running = useRef(false);
   const foregroundRevision = useRef(0);
-  const idle = useRef({ signature: "", since: 0 });
+  const shown = useRef<Snapshot | null>(null);
+  /** `changes` is undefined until a tick has seen the files. */
+  const idle = useRef<{ changes?: Snapshot["changes"]; since: number }>({ since: 0 });
+  /** The last snapshot a poll brought or confirmed, and the digest that names it. */
+  const polled = useRef<{ snapshot: Snapshot; digest?: string } | null>(null);
   const mergeDrafts = useRef(new Map<string, unknown>());
 
   const setForeground = useCallback((label: string | null) => {
@@ -132,11 +139,16 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
     setBusy(label);
   }, []);
 
+  const show = useCallback((next: Snapshot) => {
+    shown.current = reuse(shown.current, next);
+    setData(shown.current);
+  }, []);
+
   const accept = useCallback((next: Snapshot) => {
-    setData(next);
-    idle.current = { signature: "", since: 0 };
+    show(next);
+    idle.current = { since: 0 };
     rememberProject({ root, name: next.state.space.name, kind: "complete" });
-  }, [root]);
+  }, [root, show]);
 
   const run = useCallback(
     async (request: WorkspaceRequest, label: string) => {
@@ -196,7 +208,7 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
         rememberProject({ root, name: "", kind: "projection" });
         return;
       }
-      if (checkout === "absent") return;
+      if (checkout === "absent" || checkout === "vfs") return;
       accept(await nativeWorkspace<Snapshot>(root, { action: "status" }));
     } catch (cause) {
       setError(String(cause));
@@ -254,13 +266,20 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
       const revision = foregroundRevision.current;
       let capturing = false;
       try {
-        let next = await nativeWorkspace<Snapshot>(root, { action: "status" });
+        const held = shown.current;
+        const known = (polled.current?.snapshot === held && polled.current?.digest) || "";
+        const reply = await nativeWorkspace<(Snapshot & { digest?: string }) | { unchanged: true }>(root, { action: "status", known });
         if (disposed || revision !== foregroundRevision.current || running.current) return;
-        const signature = JSON.stringify(next.changes);
+        let next = held!;
+        if (!("unchanged" in reply)) {
+          const { digest, ...answer } = reply;
+          next = reuse(held, answer);
+          polled.current = { snapshot: next, digest };
+        }
         const now = Date.now();
         const own = next.state.view.worktrees.find((w) => w.worktreeId === next.state.worktree.worktreeId);
         const settings = next.state.layers.find((l) => l.layerId === own?.activeLayerId)?.settings;
-        if (signature !== idle.current.signature) idle.current = { signature, since: now };
+        if (next.changes !== idle.current.changes) idle.current = { changes: next.changes, since: now };
         else if (
           own?.status === "ready" &&
           automatic &&
@@ -273,9 +292,9 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
           setForeground("Capture automatique…");
           setAutoActivity("capturing");
           next = await nativeWorkspace<Snapshot>(root, { action: "captureAutomatic" });
-          idle.current = { signature: "", since: 0 };
+          idle.current = { since: 0 };
         }
-        if (!disposed) setData(next);
+        if (!disposed) show(next);
       } catch (cause) {
         if (!disposed && (capturing || revision === foregroundRevision.current)) setError(String(cause));
       } finally {
@@ -291,7 +310,7 @@ export function WorkspaceProvider({ root, children }: { root: string; children: 
       window.clearInterval(timer);
     };
     // Only the presence of `data` gates the loop; its content is re-read each tick.
-  }, [root, kind, Boolean(data), automatic, preview, setForeground]);
+  }, [root, kind, Boolean(data), automatic, preview, setForeground, show]);
 
   const own = data?.state.view.worktrees.find((w) => w.worktreeId === data.state.worktree.worktreeId);
   const activeLayer = data?.state.layers.find((l) => l.layerId === own?.activeLayerId);

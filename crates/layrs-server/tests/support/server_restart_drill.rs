@@ -1,34 +1,31 @@
 //! Real server process death, with persistent PostgreSQL/CAS and exact receipt replay.
 //! Gates belong only to this fixture; production transaction code is unchanged.
+use crate::{endpoint::applied, installation};
 use axum::{
     extract::Request,
     middleware::{self, Next},
 };
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
-use layrs_server::{identity::PgIdentity, v3::*};
-use layrs_store_server::v3::{
-    CapabilityCodec, CasLimits, CatalogedFsCas, EventCursorCodec, FsServerCas, PgPolicyAuthorizer,
-    PgV3Repository,
-};
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_server::config::ServerConfig;
+use layrs_store_server::v3::CapabilityCodec;
+use layrs_sync::v3::{LayerMutationMode, MAX_CLOSURE_FILE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::{BufRead, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::mpsc,
     time::Duration,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub database_url: String,
+    /// The variables of the installation this server runs.
+    pub variables: BTreeMap<String, String>,
     pub origin: String,
     pub address: String,
-    pub cas_root: PathBuf,
-    pub deployment: String,
-    pub store: layrs_core::scm::StoreId,
-    pub signing_key: Vec<u8>,
     pub ca: String,
     pub tls_key: String,
     pub phase: u8,
@@ -138,36 +135,14 @@ pub async fn child() {
     .await
     .unwrap();
     assert!(!privileged);
-    let identity = Arc::new(
-        PgIdentity::new(pool.clone(), settings.deployment, settings.origin.clone())
-            .await
-            .unwrap(),
-    );
-    let cas = Arc::new(CatalogedFsCas::new(
-        settings.store,
-        FsServerCas::open(&settings.cas_root, CasLimits::default())
-            .await
-            .unwrap(),
-    ));
-    let repository = PgV3Repository::new(
-        pool.clone(),
-        cas.clone(),
-        CapabilityCodec::new(&settings.signing_key).unwrap(),
-        Arc::new(PgPolicyAuthorizer::new(pool, cas)),
-    );
+    let config = ServerConfig::parse(&settings.variables).unwrap();
+    let identity = installation::identity(&pool, &config).await;
+    let repository = installation::repository(&pool, &config).await;
     repository.verify_writer_membership().await.unwrap();
-    let policy = layrs_store_server::v3::TransferUrlPolicy::new([&settings.origin], []).unwrap();
-    let facade = ProductionV3Facade::new(
-        repository,
-        identity.clone(),
-        EventCursorCodec::new(&settings.signing_key).unwrap(),
-        policy.validate_base(&settings.origin).unwrap(),
-    );
     let phase = settings.phase;
-    let download_codec = CapabilityCodec::new(&settings.signing_key).unwrap();
-    let app = router(V3HttpState::new(Arc::new(facade), V3HttpLimits::default()))
-        .merge(identity.as_ref().clone().router())
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
+    let download_codec = CapabilityCodec::new(&config.signing_key).unwrap();
+    let app = installation::router(&repository, &identity, &config).layer(middleware::from_fn(
+        move |request: Request, next: Next| {
             let download_codec = download_codec.clone();
             async move {
                 let transaction = request.uri().path().ends_with("/transactions");
@@ -220,7 +195,8 @@ pub async fn child() {
                 }
                 response
             }
-        }));
+        },
+    ));
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
         settings.ca.into_bytes(),
         settings.tls_key.into_bytes(),
@@ -251,15 +227,9 @@ pub fn run(mut settings: Settings, token: String, root: &Path) {
     let remote = make_remote();
     let server = Server::start(&settings);
     let provision = remote
-        .provision(&workspace, "server-restart", "server-restart")
+        .provision(&workspace, "server-restart", "server-restart", None)
         .unwrap();
-    assert_eq!(
-        remote
-            .publish(&workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let mut baseline = remote
         .bootstrap(&provision.space_id)
         .unwrap()
@@ -328,10 +298,7 @@ pub fn run(mut settings: Settings, token: String, root: &Path) {
             baseline + u64::from(phase == 2)
         );
         let reopened = NativeWorkspace::open(root).unwrap();
-        let receipt = remote
-            .publish(&reopened, LayerMutationMode::Advance)
-            .unwrap();
-        assert_eq!(receipt.status, ReceiptStatus::Applied);
+        applied(remote.publish(&reopened, LayerMutationMode::Advance));
         let persisted = journal(&reopened);
         assert!(persisted["pending"].is_null());
         assert_eq!(
@@ -432,7 +399,7 @@ fn download_restart(
     workspace: &NativeWorkspace,
     space: &layrs_core::scm::SpaceId,
 ) {
-    let bytes = (0..512 * 1024)
+    let bytes = (0..MAX_CLOSURE_FILE_BYTES + 512 * 1024)
         .map(|index| ((index * 17 + index / 251) % 256) as u8)
         .collect::<Vec<_>>();
     std::fs::write(root.join("asset.bin"), &bytes).unwrap();
@@ -441,13 +408,7 @@ fn download_restart(
     let server = Server::start(settings);
     let remote =
         NativeRemote::with_trusted_ca(&settings.origin, token, settings.ca.as_bytes()).unwrap();
-    assert_eq!(
-        remote
-            .publish(workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(workspace, LayerMutationMode::Advance));
     drop(server);
     let target = root.with_extension("download-target");
     let cache = root.with_extension("download-cache");
@@ -493,7 +454,6 @@ fn download_restart(
     assert_eq!(header["end"], offset);
     assert_eq!(saved.len() as u64, offset);
     assert_eq!(header["digest"], blake3::hash(saved).to_hex().to_string());
-    assert_eq!(header["capability_digest"], boundary["tokenDigest"]);
     assert!(
         !record
             .windows(token.len())

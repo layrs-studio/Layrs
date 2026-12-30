@@ -61,14 +61,14 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        let mut tx = self.locked(principal, &authority).await?;
+        let (mut tx, authority) = self.repository.snapshot(&authority).await?;
         let anchor = match &cursor {
             Some(c)=>c.anchor,
-            None=>sqlx::query_scalar("SELECT coalesce(max(sequence),0) FROM layrs_collaboration.notifications WHERE space_id=$1 AND event_kind='review.proposed'").bind(space.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?,
+            None=>sqlx::query_scalar("SELECT coalesce(max(sequence),0) FROM layrs_collaboration.notifications WHERE space_id=$1 AND event_kind='review.proposed'").bind(space.as_str()).fetch_one(&mut *tx).await?,
         };
         let before = cursor.as_ref().map(|c| c.before);
         let rows=sqlx::query("SELECT n.sequence,r.lifecycle,v.canonical_document_jcs FROM layrs_collaboration.reviews r JOIN layrs_collaboration.review_versions initial ON initial.review_id=r.review_id AND initial.version=1 JOIN layrs_collaboration.notifications n ON n.space_id=r.space_id AND n.subject_id=r.review_id AND n.event_kind='review.proposed' AND n.evidence_object_id=initial.proposal_object_id JOIN layrs_collaboration.review_versions v ON v.review_id=r.review_id AND v.version=r.latest_version WHERE r.space_id=$1 AND n.sequence<=$2 AND ($3::bigint IS NULL OR n.sequence<$3) ORDER BY n.sequence DESC LIMIT $4")
-            .bind(space.as_str()).bind(anchor).bind(before).bind(i64::from(limit)+1).fetch_all(&mut *tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(anchor).bind(before).bind(i64::from(limit)+1).fetch_all(&mut *tx).await?;
         let has_more = rows.len() > usize::from(limit);
         let mut reviews = vec![];
         let mut last = 0;
@@ -114,7 +114,7 @@ impl PgCollaborationStore {
         authority: &SpaceAuthority,
         proposal: &ReviewVersion,
     ) -> V3StoreResult<serde_json::Value> {
-        let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(authority.space_id.as_str()).bind(proposal.layer_id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        let raw:Option<String>=sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2").bind(authority.space_id.as_str()).bind(proposal.layer_id.as_str()).fetch_optional(&mut **tx).await?;
         let protection: Option<LayerProtection> = raw
             .map(|s| serde_json::from_str(&s).map_err(bad))
             .transpose()?;
@@ -126,7 +126,7 @@ impl PgCollaborationStore {
             || proposal.policy_set_id != authority.policy_set_id
             || proposal.authorization_epoch != authority.authorization_epoch;
         let decisions=sqlx::query("SELECT DISTINCT ON (a.actor_principal_id) a.actor_principal_id,a.action_kind FROM layrs_collaboration.review_actions a JOIN principals p ON p.principal_id=a.actor_principal_id JOIN spaces s ON s.space_id=$3 JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.principal_id=p.principal_id WHERE a.review_id=$1 AND a.version=$2 AND a.action_kind IN ('approve','request_changes') AND p.status='active' AND p.principal_kind IN ('account','bootstrap_admin') AND m.state='active' ORDER BY a.actor_principal_id,a.sequence DESC LIMIT 257")
-            .bind(&proposal.review_id).bind(proposal.version as i32).bind(authority.space_id.as_str()).fetch_all(&mut **tx).await.map_err(pg_error)?;
+            .bind(&proposal.review_id).bind(proposal.version as i32).bind(authority.space_id.as_str()).fetch_all(&mut **tx).await?;
         if decisions.len() > 256 {
             return Err(V3StoreError::LimitExceeded {
                 resource: "review_decision_principals",

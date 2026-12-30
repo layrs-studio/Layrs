@@ -1,11 +1,12 @@
 //! Typed collaboration requests shared by interactive clients.
-use super::{remote::RemoteResult, NativeRemote, NativeRemoteError};
+use super::remote::{is_plain, RemoteResult};
+use super::{NativeRemote, NativeRemoteError};
 use layrs_core::scm::{
     LayerId, ObjectId, ReleaseId, ReleasePublicationId, RepoPath, SpaceId, StepId,
 };
 use layrs_sync::v3::PrincipalId;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -120,7 +121,6 @@ pub enum CollaborationCommand {
         comment: String,
         request: CorrectCommentRequest,
     },
-    ListReviews,
     ListReviewsPage {
         cursor: Option<String>,
         limit: u16,
@@ -136,7 +136,6 @@ pub enum CollaborationCommand {
         review: String,
         request: ReviewAction,
     },
-    ListRuns,
     ListRunsPage {
         cursor: Option<String>,
         limit: u16,
@@ -151,192 +150,152 @@ impl NativeRemote {
         space: &SpaceId,
         command: CollaborationCommand,
     ) -> RemoteResult<Value> {
-        execute(self, space, command)
-    }
-}
-pub(super) fn execute(
-    remote: &NativeRemote,
-    space: &SpaceId,
-    command: CollaborationCommand,
-) -> RemoteResult<Value> {
-    let base = format!("v3/spaces/{space}");
-    match command {
-        CollaborationCommand::ProjectionContext => {
-            serde_json::to_value(remote.bootstrap(space)?).map_err(NativeRemoteError::from)
-        }
-        CollaborationCommand::ProjectionPage {
-            step_id,
-            expected_policy_set_id,
-            expected_authorization_epoch,
-            cursor,
-            limit,
-        } => {
-            let request = layrs_sync::v3::ProjectionPageRequest {
+        use CollaborationCommand::*;
+        let base = format!("v3/spaces/{space}");
+        match command {
+            ProjectionContext => Ok(serde_json::to_value(self.bootstrap(space)?)?),
+            ProjectionPage {
                 step_id,
                 expected_policy_set_id,
                 expected_authorization_epoch,
                 cursor,
                 limit,
-            };
-            let page = remote.projection_page(space, &request)?;
-            serde_json::to_value(page).map_err(NativeRemoteError::from)
-        }
-        CollaborationCommand::ListReleases => remote.get(&format!("{base}/releases")),
-        CollaborationCommand::ReleasePublications { release } => {
-            remote.get(&format!("{base}/releases/{release}/publications"))
-        }
-        CollaborationCommand::PublishRelease { release, request } => {
-            key(&request.request_id)?;
-            remote.post(&format!("{base}/releases/{release}/publications"), &request)
-        }
-        CollaborationCommand::RevokeRelease {
-            release,
-            publication,
-            request,
-        } => {
-            key(&request.request_id)?;
-            if request.reason.trim().is_empty()
-                || request.reason.len() > 4096
-                || request.reason.contains('\0')
-            {
-                return Err(invalid("invalid revocation reason"));
+            } => {
+                let request = layrs_sync::v3::ProjectionPageRequest {
+                    step_id,
+                    expected_policy_set_id,
+                    expected_authorization_epoch,
+                    cursor,
+                    limit,
+                };
+                Ok(serde_json::to_value(
+                    self.projection_page(space, &request)?,
+                )?)
             }
-            remote.post(
-                &format!("{base}/releases/{release}/publications/{publication}/revoke"),
-                &request,
-            )
-        }
-        CollaborationCommand::StepHistory {
-            anchor,
-            cursor,
-            limit,
-            path,
-            filter,
-        } => {
-            if !(1..=100).contains(&limit) || cursor.as_ref().is_some_and(|c| c.len() > 4096) {
-                return Err(invalid("invalid history page"));
+            ListReleases => self.get(&format!("{base}/releases")),
+            ReleasePublications { release } => {
+                self.get(&format!("{base}/releases/{release}/publications"))
             }
-            remote.post(
-                &format!("{base}/history"),
-                &serde_json::json!({"anchor":anchor,"cursor":cursor,"limit":limit,"path":path,"filter":filter}),
-            )
-        }
-        CollaborationCommand::Compare { before, after } => remote.post(
-            &format!("{base}/compare"),
-            &serde_json::json!({"before":before,"after":after}),
-        ),
-        CollaborationCommand::RunDetail { run } => {
-            remote.get(&format!("{base}/runs/{}", segment(&run)?))
-        }
-        CollaborationCommand::CorrectComment {
-            review,
-            comment,
-            request,
-        } => {
-            key(&request.idempotency_key)?;
-            if request.version == 0
-                || request.version > 10001
-                || request.expected_revision >= 100
-                || request.body.trim().is_empty()
-                || request.body.len() > 64 * 1024
-                || request.body.contains('\0')
-                || request.reason.trim().is_empty()
-                || request.reason.len() > 4096
-                || request.reason.contains('\0')
-            {
-                return Err(invalid("invalid comment correction"));
+            PublishRelease { release, request } => {
+                check_key(&request.request_id)?;
+                self.post(&format!("{base}/releases/{release}/publications"), &request)
             }
-            remote.post(
-                &format!(
-                    "{base}/reviews/{}/actions/{}/corrections",
-                    segment(&review)?,
-                    segment(&comment)?
-                ),
-                &request,
-            )
-        }
-        CollaborationCommand::CancelRun { run, request } => {
-            key(&request.idempotency_key)?;
-            if request.reason.trim().is_empty()
-                || request.reason.len() > 4096
-                || request.reason.contains('\0')
-            {
-                return Err(invalid("invalid cancellation reason"));
+            RevokeRelease {
+                release,
+                publication,
+                request,
+            } => {
+                check_key(&request.request_id)?;
+                check_text(&request.reason, REASON, "invalid revocation reason")?;
+                let path = format!("{base}/releases/{release}/publications/{publication}/revoke");
+                self.post(&path, &request)
             }
-            remote.post(&format!("{base}/runs/{}/cancel", segment(&run)?), &request)
-        }
-        CollaborationCommand::ListReviews => remote.get(&format!("{base}/reviews")),
-        CollaborationCommand::ListReviewsPage { cursor, limit } => {
-            if !(1..=100).contains(&limit)
-                || cursor.as_ref().is_some_and(|value| {
-                    value.is_empty()
-                        || value.len() > 1024
-                        || !value
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                })
-            {
-                return Err(invalid("invalid review page"));
-            }
-            let query = cursor.map_or_else(String::new, |value| format!("&cursor={value}"));
-            remote.get(&format!("{base}/reviews?limit={limit}{query}"))
-        }
-        CollaborationCommand::Review { review } => {
-            remote.get(&format!("{base}/reviews/{}", segment(&review)?))
-        }
-        CollaborationCommand::Propose { review, request } => {
-            key(&request.idempotency_key)?;
-            if request.title.trim().is_empty()
-                || request.title.len() > 1024
-                || request.participants.len() > 100
-                || request.expected_version > 10000
-            {
-                return Err(invalid("invalid review proposal"));
-            }
-            let path = match review {
-                Some(review) => format!("{base}/reviews/{}/versions", segment(&review)?),
-                None => format!("{base}/reviews"),
-            };
-            remote.post(&path, &request)
-        }
-        CollaborationCommand::Decide { review, request } => {
-            key(&request.idempotency_key)?;
-            if request.version == 0 || request.version > 10000 || request.body.len() > 64 * 1024 {
-                return Err(invalid("invalid review action"));
-            }
-            if let Some(anchor) = &request.anchor {
-                if anchor.start_line == 0
-                    || anchor.end_line < anchor.start_line
-                    || anchor.end_line > 2_000_000
-                    || anchor.end_line - anchor.start_line > 10000
-                {
-                    return Err(invalid("invalid review anchor"));
+            StepHistory {
+                anchor,
+                cursor,
+                limit,
+                path,
+                filter,
+            } => {
+                if !PAGE.contains(&limit) || cursor.as_ref().is_some_and(|c| c.len() > 4096) {
+                    return Err(invalid("invalid history page"));
                 }
+                self.post(
+                    &format!("{base}/history"),
+                    &json!({"anchor":anchor,"cursor":cursor,"limit":limit,"path":path,"filter":filter}),
+                )
             }
-            remote.post(
-                &format!("{base}/reviews/{}/actions", segment(&review)?),
-                &request,
-            )
-        }
-        CollaborationCommand::ListRuns => remote.get(&format!("{base}/runs")),
-        CollaborationCommand::ListRunsPage { cursor, limit } => {
-            if !(1..=100).contains(&limit)
-                || cursor.as_ref().is_some_and(|value| {
-                    value.is_empty()
-                        || value.len() > 1024
-                        || !value
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                })
-            {
-                return Err(invalid("invalid run page"));
+            Compare { before, after } => self.post(
+                &format!("{base}/compare"),
+                &json!({"before":before,"after":after}),
+            ),
+            RunDetail { run } => self.get(&format!("{base}/runs/{}", segment(&run)?)),
+            CancelRun { run, request } => {
+                check_key(&request.idempotency_key)?;
+                check_text(&request.reason, REASON, "invalid cancellation reason")?;
+                self.post(&format!("{base}/runs/{}/cancel", segment(&run)?), &request)
             }
-            let query = cursor.map_or_else(String::new, |value| format!("&cursor={value}"));
-            remote.get(&format!("{base}/runs?limit={limit}{query}"))
+            ListRunsPage { cursor, limit } => {
+                let page = page(cursor, limit).ok_or(invalid("invalid run page"))?;
+                self.get(&format!("{base}/runs?{page}"))
+            }
+            ListReviewsPage { cursor, limit } => {
+                let page = page(cursor, limit).ok_or(invalid("invalid review page"))?;
+                self.get(&format!("{base}/reviews?{page}"))
+            }
+            Review { review } => self.get(&format!("{base}/reviews/{}", segment(&review)?)),
+            Propose { review, request } => {
+                request.check()?;
+                let path = match review {
+                    Some(review) => format!("{base}/reviews/{}/versions", segment(&review)?),
+                    None => format!("{base}/reviews"),
+                };
+                self.post(&path, &request)
+            }
+            Decide { review, request } => {
+                request.check()?;
+                let path = format!("{base}/reviews/{}/actions", segment(&review)?);
+                self.post(&path, &request)
+            }
+            CorrectComment {
+                review,
+                comment,
+                request,
+            } => {
+                request.check()?;
+                let (review, comment) = (segment(&review)?, segment(&comment)?);
+                let path = format!("{base}/reviews/{review}/actions/{comment}/corrections");
+                self.post(&path, &request)
+            }
+            Protection { layer } => self.get(&format!("{base}/layers/{layer}/protection")),
         }
-        CollaborationCommand::Protection { layer } => {
-            remote.get(&format!("{base}/layers/{layer}/protection"))
+    }
+}
+
+/// Bounds mirrored from the server, which enforces them as well.
+const PAGE: std::ops::RangeInclusive<u16> = 1..=100;
+const REASON: usize = 4096;
+const BODY: usize = 64 * 1024;
+
+impl ReviewProposal {
+    fn check(&self) -> RemoteResult<()> {
+        check_key(&self.idempotency_key)?;
+        if self.title.trim().is_empty()
+            || self.title.len() > 1024
+            || self.participants.len() > 100
+            || self.expected_version > 10000
+        {
+            return Err(invalid("invalid review proposal"));
         }
+        Ok(())
+    }
+}
+impl ReviewAction {
+    fn check(&self) -> RemoteResult<()> {
+        check_key(&self.idempotency_key)?;
+        if self.version == 0 || self.version > 10000 || self.body.len() > BODY {
+            return Err(invalid("invalid review action"));
+        }
+        if self.anchor.as_ref().is_some_and(|anchor| {
+            anchor.start_line == 0
+                || anchor.end_line < anchor.start_line
+                || anchor.end_line > 2_000_000
+                || anchor.end_line - anchor.start_line > 10000
+        }) {
+            return Err(invalid("invalid review anchor"));
+        }
+        Ok(())
+    }
+}
+impl CorrectCommentRequest {
+    fn check(&self) -> RemoteResult<()> {
+        const REFUSAL: &str = "invalid comment correction";
+        check_key(&self.idempotency_key)?;
+        if self.version == 0 || self.version > 10001 || self.expected_revision >= 100 {
+            return Err(invalid(REFUSAL));
+        }
+        check_text(&self.body, BODY, REFUSAL)?;
+        check_text(&self.reason, REASON, REFUSAL)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -353,22 +312,28 @@ pub struct RevokeReleaseRequest {
     pub reason: String,
 }
 fn segment(value: &str) -> RemoteResult<&str> {
-    if value.is_empty()
-        || value.len() > 160
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(&b))
-    {
+    if !is_plain(value, 1..=160, b"_:-") {
         return Err(invalid("invalid collaboration identifier"));
     }
     Ok(value)
 }
-fn key(value: &str) -> RemoteResult<()> {
-    if !(16..=128).contains(&value.len())
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
-    {
+/// The query of one page, unless its bounds or its cursor are refused.
+fn page(cursor: Option<String>, limit: u16) -> Option<String> {
+    let opaque = |cursor: &String| is_plain(cursor, 1..=1024, b"_-");
+    if !PAGE.contains(&limit) || !cursor.as_ref().is_none_or(opaque) {
+        return None;
+    }
+    let cursor = cursor.map_or_else(String::new, |cursor| format!("&cursor={cursor}"));
+    Some(format!("limit={limit}{cursor}"))
+}
+fn check_text(text: &str, limit: usize, refusal: &'static str) -> RemoteResult<()> {
+    if text.trim().is_empty() || text.len() > limit || text.contains('\0') {
+        return Err(invalid(refusal));
+    }
+    Ok(())
+}
+fn check_key(value: &str) -> RemoteResult<()> {
+    if !is_plain(value, 16..=128, b"_.:-") {
         return Err(invalid("invalid idempotency key"));
     }
     Ok(())

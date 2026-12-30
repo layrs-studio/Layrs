@@ -1,5 +1,6 @@
 //! Append-only release publication lifecycle, scoped and checked against CAS.
 use super::*;
+use crate::v3::transaction_plan::decided;
 use layrs_core::scm::{
     Metadata, Release, ReleaseId, ReleaseLifecycleAction, ReleaseLifecycleEvent,
     ReleasePublication, ReleasePublicationId,
@@ -55,26 +56,17 @@ impl PgCollaborationStore {
         action: V3Action,
     ) -> V3StoreResult<(ObjectId, Release)> {
         let raw=sqlx::query("SELECT p.product_object_id,p.canonical_envelope_jcs FROM products p JOIN space_object_availability a ON a.space_id=p.space_id AND a.object_id=p.product_object_id WHERE p.space_id=$1 AND p.product_kind='release' AND p.logical_id=$2 AND a.availability_state='available'")
-            .bind(authority.space_id.as_str()).bind(release.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(authority.space_id.as_str()).bind(release.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
         let object_id: ObjectId = parse(raw.get("product_object_id"))?;
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action,
-                    target: AuthorizationTarget::Product {
-                        space_id: authority.space_id.clone(),
-                        product: ProductRoot::Release {
-                            logical_id: release.clone(),
-                            object_id: object_id.clone(),
-                        },
-                    },
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )?;
+        let check = authority.check(principal, action);
+        let check = check.at(AuthorizationTarget::Product {
+            space_id: authority.space_id.clone(),
+            product: ProductRoot::Release {
+                logical_id: release.clone(),
+                object_id: object_id.clone(),
+            },
+        });
+        self.repository.require(&check).await?;
         let descriptor =
             load_space_descriptor(self.repository.pool(), &authority.space_id, &object_id).await?;
         let bytes =
@@ -102,83 +94,36 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::IdentityMismatch);
         }
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)",
-        )
-        .bind(authority.space_id.as_str())
-        .bind(record.target_step_id().as_str())
-        .fetch_one(self.repository.pool())
-        .await
-        .map_err(pg_error)?;
-        if !exists {
-            return Err(V3StoreError::NotFound);
-        }
+        self.repository
+            .require_step(&authority.space_id, record.target_step_id())
+            .await?;
         Ok((object_id, record))
     }
-    async fn release_lock<'a>(
-        &'a self,
-        principal: &PrincipalContext,
-        authority: &SpaceAuthority,
-        require_reviewers: bool,
-    ) -> V3StoreResult<(
-        Transaction<'a, Postgres>,
-        std::collections::BTreeSet<String>,
-    )> {
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        let reviewers = if require_reviewers {
-            gates::lock_reviewers(&mut tx, &authority.space_id).await?
-        } else {
-            Default::default()
-        };
-        super::super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id)
-            .await?;
-        let row=sqlx::query("SELECT current_repository_view_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE").bind(authority.space_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
-        if row.get::<String, _>("current_repository_view_id")
-            != authority.repository_view_id.as_str()
-            || row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        Ok((tx, reviewers))
-    }
-    async fn pin_release_objects(
+    /// Refuses a release whose manifest or Step the Space does not have.
+    async fn check_release_objects(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         space: &SpaceId,
         manifest: &ObjectId,
         step: &layrs_core::scm::StepId,
     ) -> V3StoreResult<()> {
-        let ids = vec![manifest.as_str(), step.as_str()];
-        let rows=sqlx::query("SELECT o.object_id,o.object_kind,o.canonical_byte_length,o.encoded_byte_length,o.compression FROM canonical_objects o JOIN space_object_availability a ON a.object_id=o.object_id WHERE a.space_id=$1 AND a.object_id=ANY($2) AND a.availability_state='available' AND o.verification_state='verified' ORDER BY o.object_id FOR SHARE OF o,a").bind(space.as_str()).bind(ids).fetch_all(&mut **tx).await.map_err(pg_error)?;
-        if rows.len() != 2 {
+        let ids = [manifest.as_str(), step.as_str()];
+        let objects = load_space_descriptors(&mut **tx, space, &ids).await?;
+        let [Some(manifest), Some(descriptor)] = ids.map(|id| objects.get(id)) else {
             return Err(V3StoreError::NotFound);
+        };
+        if manifest.kind != ObjectKind::Product || descriptor.kind != ObjectKind::Step {
+            return Err(V3StoreError::IdentityMismatch);
         }
-        for row in rows {
-            let descriptor = super::super::plan_store::descriptor_from_row(&row)?;
-            if descriptor.object_id.as_str() == step.as_str() {
-                if descriptor.kind != ObjectKind::Step {
-                    return Err(V3StoreError::IdentityMismatch);
-                }
-                let bytes = read_canonical_object(
-                    self.repository.cas().as_ref(),
-                    &descriptor,
-                    4 * 1024 * 1024,
-                )
-                .await?;
-                let record: layrs_core::scm::Step = serde_json::from_slice(&bytes).map_err(bad)?;
-                if record.id() != step {
-                    return Err(V3StoreError::IdentityMismatch);
-                }
-            } else if descriptor.kind != ObjectKind::Product {
-                return Err(V3StoreError::IdentityMismatch);
-            }
+        let cas = self.repository.cas().as_ref();
+        let bytes = read_canonical_object(cas, descriptor, 4 * 1024 * 1024).await?;
+        let record: layrs_core::scm::Step = serde_json::from_slice(&bytes).map_err(bad)?;
+        if record.id() != step {
+            return Err(V3StoreError::IdentityMismatch);
         }
         Ok(())
     }
-    async fn release_history_locked(
+    async fn release_history(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         space: &SpaceId,
@@ -186,9 +131,10 @@ impl PgCollaborationStore {
         manifest: &ObjectId,
         step: &layrs_core::scm::StepId,
     ) -> V3StoreResult<ReleasePublicationHistory> {
-        self.pin_release_objects(tx, space, manifest, step).await?;
+        self.check_release_objects(tx, space, manifest, step)
+            .await?;
         let rows=sqlx::query("SELECT e.sequence,e.event_object_id,e.previous_event_object_id,e.release_product_object_id,e.step_id,e.publication_id,e.event_kind,p.actor_id,e.canonical_event_jcs FROM layrs_collaboration.release_events e JOIN principals p ON p.principal_id=e.actor_principal_id WHERE e.space_id=$1 AND e.release_id=$2 ORDER BY e.sequence LIMIT 1025")
-            .bind(space.as_str()).bind(release.as_str()).fetch_all(&mut **tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(release.as_str()).fetch_all(&mut **tx).await?;
         if rows.len() > MAX_EVENTS {
             return Err(V3StoreError::LimitExceeded {
                 resource: "release_events",
@@ -204,8 +150,7 @@ impl PgCollaborationStore {
         };
         for (index, row) in rows.into_iter().enumerate() {
             let id: ObjectId = parse(row.get("event_object_id"))?;
-            let descriptor_row=sqlx::query("SELECT o.object_id,o.object_kind,o.canonical_byte_length,o.encoded_byte_length,o.compression FROM canonical_objects o JOIN space_object_availability a ON a.object_id=o.object_id WHERE a.space_id=$1 AND a.object_id=$2 AND a.availability_state='available' AND o.verification_state='verified' FOR SHARE OF o,a").bind(space.as_str()).bind(id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
-            let descriptor = super::super::plan_store::descriptor_from_row(&descriptor_row)?;
+            let descriptor = load_space_descriptor(&mut **tx, space, &id).await?;
             let bytes =
                 read_canonical_object(self.repository.cas().as_ref(), &descriptor, 16384).await?;
             let event: ReleaseLifecycleEvent = serde_json::from_slice(&bytes).map_err(bad)?;
@@ -267,11 +212,11 @@ impl PgCollaborationStore {
         let (manifest, record) = self
             .release_manifest(principal, &authority, release, V3Action::ReadReleases)
             .await?;
-        let (mut tx, _) = self.release_lock(principal, &authority, false).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         let history = self
-            .release_history_locked(&mut tx, space, release, &manifest, record.target_step_id())
+            .release_history(&mut tx, space, release, &manifest, record.target_step_id())
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(history)
     }
     pub async fn list_releases(
@@ -282,7 +227,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::ReadReleases)
             .await?;
-        let ids:Vec<String>=sqlx::query_scalar("SELECT release_id FROM repository_view_releases WHERE repository_view_id=$1 AND space_id=$2 ORDER BY release_id LIMIT 1025").bind(authority.repository_view_id.as_str()).bind(space.as_str()).fetch_all(self.repository.pool()).await.map_err(pg_error)?;
+        let ids:Vec<String>=sqlx::query_scalar("SELECT release_id FROM repository_view_releases WHERE repository_view_id=$1 AND space_id=$2 ORDER BY release_id LIMIT 1025").bind(authority.repository_view_id.as_str()).bind(space.as_str()).fetch_all(self.repository.pool()).await?;
         if ids.len() > 1024 {
             return Err(V3StoreError::LimitExceeded {
                 resource: "release_list",
@@ -307,12 +252,12 @@ impl PgCollaborationStore {
             bindings.push((object.clone(), record.target_step_id().clone()));
             releases.push(serde_json::json!({"productObjectId":object,"record":record}));
         }
-        let mut tx = self.locked(principal, &authority).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         for (manifest, step) in bindings {
-            self.pin_release_objects(&mut tx, space, &manifest, &step)
+            self.check_release_objects(&mut tx, space, &manifest, &step)
                 .await?;
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(serde_json::json!({"releases":releases}))
     }
     pub async fn publish_release(
@@ -380,17 +325,22 @@ impl PgCollaborationStore {
         let (manifest, record) = self
             .release_manifest(principal, &authority, release, action)
             .await?;
-        let (mut tx, reviewers) = self
-            .release_lock(principal, &authority, revocation.is_none())
+        let (_writer, mut tx, reviewers) = self
+            .lock(principal, &authority, revocation.is_none())
             .await?;
         let history = self
-            .release_history_locked(&mut tx, space, release, &manifest, record.target_step_id())
+            .release_history(&mut tx, space, release, &manifest, record.target_step_id())
             .await?;
-        if let Some(row)=sqlx::query("SELECT request_digest,event_object_id FROM layrs_collaboration.release_events WHERE space_id=$1 AND release_id=$2 AND actor_principal_id=$3 AND request_id=$4").bind(space.as_str()).bind(release.as_str()).bind(principal.principal_id.as_str()).bind(key).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+        let step = parse(record.target_step_id().as_str().into())?;
+        let events = history.events.iter().map(|entry| &entry.event_object_id);
+        if !lock_available(&mut tx, space, events.chain([&manifest, &step])).await? {
+            return Err(V3StoreError::NotFound);
+        }
+        if let Some(row)=sqlx::query("SELECT request_digest,event_object_id FROM layrs_collaboration.release_events WHERE space_id=$1 AND release_id=$2 AND actor_principal_id=$3 AND request_id=$4").bind(space.as_str()).bind(release.as_str()).bind(principal.principal_id.as_str()).bind(key).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("request_digest")!=request_digest {return Err(V3StoreError::ReleaseStateConflict);}
             let id:String=row.get("event_object_id");
             let entry=history.events.into_iter().find(|e|e.event_object_id.as_str()==id).ok_or(V3StoreError::IdentityMismatch)?;
-            tx.commit().await.map_err(pg_error)?;return Ok(entry);
+            tx.commit().await?;return Ok(entry);
         }
         if history.last_event_object_id.as_ref() != expected {
             return Err(V3StoreError::ReleaseStateConflict);
@@ -415,20 +365,19 @@ impl PgCollaborationStore {
             if history.active_publication_id.is_some() {
                 return Err(V3StoreError::ReleaseStateConflict);
             }
-            let visible:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repository_view_releases WHERE repository_view_id=$1 AND space_id=$2 AND release_id=$3 AND release_product_object_id=$4)").bind(authority.repository_view_id.as_str()).bind(space.as_str()).bind(release.as_str()).bind(manifest.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            let visible:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repository_view_releases WHERE repository_view_id=$1 AND space_id=$2 AND release_id=$3 AND release_product_object_id=$4)").bind(authority.repository_view_id.as_str()).bind(space.as_str()).bind(release.as_str()).bind(manifest.as_str()).fetch_one(&mut *tx).await?;
             if !visible {
                 return Err(V3StoreError::NotFound);
             }
-            if gates::enforce_release(
+            let gates = gates::enforce_release(
                 self.repository.cas().as_ref(),
                 &mut tx,
                 &authority,
                 record.target_step_id(),
                 &reviewers,
             )
-            .await?
-            .is_some()
-            {
+            .await;
+            if decided(gates)?.is_err() {
                 return Err(V3StoreError::ReleaseGateRejected);
             }
             let publication = ReleasePublication::new(
@@ -466,21 +415,17 @@ impl PgCollaborationStore {
         if id != event.object_id().map_err(bad)? {
             return Err(V3StoreError::IdentityMismatch);
         }
-        self.install(&mut tx, space, &prepared).await?;
-        let mut dependencies = vec![manifest];
-        if let Some(previous) = event.previous_event_object_id() {
-            dependencies.push(previous.clone());
-        }
-        for (ordinal, target) in dependencies.iter().enumerate() {
-            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'evidence',$3) ON CONFLICT DO NOTHING").bind(id.as_str()).bind(ordinal as i32).bind(target.as_str()).execute(&mut *tx).await.map_err(pg_error)?;
-        }
+        let named = [Some(&manifest), event.previous_event_object_id()];
+        let named = named.into_iter().flatten().map(ObjectId::as_str);
+        self.install_naming(&mut tx, space, &prepared, named)
+            .await?;
         let kind = if revocation.is_some() {
             "revoked"
         } else {
             "published"
         };
         sqlx::query("INSERT INTO layrs_collaboration.release_events(space_id,release_id,sequence,event_object_id,previous_event_object_id,release_product_object_id,step_id,publication_id,event_kind,actor_principal_id,request_id,request_digest,canonical_event_jcs) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
-            .bind(space.as_str()).bind(release.as_str()).bind(history.events.len() as i64+1).bind(id.as_str()).bind(event.previous_event_object_id().map(ObjectId::as_str)).bind(event.release_product_object_id().as_str()).bind(record.target_step_id().as_str()).bind(event.publication_id().as_str()).bind(kind).bind(principal.principal_id.as_str()).bind(key).bind(request_digest).bind(jcs(&event)?).execute(&mut *tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(release.as_str()).bind(history.events.len() as i64+1).bind(id.as_str()).bind(event.previous_event_object_id().map(ObjectId::as_str)).bind(event.release_product_object_id().as_str()).bind(record.target_step_id().as_str()).bind(event.publication_id().as_str()).bind(kind).bind(principal.principal_id.as_str()).bind(key).bind(request_digest).bind(jcs(&event)?).execute(&mut *tx).await?;
         self.notify(
             &mut tx,
             principal,
@@ -494,7 +439,7 @@ impl PgCollaborationStore {
             &id,
         )
         .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(ReleaseEventEntry {
             event_object_id: id,
             event,

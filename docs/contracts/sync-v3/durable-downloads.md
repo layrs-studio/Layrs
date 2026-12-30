@@ -19,6 +19,20 @@ les anciens jetons ne sont jamais rejoués. Changement de principal, d'epoch,
 d'origine ou de claim : aucun ancien préfixe consommé. Le serveur doit encore
 autoriser le GET, même si le préfixe local couvre déjà tous les octets.
 
+Un objet déjà admis dans le même Space du Store local n'est pas redemandé, ni ce
+qu'il nomme : son admission prouve sa fermeture. `receive` s'arrête donc aux
+Steps, dossiers et fichiers admis ; le bootstrap en cours, qui doit donner accès
+à tout le Space, est la seule autorisation dont dépend leur usage. Un chunk
+admis d'un fichier qui ne l'est pas est nommé dans un plan neuf : le serveur
+l'autorise sous le principal et l'epoch du bootstrap, sinon la copie locale est
+ignorée, comme si la capacité est expirée.
+
+Les copies locales que la réception utilise sont relues et vérifiées : le Store
+contrôle leur identité, et une copie absente ou corrompue arrête la réception
+avant toute écriture, car le Store la croit présente et ne garderait pas celle
+qu'on téléchargerait. Une copie dont la réception n'a pas besoin n'est pas relue.
+`fsck` vérifie tout le Store.
+
 Pendant un objet, seul un refus404 `transfer_unavailable` avec date de capacité
 déjà passée selon l'horloge cliente permet une nouvelle requête du même claim.
 Le plan renouvelé doit conserver principal, Space, epoch, client, sélections de
@@ -65,6 +79,6 @@ HTTPS/PostgreSQL `LAYRS_TEST_DURABLE_DOWNLOAD_ONLY=1` dans
 réutilisé, bearer refusé, mutation réelle epoch, corruption et absence de Store
 avant fermeture. Le lot complémentaire `LAYRS_TEST_TRANSFER_RESTART_ONLY=1`
 qualifie séparément l'expiration chronologique et les arrêts de processus aux
-frontières transaction/reçu ; voir le journal T4 pour le résultat exact. Les
+frontières transaction/reçu. Les
 arrêts forcés à chaque instruction filesystem et redémarrages serveur restent
 des preuves distinctes.

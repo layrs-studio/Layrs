@@ -1,28 +1,20 @@
 //! `layrs room` (ADR 0025) across process boundaries: physical Rooms, so the
 //! test runs on every platform. Virtual Rooms need a Windows CFAPI host.
+mod command;
+
+use command::*;
 use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-cli-rooms-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(root.join("project")).unwrap();
+        let root = TempDir::best_effort("cli-rooms");
+        fs::create_dir(root.join("project")).unwrap();
         Self(root)
     }
     fn project(&self) -> PathBuf {
@@ -31,36 +23,6 @@ impl Fixture {
     /// Rooms of the test live in the fixture, never in the user's profile.
     fn room_dir(&self, name: &str) -> String {
         self.0.join("rooms").join(name).to_str().unwrap().to_owned()
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
-
-fn run(root: &Path, args: &[&str], success: bool) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(root)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        result.status.success(),
-        success,
-        "{args:?}: {} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let envelope: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(envelope["ok"], success);
-    if success {
-        envelope["data"].clone()
-    } else {
-        envelope["error"].clone()
     }
 }
 
@@ -145,7 +107,56 @@ fn physical_room_new_step_merge_drop_and_recreate() {
         true,
     );
     assert_eq!(again["room"]["layerName"], "room/agent-a-2");
-    run(&project, &["room", "drop", "agent-a"], true);
+    // Dropped with work whose merge was undone: its Layer leads there still.
+    fs::write(room.join("later.txt"), b"later\n").unwrap();
+    run(&project, &["room", "merge", "agent-a", "--capture"], true);
+    run(&project, &["undo"], true);
+    let refused = run(&project, &["room", "drop", "agent-a"], false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("no Layer holds its work now"), "{message}");
+    let dropped = run(&project, &["room", "drop", "agent-a", "--force"], true);
+    assert_eq!(dropped["unmergedKept"], true);
+    let woven = ["weave", "room/agent-a-2", "--target", "main"];
+    run(&project, &woven, true);
+    assert_eq!(fs::read(project.join("later.txt")).unwrap(), b"later\n");
+}
+
+/// The project may go back to before the Room, and the Room's folder may be
+/// deleted by hand, or replaced: a drop still leaves its last Step on its Layer.
+#[test]
+fn a_room_without_its_layer_nor_its_folder_drops() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let room = fixture.room_dir("agent");
+    let new = ["room", "new", "agent", "--physical", "--dir", &room];
+    run(&project, &new, true);
+    let first = run(Path::new(&room), &["undo"], false);
+    let message = first["message"].as_str().unwrap();
+    assert!(message.contains("no earlier Operation"), "{message}");
+    let later = Path::new(&room).join("later.txt");
+    fs::write(&later, b"later\n").unwrap();
+    run(Path::new(&room), &["undo"], true);
+    assert!(!later.exists());
+    run(Path::new(&room), &["redo"], true);
+    let step = run(&project, &["room", "status", "agent"], true)["status"]["stepId"].clone();
+    run(&project, &["undo"], true);
+    fs::remove_dir_all(&room).unwrap();
+    let other = Path::new(&room).join("other.txt");
+    fs::create_dir(&room).unwrap();
+    fs::write(&other, b"other\n").unwrap();
+
+    let refused = run(&project, &["room", "drop", "agent"], false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("no longer in its folder"), "{message}");
+    let dropped = run(&project, &["room", "drop", "agent", "--force"], true);
+    assert_eq!(dropped["stepId"], step);
+    assert!(
+        other.exists(),
+        "another folder took the place of the Room's"
+    );
+    let woven = ["weave", "room/agent", "--target", "main"];
+    run(&project, &woven, true);
+    assert_eq!(fs::read(project.join("later.txt")).unwrap(), b"later\n");
 }
 
 #[test]
@@ -174,8 +185,8 @@ fn second_room_merges_through_a_weave_after_the_first() {
     );
     fs::write(b.join("src/a.txt"), b"a by b\n").unwrap();
     fs::write(c.join("src/b.txt"), b"b by c\n").unwrap();
-    // Without --capture, a Room's uncaptured edits are not merged (council
-    // s13 Q4, as git merges a branch's last commit), and the output says so.
+    // Without --capture, a Room's uncaptured edits are not merged, and the
+    // output says so.
     let skipped = run(&project, &["room", "merge", "agent-c"], true);
     assert_eq!(skipped["merged"], false, "{skipped}");
     assert_eq!(skipped["captured"], false);
@@ -218,9 +229,9 @@ fn second_room_merges_through_a_weave_after_the_first() {
 }
 
 /// ADR 0025: a Room's captures trust its change index like git (on Windows an
-/// edit that keeps the exact size and dates is not seen by `step`), and so
-/// does a plain `drop` (council s10, Q4); `drop --full` reads every byte
-/// first, so that edit is captured and the drop refused.
+/// edit that keeps the exact size and dates is not seen by `step`), and so does
+/// a plain `drop`; `drop --full` reads every byte first, so that edit is
+/// captured and the drop refused.
 #[test]
 fn room_step_trusts_the_index_but_drop_full_verifies_every_byte() {
     let fixture = Fixture::new();
@@ -274,10 +285,10 @@ fn room_step_trusts_the_index_but_drop_full_verifies_every_byte() {
     assert!(!room.exists());
 }
 
-/// Council s10, Q2 (git's merge): `room merge` does not capture the project
-/// folder. A working change on a path the merge does not write is carried,
-/// unrecorded, and the fast-forward stays one; a working change on a path it
-/// writes refuses the merge before anything is written.
+/// As git\'s merge: `room merge` does not capture the project folder. A working
+/// change on a path the merge does not write is carried, unrecorded, and the
+/// fast-forward stays one; a working change on a path it writes refuses the
+/// merge before anything is written.
 #[test]
 fn room_merge_carries_untouched_working_changes_and_refuses_touched_ones() {
     let fixture = Fixture::new();
@@ -317,9 +328,9 @@ fn room_merge_carries_untouched_working_changes_and_refuses_touched_ones() {
     );
 }
 
-/// A directory the merge replaces by a file may hold untracked entries now
-/// that the project folder is not captured first: the merge refuses before
-/// any journal or write (council s11 r1), as git refuses.
+/// A directory the merge replaces by a file may hold untracked entries now that
+/// the project folder is not captured first: the merge refuses before any
+/// journal or write, as git refuses.
 #[test]
 fn room_merge_refuses_to_remove_untracked_files_under_a_replaced_folder() {
     let fixture = Fixture::new();
@@ -361,10 +372,9 @@ fn room_merge_refuses_to_remove_untracked_files_under_a_replaced_folder() {
     assert_eq!(run(&project, &["status"], true)["needsRepair"], false);
 }
 
-/// A fast-forward writes the folder directly, under git's contract (user
-/// decision, 2026-11-17): no recovery journal, no backups, nothing left in
-/// the Store's attempt folders; the folder holds the target and no repair
-/// is pending.
+/// A fast-forward writes the folder directly, under git's contract: no
+/// recovery journal, no backups, nothing left in the Store's attempt folders;
+/// the folder holds the target and no repair is pending.
 #[test]
 fn a_fast_forward_writes_directly_without_a_journal() {
     let fixture = Fixture::new();
@@ -423,8 +433,38 @@ fn a_fast_forward_writes_directly_without_a_journal() {
     assert_eq!(left, 0, "attempt folders left in {}", backups.display());
 }
 
-/// A fast-forward removes the folders it empties, as git does (council s21
-/// r2), so the next `status` is still decided by the status view.
+/// A step in an unchanged folder is decided by the status view, without a
+/// scan; a changed one is scanned.
+#[test]
+fn an_unchanged_step_is_decided_by_the_status_view() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    // Past the trust margin, a step proves the files `init` read too soon.
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    run(&project, &["step"], true);
+    let step = |name: &str| {
+        let perf = fixture.0.join(name);
+        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .current_dir(&project)
+            .env("LAYRS_PERF", "1")
+            .env("LAYRS_PERF_OUT", &perf)
+            .args(["--json", "step"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report = fs::read_to_string(&perf).unwrap();
+        (
+            report.contains("\"status_view.decided\""),
+            report.contains("\"capture.indexed\""),
+        )
+    };
+    assert_eq!(step("unchanged.perf"), (true, false));
+    fs::write(project.join("src/a.txt"), b"A\n").unwrap();
+    assert_eq!(step("changed.perf"), (false, true));
+}
+
+/// A fast-forward removes the folders it empties, as git does, so the next
+/// `status` is still decided by the status view.
 #[test]
 fn a_fast_forward_removes_the_folders_it_empties() {
     let fixture = Fixture::new();
@@ -468,31 +508,39 @@ fn room_commands_refuse_another_project_at_the_rooms_path() {
     let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
     let moved = fixture.0.join("moved");
     fs::rename(&room, &moved).unwrap();
+    let gone = || run(&project, &["room", "list"], true)["rooms"][0]["gone"].clone();
+    // A copy of the Room is not its folder.
     fs::create_dir_all(room.join("src")).unwrap();
+    fs::copy(moved.join(".layrs"), room.join(".layrs")).unwrap();
+    assert_eq!(gone(), true);
+    // Nor is a folder with a `.layrs` that names none.
+    fs::write(room.join(".layrs"), b"").unwrap();
+    assert_eq!(gone(), true);
+    // Nor is another Room, moved there.
+    fs::remove_dir_all(&room).unwrap();
+    let other = fixture.room_dir("other");
+    run(&project, &["room", "new", "other", "--dir", &other], true);
+    fs::rename(&other, &room).unwrap();
+    assert_eq!(gone(), true);
+    run(&project, &["room", "drop", "other", "--force"], true);
+    fs::remove_file(room.join(".layrs")).unwrap();
     for file in ["src/a.txt", "src/b.txt", "readme.txt"] {
         fs::copy(project.join(file), room.join(file)).unwrap();
     }
     run(&room, &["init", "Rooms"], true);
     let refused = run(&project, &["room", "drop", "agent", "--full"], false);
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("another Worktree or project"),
-        "{refused}"
-    );
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("no longer in its folder"), "{message}");
     fs::write(room.join("src/a.txt"), b"the other project's work\n").unwrap();
     run(&project, &["room", "step", "agent"], false);
     // The other project, its history, the moved Room and its record are intact.
     assert_eq!(run(&room, &["status"], true)["dirty"], true);
     assert_eq!(fs::read(moved.join("src/a.txt")).unwrap(), b"a\n");
-    assert_eq!(
-        run(&project, &["room", "list"], true)["rooms"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(gone(), true);
+    // Told to, a drop lets the Room go and touches neither.
+    run(&project, &["room", "drop", "agent", "--force"], true);
+    assert_eq!(run(&room, &["status"], true)["dirty"], true);
+    assert_eq!(fs::read(moved.join("src/a.txt")).unwrap(), b"a\n");
 }
 
 /// A fast-forward needs the target's head as an ancestor: a Room switched
@@ -527,7 +575,9 @@ fn room_merge_weaves_a_step_that_does_not_descend_from_the_target() {
 fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
     let fixture = Fixture::new();
     let project = init(&fixture);
+    let odd = "l'accueil";
     run(&project, &["layer", "create", "side"], true);
+    run(&project, &["layer", "create", odd], true);
     let dir = fixture.room_dir("agent");
     let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
     let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
@@ -551,7 +601,12 @@ fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
     );
     assert_eq!(main["merged"], true, "{main}");
     assert_eq!(fs::read(project.join("new.txt")).unwrap(), b"new\n");
-    for target in ["main", "side"] {
+    let named = run(&project, &["room", "merge", "agent", "--into", odd], true);
+    assert_eq!(
+        (&named["merged"], &named["target"]),
+        (&true.into(), &odd.into())
+    );
+    for target in ["main", "side", odd] {
         let again = run(
             &project,
             &["room", "merge", "agent", "--into", target],
@@ -599,12 +654,10 @@ fn room_merge_conflict_hint_weaves_the_rooms_own_step() {
     );
 }
 
-/// A drop is undone until its Worktree is retired, and an interrupted drop
-/// finishes when run again: a refused retirement (a full retired registry)
-/// puts the folder back and keeps the Room; a drop stopped with the folder
-/// set aside, or with only the record left, completes.
+/// An interrupted drop finishes when run again: stopped with the folder set
+/// aside, or with only the record left, it completes.
 #[test]
-fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
+fn an_interrupted_room_drop_finishes_again() {
     let fixture = Fixture::new();
     let project = init(&fixture);
     let dir = fixture.room_dir("agent");
@@ -620,20 +673,6 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
     };
     let room = new();
     let registry = project.join(".layrs/metadata/retired-worktrees.json");
-    let full: Vec<String> = (0..16_384).map(|n| format!("worktree:full-{n}")).collect();
-    fs::write(&registry, serde_json::to_vec(&full).unwrap()).unwrap();
-    let refused = run(&project, &["room", "drop", "agent"], false);
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("too many retired"),
-        "{refused}"
-    );
-    assert_eq!(fs::read(room.join("src/a.txt")).unwrap(), b"a\n");
-    assert_eq!(listed(), 1);
-    fs::remove_file(&registry).unwrap();
-
     let aside = room.with_file_name(".agent.dropped-1");
     fs::rename(&room, &aside).unwrap();
     // The detached deletion acts only on the folder of the identity it is
@@ -652,9 +691,11 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
     assert!(!aside.exists() && !room.exists());
     assert_eq!(listed(), 0);
 
-    // Stopped once the Worktree was retired, its folder still set aside:
-    // that very folder is deleted, then the record.
+    // Stopped once the Worktree was retired, its folder still set aside, its
+    // work merged: that very folder is deleted, then the record.
     let room = new();
+    fs::write(room.join("merged.txt"), b"merged").unwrap();
+    run(&project, &["room", "merge", "agent", "--capture"], true);
     let worktree = run(&project, &["room", "list"], true)["rooms"][0]["worktreeId"]
         .as_str()
         .unwrap()
@@ -664,6 +705,15 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
     let mut retired: Vec<String> = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
     retired.push(worktree);
     fs::write(&registry, serde_json::to_vec(&retired).unwrap()).unwrap();
+    // A program at work in the folder goes on there: what it wrote is kept.
+    fs::write(aside.join("late.txt"), b"late").unwrap();
+    let refused = run(&project, &["room", "drop", "agent"], false).to_string();
+    assert!(
+        refused.contains("late.txt") && refused.contains("dropped-2"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(aside.join("late.txt")).unwrap(), b"late");
+    fs::remove_file(aside.join("late.txt")).unwrap();
     let resumed = run(&project, &["room", "drop", "agent"], true);
     assert_eq!(resumed["resumed"], true, "{resumed}");
     assert_eq!(listed(), 0);
@@ -686,6 +736,31 @@ fn an_interrupted_room_drop_keeps_the_room_or_finishes_again() {
         true
     );
     assert_eq!(listed(), 0);
+}
+
+/// Scripts make and drop Rooms by the thousand: however many Worktrees were
+/// retired, the project opens and drops the next one.
+#[test]
+fn any_number_of_retired_worktrees_leaves_rooms_usable() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    run(&project, &["room", "new", "agent", "--dir", &dir], true);
+    let metadata = project.join(".layrs/metadata");
+    rusqlite::Connection::open(metadata.join("layrs.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<16384)
+             INSERT INTO worktrees SELECT printf('worktree:gone-%d', i), space_id,
+                 active_operation_id, filesystem_identity, payload_json
+             FROM n, (SELECT * FROM worktrees LIMIT 1);",
+        )
+        .unwrap();
+    let gone: Vec<String> = (1..=16_384).map(|n| format!("worktree:gone-{n}")).collect();
+    let registry = metadata.join("retired-worktrees.json");
+    fs::write(registry, serde_json::to_vec(&gone).unwrap()).unwrap();
+    run(&project, &["room", "drop", "agent"], true);
+    assert!(!Path::new(&dir).exists());
 }
 
 /// A drop deletes the whole folder, but its capture keeps out what
@@ -765,30 +840,134 @@ fn room_names_and_folders_are_validated() {
         b"keep"
     );
     run(&project, &["room", "drop", "missing"], false);
+
+    // A refused folder leaves neither a Step nor a Layer behind.
+    let dir = fixture.room_dir("a");
+    let new = |name, dir| ["room", "new", name, "--physical", "--dir", dir];
+    run(&project, &new("a", &dir), true);
+    let layers = run(&project, &["layers"], true);
+    fs::remove_dir_all(&dir).unwrap();
+    fs::write(project.join("readme.txt"), b"edited\n").unwrap();
+    let refused = run(&project, &new("b", &dir), false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("layrs room drop a"), "{message}");
+    run(&project, &new("b", "src/b"), false);
+    assert_eq!(run(&project, &["layers"], true), layers);
+    assert_eq!(run(&project, &["status"], true)["dirty"], true);
+}
+
+/// Agents open, step, merge and drop their Rooms at once: a merge waits for the
+/// one before, and what another command overtook is prepared again.
+#[test]
+fn agents_at_work_at_once_all_finish() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let all_at_once = |commands: &[Vec<&str>]| {
+        let started: Vec<_> = commands
+            .iter()
+            .map(|args| {
+                let mut command = layrs(&project, args);
+                command.stdout(std::process::Stdio::piped());
+                (args, command.spawn().unwrap())
+            })
+            .collect();
+        for (args, command) in started {
+            let output = command.wait_with_output().unwrap();
+            let answer = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{args:?}: {answer}");
+        }
+    };
+    let names = ["one", "two", "three", "four", "five", "six"];
+    let folders = names.map(|name| fixture.room_dir(name));
+    let new: Vec<_> = names
+        .iter()
+        .zip(&folders)
+        .map(|(name, folder)| vec!["room", "new", *name, "--dir", folder.as_str()])
+        .collect();
+    let (first, late) = new.split_at(4);
+    all_at_once(first);
+    let edit = |names: &[&str], text: &str| {
+        for name in names {
+            let folder = PathBuf::from(fixture.room_dir(name));
+            fs::write(folder.join(format!("{name}.txt")), text).unwrap();
+        }
+    };
+    edit(&names[..4], "step");
+    let steps = names[..4].iter().map(|name| vec!["room", "step", *name]);
+    all_at_once(&steps.chain(late.to_vec()).collect::<Vec<_>>());
+    edit(&names, "merged");
+    all_at_once(&names.map(|name| vec!["room", "merge", name, "--capture"]));
+    for name in names {
+        let file = project.join(format!("{name}.txt"));
+        assert_eq!(fs::read_to_string(file).unwrap(), "merged");
+    }
+    all_at_once(&names.map(|name| vec!["room", "drop", name]));
+    assert!(folders.iter().all(|folder| !Path::new(folder).exists()));
+    assert_eq!(run(&project, &["status"], true)["dirty"], false);
+}
+
+/// Two agents that ask for the same Room at once: one gets it, and the other
+/// leaves no folder and no Layer behind.
+#[test]
+fn a_room_asked_for_twice_at_once_is_created_once() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let layers = |project: &Path| {
+        let data = run(project, &["layers"], true);
+        data["layers"].as_array().unwrap().len()
+    };
+    let before = layers(&project);
+    let dirs = ["one", "two"].map(|folder| fixture.room_dir(folder));
+    let asked = dirs.each_ref().map(|dir| {
+        let args = ["room", "new", "agent", "--physical", "--dir", dir];
+        let mut command = layrs(&project, &args);
+        command.stdout(std::process::Stdio::null());
+        command.spawn().unwrap()
+    });
+    let created = asked.map(|mut room| room.wait().unwrap().success());
+    assert_ne!(created[0], created[1], "one Room of that name");
+    assert_eq!(layers(&project), before + 1);
+    let folders = dirs.map(|dir| Path::new(&dir).exists());
+    assert_eq!(folders, created);
 }
 
 /// As `run`, with the user's configuration folder redirected to `config`.
 fn run_in(root: &Path, config: &Path, args: &[&str], success: bool) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(root)
+    let mut command = layrs(root, args);
+    command
         .env("APPDATA", config)
-        .env("XDG_CONFIG_HOME", config)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        result.status.success(),
-        success,
-        "{args:?}: {} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        .env("XDG_CONFIG_HOME", config);
+    outcome(&mut command, success)
+}
+
+#[test]
+fn a_folder_may_be_named_from_the_current_one() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let room = ["room", "new", "a", "--physical", "--dir", "../rooms/a"];
+    let room = run(&project, &room, true);
+    let dir = Path::new(room["room"]["path"].as_str().unwrap());
+    assert_eq!(dir, Path::new(&fixture.room_dir("a")));
+    let status = run(
+        &project.join("src"),
+        &["--space", "../../rooms/a", "status"],
+        true,
     );
-    let envelope: Value = serde_json::from_slice(&result.stdout).unwrap();
-    if success {
-        envelope["data"].clone()
-    } else {
-        envelope["error"].clone()
+    assert_eq!(status["dirty"], false);
+    fs::create_dir(fixture.0.join("other")).unwrap();
+    let other = run(&project, &["init", "Other", "--path", "../other"], true);
+    let other = Path::new(other["path"].as_str().unwrap());
+    assert_eq!(other, fixture.0.join("other"));
+    run(&project, &["git", "export", "../exported.git"], true);
+    assert!(fixture.0.join("exported.git/HEAD").is_file());
+    // As for the system, `..` after a link leaves what the link leads to.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../project/src", fixture.0.join("rooms/link")).unwrap();
+        let space = ["--space", "../rooms/link/..", "status"];
+        let status = run(&project, &space, true);
+        let root = status["state"]["worktree"]["checkoutRoot"].as_str();
+        assert_eq!(root, project.to_str());
     }
 }
 
@@ -807,7 +986,7 @@ fn room_location_is_chosen_per_project_then_per_user_then_default() {
     let set = run_in(
         &project,
         &config,
-        &["room", "location", "set", mine.to_str().unwrap()],
+        &["room", "location", "set", "../my-rooms"],
         true,
     );
     assert_eq!(source(&set), "project");

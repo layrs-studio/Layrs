@@ -20,11 +20,11 @@ fn replace(
     {
         return Err(invalid());
     }
-    let evidence = evidence_id(&serde_jcs::to_vec(&rules)?)?;
+    let evidence = evidence_object_id(&serde_jcs::to_vec(&rules)?);
     let previous_object = previous.policy_product_object_id.clone();
     let version = PolicyVersionId::parse(format!("policy-version:{}", uuid::Uuid::new_v4()))
         .map_err(|_| invalid())?;
-    let mut product = ProductEnvelope::Policy {
+    let product = ProductEnvelope::Policy {
         product_id: policy_id.clone(),
         product_object_id: evidence.clone(),
         depends_on_step_ids: vec![],
@@ -40,14 +40,10 @@ fn replace(
             rules_object_id: evidence.clone(),
             created_at: MutationStamp::fresh()?.timestamp,
         },
-    };
-    let object = product.computed_object_id().map_err(|_| invalid())?;
-    if let ProductEnvelope::Policy {
-        product_object_id, ..
-    } = &mut product
-    {
-        *product_object_id = object.clone();
     }
+    .identified()
+    .map_err(|_| invalid())?;
+    let object = product.object_id().clone();
     let mut proposed = base.clone();
     let entry = proposed
         .policy_versions

@@ -1,4 +1,4 @@
-# Phase 0 Sync V3 review resolution matrix
+# Sync V3 review resolution matrix
 
 This matrix records the authoritative correction of the independent Sync V3
 review. It is not a substitute for the normative invariants.
@@ -34,7 +34,7 @@ review. It is not a substitute for the normative invariants.
 | 27 | Product and Evidence CAS identities were under-specified | Product uses `layrs-product-v1` over JCS with only its claim omitted; Evidence uses `layrs-evidence-v1` over bounded opaque raw bytes. Golden vectors verify claims, kinds and exact wire canonicality. |
 | 28 | `choose` named an ambiguous logical Decision | It now names the exact `decisionProductObjectId`; kind, typed identity, Space and Layer are independently verified. |
 | 29 | Policy version expectations could be interpreted as a subset | The field is the exact sorted Policy Product object-ID set from the PolicySet locked at transaction start; any mismatch is stale authorization. |
-| 30 | Rejected idempotent transactions and transport URLs were ambiguous | True semantic rejection persists a receipt, AuthorizationSnapshot and idempotency row without admissions/events. Request-digest and idempotency-digest mismatches are closed HTTP 409 `syncTransactionError` responses and never receipts; the original replay row remains unchanged. Transfer URLs use generic non-sensitive paths and header-only capability tokens. |
+| 30 | Rejected idempotent transactions and transport URLs were ambiguous | True semantic rejection persists a receipt, AuthorizationSnapshot and idempotency row without admissions/events. Request-digest and idempotency-digest mismatches are HTTP errors (400 and 409) and never receipts; the original replay row remains unchanged. Transfer URLs use generic non-sensitive paths and header-only capability tokens. |
 
 ## Gate evidence
 

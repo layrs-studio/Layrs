@@ -1,5 +1,6 @@
 use super::*;
 use layrs_client_core::native_scm::NativeWorkspace;
+use layrs_store_local::scm_v1::{FsckOptions, fsck_existing};
 use std::path::PathBuf;
 
 struct Temp(PathBuf);
@@ -17,6 +18,29 @@ mod pack_exports;
 mod review_boundary;
 #[path = "scan_checkpoint_tests.rs"]
 mod scan_checkpoint;
+fn export(
+    workspace: &NativeWorkspace,
+    destination: impl AsRef<Path>,
+    mode: ExportMode,
+    limits: GitBridgeLimits,
+) -> Result<ExportReport> {
+    export_workspace(workspace, destination, mode, limits, false, &mut |_| true)
+}
+fn scan_git(source: impl AsRef<Path>, limits: GitBridgeLimits) -> Result<ImportPlan> {
+    scan_git_selected(source, &ImportSelection::AllLocalReferences, limits)
+}
+fn scan_git_with_progress(
+    source: impl AsRef<Path>,
+    limits: GitBridgeLimits,
+    callback: &mut ProgressCallback<'_>,
+) -> Result<ImportPlan> {
+    scan_git_selected_with_progress(
+        source,
+        &ImportSelection::AllLocalReferences,
+        limits,
+        callback,
+    )
+}
 impl Temp {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!("layrs-git-bridge-{}", uuid::Uuid::new_v4()));
@@ -81,11 +105,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     plan.install(&native).unwrap();
     let output = temp.0.join("cancelled-export");
     assert!(matches!(
-        export_workspace_with_progress(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |e| e.phase != BridgePhase::ExportCommits || e.completed < 1
         ),
         Err(BridgeError::Cancelled)
@@ -93,7 +118,7 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     assert!(output.join("layrs-export.incomplete").is_file());
     let checkpoint = std::fs::read(output.join("layrs-export.incomplete")).unwrap();
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::Snapshot {
@@ -101,6 +126,7 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
                 reference: "refs/heads/snapshot".into()
             },
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -111,11 +137,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     );
     std::fs::write(output.join("foreign-file"), b"must not alter").unwrap();
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -130,11 +157,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     let foreign = commit(&partial, &empty, &[], "foreign");
     reference(&partial, "refs/heads/foreign", &foreign);
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .unwrap_err()
@@ -150,11 +178,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
         .unwrap();
     reference(&partial, "refs/heads/main", &foreign);
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .unwrap_err()
@@ -168,11 +197,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
             128,
         )
         .unwrap();
-    let resumed = resume_export_workspace(
+    let resumed = export_workspace(
         &native,
         &output,
         ExportMode::History,
         GitBridgeLimits::default(),
+        true,
         &mut |_| true,
     )
     .unwrap();
@@ -180,22 +210,24 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     assert!(!output.join("layrs-export.incomplete").exists());
     // Simulate interruption after atomic ref publication but before marker removal.
     std::fs::write(output.join("layrs-export.incomplete"), &checkpoint).unwrap();
-    let replay = resume_export_workspace(
+    let replay = export_workspace(
         &native,
         &output,
         ExportMode::History,
         GitBridgeLimits::default(),
+        true,
         &mut |_| true,
     )
     .unwrap();
     assert_eq!(replay.references, resumed.references);
     let stale = temp.0.join("stale-export");
     assert!(matches!(
-        export_workspace_with_progress(
+        export_workspace(
             &native,
             &stale,
             ExportMode::History,
             GitBridgeLimits::default(),
+            false,
             &mut |event| event.phase != BridgePhase::ExportCommits || event.completed < 1
         ),
         Err(BridgeError::Cancelled)
@@ -204,11 +236,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
     std::fs::write(temp.0.join("native/later.txt"), b"new capture").unwrap();
     native.capture().unwrap();
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &stale,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .unwrap_err()
@@ -220,11 +253,12 @@ fn progress_cancellation_is_explicit_and_sha256_import_is_verified() {
         original_checkpoint
     );
     assert!(
-        resume_export_workspace(
+        export_workspace(
             &native,
             &output,
             ExportMode::History,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true
         )
         .is_err()
@@ -281,7 +315,7 @@ fn volume_and_read_only_pilot_measurements() {
     .unwrap();
     let scan_ms = start.elapsed().as_millis();
     assert_eq!(plan.report().commits.len(), count);
-    let objects = plan.canonical_objects().len();
+    let objects = plan.objects.len();
     let native = NativeWorkspace::initialize(temp.directory("scale-native"), "Scale").unwrap();
     let start = std::time::Instant::now();
     plan.install(&native).unwrap();
@@ -290,11 +324,12 @@ fn volume_and_read_only_pilot_measurements() {
     let mut export_metrics = None;
     let start = std::time::Instant::now();
     let destination = temp.0.join("scale-export");
-    let exported = export_workspace_with_progress(
+    let exported = export_workspace(
         &native,
         &destination,
         ExportMode::History,
         limits,
+        false,
         &mut |e| {
             if e.completed % 250 == 0 {
                 eprintln!("export {:?}: {}/{:?}", e.phase, e.completed, e.total);
@@ -343,7 +378,7 @@ fn volume_and_read_only_pilot_measurements() {
             git.run(&["show-ref"], None, limits.max_total_bytes)
                 .unwrap()
         );
-        pilot = serde_json::json!({"commits":plan.report().commits.len(),"canonicalObjects":plan.canonical_objects().len(),"sourceBytes":plan.report().source_bytes,"scanMs":start.elapsed().as_millis(),"progress":last});
+        pilot = serde_json::json!({"commits":plan.report().commits.len(),"canonicalObjects":plan.objects.len(),"sourceBytes":plan.report().source_bytes,"scanMs":start.elapsed().as_millis(),"progress":last});
     }
     let metrics = serde_json::json!({"schemaVersion":"layrs.git-bridge.measurement.v1","synthetic":{"commits":count,"canonicalObjects":objects,"scanMs":scan_ms,"installMs":install_ms,"exportMs":export_ms,"scan":scan_metrics,"export":export_metrics},"pilot":pilot,"peakWorkingSetBytes":peak_working_set()});
     if let Some(path) = std::env::var_os("LAYRS_BRIDGE_MEASURE_PATH") {
@@ -354,46 +389,6 @@ fn volume_and_read_only_pilot_measurements() {
         eprintln!("Retained benchmark fixture: {}", temp.0.display());
         std::mem::forget(temp);
     }
-}
-
-#[test]
-#[ignore = "requires LAYRS_GIT_PILOT_SOURCE; reads existing repository without modifying refs"]
-fn read_only_pilot_measurement() {
-    let source =
-        PathBuf::from(std::env::var_os("LAYRS_GIT_PILOT_SOURCE").expect("explicit pilot source"));
-    let limits = GitBridgeLimits {
-        max_duration_ms: 600_000,
-        max_total_bytes: 256 * 1024 * 1024,
-        ..GitBridgeLimits::default()
-    };
-    let git = process::Git::new(&source, limits).unwrap();
-    let before = git
-        .run(&["show-ref"], None, limits.max_total_bytes)
-        .unwrap();
-    let mut last = None;
-    let plan = scan_git_with_progress(&source, limits, &mut |event| {
-        last = Some(event.clone());
-        true
-    });
-    assert_eq!(
-        before,
-        git.run(&["show-ref"], None, limits.max_total_bytes)
-            .unwrap()
-    );
-    let outcome = match plan {
-        Ok(plan) => {
-            serde_json::json!({"accepted":true,"commits":plan.report().commits.len(),"canonicalObjects":plan.canonical_objects().len(),"sourceBytes":plan.report().source_bytes})
-        }
-        Err(BridgeError::Unsupported(reason)) => {
-            serde_json::json!({"accepted":false,"reason":reason})
-        }
-        Err(error) => panic!("unexpected pilot failure: {error}"),
-    };
-    let metrics = serde_json::json!({"schemaVersion":"layrs.git-bridge.measurement.v1","mode":"read_only_pilot","outcome":outcome,"sourceReferencesUnchanged":true,"progress":last,"peakWorkingSetBytes":peak_working_set()});
-    if let Some(path) = std::env::var_os("LAYRS_BRIDGE_MEASURE_PATH") {
-        std::fs::write(path, serde_json::to_vec_pretty(&metrics).unwrap()).unwrap();
-    }
-    eprintln!("{}", serde_json::to_string_pretty(&metrics).unwrap());
 }
 
 fn peak_working_set() -> Option<u64> {
@@ -503,7 +498,7 @@ fn git_native_git_roundtrip_preserves_content_modes_parents_refs_and_provenance(
     assert!(!checkout.join("code.ts").exists());
     let reopened = NativeWorkspace::open(&checkout).unwrap();
     let destination = temp.0.join("exported");
-    let exported = export_workspace(
+    let exported = export(
         &reopened,
         &destination,
         ExportMode::History,
@@ -516,12 +511,8 @@ fn git_native_git_roundtrip_preserves_content_modes_parents_refs_and_provenance(
         .unwrap();
     for record in &plan.report.commits {
         let after = &exported.commits[&record.step_id];
-        let original = git
-            .object("commit", &record.git_id, GitBridgeLimits::default())
-            .unwrap();
-        let rebuilt = output
-            .object("commit", after, GitBridgeLimits::default())
-            .unwrap();
+        let original = git.object("commit", &record.git_id).unwrap();
+        let rebuilt = output.object("commit", after).unwrap();
         assert_eq!(
             import::header(&import::parse_headers(&original).unwrap(), "tree").unwrap(),
             import::header(&import::parse_headers(&rebuilt).unwrap(), "tree").unwrap()
@@ -550,7 +541,7 @@ fn git_native_git_roundtrip_preserves_content_modes_parents_refs_and_provenance(
     );
     assert!(!destination.join("layrs-export.incomplete").exists());
     assert!(
-        export_workspace(
+        export(
             &reopened,
             &destination,
             ExportMode::History,
@@ -583,7 +574,7 @@ fn duplicate_git_commits_keep_distinct_provenance_without_duplicate_native_steps
     let checkout = temp.directory("native");
     let workspace = NativeWorkspace::initialize(&checkout, "collapsed identities").unwrap();
     plan.install(&workspace).unwrap();
-    let report = export_workspace(
+    let report = export(
         &workspace,
         temp.0.join("export"),
         ExportMode::History,
@@ -635,7 +626,7 @@ fn separate_imports_of_a_shared_commit_and_derived_native_heads_keep_attribution
         ),
     ] {
         let destination = temp.0.join(format!("export-{}", refs.len()));
-        export_workspace(&native, &destination, mode, GitBridgeLimits::default()).unwrap();
+        export(&native, &destination, mode, GitBridgeLimits::default()).unwrap();
         // Exact original ids prove author, message and parents were rebuilt.
         let output = process::Git::new(&destination, GitBridgeLimits::default()).unwrap();
         for name in refs {
@@ -655,8 +646,13 @@ fn separate_imports_of_a_shared_commit_and_derived_native_heads_keep_attribution
 
 #[test]
 fn lfs_gitlinks_shallow_and_noncanonical_paths_are_explicitly_rejected() {
-    for special in [
-        "lfs", "gitlink", "shallow", "non-nfc", "non-utf8", "partial",
+    for (special, reason) in [
+        ("lfs", "not supported: Git LFS pointer"),
+        ("gitlink", "not supported: Git submodule"),
+        ("shallow", "not supported: shallow Git repository"),
+        ("non-nfc", "string is not Unicode NFC"),
+        ("non-utf8", "invalid utf-8 sequence"),
+        ("partial", "not supported: partial/promisor Git repository"),
     ] {
         let temp = Temp::new();
         let source = temp.directory("source");
@@ -692,10 +688,9 @@ fn lfs_gitlinks_shallow_and_noncanonical_paths_are_explicitly_rejected() {
             git.run(&["config", "remote.origin.promisor", "true"], None, 32)
                 .unwrap();
         }
-        assert!(
-            scan_git(&source, GitBridgeLimits::default()).is_err(),
-            "accepted {special}"
-        );
+        let scan = scan_git(&source, GitBridgeLimits::default());
+        let refusal = scan.err().unwrap().to_string();
+        assert!(refusal.starts_with(reason), "{special}: {refusal}");
     }
 }
 
@@ -710,7 +705,7 @@ fn snapshot_export_is_explicitly_parentless_and_budgets_reject_work() {
     let state = workspace.state().unwrap();
     let step = state.view.layer_heads()[0].step_ids()[0].clone();
     let out = temp.0.join("snapshot");
-    let report = export_workspace(
+    let report = export(
         &workspace,
         &out,
         ExportMode::Snapshot {
@@ -722,11 +717,7 @@ fn snapshot_export_is_explicitly_parentless_and_budgets_reject_work() {
     .unwrap();
     let git = process::Git::new(&out, GitBridgeLimits::default()).unwrap();
     let raw = git
-        .object(
-            "commit",
-            &report.references["refs/heads/snapshot"],
-            GitBridgeLimits::default(),
-        )
+        .object("commit", &report.references["refs/heads/snapshot"])
         .unwrap();
     assert!(
         !import::parse_headers(&raw)
@@ -744,16 +735,164 @@ fn snapshot_export_is_explicitly_parentless_and_budgets_reject_work() {
         )
         .is_err()
     );
-    assert!(
-        scan_git(
-            &out,
-            GitBridgeLimits {
-                max_object_bytes: 2,
-                ..GitBridgeLimits::default()
-            }
-        )
-        .is_err()
+}
+
+#[test]
+fn a_blob_may_be_as_large_as_a_chunk_and_no_larger() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let limits = GitBridgeLimits::default();
+    let scan_of = |bytes: usize| {
+        let root = tree(&git, &[(b"file", &vec![7; bytes], "100644")]);
+        reference(
+            &git,
+            "refs/heads/main",
+            &commit(&git, &root, &[], "one file"),
+        );
+        scan_git(&source, limits)
+    };
+    assert_eq!(
+        scan_of(MAX_OBJECT_BYTES).unwrap().contents.descriptors()[0].1,
+        MAX_FIXED_CHUNK_BYTES
     );
+    let refused = scan_of(MAX_OBJECT_BYTES + 1).err().unwrap();
+    assert!(matches!(refused, BridgeError::Limit(_)), "{refused}");
+}
+
+#[test]
+fn an_import_streams_contents_larger_than_what_it_keeps_in_memory() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let mut head: Option<String> = None;
+    for byte in 0..4 {
+        let root = tree(&git, &[(b"file", &[byte; 40_000], "100644")]);
+        let parents: Vec<_> = head.iter().map(String::as_str).collect();
+        head = Some(commit(&git, &root, &parents, "forty thousand bytes"));
+    }
+    reference(&git, "refs/heads/main", &head.unwrap());
+    let limits = GitBridgeLimits {
+        max_total_bytes: 64 * 1024,
+        ..GitBridgeLimits::default()
+    };
+    let direct = scan_git(&source, limits).unwrap();
+    let scan = prepare_git_scan_checkpoint(
+        &source,
+        temp.0.join("scan"),
+        &ImportSelection::AllLocalReferences,
+        limits,
+        &mut |_| true,
+    )
+    .unwrap();
+    let resumed =
+        resume_git_scan_checkpoint(&scan.path, &scan.digest, limits, &mut |_| true).unwrap();
+    assert_eq!(resumed.report().import_id, direct.report().import_id);
+    for (name, plan) in [("direct", direct), ("resumed", resumed)] {
+        let native = NativeWorkspace::initialize(temp.directory(name), name).unwrap();
+        plan.install(&native).unwrap();
+        let report = fsck_existing(native.store_root(), FsckOptions::default()).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+    }
+    let bounded = GitBridgeLimits {
+        max_content_bytes: 100_000,
+        ..limits
+    };
+    let refused = scan_git(&source, bounded).err().unwrap().to_string();
+    assert!(refused.contains("100000 bytes of file"), "{refused}");
+}
+
+#[test]
+fn an_export_streams_contents_larger_than_what_it_keeps_in_memory() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let contents: Vec<_> = (0..4).map(|byte| [byte; 40_000]).collect();
+    let files = [b"a", b"b", b"c", b"d"].iter().zip(&contents);
+    let files: Vec<_> = files.map(|(n, c)| (&n[..], &c[..], "100644")).collect();
+    let head = commit(&git, &tree(&git, &files), &[], "four large files");
+    reference(&git, "refs/heads/main", &head);
+    let limits = GitBridgeLimits {
+        max_total_bytes: 64 * 1024,
+        ..GitBridgeLimits::default()
+    };
+    let native = NativeWorkspace::initialize(temp.directory("native"), "large").unwrap();
+    scan_git(&source, limits).unwrap().install(&native).unwrap();
+    let destination = temp.0.join("export");
+    let run = |resume, stop| {
+        let mode = ExportMode::History;
+        let mut proceed = |e: &BridgeProgress| e.phase != stop;
+        export_workspace(&native, &destination, mode, limits, resume, &mut proceed)
+    };
+    // What an interrupted export already installed is reviewed under its limits.
+    let stopped = run(false, BridgePhase::ExportReferences).unwrap_err();
+    assert!(matches!(stopped, BridgeError::Cancelled), "{stopped}");
+    let partial = process::Git::new(&destination, limits).unwrap();
+    let mut state = 1u64;
+    let mut noise = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005) + 1;
+        (state >> 56) as u8
+    };
+    for _ in 0..4 {
+        let incompressible: Vec<_> = (0..40_000).map(|_| noise()).collect();
+        partial.write_object("blob", &incompressible).unwrap();
+    }
+    let report = run(true, BridgePhase::ScanReferences).unwrap();
+    assert_eq!(report.references["refs/heads/main"], head);
+    let exported = process::Git::new(&destination, limits).unwrap();
+    let read = exported.run(&["show", "refs/heads/main:c"], None, 40_000);
+    assert_eq!(read.unwrap(), contents[2]);
+}
+
+#[test]
+fn what_an_import_takes_leaves_with_the_first_step_of_its_space() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let commit_of = |content: &[u8], parents: &[&str]| {
+        let root = tree(&git, &[(b"file", content, "100644")]);
+        commit(&git, &root, parents, "one file")
+    };
+    let first = commit_of(b"first", &[]);
+    let second = commit_of(b"second", &[&first]);
+    reference(&git, "refs/heads/main", &second);
+    // Two Steps, Trees, manifests and contents; the first Step and its Tree.
+    let limits = GitBridgeLimits {
+        max_commits: 3,
+        max_references: 2,
+        max_objects: 10,
+        ..GitBridgeLimits::default()
+    };
+    let native = NativeWorkspace::initialize(temp.directory("native"), "limits").unwrap();
+    scan_git(&source, limits).unwrap().install(&native).unwrap();
+    let report = export(&native, temp.0.join("export"), ExportMode::History, limits).unwrap();
+    assert_eq!(report.commits.len(), 3);
+    let refused = |limits: GitBridgeLimits, reason: &str| {
+        let error = scan_git(&source, limits).err().unwrap();
+        assert!(matches!(error, BridgeError::Limit(_)), "{error}");
+        assert_eq!(error.to_string(), reason);
+    };
+    let fewer = |change: fn(&mut GitBridgeLimits)| {
+        let mut limits = limits;
+        change(&mut limits);
+        limits
+    };
+    let most = "the most the Git bridge takes";
+    let refused_one =
+        |limits, most_of: &str| refused(limits, &format!("more than {most_of}, {most}"));
+    refused_one(fewer(|l| l.max_commits = 2), "1 commits");
+    refused_one(fewer(|l| l.max_objects = 9), "7 objects");
+    refused_one(fewer(|l| l.max_references = 1), "0 branches and tags");
+    // Only several references leave something to take off.
+    reference(&git, "refs/heads/old", &first);
+    let limits = fewer(|l| (l.max_commits, l.max_references) = (2, 3));
+    let advice = "fewer references (--ref) may pass";
+    refused(limits, &format!("more than 1 commits, {most}; {advice}"));
+    let old = ImportSelection::References(vec!["refs/heads/old".into()]);
+    scan_git_selected(&source, &old, limits).unwrap();
+    let late = scan_git(&source, fewer(|l| l.max_duration_ms = 0));
+    let late = late.err().unwrap().to_string();
+    assert!(late.contains("--timeout-seconds"), "{late}");
 }
 
 #[test]
@@ -790,7 +929,7 @@ fn signatures_remain_provenance_and_import_ids_are_scoped_to_space() {
     assert_ne!(a.marker_ids, b.marker_ids);
     assert!(plan.install(&first).unwrap().already_imported);
     let destination = temp.0.join("export");
-    let report = export_workspace(
+    let report = export(
         &first,
         &destination,
         ExportMode::History,
@@ -799,18 +938,10 @@ fn signatures_remain_provenance_and_import_ids_are_scoped_to_space() {
     .unwrap();
     let output = process::Git::new(&destination, GitBridgeLimits::default()).unwrap();
     let commit = output
-        .object(
-            "commit",
-            &report.references["refs/heads/main"],
-            GitBridgeLimits::default(),
-        )
+        .object("commit", &report.references["refs/heads/main"])
         .unwrap();
     let tag = output
-        .object(
-            "tag",
-            &report.references["refs/tags/signed"],
-            GitBridgeLimits::default(),
-        )
+        .object("tag", &report.references["refs/tags/signed"])
         .unwrap();
     assert!(signature_start(&commit).is_none());
     assert!(signature_start(&tag).is_none());
@@ -842,12 +973,7 @@ fn signatures_remain_provenance_and_import_ids_are_scoped_to_space() {
 
 // Publish a deliberately divergent/native-conflicted fixture via the same
 // atomic store boundary as remote reception. Never materialize the checkout.
-fn publish_heads(
-    workspace: &NativeWorkspace,
-    layer: LayerId,
-    heads: Vec<StepId>,
-    mut objects: Vec<CanonicalObject>,
-) {
+fn publish_heads(workspace: &NativeWorkspace, layer: LayerId, heads: Vec<StepId>) {
     use layrs_client_core::native_scm::MutationStamp;
     use layrs_store::scm::*;
     use layrs_store_local::scm_v1::{NativeScmReader, NativeScmRepository, open};
@@ -886,7 +1012,7 @@ fn publish_heads(
         Metadata::empty(),
     )
     .unwrap();
-    objects.push(CanonicalObject::RepositoryView(view.clone()));
+    let objects = vec![CanonicalObject::RepositoryView(view.clone())];
     let admissions = objects
         .iter()
         .map(|object| SpaceObjectAdmission::new(state.space.id().clone(), object.object_id()))
@@ -973,8 +1099,8 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
         .unwrap()
         .step_id
         .clone();
-    publish_heads(&native, layer.clone(), vec![a.clone(), b.clone()], vec![]);
-    let report = export_workspace(
+    publish_heads(&native, layer.clone(), vec![a.clone(), b.clone()]);
+    let report = export(
         &native,
         temp.0.join("multihead"),
         ExportMode::History,
@@ -996,10 +1122,10 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
             .into_iter()
             .collect()
     );
-    publish_heads(&native, layer.clone(), vec![a.clone()], vec![]);
+    publish_heads(&native, layer.clone(), vec![a.clone()]);
     use layrs_weave::reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy};
     let preview = native
-        .preview_merge(
+        .preview_structural_merge(
             &[b],
             &layer,
             FileMergePolicy {
@@ -1011,11 +1137,9 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
         )
         .unwrap();
     assert_eq!(preview.plan().conflicts().len(), 1);
-    let conflict = preview.plan().step().id().clone();
-    let objects = preview.canonical_objects().unwrap();
-    publish_heads(&native, layer, vec![conflict.clone()], objects);
+    let conflict = native.accept_merge(&preview).unwrap().step_id;
     let destination = temp.0.join("conflicted");
-    let error = export_workspace(
+    let error = export(
         &native,
         &destination,
         ExportMode::History,
@@ -1024,7 +1148,7 @@ fn divergent_heads_are_all_exported_and_conflicted_history_requires_clean_snapsh
     .unwrap_err();
     assert!(error.to_string().contains(conflict.as_str()));
     assert!(!destination.exists());
-    export_workspace(
+    export(
         &native,
         temp.0.join("clean-snapshot"),
         ExportMode::Snapshot {

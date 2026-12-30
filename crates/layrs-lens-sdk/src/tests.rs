@@ -3,29 +3,6 @@ use serde_json::Value;
 
 use super::*;
 
-const LENS_DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const ANALYZER_DIGEST: &str =
-    "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const RECONCILE_DIGEST: &str =
-    "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-const VIEWER_DIGEST: &str =
-    "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-
-#[test]
-fn default_output_declares_reconcile_unsupported() {
-    let metadata = ArtifactMetadata::new(
-        "artifact",
-        "layrs.test",
-        ArtifactKind::Raw,
-        "application/octet-stream",
-        b"bytes",
-    );
-
-    let output = AnalysisOutput::new(metadata);
-
-    assert_eq!(output.reconcile.status, ReconcileStatus::Unsupported);
-}
-
 #[test]
 fn viewer_contract_does_not_invent_reconcile_support() {
     let viewer = ViewerContract::new(
@@ -53,29 +30,8 @@ fn manifest_defaults_to_versioned_unpinned_contract() {
     );
 
     assert_eq!(manifest.contract_version, LENS_CONTRACT_VERSION);
-    assert_eq!(manifest.resolution_methods, ResolutionMethods::none());
+    assert_eq!(manifest.resolution_methods, ResolutionMethods::default());
     assert!(manifest.pin().is_none());
-}
-
-#[test]
-fn resolution_methods_have_stable_wire_labels_and_aliases() {
-    assert_eq!(ResolutionMethod::Existing.as_str(), "existing");
-    assert_eq!(ResolutionMethod::Incoming.as_str(), "incoming");
-    assert_eq!(ResolutionMethod::Both.as_str(), "both");
-    assert_eq!(ResolutionMethod::Manual.as_str(), "manual");
-    assert_eq!(
-        ResolutionMethod::from_label("ours"),
-        Some(ResolutionMethod::Existing)
-    );
-    assert_eq!(
-        ResolutionMethod::from_label("theirs"),
-        Some(ResolutionMethod::Incoming)
-    );
-    assert_eq!(
-        ResolutionMethod::from_label("both_theirs_then_ours"),
-        Some(ResolutionMethod::Both)
-    );
-    assert_eq!(ResolutionMethod::from_label("base"), None);
 }
 
 #[test]
@@ -220,11 +176,13 @@ fn canonical_reconcile_rejects_unknown_methods_and_legacy_alias_fields() {
 
 #[test]
 fn reconcile_constructors_and_serialization_refuse_invalid_states() {
-    let error =
-        LensReconcileResult::auto_resolved("resolved", LensReconcileContent::present(Vec::new()))
-            .try_with_file_methods(vec![ResolutionMethod::Manual])
-            .expect_err("auto_resolved methods must be rejected");
-    assert!(error.message().contains("forbids resolution methods"));
+    let mut resolved =
+        LensReconcileResult::auto_resolved("resolved", LensReconcileContent::present(Vec::new()));
+    resolved.file_methods = vec![ResolutionMethod::Manual];
+    let error = resolved
+        .validate()
+        .expect_err("auto_resolved methods must be rejected");
+    assert!(error.to_string().contains("forbids resolution methods"));
 
     let block = LensConflictBlock::new(
         "block-1",
@@ -292,111 +250,14 @@ fn pins_require_strict_sha256_digests() {
 }
 
 #[test]
-fn reconcile_responses_bind_to_the_validated_executed_implementation() {
-    let mut manifest = LensManifest::new(
-        "layrs.test.reconcile",
-        "Reconcile",
-        "1.0.0",
-        AnalyzerContract {
-            supported_media_types: vec!["text/plain".to_string()],
-            file_extensions: vec!["txt".to_string()],
-            capabilities: vec![LensCapability::Reconcile],
-        },
-        ViewerContract::new(
-            "layrs.viewer.test.reconcile",
-            "ReconcileViewer",
-            vec![PreviewKind::Text],
-            vec![DiffKind::TextLines],
-        ),
-    )
-    .with_digest(LENS_DIGEST)
-    .with_bundle(golden_bundle());
-    manifest.resolution_methods = ResolutionMethods::file(vec![ResolutionMethod::Existing]);
-
-    let implementation = b"immutable reconcile implementation";
-    let mut executable_manifest = manifest.clone();
-    executable_manifest
-        .bundle
-        .as_mut()
-        .and_then(|bundle| bundle.entrypoints.reconcile.as_mut())
-        .expect("reconcile entrypoint")
-        .digest = sha256_digest(implementation);
-    assert!(
-        LoadedLensReconcileImplementation::try_load(&executable_manifest, b"different bytes")
-            .is_err()
-    );
-    let loaded = LoadedLensReconcileImplementation::try_load(&executable_manifest, implementation)
-        .expect("loader hashes the immutable reconcile implementation bytes");
-    let execution = loaded.execution();
-    assert_eq!(
-        execution.implementation_digest(),
-        sha256_digest(implementation)
-    );
-
-    let requested = manifest.try_pin().expect("valid manifest").expect("pin");
-    let response = LensReconcileResponse::try_for_execution(
-        execution,
-        &requested,
-        LensReconcileResult::unsupported("unsupported"),
-    )
-    .expect("matching response pin");
-    assert_eq!(response.lens, requested);
-
-    for vector in contract_negative_vectors().response_pin_mismatches {
-        let mut mismatched = requested.clone();
-        if let Some(lens_id) = vector.pin_override.lens_id {
-            mismatched.lens_id = lens_id;
-        }
-        if let Some(version) = vector.pin_override.version {
-            mismatched.version = version;
-        }
-        if let Some(digest) = vector.pin_override.digest {
-            mismatched.digest = digest;
-        }
-        assert!(
-            LensReconcileResponse::try_for_execution(
-                execution,
-                &mismatched,
-                LensReconcileResult::unsupported("unsupported"),
-            )
-            .is_err(),
-            "{}",
-            vector.name
-        );
-    }
-}
-
-#[test]
-fn loaded_execution_owns_the_bytes_it_proves() {
-    let mut manifest = golden_contract().manifest;
-    let mut source = b"implementation-v1".to_vec();
-    manifest
-        .bundle
-        .as_mut()
-        .and_then(|bundle| bundle.entrypoints.reconcile.as_mut())
-        .expect("reconcile entrypoint")
-        .digest = sha256_digest(&source);
-
-    let loaded = LoadedLensReconcileImplementation::try_load(&manifest, &source)
-        .expect("implementation loads");
-    source[0] = b'X';
-
-    assert_eq!(loaded.implementation_bytes(), b"implementation-v1");
-    assert_ne!(
-        loaded.execution().implementation_digest(),
-        sha256_digest(&source)
-    );
-}
-
-#[test]
 fn rust_bundle_validation_matches_shared_vectors() {
     let vectors: BundleValidationVectors = serde_json::from_str(include_str!(
-        "../../../packages/lens-sdk/test/bundle-validation.vectors.json"
+        "../../../tests/fixtures/lenses/v1/bundle-validation.vectors.json"
     ))
     .expect("bundle validation vectors parse");
 
     for vector in vectors.paths {
-        let mut manifest = golden_contract().manifest;
+        let mut manifest = golden_manifest();
         manifest
             .bundle
             .as_mut()
@@ -406,7 +267,7 @@ fn rust_bundle_validation_matches_shared_vectors() {
         assert_eq!(manifest.validate().is_ok(), vector.valid, "{}", vector.name);
     }
     for vector in vectors.quotas {
-        let mut manifest = golden_contract().manifest;
+        let mut manifest = golden_manifest();
         manifest
             .bundle
             .as_mut()
@@ -418,18 +279,135 @@ fn rust_bundle_validation_matches_shared_vectors() {
     }
 }
 
+/// Typed read then write of every shared document this SDK owns: unknown,
+/// missing, renamed or reordered values change the result.
 #[test]
 fn rust_contract_matches_the_shared_golden_fixture() {
-    let actual = serde_json::to_value(golden_contract()).expect("contract serializes");
-    let expected: Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/lenses/v1/contract.golden.json"
-    ))
-    .expect("golden fixture parses");
+    fn round_trip<T: serde::de::DeserializeOwned + Serialize>(expected: &Value) -> T {
+        let typed: T = serde_json::from_value(expected.clone()).expect("fixture is canonical");
+        assert_eq!(&serde_json::to_value(&typed).expect("serializes"), expected);
+        typed
+    }
+    let golden = golden_fixture();
+    round_trip::<LensManifest>(&golden["manifest"]);
+    let request: LensReconcileRequest = round_trip(&golden["reconcileInput"]);
+    assert_eq!(request.existing.bytes, b"ours\n");
+    assert_eq!(request.incoming.bytes, b"theirs\n");
+    for state in ["autoResolved", "conflicted", "unsupported"] {
+        round_trip::<LensPin>(&golden["reconcileResults"][state]["lens"]);
+        round_trip::<LensReconcileResult>(&golden["reconcileResults"][state]["result"]);
+    }
+    let conflicted: LensReconcileResult =
+        round_trip(&golden["reconcileResults"]["conflicted"]["result"]);
+    assert_eq!(conflicted.blocks[0].ours, "ours\n");
+    assert_eq!(conflicted.blocks[0].theirs, "theirs\n");
+}
 
-    let _: GoldenContract = serde_json::from_value(expected.clone())
-        .expect("golden fixture satisfies the Rust canonical contract");
+/// The constructors build the shared documents: a swapped side, label or
+/// default differs from the fixture, which a round trip would not show.
+#[test]
+fn constructors_build_the_shared_golden_documents() {
+    use ResolutionMethod::{Both, Existing, Incoming, Manual};
+    fn text(value: &str) -> MetadataValue {
+        MetadataValue::String(value.to_string())
+    }
+    let golden = golden_fixture();
+    let expected = golden_manifest();
 
-    assert_eq!(actual, expected);
+    let mut viewer = ViewerContract::new(
+        "layrs.viewer.example.markdown",
+        "MarkdownViewer",
+        vec![PreviewKind::Text],
+        vec![DiffKind::TextLines],
+    );
+    viewer.inspector_fields.push(InspectorField {
+        key: "wordCount".to_string(),
+        label: "Word count".to_string(),
+        value_type: InspectorValueType::Number,
+    });
+    let mut manifest = LensManifest::new(
+        "layrs.example.markdown",
+        "Markdown",
+        "1.2.3",
+        expected.analyzer.clone(),
+        viewer,
+    )
+    .with_digest(format!("sha256:{}", "a".repeat(64)));
+    manifest.bundle = expected.bundle.clone();
+    manifest.resolution_methods = ResolutionMethods {
+        file: vec![Existing, Incoming],
+        block: vec![Existing, Incoming, Both, Manual],
+    };
+    assert_eq!(serde_json::to_value(&manifest).unwrap(), golden["manifest"]);
+
+    let side = |bytes: &str, digit: &str| {
+        let hash = format!("sha256:{}", digit.repeat(64));
+        LensReconcileSideContract::present(bytes.as_bytes().to_vec(), Some(hash))
+    };
+    let request = LensReconcileRequest::new(
+        manifest.pin().expect("pinned manifest"),
+        "docs/readme.md",
+        Some("text/markdown".to_string()),
+        side("base\n", "e"),
+        side("ours\n", "f"),
+        side("theirs\n", "1"),
+        LensReconcileLabelsContract {
+            existing: "Current layer".to_string(),
+            incoming: "Incoming layer".to_string(),
+        },
+    );
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        golden["reconcileInput"]
+    );
+
+    let mut auto_resolved = LensReconcileResult::auto_resolved(
+        "Existing and incoming content converge",
+        LensReconcileContent::present(b"merged\n".to_vec()),
+    );
+    auto_resolved
+        .fields
+        .insert("strategy".to_string(), text("threeWay"));
+    let segment = |kind, text: Option<&str>, block_id: Option<&str>| LensConflictSegment {
+        kind,
+        text: text.map(str::to_string),
+        block_id: block_id.map(str::to_string),
+    };
+    let mut conflicted = LensReconcileResult::conflicted(
+        "One text block requires resolution",
+        LensReconcileContent::present(b"ours\n".to_vec()),
+        vec![LensConflictBlock::new(
+            "block-1",
+            "base\n",
+            "ours\n",
+            "theirs\n",
+            vec![Existing, Incoming, Both, Manual],
+        )],
+        vec![
+            segment(LensConflictSegmentKind::Text, Some("before\n"), None),
+            segment(LensConflictSegmentKind::Block, None, Some("block-1")),
+            segment(LensConflictSegmentKind::Text, Some("after\n"), None),
+        ],
+    );
+    conflicted.file_methods = vec![Existing, Incoming];
+    conflicted
+        .fields
+        .insert("strategy".to_string(), text("textBlocks"));
+    let mut unsupported = LensReconcileResult::unsupported("Lens cannot reconcile this media type");
+    unsupported
+        .fields
+        .insert("reasonCode".to_string(), text("mediaType"));
+    for (state, result) in [
+        ("autoResolved", auto_resolved),
+        ("conflicted", conflicted),
+        ("unsupported", unsupported),
+    ] {
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            golden["reconcileResults"][state]["result"],
+            "{state}"
+        );
+    }
 }
 
 #[test]
@@ -458,31 +436,12 @@ fn canonical_schema_is_valid_json_with_expected_definitions() {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GoldenContract {
-    manifest: LensManifest,
-    preview_window: LensPreviewWindow,
-    diff_window: LensDiffWindow,
-    reconcile_input: LensReconcileRequest,
-    reconcile_results: GoldenReconcileResults,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GoldenReconcileResults {
-    auto_resolved: LensReconcileResponse,
-    conflicted: LensReconcileResponse,
-    unsupported: LensReconcileResponse,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContractNegativeVectors {
     reconcile_sides: Vec<NamedValueVector>,
     reconcile_contents: Vec<NamedValueVector>,
     pins: Vec<NamedValueVector>,
-    response_pin_mismatches: Vec<ResponsePinMismatchVector>,
 }
 
 #[derive(Deserialize)]
@@ -491,249 +450,22 @@ struct NamedValueVector {
     value: Value,
 }
 
-#[derive(Deserialize)]
-struct ResponsePinMismatchVector {
-    name: String,
-    #[serde(rename = "override")]
-    pin_override: PinOverride,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PinOverride {
-    lens_id: Option<String>,
-    version: Option<String>,
-    digest: Option<String>,
-}
-
 fn contract_negative_vectors() -> ContractNegativeVectors {
     serde_json::from_str(include_str!(
-        "../../../packages/lens-sdk/test/contract-negative.vectors.json"
+        "../../../tests/fixtures/lenses/v1/contract-negative.vectors.json"
     ))
     .expect("shared negative contract vectors parse")
 }
 
-fn golden_contract() -> GoldenContract {
-    let pin = LensPin::new("layrs.example.markdown", "1.2.3", LENS_DIGEST);
-    let mut viewer = ViewerContract::new(
-        "layrs.viewer.example.markdown",
-        "MarkdownViewer",
-        vec![PreviewKind::Text],
-        vec![DiffKind::TextLines],
-    );
-    viewer.inspector_fields.push(InspectorField {
-        key: "wordCount".to_string(),
-        label: "Word count".to_string(),
-        value_type: InspectorValueType::Number,
-    });
-
-    let mut manifest = LensManifest::new(
-        "layrs.example.markdown",
-        "Markdown",
-        "1.2.3",
-        AnalyzerContract {
-            supported_media_types: vec!["text/markdown".to_string()],
-            file_extensions: vec!["md".to_string(), "mdown".to_string()],
-            capabilities: vec![
-                LensCapability::View,
-                LensCapability::Preview,
-                LensCapability::Diff,
-                LensCapability::Reconcile,
-                LensCapability::Metadata,
-            ],
-        },
-        viewer,
-    )
-    .with_digest(LENS_DIGEST)
-    .with_bundle(golden_bundle());
-    manifest.resolution_methods = ResolutionMethods {
-        file: vec![ResolutionMethod::Existing, ResolutionMethod::Incoming],
-        block: vec![
-            ResolutionMethod::Existing,
-            ResolutionMethod::Incoming,
-            ResolutionMethod::Both,
-            ResolutionMethod::Manual,
-        ],
-    };
-
-    let mut auto_resolved = LensReconcileResult::auto_resolved(
-        "Existing and incoming content converge",
-        LensReconcileContent::present(b"merged\n".to_vec()),
-    );
-    auto_resolved.fields.insert(
-        "strategy".to_string(),
-        MetadataValue::String("threeWay".to_string()),
-    );
-
-    let mut conflicted = LensReconcileResult::conflicted(
-        "One text block requires resolution",
-        LensReconcileContent::present(b"ours\n".to_vec()),
-        vec![LensConflictBlock::new(
-            "block-1",
-            "base\n",
-            "ours\n",
-            "theirs\n",
-            vec![
-                ResolutionMethod::Existing,
-                ResolutionMethod::Incoming,
-                ResolutionMethod::Both,
-                ResolutionMethod::Manual,
-            ],
-        )],
-        vec![
-            LensConflictSegment {
-                kind: LensConflictSegmentKind::Text,
-                text: Some("before\n".to_string()),
-                block_id: None,
-            },
-            LensConflictSegment {
-                kind: LensConflictSegmentKind::Block,
-                text: None,
-                block_id: Some("block-1".to_string()),
-            },
-            LensConflictSegment {
-                kind: LensConflictSegmentKind::Text,
-                text: Some("after\n".to_string()),
-                block_id: None,
-            },
-        ],
-    )
-    .with_file_methods(vec![ResolutionMethod::Existing, ResolutionMethod::Incoming]);
-    conflicted.fields.insert(
-        "strategy".to_string(),
-        MetadataValue::String("textBlocks".to_string()),
-    );
-
-    let mut unsupported = LensReconcileResult::unsupported("Lens cannot reconcile this media type");
-    unsupported.fields.insert(
-        "reasonCode".to_string(),
-        MetadataValue::String("mediaType".to_string()),
-    );
-
-    let mut executable_manifest = manifest.clone();
-    let implementation = b"golden reconcile implementation";
-    executable_manifest
-        .bundle
-        .as_mut()
-        .and_then(|bundle| bundle.entrypoints.reconcile.as_mut())
-        .expect("reconcile entrypoint")
-        .digest = sha256_digest(implementation);
-    let loaded = LoadedLensReconcileImplementation::try_load(&executable_manifest, implementation)
-        .expect("golden reconcile implementation matches its executable manifest");
-    let auto_resolved =
-        LensReconcileResponse::for_execution(loaded.execution(), &pin, auto_resolved);
-    let conflicted = LensReconcileResponse::for_execution(loaded.execution(), &pin, conflicted);
-    let unsupported = LensReconcileResponse::for_execution(loaded.execution(), &pin, unsupported);
-
-    GoldenContract {
-        manifest,
-        preview_window: LensPreviewWindow::new(
-            pin.clone(),
-            "artifact-123",
-            LensPreviewWindowUnit::Lines,
-            LensWindowRange::new(10, 30, 120),
-        ),
-        diff_window: LensDiffWindow {
-            contract_version: LENS_CONTRACT_VERSION.to_string(),
-            lens: pin.clone(),
-            path: "docs/readme.md".to_string(),
-            lines: LensWindowRange::new(40, 60, 200),
-            columns: Some(LensWindowRange::new(0, 120, 400)),
-        },
-        reconcile_input: golden_reconcile_request(pin.clone()),
-        reconcile_results: GoldenReconcileResults {
-            auto_resolved,
-            conflicted,
-            unsupported,
-        },
-    }
+fn golden_fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../tests/fixtures/lenses/v1/contract.golden.json"
+    ))
+    .expect("golden fixture parses")
 }
 
-fn golden_reconcile_request(pin: LensPin) -> LensReconcileRequest {
-    LensReconcileRequest::new(
-        pin,
-        "docs/readme.md",
-        Some("text/markdown".to_string()),
-        LensReconcileSideContract::present(
-            b"base\n".to_vec(),
-            Some(
-                "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-                    .to_string(),
-            ),
-        ),
-        LensReconcileSideContract::present(
-            b"ours\n".to_vec(),
-            Some(
-                "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                    .to_string(),
-            ),
-        ),
-        LensReconcileSideContract::present(
-            b"theirs\n".to_vec(),
-            Some(
-                "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-                    .to_string(),
-            ),
-        ),
-        LensReconcileLabelsContract {
-            existing: "Current layer".to_string(),
-            incoming: "Incoming layer".to_string(),
-        },
-    )
-}
-
-fn golden_bundle() -> LensBundleContract {
-    let analyzer_resources = LensResourceQuotas {
-        max_memory_bytes: 67_108_864,
-        max_execution_ms: 2_000,
-        max_input_bytes: 16_777_216,
-        max_output_bytes: 8_388_608,
-        max_fuel: Some(10_000_000),
-    };
-    let reconcile_resources = LensResourceQuotas {
-        max_memory_bytes: 67_108_864,
-        max_execution_ms: 3_000,
-        max_input_bytes: 33_554_432,
-        max_output_bytes: 33_554_432,
-        max_fuel: Some(20_000_000),
-    };
-    let viewer_resources = LensResourceQuotas {
-        max_memory_bytes: 134_217_728,
-        max_execution_ms: 1_000,
-        max_input_bytes: 8_388_608,
-        max_output_bytes: 8_388_608,
-        max_fuel: None,
-    };
-
-    LensBundleContract {
-        format: LENS_BUNDLE_FORMAT.to_string(),
-        entrypoints: LensBundleEntrypoints {
-            analyzer: Some(WasiLensEntrypoint::new(
-                "analyzer.wasm",
-                "analyze",
-                ANALYZER_DIGEST,
-                analyzer_resources,
-            )),
-            reconcile: Some(WasiLensEntrypoint::new(
-                "reconcile.wasm",
-                "reconcile",
-                RECONCILE_DIGEST,
-                reconcile_resources,
-            )),
-            viewer: Some(EsmLensEntrypoint::new(
-                "viewer.mjs",
-                "default",
-                VIEWER_DIGEST,
-                viewer_resources,
-            )),
-        },
-        signature: Some(LensSignatureMetadata {
-            algorithm: "ed25519".to_string(),
-            key_id: "did:key:example#lens-signing".to_string(),
-            signed_digest: LENS_DIGEST.to_string(),
-            signature: "base64:ZXhhbXBsZS1zaWduYXR1cmU=".to_string(),
-        }),
-    }
+fn golden_manifest() -> LensManifest {
+    serde_json::from_value(golden_fixture()["manifest"].take()).expect("golden manifest")
 }
 
 #[derive(Debug, Deserialize)]

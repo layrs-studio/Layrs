@@ -241,7 +241,6 @@ fn registration_ticket_is_bounded_versioned_and_roundtrips() {
         catalog_id: FileId::from_bytes(b"catalog"),
         volume: 9,
         file_index: 11,
-        flavor: crate::registration::RegistrationFlavor::Legacy,
     };
     let decoded = Registration::decode(&ticket.encode()).unwrap();
     assert_eq!(decoded.encode(), ticket.encode());

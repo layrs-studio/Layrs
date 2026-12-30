@@ -3,24 +3,6 @@ use layrs_core::scm::Chunk;
 use std::cell::Cell;
 
 #[test]
-fn conflicting_legacy_and_chunk_representations_fail_closed() {
-    let (fixture, store) = super::capture::ready(false);
-    fs::write(fixture.0.join("a.txt"), b"captured").unwrap();
-    let captured = store.capture_patch(1).unwrap();
-    let file = captured.changes[0].replacement.as_ref().unwrap();
-    let db =
-        rusqlite::Connection::open(fixture.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
-    db.execute(
-        "INSERT INTO projection_capture_files(file_id,bytes) VALUES(?1,?2)",
-        rusqlite::params![file.file_id.as_str(), b"corrupt!".as_slice()],
-    )
-    .unwrap();
-    drop(db);
-    assert!(store.captured_patch(captured.sequence).is_err());
-    assert!(store.fsck().is_err());
-}
-
-#[test]
 fn chunk_reader_rejects_self_consistent_row_for_another_file() {
     let (fixture, store) = super::capture::ready(false);
     fs::write(fixture.0.join("a.txt"), b"captured").unwrap();
@@ -43,18 +25,12 @@ fn chunk_reader_rejects_self_consistent_row_for_another_file() {
     .unwrap();
     drop(db);
     assert!(store.captured_patch(captured.sequence).is_err());
-    let mut output = Vec::new();
     assert!(
         store
-            .read_captured_chunk(
-                captured.sequence,
-                &RepoPath::parse("a.txt").unwrap(),
-                0,
-                &mut output,
-            )
+            .verify_captured_file(captured.sequence, &RepoPath::parse("a.txt").unwrap())
             .is_err()
     );
-    assert!(output.is_empty());
+    let mut output = Vec::new();
     assert!(
         store
             .read_verified_captured_chunk(&verified, 0, &mut output)
@@ -141,7 +117,11 @@ fn restore_rechecks_installed_identity_after_last_path_hook() {
         fs::read(fixture.0.join(".layrs/saved-original-stage")).unwrap(),
         b"captured"
     );
-    assert!(ProjectionStore::resume_restore(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_restore())
+            .is_err()
+    );
 }
 
 #[test]
@@ -177,47 +157,9 @@ fn restore_rechecks_deleted_path_absence_before_commit() {
         fs::read(fixture.0.join("a.txt")).unwrap(),
         b"external new bytes"
     );
-    assert!(ProjectionStore::resume_restore(&fixture.0).is_err());
-}
-
-#[test]
-fn failed_schema_migration_rolls_back_all_ddl_and_retries() {
-    let mut db = rusqlite::Connection::open_in_memory().unwrap();
-    let old_sql = database::SQL
-        .lines()
-        .filter(|line| !line.starts_with("CREATE TABLE projection_capture_chunks(")
-            && !line.starts_with("CREATE TABLE projection_rebase_"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .replace("user_version=5", "user_version=3")
-        .replace("projection_namespace_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=8388608))", "projection_namespace_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=65536))")
-        .replace("projection_namespace_operations(preview_digest TEXT PRIMARY KEY CHECK(length(preview_digest)=71),capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=8388608))", "projection_namespace_operations(preview_digest TEXT PRIMARY KEY CHECK(length(preview_digest)=71),capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=65536))");
-    db.execute_batch(&old_sql).unwrap();
-    db.execute_batch("PRAGMA ignore_check_constraints=ON; INSERT INTO projection_namespace_pending VALUES(1,zeroblob(8388609)); PRAGMA ignore_check_constraints=OFF;")
-        .unwrap();
-    assert!(database::migrate(&mut db).is_err());
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        3
-    );
-    assert_eq!(db.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name='projection_capture_chunks' OR name LIKE '%_old'", [], |r| r.get::<_, u32>(0)).unwrap(), 0);
-    assert_eq!(
-        db.query_row(
-            "SELECT length(payload) FROM projection_namespace_pending",
-            [],
-            |r| r.get::<_, u32>(0)
-        )
-        .unwrap(),
-        8388609
-    );
-    db.execute("DELETE FROM projection_namespace_pending", [])
-        .unwrap();
-    database::migrate(&mut db).unwrap();
-    database::migrate(&mut db).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_restore())
+            .is_err()
     );
 }

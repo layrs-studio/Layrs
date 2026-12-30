@@ -20,7 +20,6 @@ const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 /// Serializes reservation and physical creation of one filesystem directory.
 /// Dropping it releases the OS lock, retaining all lock files and recovery data.
 pub struct WorktreeCreationLease {
-    store_id: StoreId,
     store: PinnedDirectory,
     metadata: PinnedDirectory,
     private: PinnedDirectory,
@@ -48,9 +47,8 @@ impl WorktreeCreationLease {
             return Err(invalid("creation checkout identity changed"));
         }
         let (store, metadata, private) = {
-            let capability = open_store(store_root)?
-                .with_filesystem_identity(store_identity)?
-                .with_metadata_identity(metadata_identity)?;
+            let capability =
+                open_store(store_root)?.with_identities(store_identity, metadata_identity)?;
             if capability.store_id() != store_id {
                 return Err(invalid("creation lease Store ID changed"));
             }
@@ -71,7 +69,6 @@ impl WorktreeCreationLease {
         );
         let file = lock_file(&private, &name, CREATION_WAIT)?;
         let lease = Self {
-            store_id: store_id.clone(),
             store,
             metadata,
             private,
@@ -116,12 +113,6 @@ impl WorktreeCreationLease {
         Ok(())
     }
 
-    pub fn store_id(&self) -> &StoreId {
-        &self.store_id
-    }
-    pub fn checkout_root(&self) -> &Path {
-        &self.checkout_root
-    }
     pub fn checkout_identity(&self) -> &str {
         &self.checkout_identity
     }

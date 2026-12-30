@@ -68,7 +68,7 @@ un volume dédié dans `/build` et un cache dans `/usr/local/cargo/registry`.
 La commande par défaut exécute six suites client natives : capture, workspace,
 histoire, réécriture, acceptation des fusions et matérialisation des changements
 fichier/répertoire avec interruptions. Aucun artefact n'est écrit dans le target
-Windows. La validation effective et ses limites sont consignées dans le journal T8.
+Windows.
 
 Exemple depuis un shell Linux à la racine du dépôt :
 

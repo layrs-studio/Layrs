@@ -1,0 +1,104 @@
+/* Skin of a panel written with bare HTML controls instead of the components. */
+.layrs-plain-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  color: var(--text);
+}
+
+.layrs-plain-panel h2 {
+  margin: var(--space-4) 0 var(--space-2);
+  font-size: var(--text-lg);
+}
+
+.layrs-plain-panel p {
+  margin: var(--space-1) 0;
+}
+
+.layrs-plain-panel label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: var(--space-2) 0;
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 550;
+}
+
+.layrs-plain-panel input:not([type="checkbox"]):not([type="radio"]),
+.layrs-plain-panel select {
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  color: var(--text);
+  font-weight: 400;
+}
+
+.layrs-plain-panel input:focus,
+.layrs-plain-panel select:focus {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: none;
+}
+
+.layrs-plain-panel button {
+  min-height: var(--control-height);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.layrs-plain-panel button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.layrs-plain-panel button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.layrs-plain-panel details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-1);
+  padding: 0 var(--space-4);
+}
+
+.layrs-plain-panel summary {
+  padding: var(--space-3) 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.layrs-plain-panel details[open] > summary {
+  border-bottom: 1px solid var(--border);
+  margin-bottom: var(--space-3);
+}
+
+.layrs-plain-panel section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.layrs-plain-panel code {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.layrs-plain-panel ul {
+  padding-left: var(--space-5);
+}
+
+.layrs-plain-panel [role="status"] {
+  color: var(--text-muted);
+}

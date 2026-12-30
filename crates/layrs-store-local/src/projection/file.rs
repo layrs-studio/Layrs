@@ -1,5 +1,7 @@
 use super::*;
-use std::fs::File;
+use crate::secure_fs::{PinnedDirectory, PinnedFile};
+use layrs_core::scm::{FileId, FileIdHasher};
+use std::{fs::File, io::Read};
 
 /// A read handle without DELETE access, compatible with SQLite's Windows share
 /// flags. Existing CAS PinnedFile deliberately requests DELETE and cannot be
@@ -55,24 +57,58 @@ pub(in crate::projection) fn identity(_: &File) -> io::Result<String> {
     ))
 }
 
-/// A stable inode alone does not exclude a hardlink outside the owned checkout.
-/// Query the live handle before writing and again before/after publication.
-#[cfg(windows)]
-pub(in crate::projection) fn require_single_link(file: &File) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: file stays live and the complete output structure is writable.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
+/// The FileId of `input`, which holds exactly `size` bytes.
+pub(in crate::projection) fn hash(mut input: impl Read, size: u64) -> Result<FileId> {
+    let mut hash = FileIdHasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut count = 0u64;
+    loop {
+        let read = input.read(&mut buffer)?;
+        count += read as u64;
+        if count > size || read == 0 && count < size {
+            return Err(invalid("a file's length changed while it was read"));
+        }
+        if read == 0 {
+            return Ok(hash.finish());
+        }
+        hash.update(&buffer[..read]);
     }
-    if info.nNumberOfLinks != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "managed checkout requires a single-link file",
-        ));
+}
+
+pub(super) fn present(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
-    Ok(())
+}
+
+/// The file at `path` below `base`, if it is still this `file` and the very one
+/// that had this `identity`.
+pub(super) fn verified(
+    base: &PinnedDirectory,
+    path: &str,
+    file: &CapturedFile,
+    identity: &str,
+) -> Result<PinnedFile> {
+    let (parent, name) = base.existing_parent(Path::new(path))?;
+    let pin = parent.open_file(&name)?;
+    let metadata = pin.file().metadata()?;
+    if self::identity(pin.file())? != identity
+        || metadata.len() != file.bytes
+        || file.bytes > MAX_CAPTURE_FILE_BYTES
+        || capture::scan::executable(&metadata) != file.executable
+    {
+        let change = "was replaced, or changed its size or mode";
+        return Err(invalid(format!("{path} {change}")));
+    }
+    if hash(pin.file(), file.bytes)? != file.file_id {
+        return Err(invalid(format!("{path} changed its content")));
+    }
+    pin.verify_parent()?;
+    parent.verify_path_identity()?;
+    if !pin.same_file(&parent.open_file(&name)?) {
+        return Err(invalid(format!("{path} was replaced while it was read")));
+    }
+    Ok(pin)
 }

@@ -1,16 +1,21 @@
 use layrs_cli::args::{Cli, CliCommand, parse_args, usage};
 use layrs_cli::error::{CliError, ExitCode};
 use layrs_cli::render::{self, Rendered};
+use layrs_client_core::native_scm::{
+    MAINTENANCE_COMMAND, run_detached_maintenance, start_due_maintenance,
+};
+use std::io::{ErrorKind, Write};
 
 fn main() {
+    layrs_store_local::reserve_descriptors();
     let raw_args = std::env::args().skip(1).collect::<Vec<_>>();
     // Detached deletion of a dropped Room's folder (spawned by `room drop`).
     if raw_args.first().map(String::as_str) == Some(layrs_cli::native_room::PURGE_COMMAND) {
         std::process::exit(layrs_cli::native_room::purge_dropped(&raw_args[1..]));
     }
     // Detached maintenance pass (started after a batch found one due).
-    if raw_args.first().map(String::as_str) == Some(layrs_cli::native::MAINTENANCE_COMMAND) {
-        std::process::exit(layrs_cli::native::run_detached_maintenance(&raw_args[1..]));
+    if raw_args.first().map(String::as_str) == Some(MAINTENANCE_COMMAND) {
+        std::process::exit(run_detached_maintenance(&raw_args[1..]));
     }
     #[cfg(windows)]
     if raw_args.first().map(String::as_str) == Some(layrs_cli::native_room::PURGE_VIRTUAL_COMMAND) {
@@ -24,7 +29,7 @@ fn main() {
         Ok(cli) => cli,
         Err(error) => {
             if wants_json {
-                println!("{}", render::error_json(error.message()));
+                say(&render::error_json(error.message()));
             } else {
                 eprintln!("{error}");
                 eprintln!("{}", usage());
@@ -51,15 +56,15 @@ fn main() {
                 ExitCode::Success
             };
             if json {
-                println!("{}", render::ok_json(rendered.data));
+                say(&render::ok_json(rendered.data));
             } else {
-                println!("{}", rendered.human);
+                say(&rendered.human);
             }
             exit_code.as_i32()
         }
         Err(error) => {
             if json {
-                println!("{}", render::error_json(&error.message));
+                say(&render::error_json(&error.message));
             } else {
                 eprintln!("{error}");
             }
@@ -68,10 +73,21 @@ fn main() {
     };
     // Once the output is written; a command may also fail after committing
     // a batch.
-    layrs_cli::native::start_due();
+    start_due_maintenance();
     // Opt-in diagnostics (LAYRS_PERF=1) go to stderr, never into the JSON envelope.
     layrs_store_local::perf::emit(&std::env::args().skip(1).collect::<Vec<_>>().join(" "));
     std::process::exit(code);
+}
+
+/// Prints an answer. A reader that stops early, as `head` does, is no failure.
+fn say(answer: &str) {
+    match writeln!(std::io::stdout(), "{answer}") {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            eprintln!("The answer could not be written: {error}");
+            std::process::exit(ExitCode::Runtime.as_i32());
+        }
+        _ => {}
+    }
 }
 
 fn run(cli: Cli) -> Result<Rendered, CliError> {
@@ -80,19 +96,6 @@ fn run(cli: Cli) -> Result<Rendered, CliError> {
             human: usage().to_string(),
             data: serde_json::json!({ "usage": usage() }),
         });
-    }
-    #[cfg(windows)]
-    if matches!(
-        &cli.command,
-        CliCommand::PartialProvider(layrs_cli::args::PartialProviderCommand::Status { .. })
-    ) {
-        // This executable owns the audited startup/native closure. Keep this
-        // assertion before the route's first SQLite access and out of libraries:
-        // embedding the client does not qualify another host process.
-        layrs_store_local::projection::declare_provider_sqlite_process_profile(
-            layrs_store_local::projection::ProviderSqliteProcessDeclaration::AuditedLayrsHostV1,
-        )
-        .map_err(|error| CliError::runtime(format!("process_profile_unavailable: {error}")))?;
     }
     layrs_cli::native::try_run(&cli).unwrap_or_else(|| {
         Err(CliError::runtime(

@@ -1,5 +1,15 @@
 use super::*;
 
+fn resolve_blocks(
+    objects: &MergeObjects,
+    parent: &StepId,
+    blocks: &BTreeMap<ConflictId, BTreeMap<ObjectId, ConflictBlockResolution>>,
+    limits: GraphMergeLimits,
+) -> MergeResult<InstallationBundle> {
+    let choices = ConflictChoices::Blocks(blocks);
+    resolve_conflicts(objects, None, parent, choices, limits)
+}
+
 fn fixture() -> (MergeObjects, GraphMergePlan) {
     let mut objects = MergeObjects::default();
     let base = file_step(&mut objects, b"prefix\r\nzero\r\nsame\r\nzero\r\nfin", &[]);
@@ -48,7 +58,7 @@ fn install_bundle(objects: &mut MergeObjects, bundle: &InstallationBundle) {
 fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
     let (mut objects, merged) = fixture();
     let original = merged.conflicts.values().next().unwrap().clone();
-    original.validate_payload(&objects.files).unwrap();
+    original.validate_payload(&objects.files, None).unwrap();
     let blocks = original.0["blocks"].as_array().unwrap();
     let ids: Vec<_> = blocks
         .iter()
@@ -66,7 +76,7 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
             ConflictBlockResolution::SelectTerm(selected),
         )]),
     )]);
-    let partial = resolve_conflict_blocks(
+    let partial = resolve_blocks(
         &objects,
         merged.step.id(),
         &choices,
@@ -87,7 +97,7 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
         PlannedConflict::from_canonical_bytes(&updated.canonical_bytes().unwrap()).unwrap();
     assert_eq!(&reopened, updated);
     install_bundle(&mut objects, &partial);
-    reopened.validate_payload(&objects.files).unwrap();
+    reopened.validate_payload(&objects.files, None).unwrap();
     let sources = original.0["bases"]
         .as_array()
         .unwrap()
@@ -107,7 +117,7 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
             },
         )]),
     )]);
-    let final_bundle = resolve_conflict_blocks(
+    let final_bundle = resolve_blocks(
         &objects,
         partial.step.id(),
         &choices,
@@ -142,7 +152,7 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
     // No automatic re-merge may flatten retained semantic choices.
     let third = file_step(&mut objects, b"another\n", merged.merge_bases());
     assert!(matches!(
-        plan_graph_merge(
+        merge(
             &objects,
             &[partial.step.id().clone()],
             &[third],
@@ -167,7 +177,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
             ConflictBlockResolution::SelectTerm(term.clone()),
         )]),
     )]);
-    let partial = resolve_conflict_blocks(
+    let partial = resolve_blocks(
         &objects,
         merged.step.id(),
         &choices,
@@ -177,7 +187,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     let mut changed = objects.clone();
     install_bundle(&mut changed, &partial);
     assert!(
-        resolve_conflict_blocks(
+        resolve_blocks(
             &changed,
             partial.step.id(),
             &choices,
@@ -187,7 +197,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     );
     let again = BTreeMap::from([(partial.conflicts[0].id(), choices[&conflict.id()].clone())]);
     assert!(
-        resolve_conflict_blocks(
+        resolve_blocks(
             &changed,
             partial.step.id(),
             &again,
@@ -197,7 +207,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     );
     let mut missing = objects.files.clone();
     missing.remove(conflict.payload_file_ids().unwrap().iter().next().unwrap());
-    assert!(conflict.validate_payload(&missing).is_err());
+    assert!(conflict.validate_payload(&missing, None).is_err());
     let unknown = BTreeMap::from([(
         conflict.id(),
         BTreeMap::from([(
@@ -206,7 +216,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
         )]),
     )]);
     assert!(
-        resolve_conflict_blocks(
+        resolve_blocks(
             &objects,
             merged.step.id(),
             &unknown,
@@ -247,7 +257,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     semantic_blocks::reidentify(&mut corrupt).unwrap();
     let corrupt =
         PlannedConflict::from_canonical_bytes(&canonical_json(&corrupt).unwrap()).unwrap();
-    assert!(corrupt.validate_payload(&objects.files).is_err());
+    assert!(corrupt.validate_payload(&objects.files, None).is_err());
     let choices = BTreeMap::from([(
         conflict.id(),
         BTreeMap::from([(
@@ -259,7 +269,7 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
         )]),
     )]);
     assert!(matches!(
-        resolve_conflict_blocks(
+        resolve_blocks(
             &objects,
             merged.step.id(),
             &choices,
@@ -286,4 +296,42 @@ fn auto_merged_content_that_cannot_reconstruct_every_original_stays_structural()
     let conflict = merged.conflicts.values().next().unwrap();
     assert!(conflict.0["blocks"].as_array().unwrap().is_empty());
     assert!(merged.files.is_empty());
+}
+
+/// Whatever object the document of a Conflict mentions, at any depth, the
+/// Conflict names.
+#[test]
+fn a_conflict_names_every_object_of_its_document() {
+    fn texts(value: &Value, found: &mut BTreeSet<String>) {
+        match value {
+            Value::String(text) => drop(found.insert(text.clone())),
+            Value::Array(values) => values.iter().for_each(|value| texts(value, found)),
+            Value::Object(fields) => fields.values().for_each(|value| texts(value, found)),
+            _ => {}
+        }
+    }
+    let mut renamed = MergeObjects::default();
+    let original = file(&mut renamed, "a.txt", b"as it was");
+    let base = step(&mut renamed, vec![original], &[]);
+    let moved = file(&mut renamed, "b.txt", b"as it was");
+    let moved = step(&mut renamed, vec![moved], std::slice::from_ref(&base));
+    let changed = file_step(&mut renamed, b"changed", &[base]);
+    let rename = plan(&renamed, &[moved], &[changed]);
+    for (objects, merged) in [fixture(), (renamed, rename)] {
+        let conflict = merged.conflicts.values().next().unwrap();
+        let names = conflict.references().unwrap();
+        let named: BTreeSet<String> = (names.origins.iter().map(ToString::to_string))
+            .chain(names.trees.iter().map(ToString::to_string))
+            .chain(names.symlinks.iter().map(ToString::to_string))
+            .chain(names.files.iter().map(ToString::to_string))
+            .collect();
+        let mut mentioned = BTreeSet::new();
+        texts(&conflict.0, &mut mentioned);
+        let known: BTreeSet<String> = (objects.steps.keys().map(ToString::to_string))
+            .chain(objects.trees.keys().map(ToString::to_string))
+            .chain(objects.files.keys().map(ToString::to_string))
+            .collect();
+        mentioned.retain(|text| known.contains(text));
+        assert_eq!(named, mentioned);
+    }
 }

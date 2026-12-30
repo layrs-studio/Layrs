@@ -1,6 +1,4 @@
 use super::*;
-use bytes::Bytes;
-use futures_util::stream;
 use layrs_core::scm::{Chunk, RepoPath, SpaceId};
 use sqlx::Row;
 
@@ -8,62 +6,111 @@ fn session_id(request: &ScopedPathPatchRequest) -> String {
     format!("scoped-patch:{}", &request.request_digest.as_str()[7..])
 }
 
-pub(super) fn sync_patch(request: &ScopedPathPatchRequest) -> V3StoreResult<PathPatchRequest> {
-    Ok(PathPatchRequest {
-        schema_version: PathPatchSchema::V1,
-        space_id: request.space_id.clone(),
+/// A session is recorded once, whatever key its client gave to the request.
+fn session_identity(request: &ScopedPathPatchRequest) -> V3StoreResult<PatchIdentity> {
+    let key = format!("scoped-v2-{}", &request.request_digest.as_str()[7..]);
+    Ok(PatchIdentity {
         client_id: request.client_id.clone(),
-        idempotency_key: IdempotencyKey::parse(format!(
-            "scoped-v2-{}",
-            &request.request_digest.as_str()[7..]
-        ))
-        .map_err(invalid)?,
-        request_digest: request.request_digest.clone(),
-        layer_id: request.layer_id.clone(),
-        base_step_id: request.base_step_id.clone(),
-        expected_repository_view_id: request.expected_repository_view_id.clone(),
-        expected_generation: request.expected_generation,
-        expected_policy_set_id: request.expected_policy_set_id.clone(),
-        expected_authorization_epoch: request.expected_authorization_epoch,
-        changes: request.changes.clone(),
+        idempotency_key: IdempotencyKey::parse(key).map_err(invalid)?,
     })
 }
 
 fn chunk_descriptor(chunk: &layrs_core::scm::FileChunk) -> V3StoreResult<ObjectDescriptor> {
-    Ok(ObjectDescriptor {
-        kind: ObjectKind::Chunk,
-        object_id: ObjectId::parse(chunk.chunk_id().as_str()).map_err(invalid)?,
-        canonical_byte_len: chunk.byte_length(),
-        encoded_byte_len: chunk.byte_length(),
-        compression: Compression::Identity,
-    })
+    let id = ObjectId::parse(chunk.chunk_id().as_str()).map_err(invalid)?;
+    Ok(ObjectDescriptor::uncompressed(
+        ObjectKind::Chunk,
+        id,
+        chunk.byte_length(),
+    ))
 }
 
-fn manifest_descriptor(file: &ScopedPatchFile) -> V3StoreResult<(ObjectDescriptor, Vec<u8>)> {
-    let bytes = serde_jcs::to_vec(&file.manifest).map_err(invalid)?;
-    Ok((
-        ObjectDescriptor {
-            kind: ObjectKind::FileManifest,
-            object_id: ObjectId::parse(file.manifest.id().as_str()).map_err(invalid)?,
-            canonical_byte_len: bytes.len() as u64,
-            encoded_byte_len: bytes.len() as u64,
-            compression: Compression::Identity,
-        },
-        bytes,
-    ))
+fn record(
+    kind: ObjectKind,
+    id: &str,
+    value: &impl serde::Serialize,
+) -> V3StoreResult<(ObjectDescriptor, Vec<u8>)> {
+    let bytes = serde_jcs::to_vec(value).map_err(invalid)?;
+    let id = ObjectId::parse(id).map_err(invalid)?;
+    let descriptor = ObjectDescriptor::uncompressed(kind, id, bytes.len() as u64);
+    Ok((descriptor, bytes))
+}
+
+fn manifest_record(file: &ScopedPatchFile) -> V3StoreResult<(ObjectDescriptor, Vec<u8>)> {
+    let manifest = &file.manifest;
+    record(ObjectKind::FileManifest, manifest.id().as_str(), manifest)
+}
+
+/// Counts the objects a session will bring in the quota of the Space.
+async fn reserve(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space: &SpaceId,
+    objects: &[ObjectDescriptor],
+) -> V3StoreResult<()> {
+    let lengths = |of: fn(&ObjectDescriptor) -> u64| -> V3StoreResult<Vec<_>> {
+        objects.iter().map(|o| i64_from_u64(of(o))).collect()
+    };
+    let ids = objects.iter().map(|o| o.object_id.as_str());
+    let kinds = objects.iter().map(|o| super::super::object_kind(o.kind));
+    let compressions = objects
+        .iter()
+        .map(|o| super::super::compression(o.compression));
+    sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_reserved_objects(space_id,object_id,object_kind,canonical_byte_length,encoded_byte_length,compression) SELECT $1,* FROM UNNEST($2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[]) ON CONFLICT DO NOTHING")
+        .bind(space.as_str())
+        .bind(ids.collect::<Vec<_>>())
+        .bind(kinds.collect::<Vec<_>>())
+        .bind(lengths(|o| o.canonical_byte_len)?)
+        .bind(lengths(|o| o.encoded_byte_len)?)
+        .bind(compressions.collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+fn scoped_receipt(
+    source: &ScopedPathPatchRequest,
+    receipt: SyncTransactionReceipt,
+) -> ScopedPathPatchReceipt {
+    ScopedPathPatchReceipt {
+        request_digest: source.request_digest.clone(),
+        client_id: source.client_id.clone(),
+        idempotency_key: source.idempotency_key.clone(),
+        capture_digest: source.capture_digest.clone(),
+        layer_id: source.layer_id.clone(),
+        base_step_id: source.base_step_id.clone(),
+        intent: source.intent,
+        candidate_id: (source.intent == ScopedPathPatchIntent::Candidate
+            && receipt.status == ReceiptStatus::Applied)
+            .then(|| format!("candidate:{}", &source.request_digest.as_str()[7..])),
+        receipt,
+    }
+}
+
+fn is_stale(request: &ScopedPathPatchRequest, authority: &SpaceAuthority) -> bool {
+    authority.repository_view_id != request.expected_repository_view_id
+        || authority.repository_view_generation != request.expected_generation
+        || policy_moved(request, authority)
+}
+
+fn policy_moved(request: &ScopedPathPatchRequest, authority: &SpaceAuthority) -> bool {
+    authority.policy_set_id != request.expected_policy_set_id
+        || authority.authorization_epoch != request.expected_authorization_epoch
 }
 
 impl PgPathPatchService {
     async fn scoped_is_stale(&self, request: &ScopedPathPatchRequest) -> V3StoreResult<bool> {
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
-        Ok(
-            authority.repository_view_id != request.expected_repository_view_id
-                || authority.repository_view_generation != request.expected_generation
-                || authority.policy_set_id != request.expected_policy_set_id
-                || authority.authorization_epoch != request.expected_authorization_epoch,
-        )
+        let authority = load_authority(self.repository.pool(), &request.space_id).await?;
+        Ok(is_stale(request, &authority))
+    }
+
+    async fn expected_authority(
+        &self,
+        request: &ScopedPathPatchRequest,
+    ) -> V3StoreResult<SpaceAuthority> {
+        let authority = load_authority(self.repository.pool(), &request.space_id).await?;
+        if is_stale(request, &authority) {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        Ok(authority)
     }
 
     pub(super) async fn scoped_replay_authority(
@@ -71,41 +118,22 @@ impl PgPathPatchService {
         principal: &PrincipalContext,
         request: &ScopedPathPatchRequest,
     ) -> V3StoreResult<()> {
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadProjection,
-                    target: AuthorizationTarget::Space(request.space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )?;
-        for change in &request.changes {
-            require_allowed(
-                self.repository
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action: V3Action::ReadProjection,
-                        target: AuthorizationTarget::ScopedPath {
-                            space_id: request.space_id.clone(),
-                            base_step_id: request.base_step_id.clone(),
-                            root_tree_id: request.base_root_tree_id.clone(),
-                            repo_path: change.path.clone(),
-                        },
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                    })
-                    .await?,
-            )?;
-        }
-        Ok(())
+        let authority = load_authority(self.repository.pool(), &request.space_id).await?;
+        let read = V3Action::ReadProjection;
+        let base = (&request.base_step_id, &request.base_root_tree_id);
+        let mut checks = vec![authority.check(principal, read)];
+        let paths = request.changes.iter().map(|change| &change.path);
+        checks.extend(paths.map(|path| authority.check_path(principal, read, base, path)));
+        let decisions = self.repository.authorizer().authorize_all(&checks).await?;
+        decisions.into_iter().try_for_each(require_allowed)
+    }
+
+    async fn prepare_session(
+        &self,
+        request: &ScopedPathPatchRequest,
+    ) -> V3StoreResult<(SyncTransactionRequest, ScopedPatch, Vec<Tree>)> {
+        self.prepare_request(request, session_identity(request)?, request.intent)
+            .await
     }
 
     async fn replay_scoped_store(
@@ -126,33 +154,10 @@ impl PgPathPatchService {
         request: &ScopedPathPatchRequest,
         path: &RepoPath,
     ) -> V3StoreResult<()> {
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
-        if authority.repository_view_id != request.expected_repository_view_id
-            || authority.repository_view_generation != request.expected_generation
-            || authority.policy_set_id != request.expected_policy_set_id
-            || authority.authorization_epoch != request.expected_authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ScopedPathWrite,
-                    target: AuthorizationTarget::ScopedPath {
-                        space_id: request.space_id.clone(),
-                        base_step_id: request.base_step_id.clone(),
-                        root_tree_id: request.base_root_tree_id.clone(),
-                        repo_path: path.clone(),
-                    },
-                    policy_set_id: authority.policy_set_id,
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )
+        let authority = self.expected_authority(request).await?;
+        let base = (&request.base_step_id, &request.base_root_tree_id);
+        let write = authority.check_path(principal, V3Action::ScopedPathWrite, base, path);
+        self.repository.require(&write).await
     }
 
     async fn scoped_authority(
@@ -160,32 +165,10 @@ impl PgPathPatchService {
         principal: &PrincipalContext,
         request: &ScopedPathPatchRequest,
     ) -> V3StoreResult<()> {
-        let authority = PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(&request.space_id)
-            .await?;
-        if authority.repository_view_id != request.expected_repository_view_id
-            || authority.repository_view_generation != request.expected_generation
-            || authority.policy_set_id != request.expected_policy_set_id
-            || authority.authorization_epoch != request.expected_authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::ReadProjection,
-                    target: AuthorizationTarget::Space(request.space_id.clone()),
-                    policy_set_id: authority.policy_set_id.clone(),
-                    authorization_epoch: authority.authorization_epoch,
-                })
-                .await?,
-        )?;
-        let patch = sync_patch(request)?;
-        let (transaction, scope, _) = self
-            .prepare_request_with_intent(&patch, Some(request))
-            .await?;
+        let authority = self.expected_authority(request).await?;
+        let read = authority.check(principal, V3Action::ReadProjection);
+        self.repository.require(&read).await?;
+        let (transaction, scope, _) = self.prepare_session(request).await?;
         if scope
             .decisions(&self.repository, principal, &authority, &transaction, &[])
             .await?
@@ -204,7 +187,7 @@ impl PgPathPatchService {
         id: &str,
     ) -> V3StoreResult<ScopedPathPatchRequest> {
         let row = sqlx::query("SELECT principal_id,request_digest,request_jcs FROM layrs_collaboration.scoped_patch_sessions WHERE session_id=$1 AND space_id=$2")
-            .bind(id).bind(space.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(id).bind(space.as_str()).fetch_optional(self.repository.pool()).await?.ok_or(V3StoreError::NotFound)?;
         if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -251,14 +234,13 @@ impl PgPathPatchService {
             self.scoped_replay_authority(principal, request).await?;
             // A stale request can only reach a rejected receipt. Still validate
             // its immutable base and patch shape before recording a session.
-            self.prepare_request_with_intent(&sync_patch(request)?, Some(request))
-                .await?;
+            self.prepare_session(request).await?;
         } else {
             self.scoped_authority(principal, request).await?;
         }
         let mut descriptors = BTreeMap::new();
         for file in &request.files {
-            let (manifest, _) = manifest_descriptor(file)?;
+            let (manifest, _) = manifest_record(file)?;
             descriptors.insert(manifest.object_id.clone(), manifest);
             for chunk in file.manifest.chunks() {
                 let descriptor = chunk_descriptor(chunk)?;
@@ -271,22 +253,11 @@ impl PgPathPatchService {
                 }
             }
         }
-        let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        transaction_store::lock_identity(&mut tx, principal, &request.space_id).await?;
-        let row = sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
-            .bind(request.space_id.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
-        let stale_locked = row.get::<String, _>("current_repository_view_id")
-            != request.expected_repository_view_id.as_str()
-            || row.get::<i64, _>("current_repository_view_generation")
-                != i64_from_u64(request.expected_generation)?
-            || row.get::<String, _>("current_policy_set_id")
-                != request.expected_policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(request.expected_authorization_epoch)?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
+        let current = lock_authority(&mut tx, principal, &request.space_id).await?;
+        let stale_locked = is_stale(request, &current);
         if let Some(row) = sqlx::query("SELECT session_id,principal_id,request_digest,request_jcs FROM layrs_collaboration.scoped_patch_sessions WHERE space_id=$1 AND client_id=$2 AND idempotency_key=$3")
-            .bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+            .bind(request.space_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("session_id") != id || row.get::<String,_>("principal_id") != principal.principal_id.as_str()
                 || row.get::<String,_>("request_digest") != request.request_digest.as_str() || row.get::<String,_>("request_jcs") != canonical {
                 return Err(V3StoreError::InvalidCapability);
@@ -301,19 +272,23 @@ impl PgPathPatchService {
                 .bind(&id).bind(request.space_id.as_str()).bind(principal.principal_id.as_str()).bind(request.client_id.as_str()).bind(request.idempotency_key.as_str()).bind(request.request_digest.as_str()).bind(request.capture_digest.as_str())
                 .bind(match request.intent { ScopedPathPatchIntent::Advance => "advance", ScopedPathPatchIntent::Candidate => "candidate" })
                 .bind(&canonical).bind(request.base_step_id.as_str()).bind(request.base_root_tree_id.as_str()).bind(request.expected_repository_view_id.as_str()).bind(request.expected_policy_set_id.as_str()).bind(i64_from_u64(request.expected_authorization_epoch)?)
-                .execute(&mut *tx).await.map_err(pg_error)?;
-            for descriptor in additions.iter().filter(|_| !stale_locked) {
-                sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_reserved_objects(space_id,object_id,object_kind,canonical_byte_length,encoded_byte_length,compression) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
-                    .bind(request.space_id.as_str()).bind(descriptor.object_id.as_str()).bind(super::super::object_kind(descriptor.kind)).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(i64_from_u64(descriptor.encoded_byte_len)?).bind(super::super::compression(descriptor.compression))
-                    .execute(&mut *tx).await.map_err(pg_error)?;
+                .execute(&mut *tx).await?;
+            if !stale_locked {
+                reserve(&mut tx, &request.space_id, &additions).await?;
             }
-            for file in &request.files { for (ordinal, chunk) in file.manifest.chunks().iter().enumerate() {
-                sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_chunks(session_id,repo_path,ordinal,object_id,byte_length) VALUES($1,$2,$3,$4,$5)")
-                    .bind(&id).bind(file.path.as_str()).bind(ordinal as i32).bind(chunk.chunk_id().as_str()).bind(i64_from_u64(chunk.byte_length())?)
-                    .execute(&mut *tx).await.map_err(pg_error)?;
-            }}
+            let chunks: Vec<_> = request.files.iter().flat_map(|file| {
+                let chunks = file.manifest.chunks().iter().enumerate();
+                chunks.map(|(ordinal, chunk)| (file.path.as_str(), ordinal as i32, chunk))
+            }).collect();
+            sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_chunks(session_id,repo_path,ordinal,object_id,byte_length) SELECT $1,* FROM UNNEST($2::TEXT[],$3::INTEGER[],$4::TEXT[],$5::BIGINT[])")
+                .bind(&id)
+                .bind(chunks.iter().map(|(path, _, _)| *path).collect::<Vec<_>>())
+                .bind(chunks.iter().map(|(_, ordinal, _)| *ordinal).collect::<Vec<_>>())
+                .bind(chunks.iter().map(|(_, _, chunk)| chunk.chunk_id().as_str()).collect::<Vec<_>>())
+                .bind(chunks.iter().map(|(_, _, chunk)| i64_from_u64(chunk.byte_length())).collect::<V3StoreResult<Vec<_>>>()?)
+                .execute(&mut *tx).await?;
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         self.scoped_progress(principal, &request.space_id, &id)
             .await
     }
@@ -346,7 +321,7 @@ impl PgPathPatchService {
             });
         }
         let rows = sqlx::query("SELECT repo_path,ordinal FROM layrs_collaboration.scoped_patch_chunks WHERE session_id=$1 AND supplied_at IS NULL ORDER BY repo_path,ordinal")
-            .bind(id).fetch_all(self.repository.pool()).await.map_err(pg_error)?;
+            .bind(id).fetch_all(self.repository.pool()).await?;
         let missing = rows
             .into_iter()
             .map(|row| {
@@ -405,48 +380,29 @@ impl PgPathPatchService {
         }
         let descriptor = chunk_descriptor(entry)?;
         // The entire supplied body is hashed above, even if this object already exists in CAS.
-        self.repository
+        let object = self
+            .repository
             .cas()
-            .put_if_absent(
-                &descriptor,
-                Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) })),
-            )
+            .store_canonical(ObjectKind::Chunk, descriptor.object_id.clone(), bytes)
             .await?;
-        let object = self.repository.cas().verify_existing(&descriptor).await?;
-        let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        transaction_store::lock_identity(&mut tx, principal, space).await?;
-        let row = sqlx::query("SELECT current_repository_view_id,current_repository_view_generation,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
-            .bind(space.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
-        if row.get::<String, _>("current_repository_view_id")
-            != request.expected_repository_view_id.as_str()
-            || row.get::<i64, _>("current_repository_view_generation")
-                != i64_from_u64(request.expected_generation)?
-            || row.get::<String, _>("current_policy_set_id")
-                != request.expected_policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(request.expected_authorization_epoch)?
-        {
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
+        let current = lock_authority(&mut tx, principal, space).await?;
+        if is_stale(&request, &current) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let row = sqlx::query("SELECT object_id,byte_length FROM layrs_collaboration.scoped_patch_chunks WHERE session_id=$1 AND repo_path=$2 AND ordinal=$3 FOR UPDATE")
-            .bind(id).bind(path.as_str()).bind(ordinal as i32).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+            .bind(id).bind(path.as_str()).bind(ordinal as i32).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         if row.get::<String, _>("object_id") != descriptor.object_id.as_str()
             || row.get::<i64, _>("byte_length") != i64_from_u64(descriptor.canonical_byte_len)?
         {
             return Err(V3StoreError::IdentityMismatch);
         }
-        let catalog = PgCatalogStore::new(self.repository.clone());
-        catalog.install_prepared(&mut tx, &object).await?;
-        catalog
-            .make_available(&mut tx, space, &descriptor.object_id)
+        PgCatalogStore::new(self.repository.clone())
+            .install(&mut tx, space, &[&object])
             .await?;
-        sqlx::query("INSERT INTO chunks(chunk_id,raw_byte_length,backend_etag) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-            .bind(descriptor.object_id.as_str()).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(&object.backend_etag).execute(&mut *tx).await.map_err(pg_error)?;
         sqlx::query("UPDATE layrs_collaboration.scoped_patch_chunks SET supplied_at=COALESCE(supplied_at,transaction_timestamp()) WHERE session_id=$1 AND repo_path=$2 AND ordinal=$3")
-            .bind(id).bind(path.as_str()).bind(ordinal as i32).execute(&mut *tx).await.map_err(pg_error)?;
-        tx.commit().await.map_err(pg_error)?;
+            .bind(id).bind(path.as_str()).bind(ordinal as i32).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -457,23 +413,19 @@ impl PgPathPatchService {
         id: &str,
     ) -> Result<ScopedPathPatchReceipt, TransactionServiceError> {
         let source = self.scoped_session(principal, space, id).await?;
-        let patch = sync_patch(&source)?;
         if let Some(receipt) = self.replay_scoped(principal, &source).await? {
             self.scoped_replay_authority(principal, &source).await?;
             return Ok(receipt);
         }
         self.scoped_replay_authority(principal, &source).await?;
-        let (transaction, scope, trees) = self
-            .prepare_request_with_intent(&patch, Some(&source))
-            .await?;
+        let (transaction, scope, trees) = self.prepare_session(&source).await?;
         if !self.scoped_is_stale(&source).await? {
             let missing: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM layrs_collaboration.scoped_patch_chunks WHERE session_id=$1 AND supplied_at IS NULL",
             )
             .bind(id)
             .fetch_one(self.repository.pool())
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if missing != 0 {
                 if !self.scoped_is_stale(&source).await? {
                     return Err(invalid("scoped patch has missing chunks").into());
@@ -507,19 +459,7 @@ impl PgPathPatchService {
             .transact_scoped(principal, &transaction, &scope)
             .await?
             .receipt;
-        Ok(ScopedPathPatchReceipt {
-            request_digest: source.request_digest.clone(),
-            client_id: source.client_id.clone(),
-            idempotency_key: source.idempotency_key.clone(),
-            capture_digest: source.capture_digest.clone(),
-            layer_id: source.layer_id.clone(),
-            base_step_id: source.base_step_id.clone(),
-            intent: source.intent,
-            candidate_id: (source.intent == ScopedPathPatchIntent::Candidate
-                && receipt.status == ReceiptStatus::Applied)
-                .then(|| format!("candidate:{}", &source.request_digest.as_str()[7..])),
-            receipt,
-        })
+        Ok(scoped_receipt(&source, receipt))
     }
 
     async fn replay_scoped(
@@ -527,9 +467,9 @@ impl PgPathPatchService {
         principal: &PrincipalContext,
         source: &ScopedPathPatchRequest,
     ) -> Result<Option<ScopedPathPatchReceipt>, TransactionServiceError> {
-        let patch = sync_patch(source)?;
+        let key = session_identity(source)?.idempotency_key;
         let row = sqlx::query("SELECT t.principal_id,t.receipt_canonical_jcs,t.request_digest,t.receipt_digest,a.canonical_record_jcs AS snapshot_jcs FROM sync_transactions t JOIN authorization_snapshots a ON a.space_id=t.space_id AND a.authorization_snapshot_id=t.authorization_snapshot_id WHERE t.space_id=$1 AND t.client_id=$2 AND t.idempotency_key=$3")
-            .bind(source.space_id.as_str()).bind(source.client_id.as_str()).bind(patch.idempotency_key.as_str()).fetch_optional(self.repository.pool()).await.map_err(pg_error)?;
+            .bind(source.space_id.as_str()).bind(source.client_id.as_str()).bind(key.as_str()).fetch_optional(self.repository.pool()).await?;
         let Some(row) = row else { return Ok(None) };
         if row.get::<String, _>("principal_id") != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability.into());
@@ -552,7 +492,7 @@ impl PgPathPatchService {
             || snapshot.request_binding.path_patch_request_digest.as_ref()
                 != Some(&source.request_digest)
             || snapshot.request_binding.client_id != source.client_id
-            || snapshot.request_binding.idempotency_key != patch.idempotency_key
+            || snapshot.request_binding.idempotency_key != key
             || snapshot.request_binding.request_digest.as_str()
                 != row.get::<String, _>("request_digest")
             || serde_jcs::to_string(&snapshot).map_err(invalid)? != snapshot_jcs
@@ -562,7 +502,7 @@ impl PgPathPatchService {
         let receipt: SyncTransactionReceipt = serde_json::from_str(&bytes).map_err(invalid)?;
         receipt.validate_v3().map_err(invalid)?;
         if receipt.request_digest.as_str() != row.get::<String, _>("request_digest")
-            || receipt.idempotency_key != patch.idempotency_key
+            || receipt.idempotency_key != key
             || receipt.authorization_snapshot_id != snapshot.authorization_snapshot_id
             || receipt.computed_storage_digest().map_err(invalid)?.as_str()
                 != row.get::<String, _>("receipt_digest")
@@ -571,19 +511,7 @@ impl PgPathPatchService {
             return Err(V3StoreError::IdentityMismatch.into());
         }
         // The session row is the immutable source binding; no base Tree or prior CAS body is needed.
-        Ok(Some(ScopedPathPatchReceipt {
-            request_digest: source.request_digest.clone(),
-            client_id: source.client_id.clone(),
-            idempotency_key: source.idempotency_key.clone(),
-            capture_digest: source.capture_digest.clone(),
-            layer_id: source.layer_id.clone(),
-            base_step_id: source.base_step_id.clone(),
-            intent: source.intent,
-            candidate_id: (source.intent == ScopedPathPatchIntent::Candidate
-                && receipt.status == ReceiptStatus::Applied)
-                .then(|| format!("candidate:{}", &source.request_digest.as_str()[7..])),
-            receipt,
-        }))
+        Ok(Some(scoped_receipt(source, receipt)))
     }
 
     async fn install_scoped_metadata(
@@ -594,18 +522,11 @@ impl PgPathPatchService {
     ) -> V3StoreResult<()> {
         let mut objects = BTreeMap::new();
         for file in &source.files {
-            let (descriptor, bytes) = manifest_descriptor(file)?;
+            let (descriptor, bytes) = manifest_record(file)?;
             objects.insert(descriptor.object_id.clone(), (descriptor, bytes));
         }
         for tree in trees {
-            let bytes = serde_jcs::to_vec(tree).map_err(invalid)?;
-            let descriptor = ObjectDescriptor {
-                kind: ObjectKind::Tree,
-                object_id: ObjectId::parse(tree.id().as_str()).map_err(invalid)?,
-                canonical_byte_len: bytes.len() as u64,
-                encoded_byte_len: bytes.len() as u64,
-                compression: Compression::Identity,
-            };
+            let (descriptor, bytes) = record(ObjectKind::Tree, tree.id().as_str(), tree)?;
             objects.insert(descriptor.object_id.clone(), (descriptor, bytes));
         }
         let descriptors: Vec<_> = objects
@@ -614,9 +535,7 @@ impl PgPathPatchService {
             .collect();
         // Reserve generated Trees before their CAS writes. Manifests were reserved at session start.
         {
-            let _writer = self.repository.cas_budget_writer().await;
-            let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-            self.repository.lock_cas_budget(&mut tx).await?;
+            let (_writer, mut tx) = self.repository.begin_writer().await?;
             transaction_store::lock_identity(&mut tx, principal, &source.space_id).await?;
             self.repository
                 .check_cas_budget(&mut tx, None, &descriptors)
@@ -624,47 +543,32 @@ impl PgPathPatchService {
             self.repository
                 .check_cas_budget(&mut tx, Some(&source.space_id), &descriptors)
                 .await?;
-            for descriptor in &descriptors {
-                sqlx::query("INSERT INTO layrs_collaboration.scoped_patch_reserved_objects(space_id,object_id,object_kind,canonical_byte_length,encoded_byte_length,compression) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
-                    .bind(source.space_id.as_str()).bind(descriptor.object_id.as_str()).bind(super::super::object_kind(descriptor.kind)).bind(i64_from_u64(descriptor.canonical_byte_len)?).bind(i64_from_u64(descriptor.encoded_byte_len)?).bind(super::super::compression(descriptor.compression))
-                    .execute(&mut *tx).await.map_err(pg_error)?;
-            }
-            tx.commit().await.map_err(pg_error)?;
+            reserve(&mut tx, &source.space_id, &descriptors).await?;
+            tx.commit().await?;
         }
         let mut prepared = Vec::new();
         for (descriptor, bytes) in objects.into_values() {
-            self.repository
-                .cas()
-                .put_if_absent(
-                    &descriptor,
-                    Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) })),
-                )
-                .await?;
-            prepared.push(self.repository.cas().verify_existing(&descriptor).await?);
+            let cas = self.repository.cas();
+            prepared.push(
+                cas.store_canonical(descriptor.kind, descriptor.object_id, bytes)
+                    .await?,
+            );
         }
-        let _writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
-        transaction_store::lock_identity(&mut tx, principal, &source.space_id).await?;
-        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE")
-            .bind(source.space_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
-        if row.get::<String, _>("current_policy_set_id") != source.expected_policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch")
-                != i64_from_u64(source.expected_authorization_epoch)?
-        {
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
+        let current = lock_authority(&mut tx, principal, &source.space_id).await?;
+        if policy_moved(source, &current) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
-        let catalog = PgCatalogStore::new(self.repository.clone());
-        for object in &prepared {
-            catalog.install_prepared(&mut tx, object).await?;
-            catalog
-                .make_available(&mut tx, &source.space_id, &object.descriptor.object_id)
-                .await?;
-        }
-        for file in &source.files {
-            super::super::closure::insert_manifest(&mut tx, &file.manifest).await?;
-        }
-        tx.commit().await.map_err(pg_error)?;
+        PgCatalogStore::new(self.repository.clone())
+            .install(
+                &mut tx,
+                &source.space_id,
+                &prepared.iter().collect::<Vec<_>>(),
+            )
+            .await?;
+        let manifests: Vec<_> = source.files.iter().map(|file| &file.manifest).collect();
+        super::super::closure::insert_manifests(&mut tx, &manifests).await?;
+        tx.commit().await?;
         Ok(())
     }
 }

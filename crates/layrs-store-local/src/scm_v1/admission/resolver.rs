@@ -14,7 +14,7 @@ impl AdmissionResolver for CompositeAdmissionResolver<'_> {
         if self.overlay_object(&object).is_some() {
             return matches!(self.overlay_object(&object), Some(CanonicalObject::Tree(_)));
         }
-        // An installed Tree was verified against its id (`objects.verified`):
+        // A Tree is verified against its id before it is registered: its
         // presence needs no read and decode of its every entry.
         if self.resolve(self.reader.tree_present_metadata(id), false) {
             return true;
@@ -73,7 +73,7 @@ impl AdmissionResolver for CompositeAdmissionResolver<'_> {
     }
 
     fn step_exists(&self, id: &StepId) -> bool {
-        if self.step_dag.contains(id) {
+        if matches!(&self.history, History::Complete(history) if history.steps.contains(id)) {
             return true;
         }
         let result = self.object(&StoreObjectId::Step(id.clone()));
@@ -142,7 +142,7 @@ impl AdmissionResolver for CompositeAdmissionResolver<'_> {
 
     fn operation_exists(&self, id: &OperationId) -> bool {
         self.overlay_entity("Operation", id.as_str()).is_some()
-            || self.operation_dag.contains(id)
+            || matches!(&self.history, History::Complete(history) if history.published.contains(id))
             || self.resolve(self.reader.get_operation(id), None).is_some()
     }
 

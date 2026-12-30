@@ -1,5 +1,6 @@
 //! Explicit partial-Store routing. Complete Workspaces never receive missing objects.
 use layrs_store_local::projection::{ProjectionStore, RecoveryBinding};
+use layrs_store_local::scm_v1;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io::Read, path::Path};
@@ -24,10 +25,6 @@ pub enum ProjectionAction {
     Capture {
         expected_generation: u64,
     },
-    PreviewNamespace {
-        expected_generation: u64,
-        mutation: NamespaceMutation,
-    },
     ResumeInstallation {
         expected: RecoveryBinding,
     },
@@ -44,21 +41,6 @@ pub enum ProjectionAction {
         expected: RecoveryBinding,
     },
     RebaseDraft,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NamespaceMutation {
-    pub kind: NamespaceMutationKind,
-    pub source: Option<String>,
-    pub path: String,
-}
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum NamespaceMutationKind {
-    Create,
-    Rename,
-    Move,
 }
 
 pub fn checkout_kind(root: impl AsRef<Path>) -> Result<&'static str, String> {
@@ -109,10 +91,7 @@ pub fn checkout_kind(root: impl AsRef<Path>) -> Result<&'static str, String> {
         return Err("invalid_store_format: wrong magic".into());
     }
     match marker["formatVersion"].as_u64() {
-        // Every complete Store format the native reader reads (2, 5 with
-        // packs, ADR 0026; 6 and 7 compact, ADR 0028): one list, so a new
-        // format is never refused here (council s16 r3).
-        Some(version) if layrs_store_local::scm_v1::supported_format(version) => Ok("complete"),
+        Some(version) if version == u64::from(scm_v1::FORMAT_VERSION) => Ok("complete"),
         Some(3) => Ok("projection"),
         Some(4) => {
             // A family marker alone is not a checkout. Validate the locator,
@@ -121,7 +100,11 @@ pub fn checkout_kind(root: impl AsRef<Path>) -> Result<&'static str, String> {
                 .map_err(|error| format!("invalid_partial_worktree: {error}"))?;
             Ok("projection")
         }
-        _ => Err("unsupported_store_format: explicit migration required".into()),
+        Some(version) => Err(format!(
+            "unsupported_store_format: {}",
+            scm_v1::other_format_message(version)
+        )),
+        None => Err("invalid_store_format: no format version".into()),
     }
 }
 
@@ -169,8 +152,8 @@ pub fn execute_projection(
         return result;
     }
     if let ProjectionAction::Fsck = action {
-        // An integrity check must not migrate an unsupported source merely
-        // because it was reached from the read-only recovery screen.
+        // An integrity check settles nothing: the read-only recovery screen
+        // reaches it too.
         return ProjectionStore::open_for_recovery(root)
             .and_then(|store| store.fsck())
             .map(|report| json!(report))
@@ -190,16 +173,9 @@ pub fn execute_projection(
         ProjectionAction::Status => {
             let pending = store.pending_publication().map_err(|e| e.to_string())?;
             let pending_info = pending.as_ref().map(|record| {
-                let document: Value=serde_json::from_slice(&record.request_bytes).map_err(|e|e.to_string())?;
-                let (layer, intent) = if document.get("request").is_some() {
-                    let submission:layrs_sync::v3::PathPatchSubmission=serde_json::from_value(document).map_err(|e|e.to_string())?;
-                    (submission.request.layer_id, "advance")
-                } else {
-                    let request:layrs_sync::v3::ScopedPathPatchRequest=serde_json::from_value(document).map_err(|e|e.to_string())?;
-                    request.validate().map_err(|e|e.to_string())?;
-                    (request.layer_id, if request.intent==layrs_sync::v3::ScopedPathPatchIntent::Candidate {"candidate"} else {"advance"})
-                };
-                Ok::<_,String>(json!({"sequence":record.sequence,"layerId":layer,"intent":intent,"requestDigest":record.request_digest,"receiptRecorded":record.receipt_bytes.is_some()}))
+                let request: layrs_sync::v3::ScopedPathPatchRequest = serde_json::from_slice(&record.request_bytes).map_err(|e| e.to_string())?;
+                request.validate().map_err(|e| e.to_string())?;
+                Ok::<_,String>(json!({"sequence":record.sequence,"layerId":request.layer_id,"intent":request.intent,"requestDigest":record.request_digest,"receiptRecorded":record.receipt_bytes.is_some()}))
             }).transpose()?;
             let latest = match &pending {
                 Some(record) => Some(
@@ -235,41 +211,6 @@ pub fn execute_projection(
             .capture_patch(expected_generation)
             .map(|patch| json!(patch))
             .map_err(|error| format!("projection_capture_refused: {error}")),
-        ProjectionAction::PreviewNamespace {
-            expected_generation,
-            mutation,
-        } => {
-            if current.generation != expected_generation {
-                return Err("projection_stale: refresh the project before previewing".into());
-            }
-            let fences = current
-                .snapshot
-                .reserved_paths()
-                .map_err(|error| error.to_string())?;
-            match mutation.kind {
-                NamespaceMutationKind::Create => {
-                    if mutation.source.is_some() {
-                        return Err("invalid_projection_mutation: creation has no source".into());
-                    }
-                    fences
-                        .check_path(&mutation.path)
-                        .map_err(|error| format!("reserved_projection_path: {error}"))?;
-                }
-                NamespaceMutationKind::Rename | NamespaceMutationKind::Move => {
-                    let source = mutation
-                        .source
-                        .as_deref()
-                        .ok_or("invalid_projection_mutation: source required")?;
-                    fences
-                        .check_move(source, &mutation.path)
-                        .map_err(|error| format!("reserved_projection_path: {error}"))?;
-                }
-            }
-            // A clean reservation check is necessary but not a write grant for
-            // a previously unknown destination. The online mutation flow must
-            // classify it under the current authority before returning a plan.
-            Err("projection_path_authorization_required: refresh destination permissions before creating or moving a file".into())
-        }
         ProjectionAction::ResumeInstallation { .. }
         | ProjectionAction::Offline { .. }
         | ProjectionAction::ResumeNamespace { .. }

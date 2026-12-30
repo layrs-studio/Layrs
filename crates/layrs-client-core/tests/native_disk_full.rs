@@ -2,11 +2,11 @@
 #![cfg(target_os = "linux")]
 use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_core::scm::Chunk;
-use layrs_store::scm::CanonicalObject;
+use layrs_store::scm::{CanonicalObject, ScmRepository, TransactionId, WriteBatch};
 use layrs_store_local::scm_v1::{
     self,
     materialize::{MaterializationFaults, MaterializationPoint},
-    NativeCas,
+    NativeCas, NativeScmRepository,
 };
 use std::{
     fs::{self, File},
@@ -107,10 +107,10 @@ impl Drop for FullDisk {
         fs::remove_file(&self.path).unwrap();
     }
 }
-/// Fills the disk at `at`, leaving 64 KiB: before staging, a 2 MiB target
-/// cannot be staged; after the journal, the metadata commit cannot be written.
+/// Fills the disk at `at`, but for `left` bytes.
 struct FillAt {
     at: MaterializationPoint,
+    left: u64,
     root: PathBuf,
     hit: AtomicBool,
     pressure: Mutex<Option<FullDisk>>,
@@ -118,7 +118,7 @@ struct FillAt {
 impl MaterializationFaults for FillAt {
     fn check(&self, point: MaterializationPoint) -> io::Result<()> {
         if point == self.at && !self.hit.swap(true, Ordering::SeqCst) {
-            *self.pressure.lock().unwrap() = Some(FullDisk::fill(&self.root, 64 * 1024));
+            *self.pressure.lock().unwrap() = Some(FullDisk::fill(&self.root, self.left));
         }
         Ok(())
     }
@@ -134,28 +134,40 @@ fn clean(workspace: &NativeWorkspace) {
 #[test]
 #[ignore = "requires the disposable 64 MiB tmpfs Docker recipe"]
 fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
-    format_5_stores();
     let started = std::time::Instant::now();
-    // Direct CAS failure cannot publish a truncated immutable object.
-    {
+    // A failed batch cannot publish a truncated immutable object: in a pack,
+    // nor (over 1 MiB) as a file of its own.
+    for length in [1024 * 1024, 2 * 1024 * 1024] {
         let fixture = Fixture::new();
         let workspace = fixture.workspace();
-        let object = CanonicalObject::ChunkRaw(Chunk::new(vec![42; 1024 * 1024]).unwrap());
+        // Incompressible: the pack needs its whole length.
+        let mut bytes = vec![0; length];
+        blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+        let object = CanonicalObject::ChunkRaw(Chunk::new(bytes).unwrap());
+        let batch = WriteBatch::new(
+            TransactionId::new("transaction:disk-full").unwrap(),
+            vec![object.clone()],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
         let before = workspace.state().unwrap();
-        let store = scm_v1::open_exclusive(workspace.store_root()).unwrap();
-        let cas = NativeCas::open_exclusive(&store).unwrap();
+        let apply = || NativeScmRepository::new(workspace.store_root()).apply_batch(&batch);
+        let stored = || {
+            let store = scm_v1::open(workspace.store_root()).unwrap();
+            NativeCas::open(&store)
+                .unwrap()
+                .locate(&object.object_id())
+                .unwrap()
+                .is_some()
+        };
         let pressure = FullDisk::fill(&fixture.0, 0);
-        assert!(
-            cas.put(&object).is_err(),
-            "CAS must not report installation on ENOSPC"
-        );
-        assert!(!cas.contains(&object.object_id()).unwrap());
+        assert!(apply().is_err(), "ENOSPC must not be reported as installed");
+        assert!(!stored());
         drop(pressure);
-        cas.recover_staging().unwrap();
-        cas.put(&object).unwrap();
-        cas.verify(&object.object_id()).unwrap();
-        drop(cas);
-        drop(store);
+        apply().unwrap();
+        assert!(stored());
         assert_eq!(
             workspace.state().unwrap().operation.id(),
             before.operation.id()
@@ -189,8 +201,7 @@ fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
         clean(&workspace);
     }
     // Fill before staging: staging fails with no journal written and no
-    // checkout path touched (council s4, Q1: files are staged before the
-    // journal); the identical restore can be retried.
+    // checkout path touched; the identical restore can be retried.
     {
         let fixture = Fixture::new();
         let workspace = fixture.workspace();
@@ -205,6 +216,8 @@ fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
         let before = workspace.state().unwrap();
         let hook = FillAt {
             at: MaterializationPoint::BeforeStaging,
+            // Room for a journal, not for the 2 MiB target.
+            left: 64 * 1024,
             root: fixture.0.clone(),
             hit: AtomicBool::new(false),
             pressure: Mutex::new(None),
@@ -254,6 +267,8 @@ fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
         let before = workspace.state().unwrap();
         let hook = FillAt {
             at: MaterializationPoint::AfterJournal,
+            // The metadata commit takes less than 64 KiB.
+            left: 0,
             root: fixture.0.clone(),
             hit: AtomicBool::new(false),
             pressure: Mutex::new(None),
@@ -296,13 +311,4 @@ fn actual_disk_full_cas_capture_and_checkout_recover_without_lost_heads() {
         clean(&workspace);
     }
     eprintln!("Actual Linux ENOSPC: CAS install, native capture admission and journaled checkout failure/recovery passed in {} ms",started.elapsed().as_millis());
-}
-
-/// The direct `NativeCasWriter::put` checks below are format 5 publication
-/// (format 6 refuses single-object writes): this test's Stores are format 5
-/// whatever `LAYRS_STORE_FORMAT` the suite runs with, set once before any
-/// test touches a Store.
-fn format_5_stores() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| std::env::set_var("LAYRS_STORE_FORMAT", "5"));
 }

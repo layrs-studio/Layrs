@@ -1,11 +1,14 @@
 //! Explicit PostgreSQL + real filesystem CAS recipe. Creates its own database.
+#[path = "support/database.rs"]
+mod database;
 use async_trait::async_trait;
 use bytes::Bytes;
+use database::Database;
 use futures_util::stream;
-use layrs_core::scm::{ActorId, ObjectId, SpaceId, StoreId};
+use layrs_core::scm::{ActorId, ObjectId, RepositoryView, SpaceId, StoreId};
 use layrs_store_server::v3::*;
 use layrs_sync::v3::{ClientId, Compression, ObjectDescriptor, ObjectKind, PrincipalId, RequestId};
-use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
+use sqlx::{Executor, PgPool};
 use std::sync::Arc;
 
 struct Allow;
@@ -16,37 +19,18 @@ impl PolicyAuthorizer for Allow {
     }
 }
 
+async fn budget(pool: &PgPool, space: Option<&SpaceId>) -> CasBudgetUsage {
+    let mut tx = pool.begin().await.unwrap();
+    read_cas_budget(&mut tx, space).await.unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires LAYRS_TEST_DATABASE_URL with CREATE DATABASE; isolated PG + real CAS"]
 async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() {
-    let admin_url = std::env::var("LAYRS_TEST_DATABASE_URL").expect("explicit PostgreSQL recipe");
-    let admin = PgPool::connect(&admin_url).await.unwrap();
-    let suffix = format!(
-        "{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let database = format!("layrs_quota_{suffix}");
-    admin
-        .execute(format!("CREATE DATABASE {database}").as_str())
-        .await
-        .unwrap();
-    let mut url = url::Url::parse(&admin_url).unwrap();
-    url.set_path(&database);
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(url.as_str())
-        .await
-        .unwrap();
-    sqlx::raw_sql(schema::BASELINE_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let database = Database::create("quota").await;
+    let pool = database.pool.clone();
     let principal = seed(&pool).await;
-    let root = std::env::temp_dir().join(format!("layrs-quota-{suffix}"));
+    let root = std::env::temp_dir().join(&database.name);
     let cas = Arc::new(CatalogedFsCas::new(
         StoreId::parse("store:quota").unwrap(),
         FsServerCas::open(&root, CasLimits::default())
@@ -114,7 +98,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
             deterministic_plan_id(&space, &next.actor.client_id, &next.actor.request_id).unwrap();
         next
     };
-    let usage = read_cas_budget(&pool, Some(&space)).await.unwrap();
+    let usage = budget(&pool, Some(&space)).await;
     assert_eq!(
         (
             usage.objects,
@@ -123,10 +107,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         ),
         (1, 20, 20)
     );
-    assert_eq!(
-        read_cas_budget(&pool, None).await.unwrap().charged_bytes,
-        28
-    );
+    assert_eq!(budget(&pool, None).await.charged_bytes, 28);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM object_plans")
             .fetch_one(&pool)
@@ -153,7 +134,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         .create_object_plan(&principal, &next_context("dedup"), vec![descriptor.clone()])
         .await
         .unwrap();
-    assert_eq!(read_cas_budget(&pool, Some(&space)).await.unwrap(), usage);
+    assert_eq!(budget(&pool, Some(&space)).await, usage);
     let contexts: Vec<_> = (0..20)
         .map(|i| next_context(&format!("burst-{i}")))
         .collect();
@@ -166,7 +147,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         burst.iter().all(Result::is_ok),
         "queued writers do not consume the database connection pool"
     );
-    assert_eq!(read_cas_budget(&pool, Some(&space)).await.unwrap(), usage);
+    assert_eq!(budget(&pool, Some(&space)).await, usage);
 
     // Different metadata cannot reuse an already reserved ObjectId.
     let mut changed = descriptor.clone();
@@ -236,7 +217,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
     let outcomes = [left.unwrap(), right.unwrap()];
     assert!(outcomes.contains(&CompleteUploadOutcome::Admitted));
     assert!(outcomes.contains(&CompleteUploadOutcome::AlreadyAdmitted));
-    let admitted = read_cas_budget(&pool, Some(&space)).await.unwrap();
+    let admitted = budget(&pool, Some(&space)).await;
     assert_eq!(
         (
             admitted.charged_bytes,
@@ -263,39 +244,24 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
         CompleteUploadOutcome::AlreadyAdmitted
     );
     // Server-generated catalogue admissions obey the same serialized budget.
+    let view = RepositoryView::new(space.clone(), vec![], vec![], vec![], vec![]).unwrap();
+    let id = ObjectId::parse(view.id().as_str()).unwrap();
+    let bytes = serde_jcs::to_vec(&view).unwrap();
     let generated = cas
-        .prepare_generated(
-            ObjectKind::RepositoryView,
-            Bytes::from(
-                serde_jcs::to_vec(
-                    &layrs_core::scm::RepositoryView::new(
-                        space.clone(),
-                        vec![],
-                        vec![],
-                        vec![],
-                        vec![],
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-            ),
-        )
+        .store_canonical(ObjectKind::RepositoryView, id, bytes)
         .await
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
     assert_eq!(
         catalog
-            .install_prepared(&mut tx, &generated)
+            .install(&mut tx, &space, &[&generated])
             .await
             .unwrap_err()
             .code(),
         "limit_exceeded"
     );
     tx.rollback().await.unwrap();
-    assert_eq!(
-        read_cas_budget(&pool, Some(&space)).await.unwrap(),
-        admitted
-    );
+    assert_eq!(budget(&pool, Some(&space)).await, admitted);
     let space_limited = PgCatalogStore::new(
         repository
             .clone()
@@ -306,13 +272,9 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
             .unwrap(),
     );
     let mut tx = pool.begin().await.unwrap();
-    space_limited
-        .install_prepared(&mut tx, &generated)
-        .await
-        .unwrap();
     assert_eq!(
         space_limited
-            .make_available(&mut tx, &space, &generated.descriptor.object_id)
+            .install(&mut tx, &space, &[&generated])
             .await
             .unwrap_err()
             .code(),
@@ -320,7 +282,7 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
     );
     tx.rollback().await.unwrap();
     assert_eq!(
-        read_cas_budget(&pool, None).await.unwrap().charged_bytes,
+        budget(&pool, None).await.charged_bytes,
         28,
         "whole catalogue transaction rolled back"
     );
@@ -329,16 +291,8 @@ async fn concurrent_quota_reservations_retry_corruption_and_generated_objects() 
     let prepared = cas.verify_existing(&descriptor).await.unwrap();
     std::fs::write(root.join(prepared.storage_key), b"XXXXXXXXXXXXXXXXXXXX").unwrap();
     assert!(catalog.complete_upload(upload).await.is_err());
-    assert_eq!(
-        read_cas_budget(&pool, Some(&space)).await.unwrap(),
-        admitted
-    );
-    pool.close().await;
-    admin
-        .execute(format!("DROP DATABASE {database} WITH (FORCE)").as_str())
-        .await
-        .unwrap();
-    admin.close().await;
+    assert_eq!(budget(&pool, Some(&space)).await, admitted);
+    database.drop().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -385,6 +339,8 @@ async fn seed(pool: &PgPool) -> PrincipalContext {
     tx.execute("INSERT INTO principals(principal_id,actor_id,deployment_id,principal_kind,subject_digest,display_name) VALUES('principal:quota','actor:quota','deployment:quota','account','subject:quota','test')").await.unwrap();
     tx.execute("INSERT INTO workspaces(workspace_id,deployment_id,slug,display_name,created_by_principal_id) VALUES('workspace:quota','deployment:quota','quota','test','principal:quota')").await.unwrap();
     tx.execute("INSERT INTO workspace_memberships(workspace_id,principal_id,role) VALUES('workspace:quota','principal:quota','owner')").await.unwrap();
+    tx.execute("INSERT INTO layrs_collaboration.workspace_contexts VALUES('workspace:quota','deployment:quota','organisation',NULL)").await.unwrap();
+    tx.execute("INSERT INTO layrs_collaboration.deployment_project_contexts(deployment_id,primary_workspace_id,multi_organisation_enabled,personal_projects_enabled) VALUES('deployment:quota','workspace:quota',true,false) ON CONFLICT (deployment_id) DO UPDATE SET multi_organisation_enabled=true").await.unwrap();
     for (space, slug, v, p) in [
         ("space:quota", "quota", 'a', 'b'),
         ("space:quota-b", "quota-b", 'c', 'd'),

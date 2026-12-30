@@ -109,7 +109,9 @@ fn namespace_crash_recovery_is_atomic_for_creation_and_moves() {
                 store.apply_namespace(&preview, bytes).unwrap()
             } else {
                 assert!(ProjectionStore::open(&f.0).is_err());
-                ProjectionStore::resume_namespace(&f.0).unwrap()
+                recovery(&f.0)
+                    .and_then(|recovery| recovery.resume_namespace())
+                    .unwrap()
             };
             let reopened = ProjectionStore::open(&f.0).unwrap();
             assert_eq!(
@@ -205,7 +207,11 @@ fn recovery_keeps_journal_if_destination_is_replaced_even_with_identical_bytes()
     );
     fs::rename(f.0.join("new.txt"), f.0.join("original.txt")).unwrap();
     fs::write(f.0.join("new.txt"), b"same").unwrap();
-    assert!(ProjectionStore::resume_namespace(&f.0).is_err());
+    assert!(
+        recovery(&f.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
     assert!(ProjectionStore::open(&f.0).is_err());
     assert_eq!(fs::read(f.0.join("original.txt")).unwrap(), b"same");
     assert_eq!(fs::read(f.0.join("new.txt")).unwrap(), b"same");
@@ -240,7 +246,11 @@ fn namespace_recovery_refuses_a_conflicting_refresh_without_touching_files() {
     )
     .unwrap();
     drop(db);
-    assert!(ProjectionStore::resume_namespace(&f.0).is_err());
+    assert!(
+        recovery(&f.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
     assert_eq!(fs::read(f.0.join("a.txt")).unwrap(), b"alpha");
     assert!(!f.0.join("new.txt").exists());
 }
@@ -282,4 +292,22 @@ fn a_created_file_can_be_renamed_before_publication_without_inventing_a_deletion
     assert_eq!(store.apply_namespace(&movement, None).unwrap(), moved);
     assert_eq!(store.captured_patch(first.sequence).unwrap(), first);
     assert_eq!(store.fsck().unwrap().namespace_operations, 2);
+}
+
+#[test]
+fn a_file_moves_with_all_the_bytes_a_capture_takes() {
+    let (f, store) = ready(false);
+    let edited = vec![7u8; 17 * 1024 * 1024];
+    fs::write(f.0.join("a.txt"), &edited).unwrap();
+    let state = destination(&store, "moved.txt");
+    let movement = NamespaceMutation::Move {
+        source: RepoPath::parse("a.txt").unwrap(),
+        destination: RepoPath::parse("moved.txt").unwrap(),
+    };
+    let preview = store
+        .preview_namespace(state.generation, &movement)
+        .unwrap();
+    let capture = store.apply_namespace(&preview, None).unwrap();
+    assert_eq!(capture.changes.len(), 2);
+    assert!(fs::read(f.0.join("moved.txt")).unwrap() == edited);
 }

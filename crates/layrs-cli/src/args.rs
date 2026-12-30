@@ -1,13 +1,11 @@
 mod blocks;
 mod git;
 pub(crate) mod offline;
-mod partial_provider;
 mod room;
 mod vfs;
 mod worktree;
 pub use blocks::BlockChoice;
 pub use offline::OfflineCommand;
-pub use partial_provider::PartialProviderCommand;
 pub use room::{RoomCommand, RoomLocationAction};
 use std::fmt;
 use std::path::PathBuf;
@@ -19,18 +17,25 @@ pub struct Cli {
     pub globals: GlobalFlags,
     pub command: CliCommand,
 }
+impl Cli {
+    /// Where the command runs: `--space`, else the current folder.
+    pub(crate) fn root(&self) -> Result<PathBuf, crate::error::CliError> {
+        match &self.globals.space {
+            Some(space) => crate::input::absolute(space),
+            None => std::env::current_dir().map_err(crate::error::error),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalFlags {
     pub space: Option<PathBuf>,
     pub json: bool,
-    pub no_color: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Offline(OfflineCommand),
-    PartialProvider(PartialProviderCommand),
     Vfs(VfsCommand),
     Worktree(WorktreeCommand),
     Room(RoomCommand),
@@ -170,7 +175,6 @@ pub enum CliCommand {
         stat: bool,
         name_only: bool,
         window: Option<Window>,
-        wrap: Option<bool>,
     },
     Timeline {
         limit: Option<u32>,
@@ -190,14 +194,9 @@ pub enum CliCommand {
         target: String,
         preview: bool,
     },
-    WeaveStatus,
-    WeaveConflicts,
-    WeaveContinue,
-    WeaveAbort,
-    ConflictList,
-    ConflictStatus,
-    ConflictContinue,
-    ConflictAbort,
+    Conflicts {
+        layer: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,143 +249,13 @@ where
     let command_name = args.remove(0);
     let command = match command_name.as_str() {
         "resolve-block" => blocks::parse(args)?,
-        "conflict-variant" => {
-            let layer = take_string_option(&mut args, "--layer")?
-                .ok_or_else(|| CliParseError::new("conflict-variant requires --layer LAYER"))?;
-            let against = take_string_option(&mut args, "--against")?;
-            match args.as_slice() {
-                [conflict, term] => CliCommand::ConflictVariant {
-                    layer,
-                    conflict: conflict.clone(),
-                    term: term.clone(),
-                    against,
-                },
-                _ => {
-                    return Err(CliParseError::new(
-                        "usage: conflict-variant CONFLICT_ID TERM_ID --layer LAYER [--against TERM_ID]",
-                    ));
-                }
-            }
-        }
-        "resolve-file" => {
-            let mut args = args;
-            let layer = take_string_option(&mut args, "--layer")?
-                .ok_or_else(|| CliParseError::new("resolve-file requires --layer LAYER"))?;
-            let executable = take_bool_flag(&mut args, "--executable")?;
-            let preview = take_bool_flag(&mut args, "--preview")?;
-            match args.as_slice() {
-                [conflict, file] => CliCommand::ResolveFile {
-                    layer,
-                    conflict: conflict.clone(),
-                    file: PathBuf::from(file),
-                    executable,
-                    preview,
-                },
-                _ => {
-                    return Err(CliParseError::new(
-                        "usage: resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]",
-                    ));
-                }
-            }
-        }
-        "resolve-term" => {
-            let mut args = args;
-            let preview = take_bool_flag(&mut args, "--preview")?;
-            let layer = take_string_option(&mut args, "--layer")?
-                .ok_or_else(|| CliParseError::new("resolve-term requires --layer LAYER"))?;
-            match args.as_slice() {
-                [conflict, term] => CliCommand::ResolveTerm {
-                    layer,
-                    conflict: conflict.clone(),
-                    term: term.clone(),
-                    preview,
-                },
-                _ => {
-                    return Err(CliParseError::new(
-                        "usage: resolve-term CONFLICT_ID TERM_ID --layer LAYER [--preview]",
-                    ));
-                }
-            }
-        }
-        "operation-history" => {
-            let mut args = args;
-            let search = take_string_option(&mut args, "--search")?.unwrap_or_default();
-            let actor = take_string_option(&mut args, "--actor")?;
-            let since = take_string_option(&mut args, "--since")?;
-            let until = take_string_option(&mut args, "--until")?;
-            let cursor = take_string_option(&mut args, "--cursor")?;
-            let limit = take_string_option(&mut args, "--limit")?
-                .map(|v| parse_u32_option("--limit", &v))
-                .transpose()?
-                .unwrap_or(50);
-            parse_no_extra(
-                args,
-                CliCommand::OperationHistory {
-                    search,
-                    actor,
-                    since,
-                    until,
-                    cursor,
-                    limit,
-                },
-            )?
-        }
-        "history" => {
-            let mut args = args;
-            let path = take_string_option(&mut args, "--path")?;
-            let actor = take_string_option(&mut args, "--actor")?;
-            let since = take_string_option(&mut args, "--since")?;
-            let until = take_string_option(&mut args, "--until")?;
-            let cursor = take_string_option(&mut args, "--cursor")?;
-            let limit = take_string_option(&mut args, "--limit")?
-                .map(|v| parse_u32_option("--limit", &v))
-                .transpose()?
-                .unwrap_or(50);
-            let selector = take_required_positional(args, "STEP_OR_REFERENCE", "history")?;
-            CliCommand::History {
-                selector,
-                path,
-                actor,
-                since,
-                until,
-                cursor,
-                limit,
-            }
-        }
-        "replay" | "revert" | "squash" => {
-            let mut args = args;
-            let preview = take_bool_flag(&mut args, "--preview")?;
-            let mainline = take_string_option(&mut args, "--mainline")?;
-            if command_name == "squash" && mainline.is_some() {
-                return Err(CliParseError::new("squash does not accept --mainline"));
-            }
-            let source = take_required_positional(args, "STEP_OR_REFERENCE", &command_name)?;
-            CliCommand::Rewrite {
-                kind: command_name,
-                source,
-                mainline,
-                preview,
-            }
-        }
-        "identity" => {
-            let mut args = args;
-            let actor = take_string_option(&mut args, "--actor")?;
-            let device = take_string_option(&mut args, "--device")?;
-            let name = take_string_option(&mut args, "--name")?;
-            if actor.is_none() && (device.is_some() || name.is_some()) {
-                return Err(CliParseError::new(
-                    "identity configuration requires --actor ACTOR_ID",
-                ));
-            }
-            parse_no_extra(
-                args,
-                CliCommand::LocalIdentity {
-                    actor,
-                    device,
-                    name,
-                },
-            )?
-        }
+        "conflict-variant" => parse_conflict_variant(args)?,
+        "resolve-file" => parse_resolve_file(args)?,
+        "resolve-term" => parse_resolve_term(args)?,
+        "operation-history" => parse_operation_history(args)?,
+        "history" => parse_history(args)?,
+        "replay" | "revert" | "squash" => parse_rewrite(command_name, args)?,
+        "identity" => parse_identity(args)?,
         "remote" => CliCommand::Remote { args },
         // "room" is the product name (ADR 0025); "loom" and the historical
         // "worktree" are accepted aliases.
@@ -395,11 +264,6 @@ where
         "partial" if args.first().is_some_and(|arg| arg == "offline") => {
             CliCommand::Offline(offline::parse(args.into_iter().skip(1).collect())?)
         }
-        "partial" if args.first().is_some_and(|arg| arg == "provider") => {
-            CliCommand::PartialProvider(partial_provider::parse(
-                args.into_iter().skip(1).collect(),
-            )?)
-        }
         "partial" => CliCommand::Partial { args },
         "init" => parse_init(args)?,
         "step" => CliCommand::Step {
@@ -407,37 +271,26 @@ where
         },
         "doctor" => parse_no_extra(args, CliCommand::Doctor)?,
         "compact" => {
-            let mut args = args;
             let resume = take_bool_flag(&mut args, "--resume")?;
             parse_no_extra(args, CliCommand::Compact { resume })?
         }
         "maintenance" => parse_no_extra(args, CliCommand::Maintenance)?,
         "git" => git::parse(args)?,
-        "restore" | "restore-view" => {
-            let mut args = args;
-            let preview = take_bool_flag(&mut args, "--preview")?;
-            let expected = take_string_option(&mut args, "--expected")?;
-            if preview && expected.is_some() {
-                return Err(CliParseError::new(
-                    "--preview and --expected are mutually exclusive",
-                ));
+        "restore" => {
+            let (preview, expected) = take_restore_options(&mut args)?;
+            CliCommand::Restore {
+                path: take_string_option(&mut args, "--path")?,
+                step: take_required_positional(args, "STEP_OR_REFERENCE", "restore")?,
+                preview,
+                expected,
             }
-            if command_name == "restore" {
-                let path = take_string_option(&mut args, "--path")?;
-                let step = take_required_positional(args, "STEP_OR_REFERENCE", "restore")?;
-                CliCommand::Restore {
-                    step,
-                    path,
-                    preview,
-                    expected,
-                }
-            } else {
-                let operation = take_required_positional(args, "OPERATION_ID", "restore-view")?;
-                CliCommand::RestoreView {
-                    operation,
-                    preview,
-                    expected,
-                }
+        }
+        "restore-view" => {
+            let (preview, expected) = take_restore_options(&mut args)?;
+            CliCommand::RestoreView {
+                operation: take_required_positional(args, "OPERATION_ID", "restore-view")?,
+                preview,
+                expected,
             }
         }
         "undo" => parse_no_extra(args, CliCommand::Undo)?,
@@ -456,7 +309,7 @@ where
             [action, id] if action == "show" => CliCommand::MarkerShow { id: id.clone() },
             _ => {
                 return Err(CliParseError::new(
-                    "usage: layrs marker create NAME | hide MARKER_ID",
+                    "usage: layrs marker create NAME | hide MARKER_ID | show MARKER_ID",
                 ));
             }
         },
@@ -493,38 +346,167 @@ where
 mod help;
 pub use help::usage;
 
+fn take_layer(args: &mut Vec<String>, command: &str) -> Result<String, CliParseError> {
+    take_string_option(args, "--layer")?
+        .ok_or_else(|| CliParseError::new(format!("{command} requires --layer LAYER")))
+}
+
+fn parse_conflict_variant(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let layer = take_layer(&mut args, "conflict-variant")?;
+    let against = take_string_option(&mut args, "--against")?;
+    let [conflict, term] = args.as_slice() else {
+        return Err(CliParseError::new(
+            "usage: conflict-variant CONFLICT_ID TERM_ID --layer LAYER [--against TERM_ID]",
+        ));
+    };
+    Ok(CliCommand::ConflictVariant {
+        layer,
+        conflict: conflict.clone(),
+        term: term.clone(),
+        against,
+    })
+}
+
+fn parse_resolve_file(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let layer = take_layer(&mut args, "resolve-file")?;
+    let executable = take_bool_flag(&mut args, "--executable")?;
+    let preview = take_bool_flag(&mut args, "--preview")?;
+    let [conflict, file] = args.as_slice() else {
+        return Err(CliParseError::new(
+            "usage: resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]",
+        ));
+    };
+    Ok(CliCommand::ResolveFile {
+        layer,
+        conflict: conflict.clone(),
+        file: PathBuf::from(file),
+        executable,
+        preview,
+    })
+}
+
+fn parse_resolve_term(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let preview = take_bool_flag(&mut args, "--preview")?;
+    let layer = take_layer(&mut args, "resolve-term")?;
+    let [conflict, term] = args.as_slice() else {
+        return Err(CliParseError::new(
+            "usage: resolve-term CONFLICT_ID TERM_ID --layer LAYER [--preview]",
+        ));
+    };
+    Ok(CliCommand::ResolveTerm {
+        layer,
+        conflict: conflict.clone(),
+        term: term.clone(),
+        preview,
+    })
+}
+
+fn take_page_size(args: &mut Vec<String>) -> Result<u32, CliParseError> {
+    take_string_option(args, "--limit")?.map_or(Ok(50), |v| parse_u32_option("--limit", &v))
+}
+
+fn parse_operation_history(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let command = CliCommand::OperationHistory {
+        search: take_string_option(&mut args, "--search")?.unwrap_or_default(),
+        actor: take_string_option(&mut args, "--actor")?,
+        since: take_string_option(&mut args, "--since")?,
+        until: take_string_option(&mut args, "--until")?,
+        cursor: take_string_option(&mut args, "--cursor")?,
+        limit: take_page_size(&mut args)?,
+    };
+    parse_no_extra(args, command)
+}
+
+fn parse_history(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    Ok(CliCommand::History {
+        path: take_string_option(&mut args, "--path")?,
+        actor: take_string_option(&mut args, "--actor")?,
+        since: take_string_option(&mut args, "--since")?,
+        until: take_string_option(&mut args, "--until")?,
+        cursor: take_string_option(&mut args, "--cursor")?,
+        limit: take_page_size(&mut args)?,
+        selector: take_required_positional(args, "STEP_OR_REFERENCE", "history")?,
+    })
+}
+
+fn parse_rewrite(kind: String, mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let preview = take_bool_flag(&mut args, "--preview")?;
+    let mainline = take_string_option(&mut args, "--mainline")?;
+    if kind == "squash" && mainline.is_some() {
+        return Err(CliParseError::new("squash does not accept --mainline"));
+    }
+    let source = take_required_positional(args, "STEP_OR_REFERENCE", &kind)?;
+    Ok(CliCommand::Rewrite {
+        kind,
+        source,
+        mainline,
+        preview,
+    })
+}
+
+fn parse_identity(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let actor = take_string_option(&mut args, "--actor")?;
+    let device = take_string_option(&mut args, "--device")?;
+    let name = take_string_option(&mut args, "--name")?;
+    if actor.is_none() && (device.is_some() || name.is_some()) {
+        return Err(CliParseError::new(
+            "identity configuration requires --actor ACTOR_ID",
+        ));
+    }
+    let command = CliCommand::LocalIdentity {
+        actor,
+        device,
+        name,
+    };
+    parse_no_extra(args, command)
+}
+
+/// `--preview`, or what a preview printed to restore exactly that.
+fn take_restore_options(args: &mut Vec<String>) -> Result<(bool, Option<String>), CliParseError> {
+    let preview = take_bool_flag(args, "--preview")?;
+    let expected = take_string_option(args, "--expected")?;
+    if preview && expected.is_some() {
+        return Err(CliParseError::new(
+            "--preview and --expected are mutually exclusive",
+        ));
+    }
+    Ok((preview, expected))
+}
+
+/// The answer to `continue` and `abort`, which other tools need after a conflict.
+const NO_CONFLICT_SESSION: &str = "A conflict is a Step, not a session to continue or abort. List it with weave conflicts, then use resolve-term, resolve-file or resolve-block: the last resolution installs the result. To leave it, use undo.";
+
 fn parse_conflict(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let Some(subcommand) = args.first().cloned() else {
-        return Err(CliParseError::new(
-            "usage: layrs conflict list | status | continue | abort",
-        ));
+        return Err(CliParseError::new("usage: layrs conflict list | status"));
     };
     args.remove(0);
 
     match subcommand.as_str() {
-        "list" => parse_no_extra(args, CliCommand::ConflictList),
-        "status" => parse_no_extra(args, CliCommand::ConflictStatus),
-        "continue" => parse_no_extra(args, CliCommand::ConflictContinue),
-        "abort" => parse_no_extra(args, CliCommand::ConflictAbort),
+        "list" | "status" => parse_conflicts(args),
+        "continue" | "abort" => Err(CliParseError::new(NO_CONFLICT_SESSION)),
         _ => Err(CliParseError::new(format!(
-            "unknown conflict command `{subcommand}`; expected list, status, continue, or abort"
+            "unknown conflict command `{subcommand}`; expected list or status"
         ))),
     }
+}
+
+fn parse_conflicts(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
+    let layer = take_string_option(&mut args, "--layer")?;
+    parse_no_extra(args, CliCommand::Conflicts { layer })
 }
 
 fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let Some(first) = args.first().cloned() else {
         return Err(CliParseError::new(
-            "usage: layrs weave SOURCE --target TARGET [--preview] | status | conflicts | continue | abort",
+            "usage: layrs weave SOURCE --target TARGET [--preview] | status | conflicts",
         ));
     };
     args.remove(0);
 
     match first.as_str() {
-        "status" => parse_no_extra(args, CliCommand::WeaveStatus),
-        "conflicts" => parse_no_extra(args, CliCommand::WeaveConflicts),
-        "continue" => parse_no_extra(args, CliCommand::WeaveContinue),
-        "abort" => parse_no_extra(args, CliCommand::WeaveAbort),
+        "status" | "conflicts" => parse_conflicts(args),
+        "continue" | "abort" => Err(CliParseError::new(NO_CONFLICT_SESSION)),
         _ => {
             let preview = take_bool_flag(&mut args, "--preview")?;
             let target = take_string_option(&mut args, "--target")?
@@ -553,7 +535,6 @@ fn parse_diff(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let window = take_string_option(&mut args, "--window")?
         .map(|value| parse_window(&value))
         .transpose()?;
-    let wrap = take_wrap_option(&mut args)?;
     let step_id = take_optional_positional(args, "STEP_ID", "diff")?;
 
     Ok(CliCommand::Diff {
@@ -561,7 +542,6 @@ fn parse_diff(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
         stat,
         name_only,
         window,
-        wrap,
     })
 }
 
@@ -619,7 +599,6 @@ fn take_global_flags(args: &mut Vec<String>) -> Result<GlobalFlags, CliParseErro
     Ok(GlobalFlags {
         space: take_path_option(args, "--space")?,
         json: take_bool_flag(args, "--json")?,
-        no_color: take_bool_flag(args, "--no-color")?,
     })
 }
 
@@ -671,19 +650,6 @@ fn take_required_positional(
         _ => Err(CliParseError::new(format!(
             "too many arguments for `layrs {command}`; expected {name}"
         ))),
-    }
-}
-
-fn take_wrap_option(args: &mut Vec<String>) -> Result<Option<bool>, CliParseError> {
-    let wrap = take_bool_flag(args, "--wrap")?;
-    let no_wrap = take_bool_flag(args, "--no-wrap")?;
-    match (wrap, no_wrap) {
-        (true, true) => Err(CliParseError::new(
-            "`layrs diff` accepts either --wrap or --no-wrap, not both",
-        )),
-        (true, false) => Ok(Some(true)),
-        (false, true) => Ok(Some(false)),
-        (false, false) => Ok(None),
     }
 }
 

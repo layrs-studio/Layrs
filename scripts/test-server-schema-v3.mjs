@@ -229,8 +229,10 @@ try {
 function waitForPostgres() {
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
+    // Over TCP: while the image initialises, its temporary server answers on the
+    // socket only, then restarts.
     const result = docker([
-      "exec", container, "pg_isready", "-U", "postgres", "-d", "postgres"
+      "exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"
     ]);
     if (result.status === 0) return;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);

@@ -1,3 +1,5 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::{Chunk, ChunkId};
 use layrs_store::scm::{CanonicalObject, StoreError};
@@ -5,7 +7,8 @@ use layrs_store_local::scm_v1::{
     self,
     checkout::{CheckoutProjectionContent, CheckoutProjectionEntry},
     materialize::{
-        self, CheckoutSources, MaterializationFaults, MaterializationPoint, NoMaterializationFaults,
+        self, CheckoutSources, FileSource, MaterializationFaults, MaterializationPoint,
+        NoMaterializationFaults,
     },
 };
 use std::{
@@ -13,9 +16,9 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
-    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use temp_dir::TempDir;
 
 struct Meter;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -47,19 +50,6 @@ unsafe impl GlobalAlloc for Meter {
 #[global_allocator]
 static ALLOCATOR: Meter = Meter;
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("layrs-streaming-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 fn bytes(index: usize) -> Vec<u8> {
     let mut b = vec![37; 1024 * 1024];
     b[..8].copy_from_slice(&(index as u64).to_le_bytes());
@@ -90,7 +80,7 @@ impl MaterializationFaults for Fault {
 }
 
 fn exercise(count: usize) {
-    let fixture = Fixture::new();
+    let fixture = TempDir::best_effort("streaming");
     fs::write(fixture.0.join("large.bin"), b"original").unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "Streaming").unwrap();
     let original = workspace.state().unwrap();
@@ -113,6 +103,8 @@ fn exercise(count: usize) {
             original.worktree.id(),
             limits(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {
@@ -164,33 +156,38 @@ fn exercise(count: usize) {
         write_large(out, count)
     };
     let mut sources = CheckoutSources {
+        files: FileSource::Single(&mut write),
         chunks: &descriptors,
         read_chunk: &mut read,
-        write_file: &mut write,
         end_staging: None,
-        write_file_shared: None,
         session: None,
     };
     // Interrupt after replacing the real large file; recovery must stream its
     // fingerprint and restore the exact old original without changing heads.
-    assert!(materialize::apply_checkout_with_sources(
-        workspace.store_root(),
-        original.worktree.id(),
+    let target = materialize::CheckoutTarget {
+        store_root: workspace.store_root(),
+        store_identity: workspace.store_identity(),
+        metadata_identity: workspace.metadata_identity(),
+        worktree_id: original.worktree.id(),
+    };
+    assert!(materialize::apply_checkout(
+        &target,
         &before,
         &after,
         prepared.batch(),
+        None,
         &Fault,
         &mut sources
     )
     .is_err());
-    materialize::recover_checkout(workspace.store_root(), original.worktree.id()).unwrap();
+    workspace.recover().unwrap();
     assert_eq!(fs::read(fixture.0.join("large.bin")).unwrap(), b"original");
-    let applied = materialize::apply_checkout_with_sources(
-        workspace.store_root(),
-        original.worktree.id(),
+    let applied = materialize::apply_checkout(
+        &target,
         &before,
         &after,
         prepared.batch(),
+        None,
         &NoMaterializationFaults,
         &mut sources,
     )

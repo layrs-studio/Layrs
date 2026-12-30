@@ -1,17 +1,10 @@
 //! Checkout restrictions are platform properties, not canonical Tree identity.
-use super::checkout::CheckoutEntry;
 use std::io;
-pub(super) fn validate(entries: &[CheckoutEntry]) -> io::Result<()> {
-    validate_for(entries, cfg!(windows))
-}
-fn invalid() -> io::Error {
+fn invalid(path: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "Tree paths cannot be represented faithfully on this checkout platform",
+        format!("{path}: this path cannot be represented faithfully on this checkout platform"),
     )
-}
-fn validate_for(entries: &[CheckoutEntry], windows: bool) -> io::Result<()> {
-    validate_paths(entries.iter().map(|e| e.path.as_str()), windows)
 }
 pub(super) fn validate_paths<'a>(
     paths: impl Iterator<Item = &'a str> + Clone,
@@ -27,9 +20,9 @@ pub(super) fn validate_paths<'a>(
     // prefixes were all checked: most paths share it.
     let mut checked_directory: Option<&str> = None;
     for path in paths.clone() {
-        layrs_core::scm::RepoPath::check(path).map_err(|_| invalid())?;
+        layrs_core::scm::RepoPath::check(path).map_err(|_| invalid(path))?;
         if !files.insert(path) {
-            return Err(invalid());
+            return Err(invalid(path));
         }
         let directory_end = path.rfind('/');
         let directory = directory_end.map(|end| &path[..end]);
@@ -45,7 +38,9 @@ pub(super) fn validate_paths<'a>(
         for component in path.split('/') {
             let end = start + component.len();
             if start >= first {
-                check_component(component, windows)?;
+                if !representable(component, windows) {
+                    return Err(invalid(path));
+                }
                 let prefix = &path[..end];
                 let key = Folded {
                     text: prefix,
@@ -53,7 +48,7 @@ pub(super) fn validate_paths<'a>(
                 };
                 if let Some(old) = prefixes.insert(key, prefix) {
                     if old != prefix {
-                        return Err(invalid());
+                        return Err(invalid(path));
                     }
                 }
             }
@@ -64,7 +59,7 @@ pub(super) fn validate_paths<'a>(
     for path in paths {
         for (index, _) in path.match_indices('/') {
             if files.contains(&path[..index]) {
-                return Err(invalid());
+                return Err(invalid(path));
             }
         }
     }
@@ -91,20 +86,22 @@ pub(super) fn validate_added_paths(
     added: &[&str],
     windows: bool,
 ) -> io::Result<()> {
-    if current.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(invalid());
+    if let Some(pair) = current.windows(2).find(|pair| pair[0] >= pair[1]) {
+        return Err(invalid(pair[1]));
     }
     // Folders gaining a name `valid` does not hold ("" is the root).
     let mut folders = std::collections::BTreeSet::new();
     for path in added {
-        layrs_core::scm::RepoPath::check(path).map_err(|_| invalid())?;
+        layrs_core::scm::RepoPath::check(path).map_err(|_| invalid(path))?;
         let mut start = 0;
         for component in path.split('/') {
             let end = start + component.len();
-            check_component(component, windows)?;
+            if !representable(component, windows) {
+                return Err(invalid(path));
+            }
             let prefix = &path[..end];
             if end < path.len() && holds_path(current, prefix) {
-                return Err(invalid());
+                return Err(invalid(path));
             }
             if windows && !holds_path(valid, prefix) && !holds_folder(valid, prefix) {
                 folders.insert(&path[..start.saturating_sub(1)]);
@@ -112,7 +109,7 @@ pub(super) fn validate_added_paths(
             start = end + 1;
         }
         if holds_folder(current, path) {
-            return Err(invalid());
+            return Err(invalid(path));
         }
     }
     for folder in folders {
@@ -144,7 +141,7 @@ pub(super) fn validate_added_paths(
                 name,
             ) {
                 if old != name {
-                    return Err(invalid());
+                    return Err(invalid(&format!("{below}{name}")));
                 }
             }
         }
@@ -166,13 +163,13 @@ fn holds_folder(paths: &[&str], folder: &str) -> bool {
         .is_some_and(|path| path.starts_with(below.as_str()))
 }
 
-/// One path component's own restrictions.
-fn check_component(component: &str, windows: bool) -> io::Result<()> {
+/// Whether a checkout can hold a path component, whatever is beside it.
+pub(super) fn representable(component: &str, windows: bool) -> bool {
     if component.eq_ignore_ascii_case(".git") || component.eq_ignore_ascii_case(".layrs") {
-        return Err(invalid());
+        return false;
     }
     if !windows {
-        return Ok(());
+        return true;
     }
     let reserved = if component.is_ascii() {
         // ASCII: the same tests without allocating (uppercasing ASCII text
@@ -212,13 +209,9 @@ fn check_component(component: &str, windows: bool) -> io::Result<()> {
         ) || numbered
             || component.encode_utf16().count() > 255
     };
-    if reserved
+    !(reserved
         || component.ends_with(['.', ' '])
-        || component.chars().any(|c| c < ' ' || "<>:\"|?*".contains(c))
-    {
-        return Err(invalid());
-    }
-    Ok(())
+        || component.chars().any(|c| c < ' ' || "<>:\"|?*".contains(c)))
 }
 
 /// A prefix compared as the platform compares names: exactly, or (Windows)
@@ -272,17 +265,8 @@ impl std::hash::Hash for Folded<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn entries(paths: &[&str]) -> Vec<CheckoutEntry> {
-        paths
-            .iter()
-            .map(|p| CheckoutEntry {
-                path: (*p).into(),
-                content: super::super::checkout::CheckoutContent::File {
-                    bytes: vec![],
-                    executable: false,
-                },
-            })
-            .collect()
+    fn valid(paths: &[&str], windows: bool) -> bool {
+        validate_paths(paths.iter().copied(), windows).is_ok()
     }
     #[test]
     fn windows_rejects_aliases_streams_devices_and_type_collisions() {
@@ -300,9 +284,9 @@ mod tests {
             vec!["x/.layrs/store"],
             vec!["a", "a"],
         ] {
-            assert!(validate_for(&entries(&paths), true).is_err(), "{paths:?}");
+            assert!(!valid(&paths, true), "{paths:?}");
         }
-        assert!(validate_for(&entries(&["café/a.txt", "café/b.txt", "COM10.log"]), true).is_ok());
+        assert!(valid(&["café/a.txt", "café/b.txt", "COM10.log"], true));
     }
     /// `validate_added_paths` decides as `validate_paths` of the whole set
     /// whenever the base set is valid, on both platforms.
@@ -362,7 +346,7 @@ mod tests {
 
     #[test]
     fn unix_preserves_distinct_names_and_rejects_file_parent() {
-        assert!(validate_for(&entries(&["a", "A", "NUL.txt", "dir/file:stream"]), false).is_ok());
-        assert!(validate_for(&entries(&["a", "a/b"]), false).is_err());
+        assert!(valid(&["a", "A", "NUL.txt", "dir/file:stream"], false));
+        assert!(!valid(&["a", "a/b"], false));
     }
 }

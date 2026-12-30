@@ -137,31 +137,15 @@ fn seeded_reader_returns_all_typed_objects_entities_and_projections_without_muta
 }
 
 #[test]
-fn typed_kind_and_payload_projection_mismatches_are_corruption() {
-    let root = unique_root("reader-corruption");
+fn a_layer_row_its_payload_disagrees_with_is_corruption() {
+    let root = unique_root("reader-layer-row");
     let fixture = fixture();
     seed(&root, &fixture);
-    let chunk = fixture
-        .objects
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::ChunkRaw(value) => Some(value),
-            _ => None,
-        })
-        .unwrap();
     let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
     connection
-        .execute_batch("PRAGMA foreign_keys = OFF;")
-        .unwrap();
-    connection
         .execute(
-            "UPDATE objects SET object_kind = 'tree' WHERE object_id = ?1",
-            [chunk.id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "UPDATE layers SET layer_kind = 'automated_result' WHERE layer_id = ?1",
+            "UPDATE layers SET payload_json = json_set(payload_json, '$.spaceId', 'space:other')
+              WHERE layer_id = ?1",
             [fixture.layer.id().as_str()],
         )
         .unwrap();
@@ -171,10 +155,6 @@ fn typed_kind_and_payload_projection_mismatches_are_corruption() {
     let store = open(&root).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
     assert_eq!(
-        reader.get_chunk(chunk.id()).unwrap_err().code(),
-        "corruption"
-    );
-    assert_eq!(
         reader.get_layer(fixture.layer.id()).unwrap_err().code(),
         "corruption"
     );
@@ -183,208 +163,42 @@ fn typed_kind_and_payload_projection_mismatches_are_corruption() {
     cleanup(&root);
 }
 
+/// Availability, admission and existence are decided from verified bytes: a
+/// registered copy that is damaged or missing is corruption, never an answer.
 #[test]
-fn verified_database_row_with_tampered_cas_bytes_is_corruption() {
-    let root = unique_root("reader-cas-corruption");
-    let fixture = fixture();
-    seed(&root, &fixture);
-    let chunk = fixture
-        .objects
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::ChunkRaw(value) => Some(value),
-            _ => None,
-        })
-        .unwrap();
-    let manifest = fixture
-        .objects
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::FileManifest(value) => Some(value),
-            _ => None,
-        })
-        .unwrap();
-
-    let store = open(&root).unwrap();
-    let cas = NativeCas::open(&store).unwrap();
-    let path = cas
-        .object_path(&StoreObjectId::ChunkRaw(chunk.id().clone()))
-        .unwrap();
-    drop(cas);
-    drop(store);
-    let original = fs::read(&path).unwrap();
-    fs::write(&path, vec![b'x'; original.len()]).unwrap();
-
-    let store = open(&root).unwrap();
-    let reader = NativeScmReader::new(&store).unwrap();
-    assert_eq!(
-        reader
-            .file_availability(manifest.file_id())
-            .unwrap_err()
-            .code(),
-        "corruption"
-    );
-    drop(reader);
-    drop(store);
-    cleanup(&root);
-}
-
-#[test]
-fn verified_database_row_with_missing_cas_object_is_corruption() {
-    let root = unique_root("reader-cas-missing");
-    let fixture = fixture();
-    seed(&root, &fixture);
-    let chunk = fixture
-        .objects
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::ChunkRaw(value) => Some(value),
-            _ => None,
-        })
-        .unwrap();
-    let manifest = fixture
-        .objects
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::FileManifest(value) => Some(value),
-            _ => None,
-        })
-        .unwrap();
-
-    let store = open(&root).unwrap();
-    let cas = NativeCas::open(&store).unwrap();
-    let path = cas
-        .object_path(&StoreObjectId::ChunkRaw(chunk.id().clone()))
-        .unwrap();
-    drop(cas);
-    drop(store);
-    fs::remove_file(path).unwrap();
-
-    let store = open(&root).unwrap();
-    let reader = NativeScmReader::new(&store).unwrap();
-    assert_eq!(
-        reader
-            .file_availability(manifest.file_id())
-            .unwrap_err()
-            .code(),
-        "corruption"
-    );
-    drop(reader);
-    drop(store);
-    cleanup(&root);
-}
-
-#[test]
-fn ordered_entity_and_object_projection_divergence_is_corruption() {
-    let root = unique_root("reader-ordered-projection-corruption");
-    let fixture = fixture();
-    seed(&root, &fixture);
-    let step = fixture
-        .objects
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::Step(value) => Some(value),
-            _ => None,
-        })
-        .unwrap();
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    connection
-        .execute_batch("PRAGMA foreign_keys = OFF;")
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO operation_parents VALUES (?1, 'operation:ghost', 0)",
-            [fixture.operation.id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "DELETE FROM object_edges WHERE source_object_id = ?1 AND edge_kind = 'step_tree'",
-            [step.id().as_str()],
-        )
-        .unwrap();
-    checkpoint(&connection);
-    drop(connection);
-
-    let store = open(&root).unwrap();
-    let reader = NativeScmReader::new(&store).unwrap();
-    assert_eq!(
-        reader
-            .get_operation(fixture.operation.id())
-            .unwrap_err()
-            .code(),
-        "corruption"
-    );
-    assert_eq!(reader.get_step(step.id()).unwrap_err().code(), "corruption");
-    assert_eq!(
-        reader
-            .operation_reaches_step(fixture.operation.id(), step.id())
-            .unwrap_err()
-            .code(),
-        "corruption"
-    );
-    let unrelated = StepId::parse(format!("blake3:{}", "d".repeat(64))).unwrap();
-    assert_eq!(
-        reader
-            .is_step_ancestor(&unrelated, step.id())
-            .unwrap_err()
-            .code(),
-        "corruption"
-    );
-    drop(reader);
-    drop(store);
-    cleanup(&root);
-}
-
-#[test]
-fn authorization_decisions_revalidate_typed_cas() {
-    let root = unique_root("reader-authorization-cas-corruption");
-    let fixture = fixture();
-    seed(&root, &fixture);
-    let step = fixture
-        .objects
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::Step(value) => Some(value),
-            _ => None,
-        })
-        .unwrap();
-    let conflict = fixture
-        .objects
-        .iter()
-        .find_map(|object| match object {
-            CanonicalObject::Conflict(value) => Some(value),
-            _ => None,
-        })
-        .unwrap();
-    let store = open(&root).unwrap();
-    let cas = NativeCas::open(&store).unwrap();
-    let step_path = cas
-        .object_path(&StoreObjectId::Step(step.id().clone()))
-        .unwrap();
-    let conflict_path = cas
-        .object_path(&StoreObjectId::Conflict(conflict.id().clone()))
-        .unwrap();
-    drop(cas);
-    drop(store);
-    fs::remove_file(step_path).unwrap();
-    let bytes = fs::read(&conflict_path).unwrap();
-    fs::write(conflict_path, vec![b'x'; bytes.len()]).unwrap();
-
-    let store = open(&root).unwrap();
-    let reader = NativeScmReader::new(&store).unwrap();
-    assert_eq!(
-        reader
-            .object_admitted_to_space(&StoreObjectId::Step(step.id().clone()), fixture.space.id(),)
-            .unwrap_err()
-            .code(),
-        "corruption"
-    );
-    assert_eq!(
-        reader.conflict_exists(conflict.id()).unwrap_err().code(),
-        "corruption"
-    );
-    drop(reader);
-    drop(store);
-    cleanup(&root);
+fn decisions_about_a_damaged_or_missing_copy_are_corruption() {
+    type Damage = fn(&CasLocation) -> std::io::Result<()>;
+    for (damage, name) in [
+        (CasLocation::flip_stored_byte as Damage, "damaged"),
+        (CasLocation::remove_stored_copy as Damage, "missing"),
+    ] {
+        let fixture = fixture();
+        for object in &fixture.objects {
+            let id = object.object_id();
+            if !matches!(
+                id.kind(),
+                StoreObjectKind::ChunkRaw | StoreObjectKind::Step | StoreObjectKind::Conflict
+            ) {
+                continue;
+            }
+            let root = unique_root("reader-copy");
+            seed(&root, &fixture);
+            damage(&located(&root, &id)).unwrap();
+            let store = open(&root).unwrap();
+            let reader = NativeScmReader::new(&store).unwrap();
+            let error = match object {
+                CanonicalObject::Conflict(value) => reader.conflict_exists(value.id()).unwrap_err(),
+                CanonicalObject::Step(_) => reader
+                    .object_admitted_to_space(&id, fixture.space.id())
+                    .unwrap_err(),
+                _ => reader
+                    .file_availability(chunk_file_id(&fixture))
+                    .unwrap_err(),
+            };
+            assert_eq!(error.code(), "corruption", "{name} {}", id.kind());
+            drop(reader);
+            drop(store);
+            cleanup(&root);
+        }
+    }
 }

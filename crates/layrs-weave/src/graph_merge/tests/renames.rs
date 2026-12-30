@@ -1,5 +1,6 @@
 use super::*;
-use crate::graph_merge::renames::{PlannedRenameConflict, analyze_renames};
+use crate::graph_merge::RenameMerge;
+use crate::graph_merge::renames::conflicts as rename_conflicts;
 
 fn snapshot(objects: &mut MergeObjects, files: &[(&str, &[u8])], parents: &[StepId]) -> StepId {
     let entries = files
@@ -7,6 +8,10 @@ fn snapshot(objects: &mut MergeObjects, files: &[(&str, &[u8])], parents: &[Step
         .map(|(path, bytes)| file(objects, path, bytes))
         .collect();
     step(objects, entries, parents)
+}
+
+fn validate(objects: &MergeObjects, conflict: &PlannedConflict) -> MergeResult<()> {
+    RenameMerge::of([conflict])[0].validate(objects, GraphMergeLimits::default())
 }
 
 fn fixture(
@@ -33,16 +38,14 @@ fn exact_moves_unilateral_and_same_destination_remain_clean_without_changing_sou
         vec![("b.txt", b"exact\0\xff".as_slice())],
     ] {
         let (objects, base, left, right) = fixture(&[("b.txt", b"exact\0\xff")], &right);
-        let analysis = analyze_renames(
+        let conflicts = rename_conflicts(
             &objects,
             &base,
             &[left.clone(), right.clone()],
             GraphMergeLimits::default(),
         )
         .unwrap();
-        assert!(!analysis.exact.is_empty());
-        assert!(analysis.ambiguous.is_empty());
-        assert!(analysis.conflicts.is_empty());
+        assert!(conflicts.is_empty());
         let merged = plan(
             &objects,
             std::slice::from_ref(&left),
@@ -80,15 +83,15 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
         ),
     ] {
         let (objects, base, left, right) = fixture(&[("b.txt", b"exact\0\xff")], &right);
-        let analysis = analyze_renames(
+        let conflicts = rename_conflicts(
             &objects,
             &base,
             &[left.clone(), right.clone()],
             GraphMergeLimits::default(),
         )
         .unwrap();
-        assert_eq!(analysis.conflicts.len(), 1);
-        let conflict = &analysis.conflicts[0];
+        assert_eq!(conflicts.len(), 1);
+        let conflict = &conflicts[0];
         let doc = conflict.document();
         assert_eq!(doc["kind"], "rename");
         assert_eq!(doc["placements"].as_array().unwrap().len(), expected_paths);
@@ -99,45 +102,20 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
             .chain(doc["sides"].as_array().unwrap())
         {
             assert_eq!(term["values"].as_array().unwrap().len(), expected_paths);
-            let selected = conflict
-                .select_term(&ObjectId::parse(term["termId"].as_str().unwrap()).unwrap())
-                .unwrap();
-            assert_eq!(selected.values.len(), expected_paths);
-            let provenance = StepId::parse(term["provenance"]["stepId"].as_str().unwrap()).unwrap();
-            let tree = &objects.trees[objects.steps[&provenance].root_tree_id()];
-            for (path, value) in &selected.values {
-                assert_eq!(
-                    value.as_ref(),
-                    tree.entries()
-                        .iter()
-                        .find(|e| e.name().as_str() == path.as_str())
-                );
-            }
         }
-        let reversed = analyze_renames(
+        let reversed = rename_conflicts(
             &objects,
             &base,
             &[right.clone(), left.clone()],
             GraphMergeLimits::default(),
         )
         .unwrap();
-        assert_eq!(analysis, reversed);
-        assert_eq!(
-            PlannedRenameConflict::from_canonical_bytes(
-                &conflict.canonical_bytes().unwrap(),
-                &objects,
-                GraphMergeLimits::default()
-            )
-            .unwrap(),
-            *conflict
-        );
+        assert_eq!(conflicts, reversed);
         let merged = plan(&objects, &[left], &[right]);
         assert_eq!(merged.conflicts.len(), 1);
         let parsed =
             PlannedConflict::from_canonical_bytes(&conflict.canonical_bytes().unwrap()).unwrap();
-        parsed
-            .validate_rename_context(&objects, GraphMergeLimits::default())
-            .unwrap();
+        validate(&objects, &parsed).unwrap();
         assert_eq!(merged.conflicts.values().next().unwrap(), &parsed);
         assert_eq!(
             merged.trees[merged.step.root_tree_id()].entries().len(),
@@ -156,7 +134,7 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
         {
             let origin = StepId::parse(term["provenance"]["stepId"].as_str().unwrap()).unwrap();
             let chosen = ObjectId::parse(term["termId"].as_str().unwrap()).unwrap();
-            let resolved = resolve_conflict_terms(
+            let resolved = resolve_terms(
                 &installed,
                 merged.step.id(),
                 &BTreeMap::from([(parsed.id(), chosen)]),
@@ -171,7 +149,7 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
             assert_eq!(resolved.step.parent_step_ids(), [merged.step.id().clone()]);
         }
         assert!(
-            resolve_conflict_replacements(
+            resolve_replacements(
                 &installed,
                 merged.step.id(),
                 &BTreeMap::from([(
@@ -190,7 +168,7 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
         let incomplete = step(&mut installed, entries, &[merged.step.id().clone()]);
         let chosen = ObjectId::parse(doc["bases"][0]["termId"].as_str().unwrap()).unwrap();
         assert!(
-            resolve_conflict_terms(
+            resolve_terms(
                 &installed,
                 &incomplete,
                 &BTreeMap::from([(parsed.id(), chosen)]),
@@ -215,19 +193,12 @@ fn duplicate_values_are_explicit_ambiguities_and_never_matched_by_path_order() {
         &[("a", b"y"), ("copy", b"x")],
         std::slice::from_ref(&base),
     );
-    let analysis =
-        analyze_renames(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
-    assert!(analysis.exact.is_empty());
-    assert_eq!(analysis.ambiguous.len(), 1);
-    assert_eq!(analysis.ambiguous[0].base_candidates.len(), 2);
-    assert_eq!(analysis.ambiguous[0].surviving_occurrences.len(), 1);
-    assert_eq!(analysis.conflicts.len(), 1);
+    let conflicts =
+        rename_conflicts(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
+    assert_eq!(conflicts.len(), 1);
     assert_eq!(
-        analysis.conflicts[0].document()["placements"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
+        roles(&conflicts[0]),
+        [("a", "source"), ("b", "destination"), ("copy", "source")]
     );
 }
 
@@ -245,38 +216,25 @@ fn copies_modified_content_and_mode_changes_are_not_invented_as_exact_moves() {
         &[("b", b"similar")],
         std::slice::from_ref(&base),
     );
-    for left in [retained, modified] {
-        let analysis = analyze_renames(
-            &objects,
-            &base,
-            &[left, base.clone()],
-            GraphMergeLimits::default(),
-        )
-        .unwrap();
-        assert!(
-            analysis.exact.is_empty()
-                && analysis.ambiguous.is_empty()
-                && analysis.conflicts.is_empty()
-        );
-    }
     let entry = file(&mut objects, "b", b"same");
     let changed_mode = TreeEntry::new(entry.name().clone(), entry.target().clone(), true);
-    let left = step(
+    let changed_mode = step(
         &mut objects,
         vec![changed_mode],
         std::slice::from_ref(&base),
     );
-    assert!(
-        analyze_renames(
-            &objects,
-            &base,
-            &[left, base.clone()],
-            GraphMergeLimits::default()
-        )
-        .unwrap()
-        .exact
-        .is_empty()
+    // It changes the file itself: with a move on the other side, a conflict.
+    let right = snapshot(
+        &mut objects,
+        &[("a", b"other")],
+        std::slice::from_ref(&base),
     );
+    for left in [retained, modified, changed_mode] {
+        let sides = [left, right.clone()];
+        let conflicts =
+            rename_conflicts(&objects, &base, &sides, GraphMergeLimits::default()).unwrap();
+        assert!(conflicts.is_empty());
+    }
 }
 
 #[test]
@@ -293,16 +251,12 @@ fn two_distinct_sources_competing_for_one_destination_form_one_component() {
         &[("a", b"x"), ("b", b"y")],
         std::slice::from_ref(&base),
     );
-    let analysis =
-        analyze_renames(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
-    assert_eq!(analysis.exact.len(), 2);
-    assert_eq!(analysis.conflicts.len(), 1);
+    let conflicts =
+        rename_conflicts(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
+    assert_eq!(conflicts.len(), 1);
     assert_eq!(
-        analysis.conflicts[0].document()["placements"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
+        roles(&conflicts[0]),
+        [("a", "source"), ("b", "destination"), ("c", "source")]
     );
 }
 
@@ -338,14 +292,14 @@ fn nested_move_preserves_created_and_removed_ancestor_values() {
         )],
         std::slice::from_ref(&base),
     );
-    let analysis = analyze_renames(
+    let conflicts = rename_conflicts(
         &objects,
         &base,
         &[left.clone(), right],
         GraphMergeLimits::default(),
     )
     .unwrap();
-    let conflict = &analysis.conflicts[0];
+    let conflict = &conflicts[0];
     let paths: BTreeSet<_> = conflict.document()["placements"]
         .as_array()
         .unwrap()
@@ -353,38 +307,20 @@ fn nested_move_preserves_created_and_removed_ancestor_values() {
         .map(|v| v["path"].as_str().unwrap())
         .collect();
     assert_eq!(paths, BTreeSet::from(["old", "old/a", "new", "new/a"]));
-    let term = conflict.document()["sides"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["provenance"]["stepId"] == left.as_str())
-        .unwrap();
-    let resolved = conflict
-        .select_term(&ObjectId::parse(term["termId"].as_str().unwrap()).unwrap())
-        .unwrap();
-    assert!(resolved.values[&RepoPath::parse("old").unwrap()].is_none());
-    assert!(
-        resolved.values[&RepoPath::parse("new").unwrap()]
-            .as_ref()
-            .unwrap()
-            .target()
-            .tree_id()
-            .is_some()
-    );
 }
 
 #[test]
 fn proposed_rename_rejects_tampered_or_missing_context_and_bounded_output() {
-    let (mut objects, base, left, right) =
+    let (objects, base, left, right) =
         fixture(&[("b.txt", b"exact\0\xff")], &[("a.txt", b"changed")]);
-    let analysis = analyze_renames(
+    let conflicts = rename_conflicts(
         &objects,
         &base,
         &[left.clone(), right.clone()],
         GraphMergeLimits::default(),
     )
     .unwrap();
-    let conflict = &analysis.conflicts[0];
+    let conflict = &conflicts[0];
     // Even a self-consistent, fully rehashed document is not proof that the
     // declared base really held those bytes at that placement.
     let mut forged = conflict.document().clone();
@@ -401,28 +337,12 @@ fn proposed_rename_rejects_tampered_or_missing_context_and_bounded_output() {
     forged.as_object_mut().unwrap().remove("conflictId");
     forged["conflictId"] = json!(digest("layrs-conflict-v1", &forged).unwrap());
     let parsed = PlannedConflict::from_canonical_bytes(&canonical_json(&forged).unwrap()).unwrap();
-    assert!(
-        parsed
-            .validate_rename_context(&objects, GraphMergeLimits::default())
-            .is_err()
-    );
+    assert!(validate(&objects, &parsed).is_err());
     let mut tampered = conflict.document().clone();
     tampered["sides"][0]["values"].as_array_mut().unwrap().pop();
-    assert!(
-        PlannedRenameConflict::from_canonical_bytes(
-            &canonical_json(&tampered).unwrap(),
-            &objects,
-            GraphMergeLimits::default()
-        )
-        .is_err()
-    );
-    assert!(
-        conflict
-            .select_term(&ObjectId::parse(base.as_str()).unwrap())
-            .is_err()
-    );
+    assert!(PlannedConflict::from_canonical_bytes(&canonical_json(&tampered).unwrap()).is_err());
     assert!(matches!(
-        analyze_renames(
+        rename_conflicts(
             &objects,
             &base,
             &[left.clone(), right.clone()],
@@ -433,8 +353,6 @@ fn proposed_rename_rejects_tampered_or_missing_context_and_bounded_output() {
         ),
         Err(GraphMergeError::Limit(_))
     ));
-    objects.files.remove(&FileId::from_bytes(b"exact\0\xff"));
-    assert!(analyze_renames(&objects, &base, &[left, right], GraphMergeLimits::default()).is_err());
 }
 
 #[test]
@@ -443,9 +361,9 @@ fn case_and_unicode_paths_keep_exact_canonical_identity_on_every_os() {
     for destination in ["A.txt", "é.txt", "É.txt"] {
         let (objects, base, left, right) =
             fixture(&[(destination, b"exact\0\xff")], &[("a.txt", b"modified")]);
-        let analysis =
-            analyze_renames(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
-        let conflict = &analysis.conflicts[0];
+        let conflicts =
+            rename_conflicts(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
+        let conflict = &conflicts[0];
         assert!(
             conflict.document()["placements"]
                 .as_array()
@@ -494,10 +412,13 @@ fn symlink_moves_keep_exact_target_objects_and_do_not_become_files() {
         vec![link("old", modified.id().clone())],
         std::slice::from_ref(&base),
     );
-    let analysis =
-        analyze_renames(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
-    assert_eq!(analysis.exact.len(), 1);
-    let doc = analysis.conflicts[0].document();
+    let conflicts =
+        rename_conflicts(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
+    assert_eq!(
+        roles(&conflicts[0]),
+        [("new", "destination"), ("old", "source")]
+    );
+    let doc = conflicts[0].document();
     for term in doc["bases"]
         .as_array()
         .unwrap()
@@ -512,4 +433,82 @@ fn symlink_moves_keep_exact_target_objects_and_do_not_become_files() {
             );
         }
     }
+}
+
+/// The paths of a conflict, each with its role.
+fn roles(conflict: &PlannedConflict) -> Vec<(&str, &str)> {
+    let placements = conflict.document()["placements"].as_array().unwrap();
+    let mut roles: Vec<_> = placements
+        .iter()
+        .map(|placed| [&placed["path"], &placed["role"]].map(|text| text.as_str().unwrap()))
+        .map(|[path, role]| (path, role))
+        .collect();
+    roles.sort_unstable();
+    roles
+}
+
+/// `base`, with `changed` on one side and only `edited` on the other.
+fn one_sided(
+    objects: &mut MergeObjects,
+    [base, changed]: [Vec<TreeEntry>; 2],
+    limits: GraphMergeLimits,
+) -> MergeResult<GraphMergePlan> {
+    let [before, after] = [b"before".as_slice(), b"after"].map(|b| file(objects, "edited", b));
+    let with = |entries: &[TreeEntry], edited| [entries, &[edited]].concat();
+    let origin = step(objects, with(&base, before.clone()), &[]);
+    let origin = std::slice::from_ref(&origin);
+    let left = step(objects, with(&changed, before), origin);
+    let right = step(objects, with(&base, after), origin);
+    merge(objects, &[left], &[right], policy(), limits)
+}
+
+#[test]
+fn one_of_many_equal_files_moves_beside_the_changes_of_the_other_side() {
+    let mut objects = MergeObjects::default();
+    let mut entries: Vec<_> = (0..4100)
+        .map(|at| file(&mut objects, &format!("empty-{at:04}"), b""))
+        .collect();
+    let base = entries.clone();
+    entries[0] = file(&mut objects, "moved", b"");
+    let merged = one_sided(&mut objects, [base, entries], GraphMergeLimits::default()).unwrap();
+    assert!(merged.conflicts.is_empty());
+}
+
+#[test]
+fn a_moved_folder_counts_in_the_output_only_for_the_trees_it_makes() {
+    let mut objects = MergeObjects::default();
+    let files = (0..64).map(|at| file(&mut objects, &format!("f{at}"), &[at]));
+    let folder = Tree::new(files.collect()).unwrap();
+    let target = TreeEntryTarget::tree(folder.id().clone());
+    objects.trees.insert(folder.id().clone(), folder);
+    let [base, moved] = ["old", "new"].map(|name| {
+        let name = RepoPathComponent::parse(name).unwrap();
+        vec![TreeEntry::new(name, target.clone(), false)]
+    });
+    let limits = GraphMergeLimits {
+        max_output_bytes: 4096,
+        ..GraphMergeLimits::default()
+    };
+    let merged = one_sided(&mut objects, [base, moved], limits).unwrap();
+    assert!(merged.conflicts.is_empty());
+}
+
+#[test]
+fn a_folder_repeated_at_every_level_is_read_once() {
+    let mut objects = MergeObjects::default();
+    let mut folder = vec![file(&mut objects, "added", b"added")];
+    for _ in 0..40 {
+        let tree = Tree::new(folder).unwrap();
+        let target = TreeEntryTarget::tree(tree.id().clone());
+        objects.trees.insert(tree.id().clone(), tree);
+        folder = Vec::from(["one", "two"].map(|name| {
+            let name = RepoPathComponent::parse(name).unwrap();
+            TreeEntry::new(name, target.clone(), false)
+        }));
+    }
+    let base = step(&mut objects, vec![], &[]);
+    let added = step(&mut objects, folder, std::slice::from_ref(&base));
+    let sides = [base.clone(), added];
+    let found = rename_conflicts(&objects, &base, &sides, Default::default());
+    assert_eq!(found, Ok(vec![]));
 }

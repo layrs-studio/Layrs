@@ -1,15 +1,48 @@
 use super::*;
-mod provider_schema;
-mod r2;
-mod r3;
-mod r4;
+mod hot_journal;
+mod interrupted_creation;
+mod other_schema;
 mod recovery;
+mod recovery_binding;
+mod reservations;
+mod restore_destination;
+mod retained_content;
 mod validation_seams;
 use layrs_core::projection::{
     AvailabilityRequest, OfflineOperation, ProjectionSelection, ProjectionVersion,
 };
 use std::io::Write;
 
+fn assert_unchanged_database(actual: &[u8], expected: &[u8]) {
+    assert!(
+        actual == expected,
+        "database bytes changed: expected {} bytes / {}, actual {} bytes / {}",
+        expected.len(),
+        blake3::hash(expected),
+        actual.len(),
+        blake3::hash(actual)
+    );
+}
+struct StopAtMarker;
+impl CreationFaults for StopAtMarker {
+    fn check(&self, point: CreationPoint) -> io::Result<()> {
+        if point == CreationPoint::MarkerDurable {
+            Err(io::Error::other("marker durable"))
+        } else {
+            Ok(())
+        }
+    }
+}
+struct StopRestore;
+impl RestoreFaults for StopRestore {
+    fn check(&self, p: RestorePoint) -> io::Result<()> {
+        if p == RestorePoint::JournalDurable {
+            Err(io::Error::other("journal durable"))
+        } else {
+            Ok(())
+        }
+    }
+}
 fn family(f: &Fixture) -> PartialStoreFamily {
     let root = f.0.join("family");
     fs::create_dir(&root).unwrap();
@@ -151,10 +184,11 @@ fn preparation_is_ready_only_after_exact_content_and_private_claim_acceptance() 
         let store = member(&f, &family, "a", false);
         let req = request(&store, "a.txt");
         assert!(!store.availability(&req).unwrap().available);
-        let intent = store.begin_preparation(&req).unwrap();
+        let intent = store.begin_preparation_at_generation(0, &req).unwrap();
         assert!(
             store
                 .resume_preparation_with_faults(
+                    0,
                     &intent.id,
                     &mut |_, _, out| out.write_all(b"alpha"),
                     &PreparationStop(point)
@@ -171,7 +205,9 @@ fn preparation_is_ready_only_after_exact_content_and_private_claim_acceptance() 
             }
         );
         store
-            .resume_preparation(&intent.id, &mut |_, _, out| out.write_all(b"alpha"))
+            .resume_preparation_at_generation(0, &intent.id, &mut |_, _, out| {
+                out.write_all(b"alpha")
+            })
             .unwrap();
         assert!(store.availability(&req).unwrap().prepared);
         store.fsck().unwrap();
@@ -184,7 +220,7 @@ fn reader_lease_blocks_reclamation_through_final_output_and_released_pin_can_be_
     let store = member(&f, &family, "a", false);
     let req = request(&store, "a.txt");
     let pin = store
-        .prepare_offline(&req, &mut |_, _, out| out.write_all(b"alpha"))
+        .prepare_offline_at_generation(0, &req, &mut |_, _, out| out.write_all(b"alpha"))
         .unwrap();
     store.release_preparation(&pin.id).unwrap();
     struct Inspect<'a> {
@@ -282,9 +318,16 @@ fn conversion_preserves_source_and_exact_import_boundary_with_fresh_first_captur
         let source_root = f.0.join("source");
         fs::create_dir(&source_root).unwrap();
         let (before, after) = hydration();
-        let source = ProjectionStore::create(&source_root, identity(), before).unwrap();
+        let source = ProjectionStore::create_selected(
+            &source_root,
+            identity(),
+            before,
+            ProjectionSelection::All,
+        )
+        .unwrap();
         source.install_projection(0, &after, &mut provide).unwrap();
         fs::write(source_root.join("a.txt"), b"unpublished original").unwrap();
+        fs::write(source_root.join("nested/b.txt"), b"").unwrap();
         let original = source.capture_patch(1).unwrap();
         let source_db = fs::read(source_root.join(".layrs/metadata/projection.sqlite3")).unwrap();
         let source_marker = fs::read(source_root.join(".layrs/FORMAT")).unwrap();
@@ -329,6 +372,11 @@ fn conversion_preserves_source_and_exact_import_boundary_with_fresh_first_captur
             })
             .unwrap();
         assert_eq!(converted.captured_patch(1).unwrap(), original);
+        let mut emptied = Vec::new();
+        converted
+            .write_captured_file(1, &RepoPath::parse("nested/b.txt").unwrap(), &mut emptied)
+            .unwrap();
+        assert!(emptied.is_empty());
         assert!(converted.is_imported_capture(1).unwrap());
         assert!(
             converted
@@ -348,13 +396,49 @@ fn conversion_preserves_source_and_exact_import_boundary_with_fresh_first_captur
     }
 }
 #[test]
+fn conversion_resumes_from_an_exact_copy_that_has_not_its_own_identity_yet() {
+    let f = Fixture::new();
+    let family = family(&f);
+    let (source_root, destination) = (f.0.join("source"), f.0.join("destination"));
+    fs::create_dir(&source_root).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let (before, after) = hydration();
+    let source = ProjectionStore::create_selected(
+        &source_root,
+        identity(),
+        before,
+        ProjectionSelection::All,
+    )
+    .unwrap();
+    source.install_projection(0, &after, &mut provide).unwrap();
+    let id = WorktreeId::parse("worktree:converted").unwrap();
+    let stop = ConversionStop(ConversionPoint::DestinationCreated);
+    assert!(
+        source
+            .convert_into_family_with_faults(&family, &destination, id.clone(), &stop)
+            .is_err()
+    );
+    // What a crash leaves between the copy and the transaction that adopts it.
+    fs::write(
+        family.member_metadata(&id).join("projection.sqlite3"),
+        fs::read(source_root.join(".layrs/metadata/projection.sqlite3")).unwrap(),
+    )
+    .unwrap();
+    assert!(ProjectionStore::open(&destination).is_err());
+    let (converted, _) = source.resume_conversion_into(&destination).unwrap();
+    assert_eq!(converted.identity().worktree_id, id);
+    converted.fsck().unwrap();
+}
+#[test]
 fn imported_terminal_receipt_retains_original_publication_identity() {
     let f = Fixture::new();
     let family = family(&f);
     let root = f.0.join("source");
     fs::create_dir(&root).unwrap();
     let (before, after) = hydration();
-    let source = ProjectionStore::create(&root, identity(), before).unwrap();
+    let source =
+        ProjectionStore::create_selected(&root, identity(), before, ProjectionSelection::All)
+            .unwrap();
     source.install_projection(0, &after, &mut provide).unwrap();
     fs::write(root.join("a.txt"), b"rejected proposal").unwrap();
     let capture = source.capture_patch(1).unwrap();
@@ -395,7 +479,7 @@ fn imported_terminal_receipt_retains_original_publication_identity() {
     );
 }
 #[test]
-fn legacy_marker_does_not_adopt_schema7_or_shared_locator() {
+fn a_checkout_alone_and_a_member_never_open_as_one_another() {
     let f = Fixture::new();
     let family = family(&f);
     let store = member(&f, &family, "a", true);
@@ -403,17 +487,22 @@ fn legacy_marker_does_not_adopt_schema7_or_shared_locator() {
     let marker: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(marker["formatVersion"], 4);
     assert_eq!(marker["minReaderVersion"], 4);
-    let legacy = f.0.join("legacy");
-    fs::create_dir(&legacy).unwrap();
-    let legacy = ProjectionStore::create(&legacy, identity(), snapshot()).unwrap();
-    let c = database::connect(
-        &legacy.root.join(".layrs/metadata/projection.sqlite3"),
-        true,
-    )
-    .unwrap();
-    c.execute_batch("PRAGMA user_version=7;").unwrap();
+    let alone = f.0.join("alone");
+    fs::create_dir(&alone).unwrap();
+    let alone =
+        ProjectionStore::create_selected(&alone, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
+    let c =
+        database::connect(&alone.root.join(".layrs/metadata/projection.sqlite3"), true).unwrap();
+    c.execute_batch(retention::SQL).unwrap();
     drop(c);
-    assert!(ProjectionStore::open(legacy.checkout_root()).is_err());
+    assert!(
+        ProjectionStore::open(alone.checkout_root())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("projection schema mismatch")
+    );
     assert!(!family.usage().unwrap().windows_power_loss_qualified);
 }
 
@@ -447,7 +536,7 @@ fn exact_metadata_resolver_preserves_versions_and_validates_family_binding() {
     assert_eq!(captured_metadata.0.base_step_id, initial.0.base_step_id);
     let mut next = initial.0.clone();
     next.observed_authorization_epoch += 1;
-    store.compare_and_swap(1, &next).unwrap();
+    store.advance_generation(&next).unwrap();
     assert_eq!(store.version_metadata(&base).unwrap(), initial);
     assert_eq!(store.version_metadata(&remote).unwrap(), initial);
     assert_eq!(
@@ -459,11 +548,13 @@ fn exact_metadata_resolver_preserves_versions_and_validates_family_binding() {
         *digest = "wrong".into();
     }
     assert!(store.version_metadata(&wrong).is_err());
-    let legacy = f.0.join("legacy");
-    fs::create_dir(&legacy).unwrap();
-    let legacy = ProjectionStore::create(&legacy, identity(), snapshot()).unwrap();
-    assert!(!legacy.is_shared());
-    assert!(legacy.shared_family().unwrap().is_none());
+    let alone = f.0.join("alone");
+    fs::create_dir(&alone).unwrap();
+    let alone =
+        ProjectionStore::create_selected(&alone, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
+    assert!(!alone.is_shared());
+    assert!(alone.shared_family().unwrap().is_none());
 }
 
 #[test]
@@ -475,7 +566,7 @@ fn generation_bound_preparation_rejects_stale_acceptance_and_resumes_stored_requ
     let intent = store.begin_preparation_at_generation(0, &req).unwrap();
     let mut next = store.state().unwrap().snapshot;
     next.observed_authorization_epoch += 1;
-    store.compare_and_swap(0, &next).unwrap();
+    store.advance_generation(&next).unwrap();
     let before = family.usage().unwrap();
     assert!(matches!(
         store.record_version_observation_at_generation(0, &next, &ProjectionSelection::All),
@@ -578,10 +669,9 @@ fn interrupted_sweep_readmission_cannot_delete_newly_retained_content() {
     let store = member(&f, &family, "a", false);
     let req = request(&store, "a.txt");
     let pin = store
-        .prepare_offline(&req, &mut |_, _, out| out.write_all(b"alpha"))
+        .prepare_offline_at_generation(0, &req, &mut |_, _, out| out.write_all(b"alpha"))
         .unwrap();
     store.release_preparation(&pin.id).unwrap();
-    family.reconcile_retention().unwrap();
     {
         // Reproduce the durable state after sweep's index commit but before
         // unlink (process interruption or a Windows sharing violation).
@@ -591,13 +681,13 @@ fn interrupted_sweep_readmission_cannot_delete_newly_retained_content() {
         tx.execute_batch(
             "INSERT INTO sweep SELECT 'manifests',id,length(payload) FROM manifests;
             INSERT INTO sweep SELECT 'chunks',id,bytes FROM chunks;
-            DELETE FROM manifest_chunks; DELETE FROM manifests; DELETE FROM chunks;",
+            DELETE FROM roots; DELETE FROM manifest_chunks; DELETE FROM manifests; DELETE FROM chunks;",
         )
         .unwrap();
         tx.commit().unwrap();
     }
     store
-        .prepare_offline(&req, &mut |_, _, out| out.write_all(b"alpha"))
+        .prepare_offline_at_generation(0, &req, &mut |_, _, out| out.write_all(b"alpha"))
         .unwrap();
     assert_eq!(family.evict_unretained().unwrap(), 0);
     let mut actual = Vec::new();
@@ -624,7 +714,9 @@ fn preparation_dependencies_follow_operation_and_explicit_acquisition_cancel_rel
             ..read.clone()
         };
         let prepared = store
-            .prepare_offline(&req, &mut |_, _, _| panic!("comparison requires no bytes"))
+            .prepare_offline_at_generation(0, &req, &mut |_, _, _| {
+                panic!("comparison requires no bytes")
+            })
             .unwrap();
         assert_eq!(prepared.status, "ready");
         assert!(store.availability(&req).unwrap().prepared);
@@ -638,21 +730,21 @@ fn preparation_dependencies_follow_operation_and_explicit_acquisition_cancel_rel
         };
         assert!(
             store
-                .begin_preparation(&req)
+                .begin_preparation_at_generation(0, &req)
                 .unwrap_err()
                 .to_string()
                 .contains("offline_preparation_unsupported")
         );
     }
-    let intent = store.begin_preparation(&read).unwrap();
+    let intent = store.begin_preparation_at_generation(0, &read).unwrap();
     let before = family.usage().unwrap().reserved_bytes;
-    family.reconcile_retention().unwrap();
+    family.evict_unretained().unwrap();
     assert_eq!(family.usage().unwrap().reserved_bytes, before);
     store.release_preparation(&intent.id).unwrap();
     assert_eq!(family.usage().unwrap().reserved_bytes, 0);
     assert!(
         store
-            .resume_preparation(&intent.id, &mut |_, _, _| panic!(
+            .resume_preparation_at_generation(0, &intent.id, &mut |_, _, _| panic!(
                 "released preparation must not acquire"
             ))
             .is_err()

@@ -1,5 +1,5 @@
-//! A history longer than the complete admission resolver loads (council s23
-//! review r2). Debug builds lower its bounds (`LAYRS_TEST_HISTORY_LIMIT`):
+//! A history longer than the complete admission resolver loads. Debug builds
+//! lower its bounds (`LAYRS_TEST_HISTORY_LIMIT`):
 //! past them only the bounded resolver can admit a write, and the debug
 //! oracle has no verdict, so this test checks the outcomes directly.
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};

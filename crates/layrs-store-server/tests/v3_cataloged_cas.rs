@@ -1,9 +1,11 @@
-use bytes::Bytes;
 use layrs_core::scm::{
     ObjectId, RepositoryView, SpaceId, StoreId, Timestamp, WorktreeId, WorktreeStatus,
     WorktreeViewState,
 };
-use layrs_store_server::v3::{CasLimits, CatalogedCas, CatalogedFsCas, FsServerCas, V3StoreError};
+use layrs_store_server::v3::{
+    CasLimits, CatalogedFsCas, FsServerCas, PreparedCasObject, ServerCas, V3StoreError,
+    V3StoreResult,
+};
 use layrs_sync::v3::{
     AuthorizationRequestBinding, AuthorizationSnapshot, AuthorizationSnapshotSchemaVersion,
     AuthorizationSubject, ClientId, IdempotencyKey, ObjectKind, PrincipalId,
@@ -80,28 +82,45 @@ async fn filesystem_cataloged_cas(root: &TestDir) -> CatalogedFsCas {
     CatalogedFsCas::new(StoreId::parse("store:fs-cataloged").unwrap(), inner)
 }
 
+fn view_id(view: &RepositoryView) -> ObjectId {
+    ObjectId::parse(view.id().as_str()).unwrap()
+}
+
+async fn store_view(
+    cas: &CatalogedFsCas,
+    view: &RepositoryView,
+) -> V3StoreResult<PreparedCasObject> {
+    let bytes = serde_jcs::to_vec(view).unwrap();
+    cas.store_canonical(ObjectKind::RepositoryView, view_id(view), bytes)
+        .await
+}
+
+async fn store_snapshot(
+    cas: &CatalogedFsCas,
+    kind: ObjectKind,
+    snapshot: &AuthorizationSnapshot,
+) -> V3StoreResult<PreparedCasObject> {
+    let id = snapshot.authorization_snapshot_id.clone();
+    let bytes = serde_jcs::to_vec(snapshot).unwrap();
+    cas.store_canonical(kind, id, bytes).await
+}
+
 #[tokio::test]
 async fn generated_view_and_authorization_snapshot_are_exact_and_replay_stably() {
     let root = TestDir::new();
     let cas = filesystem_cataloged_cas(&root).await;
 
-    let view_bytes = Bytes::from(serde_jcs::to_vec(&server_view()).unwrap());
-    let (left, right) = tokio::join!(
-        cas.prepare_generated(ObjectKind::RepositoryView, view_bytes.clone()),
-        cas.prepare_generated(ObjectKind::RepositoryView, view_bytes.clone())
-    );
+    let view = server_view();
+    let (left, right) = tokio::join!(store_view(&cas, &view), store_view(&cas, &view));
     let left = left.unwrap();
     let right = right.unwrap();
     assert_eq!(left, right);
     assert_eq!(left.store_id, "store:fs-cataloged");
     assert!(left.storage_key.starts_with("objects/repository_view/"));
-    assert_eq!(left.backend_etag, None);
     assert_eq!(cas.verify_existing(&left.descriptor).await.unwrap(), left);
 
     let snapshot = authorization_snapshot();
-    let snapshot_bytes = Bytes::from(serde_jcs::to_vec(&snapshot).unwrap());
-    let prepared = cas
-        .prepare_generated(ObjectKind::AuthorizationSnapshot, snapshot_bytes)
+    let prepared = store_snapshot(&cas, ObjectKind::AuthorizationSnapshot, &snapshot)
         .await
         .unwrap();
     assert_eq!(
@@ -122,17 +141,14 @@ async fn generated_records_reject_non_jcs_identity_kind_and_local_worktrees() {
 
     let pretty = serde_json::to_vec_pretty(&server_view()).unwrap();
     assert!(matches!(
-        cas.prepare_generated(ObjectKind::RepositoryView, Bytes::from(pretty))
+        cas.store_canonical(ObjectKind::RepositoryView, view_id(&server_view()), pretty)
             .await,
         Err(V3StoreError::CorruptObject(_))
     ));
 
-    let snapshot = authorization_snapshot();
-    let snapshot_bytes = Bytes::from(serde_jcs::to_vec(&snapshot).unwrap());
     assert!(matches!(
-        cas.prepare_generated(ObjectKind::Step, snapshot_bytes)
-            .await,
-        Err(V3StoreError::InvalidDescriptor(_))
+        store_snapshot(&cas, ObjectKind::Step, &authorization_snapshot()).await,
+        Err(V3StoreError::CorruptObject(_))
     ));
 
     let worktree = WorktreeViewState::new(
@@ -151,23 +167,15 @@ async fn generated_records_reject_non_jcs_identity_kind_and_local_worktrees() {
     )
     .unwrap();
     assert!(matches!(
-        cas.prepare_generated(
-            ObjectKind::RepositoryView,
-            Bytes::from(serde_jcs::to_vec(&local_view).unwrap())
-        )
-        .await,
+        store_view(&cas, &local_view).await,
         Err(V3StoreError::CorruptObject(_))
     ));
 
     let mut wrong_identity = authorization_snapshot();
     wrong_identity.authorization_snapshot_id = object_id('f');
     assert!(matches!(
-        cas.prepare_generated(
-            ObjectKind::AuthorizationSnapshot,
-            Bytes::from(serde_jcs::to_vec(&wrong_identity).unwrap())
-        )
-        .await,
-        Err(V3StoreError::CorruptObject(_)) | Err(V3StoreError::IdentityMismatch)
+        store_snapshot(&cas, ObjectKind::AuthorizationSnapshot, &wrong_identity).await,
+        Err(V3StoreError::CorruptObject(_))
     ));
 }
 
@@ -175,13 +183,7 @@ async fn generated_records_reject_non_jcs_identity_kind_and_local_worktrees() {
 async fn existing_verification_rejects_kind_digest_length_and_corruption() {
     let root = TestDir::new();
     let cas = filesystem_cataloged_cas(&root).await;
-    let prepared = cas
-        .prepare_generated(
-            ObjectKind::RepositoryView,
-            Bytes::from(serde_jcs::to_vec(&server_view()).unwrap()),
-        )
-        .await
-        .unwrap();
+    let prepared = store_view(&cas, &server_view()).await.unwrap();
 
     let mut wrong_kind = prepared.descriptor.clone();
     wrong_kind.kind = ObjectKind::Step;

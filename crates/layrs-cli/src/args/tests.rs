@@ -10,7 +10,6 @@ fn parses_init_with_name_and_path() {
         Cli {
             globals: GlobalFlags {
                 json: true,
-                no_color: false,
                 space: None,
             },
             command: CliCommand::Init {
@@ -23,15 +22,7 @@ fn parses_init_with_name_and_path() {
 
 #[test]
 fn parses_diff_options() {
-    let cli = parse_args([
-        "diff",
-        "step-123",
-        "--stat",
-        "--window",
-        "20:40",
-        "--no-wrap",
-    ])
-    .expect("parse");
+    let cli = parse_args(["diff", "step-123", "--stat", "--window", "20:40"]).expect("parse");
 
     assert_eq!(
         cli.command,
@@ -43,7 +34,6 @@ fn parses_diff_options() {
                 start: 20,
                 limit: 40
             }),
-            wrap: Some(false),
         }
     );
 }
@@ -73,18 +63,6 @@ fn account_commands_alias_remote() {
 }
 
 #[test]
-fn parses_conflict_continue_and_abort() {
-    assert_eq!(
-        parse_args(["conflict", "continue"]).expect("parse").command,
-        CliCommand::ConflictContinue
-    );
-    assert_eq!(
-        parse_args(["conflict", "abort"]).expect("parse").command,
-        CliCommand::ConflictAbort
-    );
-}
-
-#[test]
 fn parses_compact() {
     let cli = parse_args(["compact"]).expect("parse");
     assert_eq!(cli.command, CliCommand::Compact { resume: false });
@@ -99,11 +77,4 @@ fn parses_compact() {
         CliCommand::Maintenance
     );
     assert!(parse_args(["maintenance", "extra"]).is_err());
-}
-
-#[test]
-fn rejects_conflicting_wrap_flags() {
-    let error = parse_args(["diff", "--wrap", "--no-wrap"]).expect_err("parse should fail");
-
-    assert!(error.message().contains("either --wrap or --no-wrap"));
 }

@@ -1,9 +1,8 @@
-//! Hybrid virtual Rooms (user decision of 5 November 2026): at creation, small
-//! files are written as ordinary files, then converted into hydrated in-sync
-//! placeholders as soon as the provider is connected (CFAPI converts only
-//! under a connected root). Reading them never needs a hydration callback,
-//! whose per-file cost is mostly in Windows (about 1.6 ms of a 1.8 ms first
-//! read, measured on 10,000 files).
+//! Hybrid virtual Rooms: at creation, small files are written as ordinary
+//! files, then converted into hydrated in-sync placeholders as soon as the
+//! provider is connected (CFAPI converts only under a connected root). Reading
+//! them never needs a hydration callback, whose per-file cost is mostly in
+//! Windows (about 1.6 ms of a 1.8 ms first read, measured on 10,000 files).
 //!
 //! Safety of the in-sync mark: each file is created `CREATE_NEW` through a
 //! handle that denies other writers and deleters, filled with bytes the
@@ -199,8 +198,7 @@ pub(super) fn convert(api: &Api, catalog: &Catalog, written: Written) -> Result<
     // Each worker owns the handles it converts and closes each one right
     // after its conversion: closing a new file is where the antivirus scans
     // it, so the closes run in parallel with the conversions instead of all
-    // after them (council s3, D4). Every handle is still held until its own
-    // file is converted.
+    // after them.
     let files: Mutex<Vec<(usize, File)>> = Mutex::new(written.0);
     let count = files.lock().expect("warm files").len();
     let stop = std::sync::atomic::AtomicBool::new(false);

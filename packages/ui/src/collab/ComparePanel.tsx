@@ -61,6 +61,7 @@ export function ComparePanel({
 
   const change = changes?.find((item) => item.path === selected) ?? null;
   const lines = useMemo(() => (change ? diffLines(change) : []), [change]);
+  const stats = useMemo(() => new Map(changes?.map((item) => [item, item.textDiff ? diffStats(diffLines(item)) : null])), [changes]);
 
   if (!before || !after) return <EmptyState compact title="Rien à comparer">Choisissez deux captures.</EmptyState>;
   if (error) {
@@ -84,10 +85,10 @@ export function ComparePanel({
         </p>
         <ul className="collab-rows" aria-label="Fichiers comparés">
           {changes.map((item) => {
-            const stats = item.textDiff ? diffStats(diffLines(item)) : null;
+            const lineStats = stats.get(item);
             return (
               <li key={item.path}>
-                <button type="button" className="collab-row" aria-current={item.path === selected ? "true" : undefined} onClick={() => setSelected(item.path)}>
+                <button type="button" className="collab-row layrs-row-mark" aria-current={item.path === selected ? "true" : undefined} onClick={() => setSelected(item.path)}>
                   <span className={`collab-row__icon collab-status--${item.status}`} aria-hidden>
                     {item.status === "added" ? <FilePlus size={18} /> : item.status === "deleted" ? <FileMinus size={18} /> : <FilePen size={18} />}
                   </span>
@@ -98,10 +99,10 @@ export function ComparePanel({
                       {parentFolder(item.path) ? ` · ${parentFolder(item.path)}` : ""}
                     </span>
                   </span>
-                  {stats && (
-                    <span className="collab-stats" aria-label={`${stats.added} lignes ajoutées, ${stats.removed} lignes supprimées`}>
-                      <span className="collab-added">+{stats.added}</span>
-                      <span className="collab-removed">−{stats.removed}</span>
+                  {lineStats && (
+                    <span className="collab-stats" aria-label={`${lineStats.added} lignes ajoutées, ${lineStats.removed} lignes supprimées`}>
+                      <span className="collab-added">+{lineStats.added}</span>
+                      <span className="collab-removed">−{lineStats.removed}</span>
                     </span>
                   )}
                 </button>

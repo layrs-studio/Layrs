@@ -2,14 +2,18 @@
 //! prepared once; checkout writes still pass the materializer's lock and CAS.
 use super::Result;
 use super::*;
+use crate::native_scm::{
+    references::base_step,
+    worktree_operations::{own_worktree, EDITS_ON_A_CONFLICT},
+};
 use layrs_core::scm::*;
 use layrs_store::scm::{CanonicalObject, EntityRecord, ScmReader};
 use layrs_store_local::scm_v1::{
     self,
-    checkout::{CheckoutLimits, CheckoutReader},
+    checkout::{CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader},
     NativeScmReader,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -41,6 +45,12 @@ enum Target<'a> {
     Step(&'a StepId, Option<&'a str>),
     View(&'a OperationId),
 }
+/// The files a target names, and what the digest of its plan says of it.
+struct Selection {
+    step: StepId,
+    path: Option<RepoPath>,
+    scope: serde_json::Value,
+}
 struct Checked {
     preview: NativeRestorePreview,
     state: WorkspaceState,
@@ -67,199 +77,86 @@ impl NativeWorkspace {
         step: &StepId,
         path: Option<&str>,
         expected: &RestoreExpectation,
-    ) -> Result<StepId> {
+    ) -> Result<RestoredStep> {
         let checked = self.check_restore(Target::Step(step, path))?;
+        let before = base_step(&checked.state)?;
         let source = self.accept_restore_capture(checked, expected, false)?;
-        self.restore_step_from_state(
-            &source,
-            step,
-            path,
-            &scm_v1::materialize::NoMaterializationFaults,
-        )
+        let captured = base_step(&source)?;
+        let faults = &scm_v1::materialize::NoMaterializationFaults;
+        Ok(RestoredStep {
+            step_id: self.restore_step_from_state(&source, step, path, faults)?,
+            captured_step_id: (captured != before).then_some(captured),
+        })
     }
     pub fn restore_operation_guarded(
         &self,
         operation: &OperationId,
         expected: &RestoreExpectation,
-    ) -> Result<OperationId> {
+    ) -> Result<RestoredView> {
         let checked = self.check_restore(Target::View(operation))?;
+        let before = base_step(&checked.state)?;
         let source = self.accept_restore_capture(checked, expected, true)?;
-        self.restore_operation_from_state(&source, operation, OperationKind::Restore)
+        let after = self.view_after(&source, operation)?;
+        self.show_view(&before, &source, after, OperationKind::Restore)
     }
 
     fn check_restore(&self, target: Target<'_>) -> Result<Checked> {
         let base = self.client().capture_base(self.worktree_id())?;
         let state = self.state()?;
-        let (step, path, scope) = match target {
+        let selection = match target {
             Target::Step(step, path) => {
-                let path = path
-                    .map(RepoPath::parse)
-                    .transpose()?
-                    .map(|p| p.as_str().to_owned());
-                (
-                    step.clone(),
-                    path.clone(),
-                    serde_json::json!({"step":step,"path":path}),
-                )
+                let path = path.map(RepoPath::parse).transpose()?;
+                Selection {
+                    step: step.clone(),
+                    scope: serde_json::json!({"step":step,"path":path}),
+                    path,
+                }
             }
-            Target::View(id) => {
-                let store = self.open_store()?;
-                let reader = NativeScmReader::new(&store)?;
-                let operation = reader
-                    .get_operation(id)?
-                    .ok_or(NativeClientError::Missing("target Operation"))?;
-                if operation.space_id() != state.space.id() {
-                    return Err(NativeClientError::InvalidState(
-                        "target Operation belongs to another Space",
-                    ));
-                }
-                let view = reader
-                    .get_repository_view(operation.resulting_view_id())?
-                    .ok_or(NativeClientError::Missing("target View"))?;
-                if view.worktrees().len() != state.view.worktrees().len()
-                    || state
-                        .view
-                        .worktrees()
-                        .iter()
-                        .filter(|w| w.worktree_id() != self.worktree_id())
-                        .any(|w| !view.worktrees().contains(w))
-                {
-                    return Err(NativeClientError::InvalidState(
-                        "restore would affect another Worktree; acquire all leases first",
-                    ));
-                }
-                let step = view
-                    .worktrees()
-                    .iter()
-                    .find(|w| w.worktree_id() == self.worktree_id())
-                    .and_then(|w| w.base_step_id())
-                    .ok_or(NativeClientError::Missing("historical base Step"))?
-                    .clone();
-                (
+            Target::View(operation) => {
+                let (view, step) = self.view_after(&state, operation)?;
+                Selection {
                     step,
-                    None,
-                    serde_json::json!({"operation":id,"view":view.id()}),
-                )
+                    path: None,
+                    scope: serde_json::json!({"operation":operation,"view":view.id()}),
+                }
             }
         };
         let checkout = CheckoutReader::open(
             state.worktree.checkout_root(),
             Some(state.worktree.filesystem_identity()),
         )?;
-        let limits = restore_projection::limits();
-        let limits = CheckoutLimits {
-            max_entries: limits.max_entries,
-            max_depth: limits.max_depth,
-            max_file_bytes: limits.max_file_bytes,
-            max_total_bytes: limits.max_total_bytes,
-        };
-        let (_, snapshot) =
-            self.capture_projection_streaming(&state, restore_projection::limits())?;
+        let snapshot = self.capture_projection_streaming(&state, SnapshotLimits::streaming())?;
         let before = restore_projection::captured(&snapshot)?;
-        let mut after = self.read_step_projection(&step)?;
-        if let Some(path) = &path {
-            let prefix = format!("{path}/");
-            let matches = |p: &str| p == path || p.starts_with(&prefix);
-            after.retain(|e| matches(&e.path));
-            after.extend(before.iter().filter(|e| !matches(&e.path)).cloned());
-            after.sort_by(|a, b| a.path.cmp(&b.path));
-        }
+        let target = self.read_step_projection(&selection.step)?;
+        let after = restore_projection::selected(&before, target, selection.path.as_ref())?;
         scm_v1::checkout::validate_streaming_projection(&after)?;
         // Refuse a damaged target, or a damaged Store copy of a displaced base
         // file, before any automatic capture. Only files the Store does not
         // hold yet are supplied by that capture instead.
-        let captured: BTreeSet<FileId> = {
-            let store = self.open_store()?;
-            let reader = NativeScmReader::new(&store)?;
-            let mut captured = BTreeSet::new();
-            for object in snapshot.objects() {
-                if let CanonicalObject::FileManifest(manifest) = object {
-                    if !reader.file_present_metadata(manifest.file_id())? {
-                        captured.insert(manifest.file_id().clone());
-                    }
-                }
-            }
-            captured
-        };
-        self.verify_changed_content(&before, &after, &captured)?;
+        self.verify_changed_content(&before, &after, &self.files_to_store(&snapshot)?)?;
         let after_tree = scm_v1::checkout::projection_tree_id(&after)?;
-        let union: BTreeSet<_> = before
+        let paths: BTreeSet<_> = before
             .iter()
             .chain(&after)
             .map(|e| e.path.clone())
             .collect();
-        let (physical, _) =
-            checkout.capture_streaming(limits, &union, &mut |_| Ok(()), &mut || Ok(()))?;
-        let before_paths: BTreeSet<_> = before.iter().map(|e| e.path.as_str()).collect();
-        let before_by_path: BTreeMap<_, _> = before
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry))
-            .collect();
-        let mut collisions = physical
-            .iter()
-            .filter(|e| !before_paths.contains(e.path.as_str()))
-            .map(|e| RestoreCollision {
-                path: e.path.clone(),
-                reason: "ignored_untracked_target",
-            })
-            .collect::<Vec<_>>();
-        let mut collision_paths: BTreeSet<_> = collisions
-            .iter()
-            .map(|collision| collision.path.clone())
-            .collect();
-        for path in checkout.untracked_obstructions_projection(&before, &after, limits)? {
-            if collision_paths.insert(path.clone()) {
-                collisions.push(RestoreCollision {
-                    path,
-                    reason: "ignored_untracked_directory_content",
-                });
-            }
-        }
-        for entry in &after {
-            if before_by_path
-                .get(entry.path.as_str())
-                .is_some_and(|old| **old == *entry)
-            {
-                continue;
-            }
-            if !cfg!(target_os = "linux")
-                && matches!(
-                    entry.content,
-                    scm_v1::checkout::CheckoutProjectionContent::Symlink { .. }
-                )
-            {
-                collisions.push(RestoreCollision {
-                    path: entry.path.clone(),
-                    reason: "symlink_materialization_unsupported",
-                });
-            }
-            if cfg!(windows)
-                && matches!(
-                    entry.content,
-                    scm_v1::checkout::CheckoutProjectionContent::File {
-                        executable: true,
-                        ..
-                    }
-                )
-            {
-                collisions.push(RestoreCollision {
-                    path: entry.path.clone(),
-                    reason: "executable_bit_materialization_unsupported",
-                });
-            }
-        }
+        let (physical, _) = checkout.capture_streaming(
+            SnapshotLimits::streaming().into(),
+            &paths,
+            &mut |_| Ok(()),
+            &mut || Ok(()),
+        )?;
+        let collisions = collisions(&checkout, &before, &after, &physical)?;
         // Ignore extra target collisions for this equality, but reject changes
         // to any file participating in the original projection during preview.
-        if physical
-            .iter()
-            .filter(|e| before_paths.contains(e.path.as_str()))
-            .ne(before.iter())
-            || self.client().capture_base(self.worktree_id())? != base
-        {
+        let captured = physical.iter().filter(|e| at(&before, &e.path).is_some());
+        if captured.ne(before.iter()) || self.client().capture_base(self.worktree_id())? != base {
             return Err(NativeClientError::StaleCapture);
         }
-        let digest = canonical_json(&serde_json::json!({"scope":scope,"after":after_tree,
-            "view":state.view.id(),"filesystemIdentity":checkout.identity()}))?;
+        let digest = canonical_json(
+            &serde_json::json!({"scope":selection.scope,"after":after_tree,
+            "view":state.view.id(),"filesystemIdentity":checkout.identity()}),
+        )?;
         let expected = RestoreExpectation {
             operation_id: state.operation.id().clone(),
             worktree_id: self.worktree_id().clone(),
@@ -268,8 +165,8 @@ impl NativeWorkspace {
         };
         Ok(Checked {
             preview: NativeRestorePreview {
-                step_id: step,
-                path,
+                step_id: selection.step,
+                path: selection.path.map(|path| path.to_string()),
                 changes: restore_projection::preview_changes(self, &snapshot, &before, &after)?,
                 collisions,
                 expected,
@@ -278,6 +175,21 @@ impl NativeWorkspace {
             base,
             snapshot,
         })
+    }
+
+    /// The Files of `snapshot` that the Store does not hold yet.
+    fn files_to_store(&self, snapshot: &PreparedSnapshot) -> Result<BTreeSet<FileId>> {
+        let store = self.open_store()?;
+        let reader = NativeScmReader::new(&store)?;
+        let mut files = BTreeSet::new();
+        for object in snapshot.objects() {
+            if let CanonicalObject::FileManifest(manifest) = object {
+                if !reader.file_present_metadata(manifest.file_id())? {
+                    files.insert(manifest.file_id().clone());
+                }
+            }
+        }
+        Ok(files)
     }
 
     fn accept_restore_capture(
@@ -294,16 +206,10 @@ impl NativeWorkspace {
                 "restore has checkout collisions; preserve these paths before retrying",
             ));
         }
-        let worktree = checked
-            .state
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == self.worktree_id())
-            .ok_or(NativeClientError::Missing("current Worktree state"))?;
+        let worktree = own_worktree(&checked.state)?;
         let operation = if allow_conflicted && worktree.status() == WorktreeStatus::Conflicted {
             if worktree.materialized_tree_id() != Some(checked.snapshot.root_tree_id()) {
-                return Err(NativeClientError::StaleCapture);
+                return Err(NativeClientError::InvalidState(EDITS_ON_A_CONFLICT));
             }
             checked.state.operation.id().clone()
         } else {
@@ -338,4 +244,72 @@ impl NativeWorkspace {
         }
         Ok(source)
     }
+}
+
+impl RestoreCollision {
+    fn new(path: &str, reason: &'static str) -> Self {
+        Self {
+            path: path.to_owned(),
+            reason,
+        }
+    }
+}
+
+/// The entry of `path` in a projection, which is sorted.
+fn at<'e>(
+    projection: &'e [CheckoutProjectionEntry],
+    path: &str,
+) -> Option<&'e CheckoutProjectionEntry> {
+    let found = projection.binary_search_by(|entry| entry.path.as_str().cmp(path));
+    found.ok().map(|index| &projection[index])
+}
+
+/// What stands in the folder where only `after` has a file, `physical` being
+/// the files found there, and what this platform cannot write.
+fn collisions(
+    checkout: &CheckoutReader,
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+    physical: &[CheckoutProjectionEntry],
+) -> Result<Vec<RestoreCollision>> {
+    let untracked: BTreeSet<&str> = physical
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .filter(|path| at(before, path).is_none())
+        .collect();
+    let inside = checkout.untracked_obstructions_projection(
+        before,
+        after,
+        SnapshotLimits::streaming().into(),
+    )?;
+    let named = |reason| move |path: &str| RestoreCollision::new(path, reason);
+    let inside = inside.iter().map(String::as_str);
+    let changed = after
+        .iter()
+        .filter(|entry| at(before, &entry.path) != Some(entry));
+    Ok(untracked
+        .iter()
+        .copied()
+        .map(named("ignored_untracked_target"))
+        .chain(
+            inside
+                .filter(|path| !untracked.contains(path))
+                .map(named("ignored_untracked_directory_content")),
+        )
+        .chain(changed.filter_map(unsupported))
+        .collect())
+}
+
+/// Why this platform cannot write `entry`, if it cannot.
+fn unsupported(entry: &CheckoutProjectionEntry) -> Option<RestoreCollision> {
+    let reason = match entry.content {
+        CheckoutProjectionContent::Symlink { .. } if !cfg!(target_os = "linux") => {
+            "symlink_materialization_unsupported"
+        }
+        CheckoutProjectionContent::File {
+            executable: true, ..
+        } if cfg!(windows) => "executable_bit_materialization_unsupported",
+        _ => return None,
+    };
+    Some(RestoreCollision::new(&entry.path, reason))
 }

@@ -1,7 +1,6 @@
 //! Narrow preparation seams: parsed data and schema/identity checks alone never
-//! grant filesystem, provider, history, or readiness authority.
+//! grant filesystem, history, or readiness authority.
 use super::*;
-use rusqlite::params;
 
 fn assert_invalid<T>(result: Result<T>, expected: &str) {
     match result {
@@ -124,7 +123,9 @@ fn pure_marker_parser_preserves_canonical_semantic_and_serde_refusals() {
 #[test]
 fn marker_reader_keeps_existing_size_and_canonical_errors() {
     let f = Fixture::new();
-    let store = ProjectionStore::create(&f.0, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&f.0, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let path = store.checkout_root().join(".layrs/FORMAT");
     let bytes = fs::read(&path).unwrap();
     assert_eq!(
@@ -145,14 +146,14 @@ fn marker_reader_keeps_existing_size_and_canonical_errors() {
     );
 }
 
-fn valid_readonly_prefix(store: &ProjectionStore, version: u32) {
+fn valid_readonly_prefix(store: &ProjectionStore) {
     let path = db_path(store);
     let before = fs::read(&path).unwrap();
     let c = database::connect(&path, false).unwrap();
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        version
+        database::SCHEMA_VERSION
     );
     database::validate_schema_identity(&c, &store.marker).unwrap();
     database::validate(&c, &store.marker).unwrap();
@@ -165,28 +166,31 @@ fn valid_readonly_prefix(store: &ProjectionStore, version: u32) {
 }
 
 #[test]
-fn schema_identity_prefix_preserves_exact_six_seven_and_eight_without_migration() {
-    let legacy_fixture = Fixture::new();
-    let legacy = ProjectionStore::create(&legacy_fixture.0, identity(), snapshot()).unwrap();
-    valid_readonly_prefix(&legacy, 6);
+fn schema_identity_prefix_accepts_a_checkout_alone_and_a_member_without_writes() {
+    let alone_fixture = Fixture::new();
+    let alone = ProjectionStore::create_selected(
+        &alone_fixture.0,
+        identity(),
+        snapshot(),
+        ProjectionSelection::All,
+    )
+    .unwrap();
+    valid_readonly_prefix(&alone);
     let f = Fixture::new();
     let family = family(&f);
     let store = member(&f, &family, "schema-prefix", false);
-    valid_readonly_prefix(&store, 7);
-    store.upgrade_provider_schema(0).unwrap();
-    valid_readonly_prefix(&store, 8);
+    valid_readonly_prefix(&store);
 }
 
 #[test]
-fn schema_identity_prefix_preserves_fingerprint_version_and_schema_budgets() {
+fn schema_identity_prefix_preserves_fingerprint_and_schema_budgets() {
     let f = Fixture::new();
     let family = family(&f);
     let store = member(&f, &family, "schema-refusals", false);
     let mut c = database::connect(&db_path(&store), true).unwrap();
-    for mutation in ["version", "fingerprint", "schema-count", "schema-bytes"] {
+    for mutation in ["fingerprint", "schema-count", "schema-bytes"] {
         let tx = c.transaction().unwrap();
         match mutation {
-            "version" => tx.execute_batch("PRAGMA user_version=99;").unwrap(),
             "fingerprint" => tx
                 .execute_batch("CREATE TABLE unexpected(value BLOB) STRICT;")
                 .unwrap(),
@@ -207,7 +211,7 @@ fn schema_identity_prefix_preserves_fingerprint_version_and_schema_budgets() {
         let expected = if mutation.starts_with("schema-") {
             "projection schema exceeds validation budget"
         } else {
-            "projection schema mismatch; explicit migration required"
+            "projection schema mismatch: the private database is incomplete or altered"
         };
         let changes: u64 = tx
             .query_row("SELECT total_changes()", [], |r| r.get(0))
@@ -274,123 +278,57 @@ fn schema_identity_prefix_refuses_other_private_bindings_and_oversized_identity(
 }
 
 #[test]
-fn provider_rows_pass_only_structure_prefix_and_still_fence_before_data_traversal() {
+fn schema_identity_prefix_ignores_data_that_complete_validation_checks_in_order() {
     let f = Fixture::new();
     let family = family(&f);
-    let store = member(&f, &family, "provider-prefix", false);
-    store.upgrade_provider_schema(0).unwrap();
+    let store = member(&f, &family, "validation-order", false);
     let mut c = database::connect(&db_path(&store), true).unwrap();
-    // Deliberately introduce an FK failure later to test validation ordering.
-    // This test-only connection never commits the altered rows.
+    // Deliberately introduce an FK failure to test validation ordering. This
+    // test-only connection never commits the altered rows.
     c.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
-    for provider_backend in [false, true] {
-        let tx = c.transaction().unwrap();
-        let catalog = FileId::from_bytes(b"structure-only catalog");
-        let record = FileId::from_bytes(b"structure-only mount record");
-        let initial = store.marker.initial_snapshot_digest.clone();
-        let selection_digest: String = tx
-            .query_row(
-                "SELECT digest FROM projection_selections WHERE generation=0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        // SQL-valid evidence is intentionally not a typed canonical provider
-        // document. The extracted prefix must never be mistaken for admission.
-        tx.execute(
-            "INSERT INTO projection_provider_catalogs VALUES(?1,0,?2,?3,?4)",
-            params![
-                catalog.as_str(),
-                initial,
-                selection_digest,
-                b"{}".as_slice()
-            ],
+    let tx = c.transaction().unwrap();
+    let initial = store.marker.initial_snapshot_digest.clone();
+    let selection_digest: String = tx
+        .query_row(
+            "SELECT digest FROM projection_selections WHERE generation=0",
+            [],
+            |r| r.get(0),
         )
         .unwrap();
-        if provider_backend {
-            tx.execute(
-                "INSERT INTO projection_provider_mounts VALUES('test-mount',?1,'allocating',?2,?3)",
-                params![catalog.as_str(), b"{}".as_slice(), record.as_str()],
-            )
-            .unwrap();
-            tx.execute(
-                "UPDATE projection_backend SET backend='provider',mount_id='test-mount'",
-                [],
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r
-                .get::<_, u64>(
-                0
-            ))
-            .unwrap(),
-            0
-        );
-        database::validate_schema_identity(&tx, &store.marker).unwrap();
-        let fence = if provider_backend {
-            "provider backend requires a provider capability"
-        } else {
-            "provider evidence requires a supported typed interpreter"
-        };
-        assert_invalid(database::validate(&tx, &store.marker), fence);
-        let bad = "f".repeat(64);
-        assert_ne!(initial, bad);
-        assert_ne!(selection_digest, bad);
+    let bad = "f".repeat(64);
+    for table in ["projection_snapshots", "projection_selections"] {
         tx.execute(
-            "UPDATE projection_snapshots SET digest=?1 WHERE generation=0",
+            &format!("UPDATE {table} SET digest=?1 WHERE generation=0"),
             [&bad],
         )
         .unwrap();
-        tx.execute(
-            "UPDATE projection_selections SET digest=?1 WHERE generation=0",
-            [&bad],
-        )
-        .unwrap();
-        tx.execute(
-            "UPDATE projection_head SET generation=999 WHERE singleton=1",
-            [],
-        )
-        .unwrap();
-        database::validate_schema_identity(&tx, &store.marker).unwrap();
-        assert_invalid(database::validate(&tx, &store.marker), fence);
-        tx.execute(
-            "UPDATE projection_backend SET backend='ordinary',mount_id=NULL",
-            [],
-        )
-        .unwrap();
-        tx.execute("DELETE FROM projection_provider_mounts", [])
-            .unwrap();
-        tx.execute("DELETE FROM projection_provider_catalogs", [])
-            .unwrap();
-        assert_invalid(
-            database::validate(&tx, &store.marker),
-            "initial projection differs from FORMAT",
-        );
-        tx.execute(
-            "UPDATE projection_snapshots SET digest=?1 WHERE generation=0",
-            [&initial],
-        )
-        .unwrap();
-        assert_invalid(
-            database::validate(&tx, &store.marker),
-            "selection digest mismatch",
-        );
-        tx.execute(
-            "UPDATE projection_selections SET digest=?1 WHERE generation=0",
-            [&selection_digest],
-        )
-        .unwrap();
-        assert_invalid(
-            database::validate(&tx, &store.marker),
-            "projection foreign key corruption",
-        );
-        tx.execute(
-            "UPDATE projection_head SET generation=0 WHERE singleton=1",
-            [],
-        )
-        .unwrap();
-        database::validate(&tx, &store.marker).unwrap();
-        tx.rollback().unwrap();
     }
+    tx.execute(
+        "UPDATE projection_head SET generation=999 WHERE singleton=1",
+        [],
+    )
+    .unwrap();
+    database::validate_schema_identity(&tx, &store.marker).unwrap();
+    for (expected, repair, value) in [
+        (
+            "initial projection differs from FORMAT",
+            "UPDATE projection_snapshots SET digest=?1 WHERE generation=0",
+            initial.as_str(),
+        ),
+        (
+            "selection digest mismatch",
+            "UPDATE projection_selections SET digest=?1 WHERE generation=0",
+            &selection_digest,
+        ),
+        (
+            "projection foreign key corruption",
+            "UPDATE projection_head SET generation=CAST(?1 AS INTEGER) WHERE singleton=1",
+            "0",
+        ),
+    ] {
+        assert_invalid(database::validate(&tx, &store.marker), expected);
+        tx.execute(repair, [value]).unwrap();
+    }
+    database::validate(&tx, &store.marker).unwrap();
+    tx.rollback().unwrap();
 }

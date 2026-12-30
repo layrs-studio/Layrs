@@ -178,6 +178,7 @@ export const recoveryReasons = {
   familyRollback: "Base du stockage partagé à reprendre", worktreeRollback: "Base du Worktree à reprendre",
   initializing: "Initialisation du dossier inachevée", conversion: "Conversion inachevée",
   filesystemOperation: "Opération sur les fichiers à reprendre", publication: "Publication à confirmer",
+  reservation: "Réservation d’une capture interrompue à annuler",
 } as const;
 export type RecoveryReason = keyof typeof recoveryReasons;
 export type RecoveryBinding = { identity: NativeProjectionStatus["identity"]; checkoutIdentity: string; markerDigest: string; databaseIdentity: string; familyMarkerDigest: string | null };
@@ -185,7 +186,7 @@ export type ConversionInspection = ConversionSource & { binding: RecoveryBinding
 export function conversionInspection(value: unknown): ConversionInspection {
   const r = record(value);
   const invalid = () => fail("Inspection locale invalide. Le dossier reste fermé.");
-  if (!r.identity || !r.binding || !r.conversion || !Array.isArray(r.recovery) || r.recovery.length > 6 || new Set(r.recovery).size !== r.recovery.length || !r.recovery.every(v => typeof v === "string" && Object.hasOwn(recoveryReasons, v))) return invalid();
+  if (!r.identity || !r.binding || !r.conversion || !Array.isArray(r.recovery) || new Set(r.recovery).size !== r.recovery.length || !r.recovery.every(v => typeof v === "string" && Object.hasOwn(recoveryReasons, v))) return invalid();
   const identity = record(r.identity), permission = record(r.conversion);
   if (!["storeId", "worktreeId", "spaceId", "origin", "principalId"].every(k => text(identity[k])) || typeof r.shared !== "boolean" || typeof permission.allowed !== "boolean" || (permission.allowed ? r.shared || r.recovery.length > 0 || permission.reason !== null : !text(permission.reason))) return invalid();
   const binding = record(r.binding), boundIdentity = record(binding.identity);
@@ -212,16 +213,11 @@ export function recoveryActionBlocker(inspection: ConversionInspection | null, a
   catch { return "Une inspection valide du dossier est nécessaire avant cette reprise."; }
   if (action === "reservation") {
     if (!source.shared) return "Cette action nécessite un stockage partagé.";
-    if (source.recovery.length) return "Traitez les besoins de reprise signalés avant d’annuler cette réservation.";
+    if (source.recovery.some(r => r !== "reservation")) return "Traitez les autres besoins de reprise signalés avant d’annuler cette réservation.";
   } else {
     if (!source.recovery.includes("filesystemOperation")) return "Aucune opération sur les fichiers à reprendre n’est signalée.";
-    if (source.recovery.some(r => ["familyRollback", "worktreeRollback", "initializing", "conversion"].includes(r))) return "Reprenez les bases, l’initialisation ou la conversion avant cette opération sur les fichiers.";
+    if (source.recovery.some(r => ["familyRollback", "worktreeRollback", "initializing", "conversion"].includes(r))) return "Reprenez les bases ou la conversion avant cette opération sur les fichiers.";
   }
-}
-export function initializationRecoveryRequest(inspection: ConversionInspection) {
-  const { recovery } = conversionInspection(inspection);
-  if (recovery.length !== 1 || recovery[0] !== "initializing") return fail("La reprise de l’initialisation exige de traiter les autres besoins d’abord.");
-  return { action: "resumeInitialization", expected: inspection.binding };
 }
 export function recoveredInspection(reply: unknown, before: ConversionInspection): ConversionInspection {
   const next = conversionInspection(reply);

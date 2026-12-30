@@ -8,7 +8,7 @@ export type EntryAccess = { level: AccessLevel; reason: AccessReason | null; sou
 type Node = { path: string; name: string; directory: boolean; children: Node[] };
 
 /** Builds a tree from flat projection paths; missing parents become folders. */
-export function buildTree(entries: TreeEntry[]): Node[] {
+function buildTree(entries: TreeEntry[]): Node[] {
   const root: Node = { path: "", name: "", directory: true, children: [] };
   const index = new Map<string, Node>([["", root]]);
   const ensure = (path: string, directory: boolean): Node => {
@@ -40,7 +40,7 @@ export const levelIcons: Record<AccessLevel, ReactNode> = {
 };
 const levelText: Record<AccessLevel, string> = { none: "Interdit", read: "Lecture", write: "Écriture" };
 
-export function reasonTag(reason: AccessReason | null): string | null {
+function reasonTag(reason: AccessReason | null): string | null {
   if (!reason) return null;
   switch (reason.kind) {
     case "deny":

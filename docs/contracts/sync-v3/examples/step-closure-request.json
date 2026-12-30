@@ -1,0 +1,13 @@
+{
+  "protocol": "layrs.sync.v3",
+  "type": "stepClosureRequest",
+  "spaceId": "space:demo",
+  "authorizationEpoch": 7,
+  "wantedStepIds": [
+    "blake3:6666666666666666666666666666666666666666666666666666666666666666"
+  ],
+  "heldStepIds": [
+    "blake3:7777777777777777777777777777777777777777777777777777777777777777"
+  ],
+  "receivedObjects": 0
+}

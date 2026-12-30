@@ -32,7 +32,6 @@ pub struct Checkpoint<'a> {
     listing: Listing,
     filter: Option<CaptureFilter>,
     _directories: Vec<File>,
-    root_proof: Option<super::provider_root::ProviderRootGuard>,
 }
 
 impl Session {
@@ -97,8 +96,7 @@ impl Session {
         }
         // The live probes of in-sync placeholders (attribute-only opens, no
         // data access, nothing hydrated) are independent: run them on a few
-        // threads (council r5, D1). Each verdict is used exactly as before;
-        // a refused probe still sends the file to the guarded path.
+        // threads. A refused probe sends the file to the guarded path.
         let mut probed: BTreeMap<String, Option<Inspection>> = BTreeMap::new();
         if live_placeholders && purpose == InspectionPurpose::Capture && trust.is_none() {
             let candidates: Vec<(&RepoPath, &ListedFile)> = paths
@@ -196,11 +194,6 @@ impl Session {
             listing,
             filter,
             _directories: directories,
-            root_proof: self
-                .control
-                .proof()
-                .map(|proof| proof.try_clone())
-                .transpose()?,
         };
         checkpoint.revalidate_namespace()?;
         Ok(checkpoint)
@@ -212,7 +205,7 @@ impl Session {
     fn live_base(&self, path: &RepoPath, listed: &ListedFile) -> Option<Inspection> {
         let probe = fs::open(
             &self.root.root.join(path.as_str()),
-            super::control_directory_io::ALL_SHARING,
+            fs::ALL_SHARING,
             FILE_READ_ATTRIBUTES,
         )
         .ok()?;
@@ -276,7 +269,6 @@ impl Session {
         &self,
         filter: Option<&CaptureFilter>,
     ) -> Result<(Namespace, Listing, Vec<File>)> {
-        self.control.revalidate()?;
         let mut state = BTreeMap::new();
         let mut listing = BTreeMap::new();
         let mut guards = Vec::new();
@@ -320,8 +312,8 @@ impl Session {
                 if path == ".layrs" && self.control.is_some() {
                     let file = fs::open(
                         &self.root.root.join(&path),
-                        super::control_directory_io::ALL_SHARING,
-                        self.control.observer_access(),
+                        fs::ALL_SHARING,
+                        FILE_READ_ATTRIBUTES,
                     )?;
                     if self.is_control(&path, &file)? {
                         budget.verified_control_entry()?;
@@ -379,16 +371,11 @@ impl Session {
             }
         }
         budget.finish(self.control.is_some())?;
-        self.control.revalidate()?;
         Ok((state, listing, guards))
     }
 }
 
 impl Checkpoint<'_> {
-    /// Actual retained V2 proof; legacy checkpoints intentionally return None.
-    pub fn root_guard(&self) -> Option<&super::ProviderRootGuard> {
-        self.root_proof.as_ref()
-    }
     pub(super) fn session(&self) -> &Session {
         self.session
     }
@@ -417,7 +404,7 @@ impl Checkpoint<'_> {
     /// `sentinel` (armed before this checkpoint listed it) proves that
     /// nothing below the root changed since: a new sentinel is armed first,
     /// so that the two leave no gap, then the old one settles. The provider
-    /// checks (root proof, registration) run either way. Any reported change,
+    /// registration checks run either way. Any reported change,
     /// an overflow or no sentinel lists the folder as `revalidate_namespace`.
     /// Returns whether the listing was skipped.
     pub fn revalidate_namespace_watched(
@@ -431,17 +418,11 @@ impl Checkpoint<'_> {
             self.revalidate_namespace()?;
             return Ok(false);
         }
-        if let Some(proof) = &self.root_proof {
-            proof.revalidate()?;
-        }
         self.session.verify_registration()?;
         Ok(true)
     }
 
     pub fn revalidate_namespace(&self) -> Result<()> {
-        if let Some(proof) = &self.root_proof {
-            proof.revalidate()?;
-        }
         self.session.verify_registration()?;
         let (current, listing, _guards) = self.session.guarded_namespace(self.filter.as_ref())?;
         if current != self.namespace {
@@ -475,9 +456,6 @@ impl Checkpoint<'_> {
                 return Err(Error::Busy);
             }
         }
-        if let Some(proof) = &self.root_proof {
-            proof.revalidate()?;
-        }
         Ok(())
     }
 
@@ -501,8 +479,6 @@ impl Checkpoint<'_> {
         };
         let guard = entry._guard.as_ref().ok_or(Error::IdentityMismatch)?;
         if entry.placeholder.is_some() {
-            #[cfg(test)]
-            super::stage2_tests::hydration_call();
             super::api::check("CfHydratePlaceholder(checkpoint)", unsafe {
                 (self.session.api.hydrate)(
                     fs::handle(guard),

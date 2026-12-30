@@ -1,17 +1,32 @@
 //! Transactionally coherent Sync V3 bootstrap projection.
 
-use layrs_core::scm::{ObjectId, RepositoryView, RepositoryViewId, SpaceId, StepId};
+use std::collections::BTreeMap;
+
+use layrs_core::scm::{
+    ObjectId, RepoPath, RepositoryView, RepositoryViewId, SpaceId, StepId, TreeId,
+};
 use layrs_sync::v3::{
     BootstrapType, DecisionId, GateDefinitionId, GateEvaluationId, LayerProjection,
     MarkerProjection, PolicyId, PolicySet, PolicySetProjection, ProductEnvelope, ProductRoot,
     ReleaseProjection, RepositoryViewProjection, SpaceBootstrap, SyncV3Protocol, WeaveLogicalId,
 };
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow};
 
 use super::{
     AuthorizationCheck, AuthorizationTarget, BootstrapCursorIssuer, PgV3Repository,
-    PrincipalContext, V3Action, V3StoreError, V3StoreResult, pg_error, require_allowed,
+    PrincipalContext, V3Action, V3StoreError, V3StoreResult, require_allowed,
 };
+
+macro_rules! authority {
+    ($lock:literal) => {
+        concat!(
+            "SELECT current_repository_view_id,current_repository_view_generation,",
+            "current_policy_set_id,authorization_epoch,next_event_sequence-1 AS watermark ",
+            "FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' ",
+            $lock
+        )
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceAuthority {
@@ -21,6 +36,65 @@ pub struct SpaceAuthority {
     pub policy_set_id: ObjectId,
     pub authorization_epoch: u64,
     pub watermark_sequence: u64,
+}
+
+impl SpaceAuthority {
+    /// The check of `action` on the whole Space, under this authority.
+    pub fn check(&self, principal: &PrincipalContext, action: V3Action) -> AuthorizationCheck {
+        AuthorizationCheck {
+            principal: principal.clone(),
+            action,
+            target: AuthorizationTarget::Space(self.space_id.clone()),
+            policy_set_id: self.policy_set_id.clone(),
+            authorization_epoch: self.authorization_epoch,
+        }
+    }
+
+    /// The check of `action` on a path of the Step `base`, whose Tree is `root`.
+    pub(crate) fn check_path(
+        &self,
+        principal: &PrincipalContext,
+        action: V3Action,
+        (base, root): (&StepId, &TreeId),
+        path: &RepoPath,
+    ) -> AuthorizationCheck {
+        self.check(principal, action)
+            .at(AuthorizationTarget::ScopedPath {
+                space_id: self.space_id.clone(),
+                base_step_id: base.clone(),
+                root_tree_id: root.clone(),
+                repo_path: path.clone(),
+            })
+    }
+
+    /// Refuses once the Space, whose locked row is `space`, has another Policy
+    /// or epoch.
+    pub(crate) fn recheck(&self, space: &PgRow) -> V3StoreResult<()> {
+        if space.get::<&str, _>("current_policy_set_id") != self.policy_set_id.as_str()
+            || space.get::<i64, _>("authorization_epoch") != self.authorization_epoch as i64
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        Ok(())
+    }
+
+    /// Refuses once the Space has another Policy or epoch than in `earlier`.
+    pub(crate) fn require_same_policy(&self, earlier: &SpaceAuthority) -> V3StoreResult<()> {
+        if self.policy_set_id != earlier.policy_set_id
+            || self.authorization_epoch != earlier.authorization_epoch
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        Ok(())
+    }
+
+    /// Whether only events were added since `earlier`.
+    pub(crate) fn is_still(&self, earlier: &SpaceAuthority) -> bool {
+        self == &Self {
+            watermark_sequence: self.watermark_sequence,
+            ..earlier.clone()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -45,17 +119,11 @@ where
         principal: &PrincipalContext,
         space_id: &SpaceId,
     ) -> V3StoreResult<SpaceBootstrap> {
-        let initial = self.load_authority(space_id).await?;
+        let initial = load_authority(self.repository.pool(), space_id).await?;
         let bootstrap_decision = self
             .repository
             .authorizer()
-            .authorize(&AuthorizationCheck {
-                principal: principal.clone(),
-                action: V3Action::Bootstrap,
-                target: AuthorizationTarget::Space(space_id.clone()),
-                policy_set_id: initial.policy_set_id.clone(),
-                authorization_epoch: initial.authorization_epoch,
-            })
+            .authorize(&initial.check(principal, V3Action::Bootstrap))
             .await?;
         let content_access =
             bootstrap_decision
@@ -66,18 +134,7 @@ where
                 });
         require_allowed(bootstrap_decision)?;
 
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
-        let authority = load_authority_in(&mut tx, space_id).await?;
-        if authority.authorization_epoch != initial.authorization_epoch
-            || authority.policy_set_id != initial.policy_set_id
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-
+        let (mut tx, authority) = self.repository.snapshot(&initial).await?;
         let view_jcs: String = sqlx::query_scalar(
             r#"
             SELECT canonical_record_jcs
@@ -88,8 +145,7 @@ where
         .bind(space_id.as_str())
         .bind(authority.repository_view_id.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let view: RepositoryView = parse_jcs(&view_jcs, "RepositoryView")?;
         if view.id() != &authority.repository_view_id || view.space_id() != space_id {
             return Err(V3StoreError::CorruptObject(
@@ -107,8 +163,7 @@ where
         .bind(space_id.as_str())
         .bind(authority.policy_set_id.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let policy_set: PolicySet = parse_jcs(&policy_jcs, "PolicySet")?;
         if policy_set.policy_set_id != authority.policy_set_id
             || policy_set.space_id != *space_id
@@ -121,7 +176,7 @@ where
             ));
         }
 
-        let layers = load_layers(&mut tx, &authority).await?;
+        let layers = load_layers(&mut tx, &authority, &view).await?;
         let markers = load_markers(&mut tx, &authority).await?;
         let releases = load_releases(&mut tx, &authority).await?;
         let policy_roots = load_policy_roots(&mut tx, &authority).await?;
@@ -142,7 +197,7 @@ where
             authority.authorization_epoch,
             authority.watermark_sequence,
         )?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(SpaceBootstrap {
             protocol: SyncV3Protocol::V3,
             message_type: BootstrapType::Bootstrap,
@@ -170,32 +225,32 @@ where
             product_roots,
         })
     }
-
-    pub async fn load_authority(&self, space_id: &SpaceId) -> V3StoreResult<SpaceAuthority> {
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        let authority = load_authority_in(&mut tx, space_id).await?;
-        tx.commit().await.map_err(pg_error)?;
-        Ok(authority)
-    }
 }
 
-async fn load_authority_in(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// The authority of a ready Space.
+pub async fn load_authority(
+    db: impl sqlx::PgExecutor<'_>,
     space_id: &SpaceId,
 ) -> V3StoreResult<SpaceAuthority> {
-    let row = sqlx::query(
-        r#"
-        SELECT current_repository_view_id, current_repository_view_generation,
-               current_policy_set_id, authorization_epoch, next_event_sequence - 1 AS watermark
-        FROM spaces
-        WHERE space_id = $1 AND lifecycle_state = 'ready'
-        "#,
-    )
-    .bind(space_id.as_str())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(pg_error)?
-    .ok_or(V3StoreError::InvalidCapability)?;
+    let space = sqlx::query(authority!("")).bind(space_id.as_str());
+    parse_authority(space_id, space.fetch_optional(db).await?)
+}
+
+/// As `load_authority`, and nothing changes it, nor the account of
+/// `principal`, before the end of `tx`. It locks in the order all writers do.
+/// A row that only names the Space, as a plan does, waits for none of this.
+pub(crate) async fn lock_authority(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: &PrincipalContext,
+    space_id: &SpaceId,
+) -> V3StoreResult<SpaceAuthority> {
+    super::transaction_store::lock_identity(tx, principal, space_id).await?;
+    let space = sqlx::query(authority!("FOR NO KEY UPDATE")).bind(space_id.as_str());
+    parse_authority(space_id, space.fetch_optional(&mut **tx).await?)
+}
+
+fn parse_authority(space_id: &SpaceId, row: Option<PgRow>) -> V3StoreResult<SpaceAuthority> {
+    let row = row.ok_or(V3StoreError::InvalidCapability)?;
     Ok(SpaceAuthority {
         space_id: space_id.clone(),
         repository_view_id: RepositoryViewId::parse(
@@ -216,6 +271,7 @@ async fn load_authority_in(
 async fn load_layers(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     authority: &SpaceAuthority,
+    view: &RepositoryView,
 ) -> V3StoreResult<Vec<LayerProjection>> {
     let rows = sqlx::query(
         r#"
@@ -230,8 +286,9 @@ async fn load_layers(
     )
     .bind(authority.space_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
+    let heads = view.layer_heads().iter();
+    let heads: BTreeMap<_, _> = heads.map(|h| (h.layer_id(), h.step_ids())).collect();
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         let object_id = parse_object_id(&row, "product_object_id")?;
@@ -250,26 +307,7 @@ async fn load_layers(
         if claimed != object_id || record.space_id() != &authority.space_id {
             return Err(V3StoreError::CorruptObject("Layer Product mismatch".into()));
         }
-        let head_rows = sqlx::query_scalar::<_, String>(
-            r#"
-            SELECT step_id FROM repository_view_layer_heads
-            WHERE space_id = $1 AND repository_view_id = $2 AND layer_id = $3
-            ORDER BY step_id COLLATE "C"
-            "#,
-        )
-        .bind(authority.space_id.as_str())
-        .bind(authority.repository_view_id.as_str())
-        .bind(record.id().as_str())
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(pg_error)?;
-        let head_step_ids = head_rows
-            .into_iter()
-            .map(|value| {
-                StepId::parse(value)
-                    .map_err(|_| V3StoreError::CorruptObject("invalid StepId".into()))
-            })
-            .collect::<V3StoreResult<Vec<_>>>()?;
+        let head_step_ids = heads.get(record.id()).map_or(vec![], |ids| ids.to_vec());
         result.push(LayerProjection {
             product_object_id: object_id,
             record,
@@ -295,8 +333,7 @@ async fn load_markers(
     .bind(authority.space_id.as_str())
     .bind(authority.repository_view_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     rows.into_iter()
         .map(|row| {
             let object_id = parse_object_id(&row, "product_object_id")?;
@@ -337,8 +374,7 @@ async fn load_releases(
     .bind(authority.space_id.as_str())
     .bind(authority.repository_view_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     rows.into_iter()
         .map(|row| {
             let object_id = parse_object_id(&row, "product_object_id")?;
@@ -378,8 +414,7 @@ async fn load_policy_roots(
     .bind(authority.space_id.as_str())
     .bind(authority.policy_set_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     rows.into_iter()
         .map(|row| {
             Ok(ProductRoot::Policy {
@@ -406,8 +441,7 @@ async fn load_product_roots(
     )
     .bind(authority.space_id.as_str())
     .fetch_all(&mut **tx)
-    .await
-    .map_err(pg_error)?;
+    .await?;
     rows.into_iter()
         .map(|row| {
             let kind: String = row.get("product_kind");

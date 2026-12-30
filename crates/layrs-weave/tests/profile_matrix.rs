@@ -2,8 +2,8 @@
 //! Same fixed fixture digest on Windows and Linux; receipt host policy digests
 //! deliberately differ because they also pin each platform's worker executable.
 use layrs_lens_sdk::{
-    LensReconcileLabelsContract, LensReconcileRequest, LensReconcileSideContract as Side,
-    sha256_digest,
+    LensReconcileContent, LensReconcileLabelsContract, LensReconcileRequest,
+    LensReconcileSideContract as Side, sha256_digest,
 };
 use layrs_weave::{
     reconciliation::*,
@@ -69,18 +69,25 @@ fn supported_text_code_profiles_preserve_every_variant_and_match_cross_os_golden
             );
             let expected = reconcile_file(&request, policy).unwrap();
             request.lens = wasm_host::manifest(lens).pin().unwrap();
-            let result = host.reconcile(&request, policy).unwrap();
+            let result = host
+                .reconcile(&request, policy, &Default::default())
+                .unwrap();
             assert_eq!(result.outcome, expected.outcome, "{lens:?}/{name}");
-            for (choice, bytes) in [
-                (FileValueChoice::Base, base),
-                (FileValueChoice::Existing, left),
-                (FileValueChoice::Incoming, right),
-            ] {
-                let chosen = result.choose_value(choice);
-                assert_eq!(chosen.exists, bytes.is_some());
-                assert_eq!(chosen.bytes, bytes.unwrap_or_default());
-            }
-            results.push(json!({"lens":request.lens,"fixture":name,"outcome":result.outcome,"base":result.choose_value(FileValueChoice::Base),"existing":result.choose_value(FileValueChoice::Existing),"incoming":result.choose_value(FileValueChoice::Incoming)}));
+            let kept = &result.request;
+            let [base, existing, incoming] = [
+                (&kept.base, base),
+                (&kept.existing, left),
+                (&kept.incoming, right),
+            ]
+            .map(|(side, bytes)| {
+                assert_eq!(side.exists, bytes.is_some());
+                assert_eq!(side.bytes, bytes.unwrap_or_default());
+                LensReconcileContent {
+                    exists: side.exists,
+                    bytes: side.bytes.clone(),
+                }
+            });
+            results.push(json!({"lens":request.lens,"fixture":name,"outcome":result.outcome,"base":base,"existing":existing,"incoming":incoming}));
         }
     }
     let bytes = layrs_core::scm::canonical_json(&json!(results)).unwrap();

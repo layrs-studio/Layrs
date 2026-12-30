@@ -73,23 +73,11 @@ impl Marker {
     pub fn target_step_id(&self) -> &StepId {
         &self.target_step_id
     }
-    pub fn kind(&self) -> MarkerKind {
-        self.kind
-    }
     pub fn name(&self) -> &str {
         &self.name
     }
-    pub fn title(&self) -> &str {
-        &self.title
-    }
-    pub fn notes(&self) -> &str {
-        &self.notes
-    }
     pub fn created_by(&self) -> Option<&ActorId> {
         self.created_by.as_ref()
-    }
-    pub fn created_at(&self) -> &Timestamp {
-        &self.created_at
     }
     pub fn proof_ids(&self) -> &[ProofId] {
         &self.proof_ids
@@ -201,23 +189,11 @@ impl Release {
     pub fn version(&self) -> &str {
         &self.version
     }
-    pub fn title(&self) -> &str {
-        &self.title
-    }
-    pub fn notes(&self) -> &str {
-        &self.notes
-    }
     pub fn created_by(&self) -> Option<&ActorId> {
         self.created_by.as_ref()
     }
-    pub fn created_at(&self) -> &Timestamp {
-        &self.created_at
-    }
     pub fn proof_ids(&self) -> &[ProofId] {
         &self.proof_ids
-    }
-    pub fn metadata(&self) -> &Metadata {
-        &self.metadata
     }
 }
 #[derive(Deserialize)]
@@ -318,9 +294,6 @@ impl ReleasePublication {
     }
     pub fn published_at(&self) -> &Timestamp {
         &self.published_at
-    }
-    pub fn metadata(&self) -> &Metadata {
-        &self.metadata
     }
 }
 #[derive(Deserialize)]

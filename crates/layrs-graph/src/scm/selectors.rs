@@ -223,10 +223,6 @@ impl<'a> SelectorSnapshot<'a> {
         Ok(snapshot)
     }
 
-    pub fn view(&self) -> &RepositoryView {
-        self.view
-    }
-
     pub fn resolve(&self, selector: &StepSelector) -> Result<StepId, SelectorError> {
         match selector {
             StepSelector::Step(id) => {

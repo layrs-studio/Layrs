@@ -15,7 +15,7 @@ const sections: { id: Section; label: string; icon: ReactNode }[] = [
 ];
 
 /**
- * P21 · Administration de l’instance. Shown only when `whoami` reports an
+ * Administration de l’instance. Shown only when `whoami` reports an
  * instance administrator; every endpoint rechecks it on the server.
  */
 export function AdminPage({ section }: { section?: string }) {

@@ -198,13 +198,3 @@ async function tokenDigest(token: string) {
     return null;
   }
 }
-
-/** Human message for an error thrown by `api`. */
-export function describeError(error: unknown) {
-  if (error instanceof ApiError) {
-    if (error.status === 403) return "Vous n’avez pas accès à cette ressource.";
-    if (error.status === 404) return "Élément introuvable ou inaccessible.";
-    return error.message;
-  }
-  return error instanceof Error ? error.message : String(error);
-}

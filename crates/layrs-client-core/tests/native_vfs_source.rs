@@ -1,3 +1,6 @@
+mod stored_object;
+mod temp_dir;
+
 use layrs_client_core::native_scm::{
     MutationStamp, NativeWorkspace, VerifiedVfsSnapshot, VerifiedVfsSnapshotBinding,
 };
@@ -8,10 +11,11 @@ use layrs_vfs::{Cancellation, SnapshotSource};
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
     sync::{mpsc, Arc},
     time::Duration,
 };
+use stored_object::stored_object;
+use temp_dir::TempDir;
 
 fn current_step(workspace: &NativeWorkspace) -> StepId {
     workspace
@@ -25,24 +29,6 @@ fn current_step(workspace: &NativeWorkspace) -> StepId {
         .base_step_id()
         .unwrap()
         .clone()
-}
-
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("layrs-vfs-source-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("retained {}", self.0.display());
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
 }
 
 #[derive(Default)]
@@ -155,8 +141,7 @@ fn publish_canonical_trees(
         .map(|object| SpaceObjectAdmission::new(state.space.id().clone(), object.object_id()))
         .collect();
     let mut repository = NativeScmRepository::new(workspace.store_root())
-        .with_store_identity(workspace.store_identity())
-        .with_metadata_identity(workspace.metadata_identity())
+        .with_identities(workspace.store_identity(), workspace.metadata_identity())
         .with_store_id(state.worktree.store_id().clone());
     let current = repository
         .current_repository_view(state.space.id())
@@ -222,7 +207,7 @@ fn unrepresentable_trees_are_refused_before_vfs_creation_or_source_reopen() {
         "mixed-tombstone-directory",
         "executable-directory",
     ] {
-        let fixture = Fixture::new();
+        let fixture = TempDir::new("vfs-source");
         let workspace =
             NativeWorkspace::initialize(&fixture.0, "Exact unsupported VFS source").unwrap();
         let mut graph = CanonicalTrees::default();
@@ -311,7 +296,7 @@ fn unrepresentable_trees_are_refused_before_vfs_creation_or_source_reopen() {
         }
         #[cfg(windows)]
         {
-            let destination = Fixture::new(); // A sibling, outside the ordinary Worktree.
+            let destination = TempDir::new("vfs-source"); // A sibling, outside the ordinary Worktree.
             let store = workspace.open_store().unwrap();
             layrs_store_local::scm_v1::worktrees::validate_secondary_root(&store, &destination.0)
                 .unwrap();
@@ -374,7 +359,7 @@ fn unrepresentable_trees_are_refused_before_vfs_creation_or_source_reopen() {
 #[test]
 fn canonical_empty_root_and_nonempty_directory_aliases_remain_supported() {
     for case in ["empty-root", "nonempty-aliases"] {
-        let fixture = Fixture::new();
+        let fixture = TempDir::new("vfs-source");
         let workspace = NativeWorkspace::initialize(&fixture.0, "Supported VFS metadata").unwrap();
         let mut graph = CanonicalTrees::default();
         let root = match case {
@@ -411,7 +396,7 @@ fn canonical_empty_root_and_nonempty_directory_aliases_remain_supported() {
 
 #[test]
 fn exact_source_reads_only_intersecting_chunks_and_survives_worktree_advance() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     let content: Vec<u8> = (0..2_300_000)
         .map(|n| ((n * 31 + n / 67) % 251) as u8)
         .collect();
@@ -464,7 +449,7 @@ fn exact_source_reads_only_intersecting_chunks_and_survives_worktree_advance() {
 
 #[test]
 fn invalid_ranges_missing_files_and_cancellation_never_succeed() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     fs::write(fixture.0.join("file"), b"base").unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "VFS bounds").unwrap();
     let marker = workspace.create_marker("base", "").unwrap();
@@ -493,8 +478,8 @@ fn invalid_ranges_missing_files_and_cancellation_never_succeed() {
 
 #[test]
 fn source_rejects_another_store_step_and_unsupported_namespace_before_mount() {
-    let a = Fixture::new();
-    let b = Fixture::new();
+    let a = TempDir::new("vfs-source");
+    let b = TempDir::new("vfs-source");
     fs::write(a.0.join("ascii"), b"a").unwrap();
     fs::write(b.0.join("accent-é"), b"b").unwrap();
     let first = NativeWorkspace::initialize(&a.0, "A").unwrap();
@@ -516,7 +501,7 @@ fn source_rejects_another_store_step_and_unsupported_namespace_before_mount() {
 
 #[test]
 fn corruption_after_preparation_is_not_served_as_verified_content() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     let content = b"original asset";
     fs::write(fixture.0.join("asset.bin"), content).unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "Corruption").unwrap();
@@ -527,24 +512,13 @@ fn corruption_after_preparation_is_not_served_as_verified_content() {
         &Cancellation::default(),
     )
     .unwrap();
-    let chunk = stored_chunk(workspace.store_root(), content);
-    let path = {
-        let store = workspace.open_store().unwrap();
-        layrs_store_local::scm_v1::cas::NativeCas::open(&store)
-            .unwrap()
-            .object_path(&layrs_store::scm::StoreObjectId::ChunkRaw(
-                chunk.id().clone(),
-            ))
-            .unwrap()
-    };
-    // Same length corruption must fail canonical verification, not merely a size check.
-    let compact_pack = damage_compact_object(
+    let chunk = Chunk::whole(content.to_vec()).unwrap();
+    let stored = stored_object(
         workspace.store_root(),
-        &layrs_store::scm::StoreObjectId::ChunkRaw(chunk.id().clone()),
+        &StoreObjectId::ChunkRaw(chunk.id().clone()),
     );
-    if compact_pack.is_none() {
-        fs::write(&path, vec![b'!'; content.len()]).unwrap();
-    }
+    // Same length corruption must fail canonical verification, not merely a size check.
+    stored.flip_stored_byte().unwrap();
     assert!(source
         .read_exact_at(
             &FileId::from_bytes(content),
@@ -553,12 +527,7 @@ fn corruption_after_preparation_is_not_served_as_verified_content() {
             &Cancellation::default()
         )
         .is_err());
-    // Preserve the corrupt object as evidence while making its canonical path missing
-    // (format 6: the registered pack holding it).
-    match &compact_pack {
-        Some(location) => location.remove_stored_copy().unwrap(),
-        None => fs::rename(&path, path.with_extension("missing-test")).unwrap(),
-    }
+    stored.remove_stored_copy().unwrap();
     assert!(source
         .read_exact_at(
             &FileId::from_bytes(content),
@@ -571,7 +540,7 @@ fn corruption_after_preparation_is_not_served_as_verified_content() {
 
 #[test]
 fn range_read_waits_for_concurrent_writer_and_can_cancel_while_waiting() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     fs::write(fixture.0.join("file"), b"base").unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "Contended source").unwrap();
     let source = Arc::new(
@@ -636,7 +605,7 @@ fn prepared_source_and_serialized_binding_reject_store_replacement() {
             }
         }
     }
-    let fixture = Fixture::new();
+    let fixture = TempDir::new("vfs-source");
     fs::write(fixture.0.join("file"), b"base").unwrap();
     let workspace = NativeWorkspace::initialize(&fixture.0, "Bound source").unwrap();
     let source = VerifiedVfsSnapshot::prepare(
@@ -659,41 +628,4 @@ fn prepared_source_and_serialized_binding_reject_store_replacement() {
             &Cancellation::default()
         )
         .is_err());
-}
-
-/// Format 6 (ADR 0028) stores objects in compressed pack v2 blocks rather
-/// than one loose file each: this damages `object`'s stored bytes by
-/// flipping one byte of the block that holds it (every record of that block
-/// then fails verification) and returns that pack. `None` for other formats,
-/// whose tests damage the loose file as before.
-/// The chunk a Store keeps for small `content`: one `whole` chunk named by
-/// its FileId in format 7 (council s13 Q5), else its v1 chunk.
-fn stored_chunk(store_root: &std::path::Path, content: &[u8]) -> layrs_core::scm::Chunk {
-    if layrs_store_local::scm_v1::open(store_root)
-        .unwrap()
-        .whole_files()
-    {
-        layrs_core::scm::Chunk::whole(content.to_vec()).unwrap()
-    } else {
-        layrs_core::scm::Chunk::new(content.to_vec()).unwrap()
-    }
-}
-
-fn damage_compact_object(
-    store_root: &std::path::Path,
-    object: &layrs_store::scm::StoreObjectId,
-) -> Option<layrs_store_local::scm_v1::CasLocation> {
-    let store = layrs_store_local::scm_v1::open(store_root).unwrap();
-    if store.format_version() < layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION {
-        return None;
-    }
-    let location = layrs_store_local::scm_v1::NativeCas::open(&store)
-        .unwrap()
-        .locate(object)
-        .unwrap()
-        .unwrap();
-    drop(store);
-    // A pack file or an inline pack image (council s7 Q1).
-    location.flip_stored_byte().unwrap();
-    Some(location)
 }

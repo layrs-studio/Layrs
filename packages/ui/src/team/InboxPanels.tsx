@@ -1,29 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Activity, Check, ExternalLink, Mail } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState, Loading } from "../components/Feedback";
+import { RelativeTime } from "../components/RelativeTime";
 import { useToast } from "../components/Toast";
-import { ago, when } from "./time";
+import { normalizeTime, when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { invitationStatus } from "./InvitationsPanel";
+import { PanelError } from "./PanelError";
 import { eventLabels, memberRoles, type Invitation, type InvitationPage, type NoticePage, type Notice, type TeamTransport } from "./types";
 import { useTask } from "./useTask";
 import { validReviewContext } from "../native-review-context";
 
-/** P18 · Invitations received by this account, across projects. */
+/** Invitations received by this account, across projects. */
 export function InvitationInbox({
   scope,
   administration,
   projectName,
   onOpenProject,
-  onDecided,
 }: {
   scope: string;
   /** Instance-level transport (no project needed). */
   administration: TeamTransport;
   projectName: (spaceId: string) => string | undefined;
   onOpenProject: (spaceId: string) => void;
-  onDecided?: (invitation: Invitation) => void;
 }) {
   const task = useTask(scope);
   const toast = useToast();
@@ -31,26 +31,20 @@ export function InvitationInbox({
   const [next, setNext] = useState<number | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
 
-  const load = useCallback(
-    (after: number | null = null) =>
-      task.run("load", async (live) => {
-        const page = await administration<InvitationPage>({ action: "invitationInbox", after: after ?? 0 });
-        if (!live()) return;
-        setItems((current) => (after ? [...(current ?? []), ...page.invitations] : page.invitations));
-        setNext(page.nextAfter);
-      }, "Vos invitations n’ont pas pu être lues."),
-    [administration, task],
-  );
-  const loader = useRef(load);
-  loader.current = load;
+  const load = (after: number | null = null) =>
+    task.run("load", async (live) => {
+      const page = await administration<InvitationPage>({ action: "invitationInbox", after: after ?? 0 });
+      if (!live()) return;
+      setItems((current) => (after ? [...(current ?? []), ...page.invitations] : page.invitations));
+      setNext(page.nextAfter);
+    }, "Vos invitations n’ont pas pu être lues.");
   useEffect(() => {
-    void loader.current();
+    void load();
   }, [scope]);
 
   const name = (item: Invitation) => projectName(item.spaceId) ?? `Projet ${item.spaceId.replace(/^space:/, "").slice(0, 8)}…`;
   async function decide(item: Invitation, decision: "accept" | "reject") {
     await administration<Invitation>({ action: "decideInvitation", invitation: item.invitationId, decision });
-    onDecided?.(item);
     if (decision === "accept")
       toast.show({
         tone: "success",
@@ -65,9 +59,9 @@ export function InvitationInbox({
   const others = (items ?? []).filter((item) => item.state !== "pending");
   return (
     <div className="team-panel team-panel--narrow">
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!items && load} />
       {!items ? (
-        <Loading label="Lecture des invitations…" />
+        !task.error && <Loading label="Lecture des invitations…" />
       ) : !items.length ? (
         <EmptyState icon={<Mail size={22} />} title="Aucune invitation">
           Quand un administrateur vous invite à un projet, l’invitation apparaît ici. Aucun courriel n’est envoyé.
@@ -171,20 +165,18 @@ export function InvitationInbox({
   );
 }
 
-/** P18 · Activity of the selected project, marked read after server confirmation. */
+/** Activity of the selected project, marked read after server confirmation. */
 export function ProjectActivity({
   scope,
   administration,
   projectName,
   onOpenReview,
-  describeActor,
 }: {
   scope: string;
   /** Transport bound to the selected project. */
   administration: TeamTransport;
   projectName: string;
   onOpenReview?: (context: { reviewId: string; version: number }) => void;
-  describeActor?: (principalId: string) => string | undefined;
 }) {
   const task = useTask(scope);
   const [items, setItems] = useState<Notice[] | null>(null);
@@ -192,23 +184,18 @@ export function ProjectActivity({
   const [more, setMore] = useState(false);
   const [lastRead, setLastRead] = useState(0);
 
-  const load = useCallback(
-    (after = 0) =>
-      task.run("load", async (live) => {
-        const page = await administration<NoticePage>({ action: "notifications", after });
-        if (!live()) return;
-        setItems((current) => (after ? [...(current ?? []), ...page.notifications.filter((item) => !(current ?? []).some((known) => known.sequence === item.sequence))] : page.notifications));
-        setNext(page.nextAfter);
-        setMore(page.hasMore);
-        setLastRead(page.lastReadSequence);
-      }, "L’activité du projet n’a pas pu être lue."),
-    [administration, task],
-  );
-  const loader = useRef(load);
-  loader.current = load;
+  const load = (after = 0) =>
+    task.run("load", async (live) => {
+      const page = await administration<NoticePage>({ action: "notifications", after });
+      if (!live()) return;
+      setItems((current) => (after ? [...(current ?? []), ...page.notifications.filter((item) => !(current ?? []).some((known) => known.sequence === item.sequence))] : page.notifications));
+      setNext(page.nextAfter);
+      setMore(page.hasMore);
+      setLastRead(page.lastReadSequence);
+    }, "L’activité du projet n’a pas pu être lue.");
   useEffect(() => {
     setItems(null);
-    void loader.current();
+    void load();
   }, [scope]);
 
   const unread = (items ?? []).filter((item) => item.sequence > lastRead).length;
@@ -233,9 +220,9 @@ export function ProjectActivity({
           Marquer comme lus
         </Button>
       </div>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!items && load} />
       {!items ? (
-        <Loading label="Lecture de l’activité…" />
+        !task.error && <Loading label="Lecture de l’activité…" />
       ) : !items.length ? (
         <EmptyState icon={<Activity size={22} />} title="Aucun événement">
           Les revues, validations et changements d’accès de ce projet apparaîtront ici.
@@ -244,7 +231,6 @@ export function ProjectActivity({
         <ul className="team-list" aria-label={`Activité de ${projectName}`}>
           {ordered.map((item) => {
             const fresh = item.sequence > lastRead;
-            const actor = item.actorPrincipalId ? describeActor?.(item.actorPrincipalId) : undefined;
             return (
               <li key={item.sequence} className={["team-row", fresh && "team-row--unread"].filter(Boolean).join(" ")}>
                 <Activity aria-hidden size={18} />
@@ -253,10 +239,7 @@ export function ProjectActivity({
                     {eventLabels[item.kind] ?? item.kind}
                     {fresh && <Badge tone="accent">Non lu</Badge>}
                   </p>
-                  <p className="team-row__meta">
-                    {ago(item.createdAt)}
-                    {actor && ` · ${actor}`}
-                  </p>
+                  <p className="team-row__meta">{item.createdAt ? <RelativeTime value={normalizeTime(item.createdAt)} /> : "—"}</p>
                 </div>
                 {validReviewContext(item.reviewContext) && onOpenReview && (
                   <div className="team-row__aside">

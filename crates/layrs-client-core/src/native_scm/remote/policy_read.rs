@@ -145,7 +145,8 @@ impl NativeRemote {
                 &record.rules_object_id,
             )?;
             let rules = checked_rules(&bytes)?;
-            if evidence_id(&bytes)? != record.rules_object_id || serde_jcs::to_vec(&rules)? != bytes
+            if evidence_object_id(&bytes) != record.rules_object_id
+                || serde_jcs::to_vec(&rules)? != bytes
             {
                 return Err(invalid());
             }

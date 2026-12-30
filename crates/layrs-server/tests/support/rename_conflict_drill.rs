@@ -1,8 +1,9 @@
 #[path = "rename_conflict_adversarial.rs"]
 mod adversarial;
+use crate::endpoint::{Endpoint, applied};
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
 use layrs_core::scm::{ConflictId, ObjectId};
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use layrs_weave::reconciliation::*;
 use std::{
     collections::BTreeMap,
@@ -10,14 +11,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub fn run(
-    remote: &NativeRemote,
-    root: &Path,
-    origin: &str,
-    token: &str,
-    ca: &str,
-    lose_response: &AtomicBool,
-) {
+pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose_response: &AtomicBool) {
     let aroot = root.join("rename-author");
     let broot = root.join("rename-reader");
     std::fs::create_dir(&aroot).unwrap();
@@ -76,7 +70,7 @@ pub fn run(
         .clone();
     assert_eq!(doc["placements"].as_array().unwrap().len(), 4);
     assert!(!a.accept_merge(&preview).unwrap().materialized);
-    let provision = remote.provision(&a, "rename-sync", "rename").unwrap();
+    let provision = remote.provision(&a, "rename-sync", "rename", None).unwrap();
     lose_response.store(true, Ordering::SeqCst);
     assert!(matches!(
         remote.publish(&a, LayerMutationMode::Advance),
@@ -86,14 +80,8 @@ pub fn run(
         serde_json::from_slice(&std::fs::read(a.store_root().join("native-remote.json")).unwrap())
             .unwrap();
     let seed = serde_json::from_value(journal["pending"].clone()).unwrap();
-    let published = remote.publish(&a, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        published.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        published.rejections
-    );
-    adversarial::run(remote, origin, token, ca, &seed, &doc);
+    applied(remote.publish(&a, LayerMutationMode::Advance));
+    adversarial::run(remote, server, &seed, &doc);
     let b = remote
         .clone_into(&broot, &provision.space_id, "rename clone")
         .unwrap();
@@ -124,13 +112,7 @@ pub fn run(
         [0, 255, 10, 13]
     );
     assert!(!broot.join("old/file.bin").exists());
-    let published = remote.publish(&b, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        published.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        published.rejections
-    );
+    applied(remote.publish(&b, LayerMutationMode::Advance));
     assert!(remote.receive(&a).unwrap().materialized);
     assert_eq!(
         std::fs::read(aroot.join("new/file.bin")).unwrap(),

@@ -127,9 +127,8 @@ async fn rejected(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    app: &Router,
-    admin: &str,
-    identity: &PgIdentity,
+    admin: &Api,
+    eve: &Api,
     repository: &PgV3Repository,
     facade: &ProductionV3Facade,
     principal: &AuthenticatedPrincipal,
@@ -138,13 +137,7 @@ pub async fn run(
     let provision = facade
         .provision_space(
             principal,
-            ProvisionSpaceRequest {
-                context_id: None,
-                workspace_slug: "team".into(),
-                space_slug: "choose-heads".into(),
-                name: "Choose exact heads".into(),
-                initial_layer: None,
-            },
+            new_space("team", "choose-heads", "Choose exact heads"),
         )
         .await
         .unwrap();
@@ -206,25 +199,14 @@ pub async fn run(
         "{:?}",
         seeded.receipt().rejections
     );
-    let session = identity
-        .login(layrs_server::identity::Credentials {
-            login: "teams-eve@example.com".into(),
-            password: "teams eve strong password phrase".into(),
-        })
+    let member = facade.authenticate_bearer(eve.token()).await.unwrap();
+    admin
+        .post(
+            &format!("{base}/members"),
+            json!({"principalId":member.principal_id,"role":"member"}),
+        )
         .await
-        .unwrap();
-    let member = facade
-        .authenticate_bearer(&session.access_token)
-        .await
-        .unwrap();
-    ok(
-        app,
-        "POST",
-        &format!("{base}/members"),
-        admin,
-        json!({"principalId":member.principal_id,"role":"member"}),
-    )
-    .await;
+        .ok();
     let current = facade.bootstrap(principal, space).await.unwrap();
     let member_actor: String =
         sqlx::query_scalar("SELECT actor_id FROM principals WHERE principal_id=$1")
@@ -419,7 +401,7 @@ pub async fn run(
     let current_heads = current.current_repository_view.record.layer_heads()[0]
         .step_ids()
         .to_vec();
-    ok(app,"PUT",&format!("{base}/layers/{}/protection",provision.layer_id),admin,json!({"minimumApprovals":1,"allowSelfApproval":false,"rejectConflicts":true,"recipe":null,"trustedRunnerPrincipalIds":[],"maximumProofAgeSeconds":3600})).await;
+    admin.put(&format!("{base}/layers/{}/protection",provision.layer_id), json!({"minimumApprovals":1,"allowSelfApproval":false,"rejectConflicts":true,"recipe":null,"trustedRunnerPrincipalIds":[],"maximumProofAgeSeconds":3600})).await.ok();
     let current = facade.bootstrap(principal, space).await.unwrap();
     rejected(
         facade,

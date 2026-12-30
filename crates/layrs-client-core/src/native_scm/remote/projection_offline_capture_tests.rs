@@ -41,9 +41,7 @@ fn prepare_from_anchored_base(f: &Fixture, store: &ProjectionStore, patch: &Capt
     };
     let snapshot = store.version_metadata(&base).unwrap().0;
     let state = store.state().unwrap();
-    store
-        .compare_and_swap(state.generation, &state.snapshot)
-        .unwrap();
+    store.advance_generation(&state.snapshot).unwrap();
     let generation = store.state().unwrap().generation;
     assert_ne!(generation, patch.projection_generation);
     {
@@ -133,7 +131,11 @@ fn capture_unchanged_cold_path_acquires_exact_base_without_fetching_replacement(
     assert_eq!(patch.changes.len(), 1);
     assert_eq!(patch.changes[0].path, path("allowed.txt"));
     prepare_from_anchored_base(&f, &store, &patch);
-    assert!(!store.selection().unwrap().includes(&path("excluded.txt")));
+    assert!(!store
+        .state_with_selection()
+        .unwrap()
+        .1
+        .includes(&path("excluded.txt")));
 }
 
 #[test]
@@ -151,7 +153,13 @@ fn imported_capture_unchanged_path_uses_copied_generation_and_preserves_source_i
             principal_id: server.base.principal_id.to_string(),
         }
     };
-    let source = ProjectionStore::create(&source_root, identity.clone(), f.snapshot()).unwrap();
+    let source = ProjectionStore::create_selected(
+        &source_root,
+        identity.clone(),
+        f.snapshot(),
+        ProjectionSelection::All,
+    )
+    .unwrap();
     hydrate(&source);
     std::fs::write(source_root.join("allowed.txt"), EDITED).unwrap();
     let patch = source.capture_patch(1).unwrap();

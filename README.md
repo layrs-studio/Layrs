@@ -64,7 +64,7 @@ layrs diff
 layrs step
 layrs timeline
 layrs layer create Feature
-layrs layer use Main
+layrs layer use main
 layrs compact
 ```
 

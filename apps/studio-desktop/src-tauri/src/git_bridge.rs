@@ -2,9 +2,9 @@
 //! session objects; a renderer cannot assert that a different target was reviewed.
 use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_git_bridge::{
-    export_workspace_reviewed, prepare_git_scan_checkpoint, resume_export_workspace_reviewed,
-    resume_git_scan_checkpoint, review_export_destination, ExpectedBridgeState, ExportDestination,
-    ExportMode, GitBridgeLimits, ImportPlan, ImportSelection,
+    export_workspace_reviewed, prepare_git_scan_checkpoint, resume_git_scan_checkpoint,
+    review_export_destination, ExpectedBridgeState, ExportDestination, ExportMode, GitBridgeLimits,
+    ImportPlan, ImportSelection,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -216,7 +216,7 @@ pub fn execute(
             Ok(json!({"import":outcome,"report":report(&plan),"target":target(&review.expected)}))
         }
         GitBridgeAction::ReviewExport { destination, mode } => {
-            let mode = mode.validated(limits).map_err(error)?;
+            let mode = mode.validated().map_err(error)?;
             let destination =
                 review_export_destination(absolute(&destination)?, limits).map_err(error)?;
             let expected = ExpectedBridgeState::capture(&workspace).map_err(error)?;
@@ -248,7 +248,7 @@ fn export(
     mode: ExportMode,
     resume: bool,
 ) -> Result<Value, String> {
-    let mode = mode.validated(GitBridgeLimits::default()).map_err(error)?;
+    let mode = mode.validated().map_err(error)?;
     let review = state.take(id)?;
     let Intent::Export {
         destination: reviewed,
@@ -260,25 +260,15 @@ fn export(
     if absolute(destination)? != reviewed.path() || mode != *reviewed_mode {
         return Err("git_review_mismatch: export destination or references changed".into());
     }
-    let result = if resume {
-        resume_export_workspace_reviewed(
-            workspace,
-            &review.expected,
-            reviewed,
-            mode,
-            GitBridgeLimits::default(),
-            &mut |_| true,
-        )
-    } else {
-        export_workspace_reviewed(
-            workspace,
-            &review.expected,
-            reviewed,
-            mode,
-            GitBridgeLimits::default(),
-            &mut |_| true,
-        )
-    }
+    let result = export_workspace_reviewed(
+        workspace,
+        &review.expected,
+        reviewed,
+        mode,
+        GitBridgeLimits::default(),
+        resume,
+        &mut |_| true,
+    )
     .map_err(error)?;
     Ok(json!({"export":result,"target":target(&review.expected),"destination":reviewed.path()}))
 }
@@ -290,7 +280,7 @@ pub async fn native_git_bridge(
     state: tauri::State<'_, GitBridgeState>,
 ) -> Result<Value, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || execute(&state, Path::new(&root), request))
+    crate::native::run_blocking(move || execute(&state, Path::new(&root), request))
         .await
         .map_err(error)?
 }

@@ -1,9 +1,11 @@
 #![cfg(target_os = "linux")]
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::StepId;
 use layrs_store_local::scm_v1::{
     self,
-    materialize::{self, MaterializationFaults, MaterializationPoint},
+    materialize::{MaterializationFaults, MaterializationPoint},
 };
 use std::{
     fs,
@@ -11,22 +13,25 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use temp_dir::TempDir;
 
 struct Fixture {
     root: PathBuf,
     outside: PathBuf,
+    _base: TempDir,
 }
 impl Fixture {
     fn new() -> Self {
-        let base = std::env::temp_dir().join(format!("layrs-symlink-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&base).unwrap();
-        let root = base.join("checkout");
-        let outside = base.join("external");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&outside).unwrap();
+        let base = TempDir::best_effort("symlink");
+        let root = base.directory("checkout");
+        let outside = base.directory("external");
         fs::write(outside.join("safe"), [0, 255, 7]).unwrap();
         fs::write(root.join("p"), b"regular\0bytes").unwrap();
-        Self { root, outside }
+        Self {
+            root,
+            outside,
+            _base: base,
+        }
     }
     fn shape(&self, shape: usize) {
         let p = self.root.join("p");
@@ -93,15 +98,6 @@ impl Fixture {
         }
         assert_eq!(fs::read(self.outside.join("safe")).unwrap(), [0, 255, 7]);
         assert_eq!(fs::read_dir(&self.outside).unwrap().count(), 1);
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let base = self.root.parent().unwrap();
-            assert_eq!(base.parent(), Some(std::env::temp_dir().as_path()));
-            let _ = fs::remove_dir_all(base);
-        }
     }
 }
 struct Stop {
@@ -171,8 +167,8 @@ fn link_changes_recover_at_each_apply_boundary_without_touching_external_targets
                 "{from}->{to} {point:?}"
             );
             let reopened = NativeWorkspace::open(&f.root).unwrap();
-            // The metadata and the completed journal commit together (council
-            // s2 r1, B2): stopping after that commit leaves nothing to recover.
+            // The metadata and the completed journal commit together: stopping
+            // after that commit leaves nothing to recover.
             assert_eq!(
                 reopened.recover().unwrap(),
                 usize::from(point != MaterializationPoint::AfterMetadata)
@@ -206,12 +202,7 @@ fn interrupted_link_recovery_itself_can_resume() {
                     &Stop::at(MaterializationPoint::BeforeMetadata)
                 )
                 .is_err());
-            assert!(materialize::recover_checkout_with_faults(
-                w.store_root(),
-                w.worktree_id(),
-                &Stop::at(point)
-            )
-            .is_err());
+            assert!(w.recover_with_faults(&Stop::at(point)).is_err());
             assert_eq!(w.recover().unwrap(), 1);
             f.assert_shape(from);
             assert!(!w.is_dirty().unwrap());

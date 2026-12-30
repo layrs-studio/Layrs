@@ -25,7 +25,7 @@ export type Conflict = {
   };
 };
 
-export type VariantContent = { text: string | null; byteLength?: number };
+export type VariantContent = { text: string | null; byteLength?: number; value?: { executable?: boolean } };
 
 export type Comparison = {
   available: boolean;

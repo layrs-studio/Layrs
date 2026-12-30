@@ -74,10 +74,3 @@ Test [natif](../../crates/layrs-client-core/tests/native_compaction.rs) : Operat
 View inchangées après réouverture, Marker masqué et Release toujours attachés à
 leurs anciens Steps lisibles, modifications de travail non capturées conservées,
 observations identiques, reprise pendante refusée et fsck propre.
-
-Windows : cinq tests store PASS1,81s, deux tests client PASS1,60s, Clippy strict
-PASS3,90s. Linux : cinq tests store PASS1,72s, deux tests client PASS1,07s, mêmes
-tailles SQLite et vérifications d'intégrité après reprise. Le raccordement CLI est
-qualifié séparément par root ; ces preuves couvrent l'API native de maintenance.
-Ce lot est postérieur aux packages `qualified2`, qui restent des snapshots de leur
-propre recette ; reconstruire les artefacts pour distribuer cette commande.

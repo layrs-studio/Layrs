@@ -8,9 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     LENS_CONTRACT_VERSION, LensConflictBlock, LensConflictSegment, LensConflictSegmentKind,
-    LensReconcileContent, LensReconcileInput, LensReconcileRequest, LensReconcileResult,
-    LensReconcileResultStatus, LensReconcileSide, LensReconcileSideContract, MetadataMap,
-    ResolutionMethod, ResolutionScope, ScopedResolutionMethod, resolution_method_labels,
+    LensReconcileContent, LensReconcileRequest, LensReconcileResult, LensReconcileResultStatus,
+    LensReconcileSideContract, MetadataMap, ResolutionMethod, ResolutionScope,
+    ScopedResolutionMethod, resolution_method_labels,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,10 +23,6 @@ impl LensContractValidationError {
         Self {
             message: message.into(),
         }
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
     }
 }
 
@@ -110,32 +106,6 @@ impl LensReconcileSideContract {
             self.size,
             "Lens reconcile side",
         )
-    }
-}
-
-impl LensReconcileSide<'_> {
-    pub fn validate(&self) -> Result<(), LensContractValidationError> {
-        validate_reconcile_side(
-            self.exists,
-            self.bytes,
-            self.content_hash,
-            self.size,
-            "Lens reconcile execution side",
-        )
-    }
-}
-
-impl LensReconcileInput<'_> {
-    pub fn validate(&self) -> Result<(), LensContractValidationError> {
-        self.base.validate()?;
-        self.ours.validate()?;
-        self.theirs.validate()?;
-        if self.ours_label.is_empty() || self.theirs_label.is_empty() {
-            return Err(LensContractValidationError::new(
-                "Lens reconcile labels must not be empty",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -362,20 +332,6 @@ impl LensReconcileResult {
             segments: Vec::new(),
             fields: MetadataMap::new(),
         }
-    }
-
-    pub fn with_file_methods(self, methods: Vec<ResolutionMethod>) -> Self {
-        self.try_with_file_methods(methods)
-            .expect("file resolution methods require a valid conflicted Lens result")
-    }
-
-    pub fn try_with_file_methods(
-        mut self,
-        methods: Vec<ResolutionMethod>,
-    ) -> Result<Self, LensContractValidationError> {
-        self.file_methods = methods;
-        self.validate()?;
-        Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), LensContractValidationError> {

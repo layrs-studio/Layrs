@@ -2,13 +2,13 @@
 
 Revue le 6 octobre 2026 à partir de `package.json`, des scripts et des suites.
 Cette matrice indique les contrôles disponibles, pas leur dernier résultat.
-Les preuves sont dans [l’état courant](../STATUS.md) et le
+Le périmètre livré est dans [l’état courant](../STATUS.md) et le
 [registre UI](../design/redesign/03-delivery.md).
 
 | Périmètre | Commande | Portée |
 | --- | --- | --- |
 | Migrations, sources, Rust, TypeScript, builds Web/Desktop | `pnpm check` | Contrôles statiques ; aucun parcours natif |
-| Packages Lens | `pnpm test:packages` | Contrats et diff des packages actuels |
+| Schéma Lens | `node --test tests/fixtures/lenses/v1/schema.test.mjs` | Schéma publié, fixture canonique et vecteurs refusés |
 | Cœur local et CLI | `pnpm test:core` | Suites Rust cœur/CLI et conservation des données |
 | Workspace PostgreSQL | `pnpm test:rust` | Base jetable obligatoire et intégrations natives explicites |
 | Serveur seul | `pnpm test:postgres` | Serveur et intégrations natives sur base isolée |
@@ -19,7 +19,8 @@ Les preuves sont dans [l’état courant](../STATUS.md) et le
 | Desktop limité | `node scripts/test-native-ui-ci.mjs desktop-partial` | Projection et synchronisation sous droits restreints |
 | Collaboration Desktop ciblée | `node scripts/test-native-ui-ci.mjs desktop-team` | Appareil, revues, versions, équipe et administration |
 | Web réel | `pnpm test:web:ci` | Web construit, HTTPS/PostgreSQL, création de projet, installation et affichage dynamique des lenses |
-| Upgrade des migrations | `pnpm test:migrations:upgrade` | Baseline fournie par le harness CI |
+| Ligne de commande réelle | `node scripts/test-native-ui-ci.mjs cli` | CLI construite, HTTPS/PostgreSQL : équipe, revues, versions, publication et réception répétées, clone |
+| Migrations du serveur | `pnpm test:migrations:upgrade` | Base jetable obligatoire : base vide, base sans les extensions, refus d'un ancien schéma sans le modifier |
 | Contrat SCM | `pnpm test:scm-contracts` | Fixtures canoniques SCM |
 
 `pnpm test` orchestre les gates statiques, packages, modèles ciblés, workspace

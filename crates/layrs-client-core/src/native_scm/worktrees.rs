@@ -1,14 +1,16 @@
 //! Full-store Worktree lifecycle. Registration precedes recoverable IO; only a
 //! completed materialization publishes a Ready checkout.
+use super::restore::retry_stale;
 use super::Result;
 use super::*;
+use crate::native_scm::worktree_operations::{next_view, own_worktree, ready_on, Frontier};
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmReader};
 use scm_v1::checkout::{projection_tree_id, CheckoutReader};
 use scm_v1::materialize::{MaterializationFaults, NoMaterializationFaults};
 use scm_v1::worktrees::WorktreeCreationLease;
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 fn validate_root(store: &scm_v1::NativeStoreOpen, root: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -110,6 +112,13 @@ impl NativeWorkspace {
         self.create_worktree_inner(root, layer_id, step_id, faults, creation_faults, false)
     }
 
+    /// Refuses a `root` where no Worktree may be made, before anything else is
+    /// made for it.
+    pub fn check_worktree_root(&self, root: &Path) -> Result<()> {
+        let checkout = CheckoutReader::open(root, None)?;
+        Ok(validate_root(&self.open_store()?, checkout.root())?)
+    }
+
     /// A Room's physical folder: as `create_worktree`, with its change index
     /// (ADR 0025) enabled before materialization, so the files written there
     /// are already recognised by the first capture without being reopened.
@@ -143,7 +152,7 @@ impl NativeWorkspace {
         let checkout = CheckoutReader::open(root, None)?;
         let root = checkout.root().to_path_buf();
         creation_faults.before_creation_lease()?;
-        let store_id = self.open_store()?.store_id().clone();
+        let store_id = self.client.store_id().clone();
         let lease = WorktreeCreationLease::acquire(
             self.store_root(),
             self.store_identity(),
@@ -158,15 +167,15 @@ impl NativeWorkspace {
                 "secondary Worktree directory must be empty",
             ));
         }
-        let source = self.state()?;
+        let store = self.open_store()?;
+        let source = self.state_with(&store)?;
         // Verifies admission, recorded availability and platform representation
         // of every file before reserving or registering anything; content
         // bytes are proven while staged (a damaged Store copy fails staging
         // with the checkout untouched). Conflict Steps fail explicitly if not
         // representable.
-        let after = self.read_step_projection(step_id)?;
+        let after = self.read_step_projection_with(&store, source.space.id(), step_id)?;
         scm_v1::checkout::validate_streaming_projection(&after)?;
-        let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         if reader.get_layer(layer_id)?.as_ref().map(Layer::space_id) != Some(source.space.id()) {
             return Err(NativeClientError::Missing("Layer in source Space"));
@@ -223,13 +232,13 @@ impl NativeWorkspace {
         {
             return Err(NativeClientError::InvalidState("creation locator changed"));
         }
-        Self::register_reserved_worktree(&locator, &lease, Some(source.operation.id()))?;
+        retry_stale(|| Self::register_reserved_worktree(&locator, &lease))?;
         creation_faults.after_registration()?;
         let created = Self::open(&root)?;
         drop(register);
         {
             let _finish = layrs_store_local::perf::span("worktree.finish");
-            created.finish_worktree_creation(faults, &lease)?;
+            retry_stale(|| created.finish_worktree_creation(faults, &lease))?;
         }
         Ok(created)
     }
@@ -257,9 +266,10 @@ impl NativeWorkspace {
             ));
         }
         let locator = scm_v1::worktrees::resume_locator(&root)?;
-        let store = prepare::open_store_for_read(&locator.store_root)?
-            .with_filesystem_identity(&locator.store_filesystem_identity)?
-            .with_metadata_identity(&locator.store_metadata_identity)?;
+        let store = prepare::open_store_for_read(&locator.store_root)?.with_identities(
+            &locator.store_filesystem_identity,
+            &locator.store_metadata_identity,
+        )?;
         if store.store_id() != &locator.store_id {
             return Err(NativeClientError::InvalidState(
                 "reservation Store ID mismatch",
@@ -270,29 +280,23 @@ impl NativeWorkspace {
         drop(reader);
         drop(store);
         if !registered {
-            Self::register_reserved_worktree(&locator, &lease, None)?;
+            retry_stale(|| Self::register_reserved_worktree(&locator, &lease))?;
         }
         let workspace = Self::open(root)?;
-        let state = workspace.state()?;
-        let status = state
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == workspace.worktree_id())
-            .ok_or(NativeClientError::Missing("Worktree state"))?
-            .status();
+        let status = own_worktree(&workspace.state()?)?.status();
         if status == WorktreeStatus::Stale {
-            workspace.finish_worktree_creation(&NoMaterializationFaults, &lease)?;
+            retry_stale(|| workspace.finish_worktree_creation(&NoMaterializationFaults, &lease))?;
         } else if status != WorktreeStatus::Ready || workspace.needs_repair()? {
             return Err(NativeClientError::NeedsRepair);
         }
         Ok(workspace)
     }
 
+    /// Registers the reserved folder on the Operation it was reserved from: its
+    /// source Worktree may have moved on since.
     fn register_reserved_worktree(
         locator: &scm_v1::worktrees::WorktreeLocator,
         lease: &WorktreeCreationLease,
-        expected_source: Option<&OperationId>,
     ) -> Result<()> {
         let intent = &locator.creation;
         let client = NativeClient::open(&locator.store_root)?;
@@ -309,12 +313,6 @@ impl NativeWorkspace {
         let source = reader
             .get_worktree(&intent.source_worktree_id)?
             .ok_or(NativeClientError::Missing("reservation source Worktree"))?;
-        if expected_source.is_some_and(|expected| source.active_operation_id() != expected) {
-            return Err(StoreError::CasMismatch {
-                target: format!("worktree_active_operation:{}", source.id()),
-            }
-            .into());
-        }
         let parent = reader
             .get_operation(&intent.source_operation_id)?
             .ok_or(NativeClientError::Missing("reservation source Operation"))?;
@@ -325,10 +323,7 @@ impl NativeWorkspace {
             || source.space_id() != intent.worktree.space_id()
             || parent.space_id() != source.space_id()
             || source_view.space_id() != source.space_id()
-            || !source_view
-                .worktrees()
-                .iter()
-                .any(|w| w.worktree_id() == source.id())
+            || source_view.worktree(source.id()).is_none()
             || reader
                 .get_layer(&intent.layer_id)?
                 .as_ref()
@@ -421,39 +416,19 @@ impl NativeWorkspace {
         Ok(())
     }
 
-    /// Retry an interrupted creation after `recover()` has cleared its journal.
-    /// Existing external files are checked by the materializer and never erased.
-    pub fn resume_worktree_creation(&self) -> Result<()> {
-        let state = self.state()?;
-        let lease = WorktreeCreationLease::acquire(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            state.worktree.store_id(),
-            Path::new(state.worktree.checkout_root()),
-            state.worktree.filesystem_identity(),
-            ordinary_identity,
-        )?;
-        self.finish_worktree_creation(&NoMaterializationFaults, &lease)
-    }
-
     fn finish_worktree_creation(
         &self,
         faults: &dyn MaterializationFaults,
         lease: &WorktreeCreationLease,
     ) -> Result<()> {
         lease.verify()?;
-        let source = self.state()?;
+        let store = self.open_store()?;
+        let source = self.state_with(&store)?;
         CheckoutReader::open(
             source.worktree.checkout_root(),
             Some(lease.checkout_identity()),
         )?;
-        let state = source
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == self.worktree_id())
-            .ok_or(NativeClientError::Missing("Worktree state"))?;
+        let state = own_worktree(&source)?;
         if state.status() != WorktreeStatus::Stale
             || state.materialized_tree_id() != Some(Tree::new(vec![])?.id())
         {
@@ -461,39 +436,19 @@ impl NativeWorkspace {
                 "Worktree is not a pending creation",
             ));
         }
-        if self.needs_repair()? {
+        if scm_v1::materialize::recovery_pending(&store, self.worktree_id())? {
             return Err(NativeClientError::NeedsRepair);
         }
         let step_id = state
             .base_step_id()
             .ok_or(NativeClientError::Missing("Worktree base Step"))?;
-        let after = self.read_step_projection(step_id)?;
+        let after = self.read_step_projection_with(&store, source.space.id(), step_id)?;
         let tree_id = projection_tree_id(&after)?;
-        let states = source
-            .view
-            .worktrees()
-            .iter()
-            .map(|w| {
-                if w.worktree_id() == self.worktree_id() {
-                    WorktreeViewState::new(
-                        w.worktree_id().clone(),
-                        w.active_layer_id().cloned(),
-                        Some(step_id.clone()),
-                        Some(tree_id.clone()),
-                        WorktreeStatus::Ready,
-                    )
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
-        let view = RepositoryView::new(
-            source.space.id().clone(),
-            source.view.layer_heads().to_vec(),
-            source.view.marker_ids().to_vec(),
-            source.view.release_ids().to_vec(),
-            states,
-        )?;
+        let layer = state
+            .active_layer_id()
+            .ok_or(NativeClientError::Missing("Worktree Layer"))?;
+        let ready = ready_on(&source, layer, step_id, &tree_id);
+        let view = next_view(&source, source.view.layer_heads().to_vec(), ready)?;
         let stamp = MutationStamp::fresh()?;
         let operation = prepare::operation(
             &stamp,
@@ -503,84 +458,19 @@ impl NativeWorkspace {
             OperationKind::Restore,
             "Materialize Worktree",
         )?;
-        let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
-        let current = reader
-            .current_repository_view(source.space.id())?
-            .ok_or(NativeClientError::Missing("current View"))?;
-        let heads = reader.operation_heads(source.space.id())?;
+        let frontier = Frontier::read(&reader, &source)?;
         let objects = vec![CanonicalObject::RepositoryView(view.clone())];
         let batch = WriteBatch::new(
             stamp.transaction_id,
             objects.clone(),
             vec![EntityRecord::Operation(operation.clone())],
             prepare::admissions(source.space.id(), &objects),
-            vec![
-                StoreMutation::RepositoryView(RepositoryViewCas::new(
-                    source.space.id().clone(),
-                    current.generation(),
-                    current.view_id().cloned(),
-                    view.id().clone(),
-                )?),
-                StoreMutation::OperationHeads(OperationHeadsCas::new(
-                    source.space.id().clone(),
-                    heads.clone(),
-                    operation.id().clone(),
-                    worktree_operations::advance_heads(
-                        &heads,
-                        source.operation.id(),
-                        operation.id(),
-                    ),
-                )?),
-                StoreMutation::WorktreeActiveOperation(WorktreeActiveOperationCas::new(
-                    self.worktree_id().clone(),
-                    source.operation.id().clone(),
-                    operation.id().clone(),
-                )?),
-            ],
+            frontier.advance(&view, operation.id())?,
         )?;
         drop(reader);
         drop(store);
-        let files: BTreeMap<_, _> = after.iter().map(|e| (e.path.as_str(), e)).collect();
-        // One shared Store capability for the whole (concurrent) staging
-        // phase, released by `end_staging` before materialization's exclusive
-        // journal phases. Every byte is proven by the manifest verifier and
-        // by the materializer's `VerifiedWriter`.
-        let staging_store = restore_projection::SharedStagingStore::new(|| self.open_store());
-        let write_shared = |path: &str, output: &mut dyn std::io::Write| {
-            let entry = files
-                .get(path)
-                .ok_or_else(|| std::io::Error::other("Worktree file missing"))?;
-            staging_store.with_reader(|reader| {
-                restore_projection::write_file(reader, batch.canonical_objects(), entry, output)
-            })
-        };
-        let mut write_file =
-            |path: &str, output: &mut dyn std::io::Write| write_shared(path, output);
-        let mut end_staging = || staging_store.end();
-        let mut read_chunk = |_: &ChunkId| {
-            Err(StoreError::Corruption {
-                message: "unexpected Worktree chunk source".into(),
-            })
-        };
-        scm_v1::materialize::apply_checkout_with_sources_bound_metadata(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            self.worktree_id(),
-            &[],
-            &after,
-            &batch,
-            faults,
-            &mut scm_v1::materialize::CheckoutSources {
-                chunks: &[],
-                read_chunk: &mut read_chunk,
-                write_file: &mut write_file,
-                end_staging: Some(&mut end_staging),
-                write_file_shared: Some(&write_shared),
-                session: None,
-            },
-        )?;
+        self.materialize_projection(&[], &after, &batch, None, faults, None)?;
         lease.verify()?;
         Ok(())
     }

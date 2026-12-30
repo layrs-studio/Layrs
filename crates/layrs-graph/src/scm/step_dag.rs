@@ -1,58 +1,46 @@
+use super::ancestry::Ancestry;
+use super::dag::{Dag, DagId, distinct_parents};
 use super::error::{GraphObjectKind, ScmGraphError};
 use layrs_core::scm::{Step, StepId};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-#[derive(Debug, Clone, Default)]
-struct StepNode {
-    parents: BTreeSet<StepId>,
-    children: BTreeSet<StepId>,
-}
+use std::collections::{BTreeMap, BTreeSet};
 
 /// An in-memory, deterministic index of the immutable Step DAG.
-#[derive(Debug, Clone, Default)]
-pub struct StepDag {
-    nodes: BTreeMap<StepId, StepNode>,
+pub type StepDag = Dag<StepId, ()>;
+
+impl DagId for StepId {
+    const KIND: GraphObjectKind = GraphObjectKind::Step;
+
+    fn missing(owner: &Self, referenced: &Self) -> ScmGraphError {
+        ScmGraphError::MissingStep {
+            step_id: owner.clone(),
+            referenced_id: referenced.clone(),
+        }
+    }
 }
 
 impl StepDag {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+    /// References may point forward among `steps`, but every parent must be one
+    /// of them.
     pub fn from_steps<'a>(
         steps: impl IntoIterator<Item = &'a Step>,
     ) -> Result<Self, ScmGraphError> {
-        let mut graph = Self::new();
-        graph.insert_batch(steps)?;
-        Ok(graph)
-    }
-
-    /// Atomically inserts a batch. Parent references may point forward within
-    /// the batch, but every parent must exist in the resulting graph.
-    pub fn insert_batch<'a>(
-        &mut self,
-        steps: impl IntoIterator<Item = &'a Step>,
-    ) -> Result<(), ScmGraphError> {
-        let mut specifications = BTreeMap::<StepId, BTreeSet<StepId>>::new();
+        let mut incoming = BTreeMap::new();
         for step in steps {
             let id = step.id().clone();
-            if self.nodes.contains_key(&id) || specifications.contains_key(&id) {
+            if incoming.contains_key(&id) {
                 return Err(ScmGraphError::DuplicateStep(id));
             }
-            let parents: BTreeSet<_> = step.parent_step_ids().iter().cloned().collect();
-            if parents.len() != step.parent_step_ids().len() {
-                let duplicate = first_duplicate(step.parent_step_ids()).ok_or(
-                    ScmGraphError::InternalInvariant("duplicate Step parent has no witness"),
-                )?;
-                return Err(ScmGraphError::DuplicateStepParent {
-                    step_id: id,
-                    parent_id: duplicate,
-                });
-            }
-            specifications.insert(id, parents);
+            match distinct_parents(step.parent_step_ids()) {
+                Ok(parents) => incoming.insert(id, ((), parents)),
+                Err(parent_id) => {
+                    return Err(ScmGraphError::DuplicateStepParent {
+                        step_id: id,
+                        parent_id,
+                    });
+                }
+            };
         }
-
-        for (id, parents) in &specifications {
+        for (id, ((), parents)) in &incoming {
             for parent in parents {
                 if parent == id {
                     return Err(ScmGraphError::SelfParent {
@@ -60,302 +48,42 @@ impl StepDag {
                         id: id.to_string(),
                     });
                 }
-                if !self.nodes.contains_key(parent) && !specifications.contains_key(parent) {
-                    return Err(ScmGraphError::MissingStep {
-                        step_id: id.clone(),
-                        referenced_id: parent.clone(),
-                    });
+                if !incoming.contains_key(parent) {
+                    return Err(StepId::missing(id, parent));
                 }
             }
         }
-
-        let mut candidate = self.clone();
-        for id in specifications.keys() {
-            candidate.nodes.insert(id.clone(), StepNode::default());
-        }
-        for (id, parents) in specifications {
-            let node = candidate
-                .nodes
-                .get_mut(&id)
-                .ok_or(ScmGraphError::InternalInvariant(
-                    "inserted Step disappeared",
-                ))?;
-            node.parents = parents.clone();
-            for parent in parents {
-                candidate
-                    .nodes
-                    .get_mut(&parent)
-                    .ok_or(ScmGraphError::InternalInvariant(
-                        "validated parent disappeared",
-                    ))?
-                    .children
-                    .insert(id.clone());
-            }
-        }
-        candidate.topological()?;
-        *self = candidate;
-        Ok(())
-    }
-
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
-    pub fn contains(&self, id: &StepId) -> bool {
-        self.nodes.contains_key(id)
-    }
-
-    pub fn parents(&self, id: &StepId) -> Result<Vec<StepId>, ScmGraphError> {
-        self.node(id)
-            .map(|node| node.parents.iter().cloned().collect())
-    }
-
-    pub fn children(&self, id: &StepId) -> Result<Vec<StepId>, ScmGraphError> {
-        self.node(id)
-            .map(|node| node.children.iter().cloned().collect())
-    }
-
-    pub fn is_ancestor(
-        &self,
-        ancestor: &StepId,
-        descendant: &StepId,
-    ) -> Result<bool, ScmGraphError> {
-        self.node(ancestor)?;
-        self.node(descendant)?;
-        if ancestor == descendant {
-            return Ok(false);
-        }
-        let mut visited = BTreeSet::new();
-        let mut pending = VecDeque::from([descendant.clone()]);
-        while let Some(current) = pending.pop_front() {
-            for parent in &self.node(&current)?.parents {
-                if parent == ancestor {
-                    return Ok(true);
-                }
-                if visited.insert(parent.clone()) {
-                    pending.push_back(parent.clone());
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    pub fn is_ancestor_or_equal(
-        &self,
-        ancestor: &StepId,
-        descendant: &StepId,
-    ) -> Result<bool, ScmGraphError> {
-        self.node(ancestor)?;
-        self.node(descendant)?;
-        Ok(ancestor == descendant || self.is_ancestor(ancestor, descendant)?)
-    }
-
-    pub fn ancestors(&self, id: &StepId) -> Result<Vec<StepId>, ScmGraphError> {
-        self.walk(id, Direction::Parents)
-    }
-
-    pub fn descendants(&self, id: &StepId) -> Result<Vec<StepId>, ScmGraphError> {
-        self.walk(id, Direction::Children)
-    }
-
-    /// Returns every node in deterministic parent-before-child order.
-    pub fn topological(&self) -> Result<Vec<StepId>, ScmGraphError> {
-        topological_ids(&self.nodes)
-    }
-
-    /// Returns the complete parent closure of `heads`, including the heads,
-    /// in deterministic parent-before-child order.
-    pub fn parent_closure_topological(
-        &self,
-        heads: &[StepId],
-    ) -> Result<Vec<StepId>, ScmGraphError> {
-        let mut closure = BTreeSet::new();
-        for head in checked_step_set(self, heads)? {
-            closure.insert(head.clone());
-            closure.extend(self.ancestors(&head)?);
-        }
-        Ok(self
-            .topological()?
-            .into_iter()
-            .filter(|id| closure.contains(id))
-            .collect())
+        let mut graph = Self::new();
+        graph.attach(incoming)?;
+        Ok(graph)
     }
 
     /// Computes all maximal common ancestors of the supplied heads.
     pub fn merge_bases(&self, heads: &[StepId]) -> Result<Vec<StepId>, ScmGraphError> {
-        let heads = checked_step_set(self, heads)?;
-        let Some(first) = heads.first() else {
-            return Ok(Vec::new());
-        };
+        self.ancestry(heads)?.merge_bases(|id| self.parents(id))
+    }
 
-        let mut common = self.ancestors_including(first)?;
-        for head in heads.iter().skip(1) {
-            let ancestors = self.ancestors_including(head)?;
-            common.retain(|candidate| ancestors.contains(candidate));
-        }
+    /// How distinct known heads relate.
+    pub(super) fn ancestry(&self, heads: &[StepId]) -> Result<Ancestry, ScmGraphError> {
+        Ancestry::read(&self.checked_heads(heads)?, |id| self.parents(id))
+    }
 
-        let candidates: Vec<_> = common.iter().cloned().collect();
-        let mut maximal = Vec::new();
-        for candidate in &candidates {
-            let mut dominated = false;
-            for other in &candidates {
-                if candidate != other && self.is_ancestor(candidate, other)? {
-                    dominated = true;
-                    break;
-                }
-            }
-            if !dominated {
-                maximal.push(candidate.clone());
+    /// Sorts known heads and rejects duplicates.
+    pub(super) fn checked_heads(&self, heads: &[StepId]) -> Result<Vec<StepId>, ScmGraphError> {
+        let mut sorted = BTreeSet::new();
+        for head in heads {
+            self.node(head)?;
+            if !sorted.insert(head.clone()) {
+                return Err(ScmGraphError::DuplicateHead(head.clone()));
             }
         }
-        Ok(maximal)
+        Ok(sorted.into_iter().collect())
     }
-
-    fn node(&self, id: &StepId) -> Result<&StepNode, ScmGraphError> {
-        self.nodes
-            .get(id)
-            .ok_or_else(|| ScmGraphError::MissingStep {
-                step_id: id.clone(),
-                referenced_id: id.clone(),
-            })
-    }
-
-    fn ancestors_including(&self, id: &StepId) -> Result<BTreeSet<StepId>, ScmGraphError> {
-        let mut result: BTreeSet<_> = self.ancestors(id)?.into_iter().collect();
-        result.insert(id.clone());
-        Ok(result)
-    }
-
-    fn walk(&self, id: &StepId, direction: Direction) -> Result<Vec<StepId>, ScmGraphError> {
-        self.node(id)?;
-        let mut visited = BTreeSet::new();
-        let mut pending = VecDeque::from([id.clone()]);
-        while let Some(current) = pending.pop_front() {
-            let node = self.node(&current)?;
-            let neighbors = match direction {
-                Direction::Parents => &node.parents,
-                Direction::Children => &node.children,
-            };
-            for neighbor in neighbors {
-                if visited.insert(neighbor.clone()) {
-                    pending.push_back(neighbor.clone());
-                }
-            }
-        }
-        Ok(visited.into_iter().collect())
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Direction {
-    Parents,
-    Children,
-}
-
-fn checked_step_set(graph: &StepDag, ids: &[StepId]) -> Result<Vec<StepId>, ScmGraphError> {
-    let mut result = BTreeSet::new();
-    for id in ids {
-        if !graph.contains(id) {
-            return Err(ScmGraphError::MissingStep {
-                step_id: id.clone(),
-                referenced_id: id.clone(),
-            });
-        }
-        if !result.insert(id.clone()) {
-            return Err(ScmGraphError::DuplicateHead(id.clone()));
-        }
-    }
-    Ok(result.into_iter().collect())
-}
-
-fn first_duplicate(ids: &[StepId]) -> Option<StepId> {
-    let mut seen = BTreeSet::new();
-    ids.iter().find_map(|id| {
-        if seen.insert(id.clone()) {
-            None
-        } else {
-            Some(id.clone())
-        }
-    })
-}
-
-fn topological_ids(nodes: &BTreeMap<StepId, StepNode>) -> Result<Vec<StepId>, ScmGraphError> {
-    let mut indegrees: BTreeMap<_, _> = nodes
-        .iter()
-        .map(|(id, node)| (id.clone(), node.parents.len()))
-        .collect();
-    let mut ready: BTreeSet<_> = indegrees
-        .iter()
-        .filter_map(|(id, degree)| (*degree == 0).then_some(id.clone()))
-        .collect();
-    let mut result = Vec::with_capacity(nodes.len());
-
-    while let Some(id) = ready.pop_first() {
-        result.push(id.clone());
-        let node = nodes.get(&id).ok_or(ScmGraphError::InternalInvariant(
-            "topological Step disappeared",
-        ))?;
-        for child in &node.children {
-            let degree = indegrees
-                .get_mut(child)
-                .ok_or(ScmGraphError::InternalInvariant(
-                    "Step child has no indegree",
-                ))?;
-            *degree = degree
-                .checked_sub(1)
-                .ok_or(ScmGraphError::InternalInvariant("Step indegree underflow"))?;
-            if *degree == 0 {
-                ready.insert(child.clone());
-            }
-        }
-    }
-
-    if result.len() != nodes.len() {
-        let remaining: BTreeSet<_> = indegrees
-            .into_iter()
-            .filter_map(|(id, degree)| (degree != 0).then_some(id))
-            .collect();
-        let witness = remaining
-            .iter()
-            .find_map(|id| step_reaches_itself(nodes, &remaining, id).then_some(id.clone()))
-            .ok_or(ScmGraphError::InternalInvariant("cycle has no witness"))?;
-        return Err(ScmGraphError::Cycle {
-            kind: GraphObjectKind::Step,
-            id: witness.to_string(),
-        });
-    }
-    Ok(result)
-}
-
-fn step_reaches_itself(
-    nodes: &BTreeMap<StepId, StepNode>,
-    remaining: &BTreeSet<StepId>,
-    start: &StepId,
-) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut pending = VecDeque::from([start.clone()]);
-    while let Some(current) = pending.pop_front() {
-        let Some(node) = nodes.get(&current) else {
-            return false;
-        };
-        for child in &node.children {
-            if child == start {
-                return true;
-            }
-            if remaining.contains(child) && visited.insert(child.clone()) {
-                pending.push_back(child.clone());
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::dag::Node;
     use super::*;
     use layrs_core::scm::TreeId;
 
@@ -384,7 +112,6 @@ mod tests {
         let graph = StepDag::from_steps([&tip, &right, &root, &left]).unwrap();
 
         assert_eq!(graph.parents(tip.id()).unwrap().len(), 2);
-        assert_eq!(graph.children(root.id()).unwrap().len(), 2);
         assert!(graph.is_ancestor(root.id(), tip.id()).unwrap());
         assert!(!graph.is_ancestor(root.id(), root.id()).unwrap());
         assert!(graph.is_ancestor_or_equal(root.id(), root.id()).unwrap());
@@ -413,20 +140,7 @@ mod tests {
             graph.ancestors(steps.last().unwrap().id()).unwrap().len(),
             4095
         );
-        assert_eq!(
-            graph
-                .descendants(steps.first().unwrap().id())
-                .unwrap()
-                .len(),
-            4095
-        );
-        assert_eq!(
-            graph
-                .parent_closure_topological(&[steps.last().unwrap().id().clone()])
-                .unwrap()
-                .len(),
-            4096
-        );
+        assert_eq!(graph.topological().unwrap().len(), 4096);
     }
 
     #[test]
@@ -466,14 +180,16 @@ mod tests {
         let mut graph = StepDag::new();
         graph.nodes.insert(
             first.clone(),
-            StepNode {
+            Node {
+                data: (),
                 parents: BTreeSet::from([second.clone()]),
                 children: BTreeSet::from([second.clone()]),
             },
         );
         graph.nodes.insert(
             second.clone(),
-            StepNode {
+            Node {
+                data: (),
                 parents: BTreeSet::from([first.clone()]),
                 children: BTreeSet::from([first]),
             },

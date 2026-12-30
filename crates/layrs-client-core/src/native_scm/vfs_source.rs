@@ -1,6 +1,6 @@
 //! Verified complete-Store input for a filesystem provider. No network access,
 //! and no Store lock survives a call. Mount lifecycle and acceptance are separate.
-use super::{NativeClientError, NativeWorkspace, Result};
+use super::{references::admitted_step, NativeClientError, NativeWorkspace, Result};
 use layrs_core::scm::{
     FileId, FileManifest, OperationId, RepoPath, SpaceId, StepId, StoreId, Tree, TreeEntryTarget,
     TreeId,
@@ -13,7 +13,6 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -48,8 +47,9 @@ pub struct VerifiedVfsSnapshot {
     /// first time the file is hydrated: a file never read costs nothing.
     manifest_ids: BTreeMap<FileId, (layrs_core::scm::FileManifestId, u64)>,
     manifests: std::sync::Mutex<BTreeMap<FileId, std::sync::Arc<FileManifest>>>,
-    chunk_reads: AtomicU64,
-    chunk_bytes: AtomicU64,
+    /// Chunks and bytes that callbacks read from the CAS.
+    #[cfg(feature = "test-support")]
+    reads: std::sync::Mutex<(u64, u64)>,
     /// CAS view used by hydration, revalidated against the Store every
     /// `CAS_REVALIDATE`. Holds no Store lock between reads.
     cas: std::sync::Mutex<Option<(scm_v1::NativeCas, Instant)>>,
@@ -57,7 +57,7 @@ pub struct VerifiedVfsSnapshot {
     read_lock: scm_v1::SharedReadLocks,
     /// Bulk reads in progress (`bulk_reads`), and their holds on the pack
     /// files of the views they read through, dropped when the last ends:
-    /// outside a bulk read no pack file stays open (ADR 0026).
+    /// Windows cannot remove an open pack that a consolidation retired.
     bulk: std::sync::Arc<std::sync::Mutex<BulkHolds>>,
     /// The last few chunks read (and verified) by hydration. Ranges are
     /// smaller than chunks, so a sequential read reuses each chunk instead of
@@ -131,15 +131,7 @@ impl VerifiedVfsSnapshot {
                 "VFS Step is not rooted by the source Operation",
             ));
         }
-        if !reader.object_admitted_to_space(
-            &StoreObjectId::Step(binding.step_id.clone()),
-            &binding.space_id,
-        )? {
-            return Err(NativeClientError::Missing("Step admitted to this Space"));
-        }
-        let step = reader
-            .get_step(&binding.step_id)?
-            .ok_or(NativeClientError::Missing("VFS source Step"))?;
+        let step = admitted_step(&reader, &binding.space_id, &binding.step_id)?;
         validate_vfs_tree_namespace(step.root_tree_id(), cancel, &mut |id| {
             reader
                 .get_tree(id)?
@@ -198,8 +190,8 @@ impl VerifiedVfsSnapshot {
             catalog,
             manifest_ids,
             manifests: std::sync::Mutex::new(BTreeMap::new()),
-            chunk_reads: AtomicU64::new(0),
-            chunk_bytes: AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            reads: std::sync::Mutex::default(),
             cas: std::sync::Mutex::new(None),
             bulk: std::sync::Arc::default(),
             read_lock: scm_v1::SharedReadLocks::open(store.layout().root()).map_err(|error| {
@@ -209,9 +201,6 @@ impl VerifiedVfsSnapshot {
         })
     }
 
-    /// The admitted manifest of `id`, read from the CAS (proven against its
-    /// object id) on first use and checked against this file's identity and
-    /// catalog length.
     /// Chunk ids of a source File's admitted manifest: content the Space
     /// already has, which a capture of an edited copy need not spool again.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -227,6 +216,9 @@ impl VerifiedVfsSnapshot {
             .collect())
     }
 
+    /// The admitted manifest of `id`, read from the CAS (proven against its
+    /// object id) on first use and checked against this file's identity and
+    /// catalog length.
     fn manifest(&self, id: &FileId, cancel: &Cancellation) -> Result<std::sync::Arc<FileManifest>> {
         if let Some(manifest) = self.cached_manifest(id)? {
             return Ok(manifest);
@@ -281,8 +273,7 @@ impl VerifiedVfsSnapshot {
     /// `id` through the cached CAS view; if that fails, through a view
     /// reloaded now (once). A consolidation in another process may have
     /// retired a pack the cached view's catalog still names; a reloaded
-    /// catalog no longer does, while real damage fails again (council s6 r1,
-    /// as git rescans its packs).
+    /// catalog does not, while real damage fails again.
     fn read_object(
         &self,
         id: &StoreObjectId,
@@ -341,11 +332,10 @@ impl VerifiedVfsSnapshot {
         *cached = Some((cas.clone(), Instant::now()));
         drop(cached);
         // A view bound during a bulk read is held instead of the one it
-        // replaces (council s9 r2): reads still running on the old view
-        // finish through it, opening its packs per read. The view held is
-        // the one cached now, taken in the order `bulk_reads` takes the two
-        // locks, so a concurrent rebind never leaves an older view held
-        // (council s9 r3).
+        // replaces: reads still running on the old view finish through it,
+        // opening its packs per read. The view held is the one cached now,
+        // taken in the order `bulk_reads` takes the two locks, so a
+        // concurrent rebind never leaves an older view held.
         if let Ok(mut bulk) = self.bulk.lock() {
             if bulk.readers > 0 {
                 let current = self
@@ -377,11 +367,9 @@ impl VerifiedVfsSnapshot {
         &self.step_id
     }
     /// Actual callback CAS reads. Initial full closure verification is excluded.
+    #[cfg(feature = "test-support")]
     pub fn read_counts(&self) -> (u64, u64) {
-        (
-            self.chunk_reads.load(Ordering::Relaxed),
-            self.chunk_bytes.load(Ordering::Relaxed),
-        )
+        *self.reads.lock().unwrap()
     }
 }
 
@@ -470,7 +458,7 @@ impl BulkHolds {
     /// Holds `cas`'s pack files, releasing the hold on any previous view.
     fn hold(&mut self, cas: &scm_v1::NativeCas) {
         if !self.hold.as_ref().is_some_and(|hold| hold.holds(cas)) {
-            self.hold = cas.hold_pack_files();
+            self.hold = cas.hold_pack_files().ok();
         }
     }
 }
@@ -498,7 +486,7 @@ impl SnapshotSource for VerifiedVfsSnapshot {
 
     /// While a Room is populated, the current CAS view (and any view bound
     /// meanwhile) keeps the pack files it reads open: one open per pack
-    /// instead of one per block read (ADR 0026, council s9 r1).
+    /// instead of one per block read.
     fn bulk_reads(&self) -> Box<dyn std::any::Any + Send> {
         let mut bulk = self
             .bulk
@@ -603,9 +591,11 @@ impl SnapshotSource for VerifiedVfsSnapshot {
                                 ));
                             }
                         };
-                        self.chunk_reads.fetch_add(1, Ordering::Relaxed);
-                        self.chunk_bytes
-                            .fetch_add(chunk.byte_length(), Ordering::Relaxed);
+                        #[cfg(feature = "test-support")]
+                        {
+                            let mut reads = self.reads.lock().unwrap();
+                            *reads = (reads.0 + 1, reads.1 + chunk.byte_length());
+                        }
                         if let Ok(mut recent) = self.recent.lock() {
                             recent.push_back(std::sync::Arc::clone(&chunk));
                             while recent.len() > RECENT_CHUNKS
@@ -660,9 +650,7 @@ fn open_for_range(
         match scm_v1::open(root) {
             Ok(store) => {
                 cancelled(cancel)?;
-                return Ok(store
-                    .with_filesystem_identity(identity)?
-                    .with_metadata_identity(metadata_identity)?);
+                return Ok(store.with_identities(identity, metadata_identity)?);
             }
             Err(scm_v1::NativeStoreError::Lock(
                 layrs_store_local::StoreError::LockBusy(_)
@@ -713,7 +701,7 @@ mod bulk_tests {
     use super::*;
 
     /// A bulk read holds the pack files of the current view only, and the
-    /// last one releases them (council s9 r2, r3).
+    /// last one releases them.
     #[test]
     fn a_bulk_read_holds_only_the_current_view() {
         let root = std::env::temp_dir().join(format!(
@@ -731,26 +719,11 @@ mod bulk_tests {
         // Every pack a file, so reading it opens one.
         scm_v1::set_inline_pack_limit(&store_root, Some(0));
         let workspace = super::super::NativeWorkspace::initialize(&root, "Bulk").unwrap();
-        // The chunk the Store keeps: `whole` in format 7 (council s13 Q5).
-        let whole = scm_v1::open(workspace.store_root()).unwrap().whole_files();
-        let chunk = StoreObjectId::ChunkRaw(
-            if whole {
-                layrs_core::scm::Chunk::whole(bytes)
-            } else {
-                layrs_core::scm::Chunk::new(bytes)
-            }
-            .unwrap()
-            .id()
-            .clone(),
-        );
+        let chunk = layrs_core::scm::Chunk::whole(bytes).unwrap();
+        let chunk = StoreObjectId::ChunkRaw(chunk.id().clone());
         let view =
             || scm_v1::NativeCas::open(&scm_v1::open(workspace.store_root()).unwrap()).unwrap();
         let (first, second) = (view(), view());
-        if first.hold_pack_files().is_none() {
-            // Format 5: no catalog to hold.
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
         let bulk = std::sync::Arc::new(std::sync::Mutex::new(BulkHolds {
             readers: 1,
             hold: None,

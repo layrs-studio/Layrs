@@ -1,0 +1,111 @@
+# Travail ouvert
+
+Liste des travaux et des qualifications ouverts. Un point terminé est retiré de
+cette page. Le Store et le moteur sont décrits en anglais, comme leur code.
+
+## Qualification et distribution
+
+Neuf critères restent à fermer avant une distribution :
+
+1. **Fusion, plateformes** : Windows et Linux x86_64 sont qualifiés. macOS
+   ne se construit pas ; les autres architectures sont refusées à l'exécution.
+2. **Fusion, identités** : mêmes octets et mêmes identifiants pour tous les
+   profils visés. Acquis pour Text et Code sous Windows et Linux.
+3. **Budgets de performance** : les mesures locales existent, pas les
+   répétitions sur un environnement stable ni les seuils. Le
+   [comparateur](../benchmarks/README.md) ne remplace pas cette calibration.
+4. **Incidents** : disque plein sous Windows, WAL PostgreSQL sur un volume
+   indépendant et panne électrique ne sont pas qualifiés.
+5. **Runbooks** : aucun opérateur extérieur au développement ne les a suivis.
+6. **Pilote** : trois à cinq personnes, encadrées.
+7. **Machine vierge** : installer et désinstaller réellement le MSI.
+8. **Installer, mettre à jour, récupérer** : acquis pour les archives Windows et
+   Linux, pas pour le MSI.
+9. **CI** : les contrôles requis sur toute la matrice supportée.
+
+Les binaires publiés ne sont pas signés.
+
+## Projections partielles
+
+Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent :
+
+- fusion avec plusieurs têtes ou plusieurs bases, et conflits structurels ;
+- remplacement d'un fichier par un dossier, ou l'inverse, et édition de liens ;
+- restauration d'un chemin historique inconnu de la projection : il faut
+  l'observer, vérifier les droits actuels et le réserver avant de le créer ;
+- capture de 4 Gio, plafond annoncé mais jamais mesuré ;
+- durabilité après une coupure de courant sous Windows.
+
+## Limites annoncées du moteur
+
+- La synchronisation refuse les révisions de définition d'un Layer.
+- Un clone, une réception ou une publication porte au plus 100 000 objets.
+- Ses métadonnées (Steps, dossiers, manifestes) tiennent dans 256 Mio.
+- Une publication porte au plus 10 000 Steps, un Space 100 000.
+- Une première publication envoie une requête par objet.
+- Un Space publié en plusieurs parties peut dépasser ce que porte un clone :
+  reste `layrs remote clone-partial`, limité à 100 000 chemins.
+- Un projet dont un Layer a plusieurs têtes ne se clone pas avant leur réunion.
+- Un marker masqué après sa publication revient à la réception suivante.
+- Le clone d'un projet dont la tête porte un conflit reste un dossier vide
+  jusqu'à la résolution, même pour les fichiers sans conflit.
+- Après un `room drop`, un `undo` du projet remonte avant ce que la Room lui a
+  laissé : plus aucun Layer ne mène à son dernier Step. `redo` l'y remet, et
+  `weave` prend l'ID que le `drop` a donné.
+- Un `room new` tué entre l'enregistrement du dossier et celui de la Room laisse
+  un dossier que `layrs worktree list` montre et qu'aucune Room ne peut reprendre.
+- `undo`, `redo`, `restore`, `layer use`, `marker create` et `release create`
+  refusent quand une autre commande enregistre au même instant : il faut les
+  relancer. Aucun fichier n'a changé ; les modifications du dossier ont pu être
+  capturées.
+- Une commande refuse au lieu d'attendre quand une autre écrit le même dossier :
+  un `room new` pendant qu'un `room merge` de plus de 64 fichiers s'écrit.
+- Un clone partiel demande ses fichiers un par un.
+- Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
+  coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
+  sans compression.
+- Une fusion refuse un conflit de renommage de plus de 4 096 chemins : un dossier
+  d'environ 2 000 fichiers déplacé d'un côté et modifié de l'autre.
+- Sous Windows, liens symboliques et mode exécutable ne sont pas matérialisés.
+- Sous Windows, une fusion qui ne change que la casse d'un nom est refusée quand
+  un fichier y devient aussi un dossier, ou l'inverse, et dans une copie
+  partielle.
+- Un Store a besoin de liens physiques : pas d'exFAT.
+- Le pont Git refuse LFS, les sous-modules et les historiques non
+  représentables. Voir son [README](../../crates/layrs-git-bridge/README.md).
+- Pas de stockage S3 : un second stockage doit tenir l'[invariant 68](../contracts/sync-v3/invariants.md).
+- Pas de GC en ligne, de suppression d'historique ni d'ordonnanceur CI hébergé.
+
+## Interface
+
+- Intégrer une revue depuis sa page : le bouton reste désactivé, car la page ne
+  lie pas la publication à la capture et au Layer exacts.
+- Aperçus : texte UTF-8 jusqu'à 1 Mio. Pas d'image binaire.
+- Une lens avec un composant `analyzer` n'est pas installable. Le worker
+  JavaScript n'a pas de quota dur de mémoire. Un client hors ligne apprend une
+  révocation à la reconnexion.
+- Les règles de fichiers ne se combinent pas avec la gestion par équipes et
+  rôles.
+- Pas d'écran pour un membre d'organisation sans projet, ni d'annuaire lisible
+  par tous les membres.
+- La création du lien distant vérifie le dossier après le réseau, mais pas
+  contre un processus local malveillant qui le remplace juste après.
+- Bascule du mode des organisations : ni la concurrence forcée ni la
+  pause/reprise des webhooks n'ont de test dédié.
+- `layrs room` n'a pas de guide utilisateur : seuls l'[ADR 0025](../decisions/0025-rooms.md)
+  et l'aide de la commande le décrivent.
+
+## Store and engine
+
+- `layrs store repair`, and a state for a pack declared lost.
+- Check the free space before a large write, and decode large binary Trees as a
+  stream.
+- Direct fast-forward: bound the open files, use the index proofs in the
+  precheck, reuse prepared files between retries, add fault points.
+- An interrupted write that a recovery finished keeps its attempt folder.
+- One index per Worktree instead of the change index and the status view.
+- Incremental Room capture, only with an observer proven complete.
+- A dropped Room keeps its Layer: `room new` takes 0.1 s on a new project and
+  0.4 s after 350 Rooms.
+- `room drop` compares the folder with what the Store recorded, without reading
+  each block back: only `layrs doctor` finds a pack damaged after it was written.

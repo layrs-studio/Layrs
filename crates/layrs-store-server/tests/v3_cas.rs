@@ -8,12 +8,30 @@ use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
 use serde_json::json;
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 static TEMP: AtomicU64 = AtomicU64::new(1);
-#[path = "support/cas_upload_possession.rs"]
-mod cas_upload_possession;
+
+/// In a container a server has the process id of the one that crashed.
+#[tokio::test]
+async fn an_upload_left_by_a_crash_does_not_refuse_the_next_ones() {
+    let root = TestDir::new();
+    let cas = FsServerCas::open(&root.0, CasLimits::default())
+        .await
+        .unwrap();
+    for sequence in 1..200 {
+        let left = format!("staging/{}.{sequence}.upload", std::process::id());
+        std::fs::write(root.0.join(left), b"partial").unwrap();
+    }
+    let bytes: &[u8] = b"after the crash";
+    let descriptor = descriptor(ObjectKind::Chunk, bytes, bytes, Compression::Identity);
+    let stored = cas.put_if_absent(&descriptor, body(bytes)).await;
+    assert_eq!(stored.unwrap(), PutOutcome::Installed);
+}
 
 #[tokio::test]
 async fn existing_filesystem_object_requires_full_verified_upload_body() {
@@ -21,9 +39,67 @@ async fn existing_filesystem_object_requires_full_verified_upload_body() {
     let cas = FsServerCas::open(&root.0, CasLimits::default())
         .await
         .unwrap();
-    let bytes = b"possession-object";
+    let bytes: &[u8] = b"possession-object";
     let descriptor = descriptor(ObjectKind::Chunk, bytes, bytes, Compression::Identity);
-    cas_upload_possession::check(&cas, &descriptor, bytes).await;
+    assert_eq!(
+        cas.put_if_absent(&descriptor, body(bytes)).await.unwrap(),
+        PutOutcome::Installed
+    );
+    let exhausted = Arc::new(AtomicBool::new(false));
+    let observed = exhausted.clone();
+    let input = Bytes::copy_from_slice(bytes);
+    let stream = stream::unfold(Some(input), move |state| {
+        let observed = observed.clone();
+        async move {
+            match state {
+                Some(bytes) => Some((Ok(bytes), None)),
+                None => {
+                    observed.store(true, Ordering::SeqCst);
+                    None
+                }
+            }
+        }
+    });
+    assert_eq!(
+        cas.put_if_absent(&descriptor, Box::pin(stream))
+            .await
+            .unwrap(),
+        PutOutcome::AlreadyPresent
+    );
+    assert!(
+        exhausted.load(Ordering::SeqCst),
+        "existing object still requires consuming the body through EOF"
+    );
+    for wrong in [
+        Vec::new(),
+        bytes[..bytes.len() - 1].to_vec(),
+        vec![b'x'; bytes.len()],
+        [bytes, b"extra"].concat(),
+    ] {
+        assert!(
+            cas.put_if_absent(&descriptor, body(&wrong)).await.is_err(),
+            "empty, truncated, wrong-content or oversized retry cannot prove possession"
+        );
+    }
+    let failing = stream::iter(vec![
+        Ok(Bytes::copy_from_slice(bytes)),
+        Err(V3StoreError::Backend("simulated late read failure".into())),
+    ]);
+    assert!(
+        cas.put_if_absent(&descriptor, Box::pin(failing))
+            .await
+            .is_err(),
+        "a read failure after the declared bytes cannot be silently ignored"
+    );
+    let mut stored = cas.verified_stream(&descriptor).await.unwrap();
+    let mut restored = Vec::new();
+    while let Some(chunk) = stored.next().await {
+        restored.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(
+        restored, bytes,
+        "failed retries preserve the immutable stored object"
+    );
 }
 struct TestDir(PathBuf);
 impl TestDir {
@@ -174,7 +250,7 @@ async fn zstd_is_bounded_and_malformed_input_is_rejected() {
 }
 
 #[tokio::test]
-async fn scrub_and_reads_detect_tampering() {
+async fn every_check_and_read_detects_tampering() {
     let root = TestDir::new();
     let cas = FsServerCas::open(&root.0, CasLimits::default())
         .await
@@ -185,10 +261,7 @@ async fn scrub_and_reads_detect_tampering() {
     let hex = &descriptor.object_id.as_str()[7..];
     let path = root.0.join("objects/chunk").join(&hex[..2]).join(hex);
     std::fs::write(path, b"tampered").unwrap();
-    assert!(matches!(
-        cas.scrub(&descriptor).await.unwrap(),
-        ScrubOutcome::Corrupt(_)
-    ));
+    assert!(cas.holds(&descriptor).await.is_err());
     assert!(cas.verified_stream(&descriptor).await.is_err());
 }
 
@@ -329,27 +402,8 @@ async fn conflict_cas_rejects_arbitrary_canonical_json_with_a_valid_hash() {
     ));
 }
 
-struct TestProductVerifier;
-impl TypedObjectVerifier for TestProductVerifier {
-    fn verify(
-        &self,
-        descriptor: &ObjectDescriptor,
-        canonical: &mut dyn std::io::Read,
-    ) -> V3StoreResult<()> {
-        let mut bytes = Vec::new();
-        canonical.read_to_end(&mut bytes)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"test-product-v1\0");
-        hasher.update(&bytes);
-        if format!("blake3:{}", hasher.finalize().to_hex()) != descriptor.object_id.as_str() {
-            return Err(V3StoreError::IdentityMismatch);
-        }
-        Ok(())
-    }
-}
-
 #[tokio::test]
-async fn typed_extension_cannot_bypass_builtin_product_verification() {
+async fn product_cas_rejects_a_record_that_is_not_a_typed_product() {
     let bytes = br#"{"kind":"test"}"#;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"test-product-v1\0");
@@ -361,31 +415,11 @@ async fn typed_extension_cannot_bypass_builtin_product_verification() {
         encoded_byte_len: bytes.len() as u64,
         compression: Compression::Identity,
     };
-    let closed_root = TestDir::new();
-    let closed = FsServerCas::open(&closed_root.0, CasLimits::default())
+    let root = TestDir::new();
+    let cas = FsServerCas::open(&root.0, CasLimits::default())
         .await
         .unwrap();
-    assert!(
-        closed
-            .put_if_absent(&descriptor, body(bytes))
-            .await
-            .is_err()
-    );
-
-    let open_root = TestDir::new();
-    let extended = FsServerCas::open_with_typed_verifier(
-        &open_root.0,
-        CasLimits::default(),
-        std::sync::Arc::new(TestProductVerifier),
-    )
-    .await
-    .unwrap();
-    assert!(
-        extended
-            .put_if_absent(&descriptor, body(bytes))
-            .await
-            .is_err()
-    );
+    assert!(cas.put_if_absent(&descriptor, body(bytes)).await.is_err());
 }
 
 #[tokio::test]

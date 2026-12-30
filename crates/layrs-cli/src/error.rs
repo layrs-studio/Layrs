@@ -5,7 +5,6 @@ pub enum ExitCode {
     Success = 0,
     Runtime = 1,
     Usage = 2,
-    AuthRequired = 3,
 }
 
 impl ExitCode {
@@ -33,13 +32,11 @@ impl CliError {
             exit_code: ExitCode::Runtime,
         }
     }
+}
 
-    pub fn auth_required(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            exit_code: ExitCode::AuthRequired,
-        }
-    }
+/// A failure of the engine or the system, in its own words.
+pub(crate) fn error(e: impl std::fmt::Display) -> CliError {
+    CliError::runtime(e.to_string())
 }
 
 impl std::fmt::Display for CliError {
@@ -56,8 +53,8 @@ impl From<io::Error> for CliError {
     }
 }
 
-/// A registered pack of the Store cannot be read (council s17, s18 r1):
-/// what the folder still has can be stored again.
+/// A registered pack of the Store cannot be read: what the folder still has can
+/// be stored again.
 fn with_hint(message: String) -> String {
     let unreadable_pack = message.contains("corrupt CAS pack")
         && (message.contains("registered pack is missing")

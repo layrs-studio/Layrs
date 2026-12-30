@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ShieldCheck } from "lucide-react";
-import { Banner, Button, Card, Link, PageHeader, StatusDot, TechnicalId, formatDateTime, formatRelativeTime, segment } from "@layrs/ui";
+import { Banner, Button, Card, Link, PageHeader, StatusDot, TechnicalId, When, segment } from "@layrs/ui";
 import { useProjection, type ResumeKind } from "../app/projection";
 import { useWorkspace } from "../app/workspace";
 import { nativeProjection, nativeWorkspace } from "../tauri";
@@ -9,7 +9,7 @@ import { ConversionRecovery } from "./limited/ConversionRecovery";
 import { SharedReservationRecovery } from "./limited/SharedReservationRecovery";
 import { useOfflineTask } from "../app/useOfflineTask";
 import { useProjectionInspection } from "../app/useConversionInspection";
-import { databaseRecoveryRequest, initializationRecoveryRequest, recoveredInspection, recoveryActionBlocker, recoveryReasons } from "../app/offline";
+import { databaseRecoveryRequest, recoveredInspection, recoveryActionBlocker, recoveryReasons } from "../app/offline";
 
 type Report = {
   clean: boolean;
@@ -22,7 +22,7 @@ type Report = {
   findings: { code: string; severity: string; path: string | null; message: string }[];
 };
 
-/** P23: readable local state, recovery deduced from the journal, technical details folded. */
+/** Readable local state, recovery deduced from the journal, technical details folded. */
 export function HealthPage() {
   const { kind, data } = useWorkspace();
   return (
@@ -60,10 +60,7 @@ function CompleteHealth() {
         </div>
         {operation && (
           <p className="sync-muted">
-            Dernière opération : {operation.summary} ·{" "}
-            <time dateTime={operation.createdAt} title={formatDateTime(operation.createdAt)}>
-              {formatRelativeTime(operation.createdAt)}
-            </time>
+            Dernière opération : {operation.summary} · <When value={operation.createdAt} />
           </p>
         )}
       </Card>
@@ -100,7 +97,7 @@ function ReportView({ report }: { report: Report }) {
       <StatusDot tone={!report.complete ? "warning" : report.clean ? "success" : "danger"}>
         <span role="status">
           {!report.complete
-            ? "Vérification incomplète : limite de diagnostic atteinte."
+            ? "Vérification incomplète : une partie du dossier n’a pas été vérifiée ou décrite. Les problèmes trouvés sont listés ci-dessous."
             : report.clean
               ? "Aucune erreur d’intégrité détectée."
               : "Des erreurs d’intégrité nécessitent une intervention."}
@@ -197,23 +194,22 @@ function LimitedHealth() {
   const inspection = useProjectionInspection("inspectRecovery");
   const { source, error, loading } = inspection;
   const offlineTask = useOfflineTask();
-  const [recovered, setRecovered] = useState<"databases" | "initialization" | null>(null);
+  const [recovered, setRecovered] = useState(false);
   const databaseRecoveryNeeded = source?.recovery.some(r => r === "familyRollback" || r === "worktreeRollback");
-  const initializationReady = source?.recovery.length === 1 && source.recovery[0] === "initializing";
   const filesystemBlocked = workspace.busy ? "Opération en cours." : recoveryActionBlocker(source, "filesystem");
   async function resumeFilesystem(kind: ResumeKind) {
     if (filesystemBlocked || !source) return;
     inspection.invalidate();
     await projection.resume(kind, source);
   }
-  async function recover(kind: "databases" | "initialization") {
-    if (!source || !(kind === "databases" ? databaseRecoveryNeeded : initializationReady) || loading || offlineTask.busy) return;
-    setRecovered(null);
-    const result = await offlineTask.execute(kind === "databases" ? "Reprise des bases locales…" : "Reprise de l’initialisation…", async () => {
-      try { return recoveredInspection(await offlineTask.local(kind === "databases" ? databaseRecoveryRequest(source) : initializationRecoveryRequest(source)), source); }
+  async function recoverDatabases() {
+    if (!source || !databaseRecoveryNeeded || loading || offlineTask.busy) return;
+    setRecovered(false);
+    const result = await offlineTask.execute("Reprise des bases locales…", async () => {
+      try { return recoveredInspection(await offlineTask.local(databaseRecoveryRequest(source)), source); }
       catch (cause) { inspection.invalidate(); throw cause; }
     });
-    if (result) { inspection.replace(result); setRecovered(kind); }
+    if (result) { inspection.replace(result); setRecovered(true); }
   }
   return (
     <>
@@ -221,14 +217,12 @@ function LimitedHealth() {
         <StatusDot tone={error || source?.recovery.length ? "warning" : "info"}>
           <strong>{loading ? "Inspection en lecture seule…" : !source ? "État local non déterminé" : source.recovery.length ? "Des reprises restent nécessaires" : "Aucun besoin de reprise signalé par l’inspection"}</strong>
         </StatusDot>
-        <p>Ce diagnostic inspecte le dossier sans migration ni reprise automatique. Chaque besoin restant doit être traité explicitement. Les pages Fichiers et Changements utilisent l’ouverture ordinaire du dossier, qui peut mettre à jour son format.</p>
+        <p>Ce diagnostic inspecte le dossier sans migration ni reprise automatique. Chaque besoin restant doit être traité explicitement. Les pages Fichiers et Changements utilisent l’ouverture ordinaire du dossier, qui rend la réservation de stockage d’une opération déjà terminée.</p>
         {source && <dl className="settings-facts"><dt>Worktree</dt><dd><TechnicalId value={source.identity.worktreeId} /></dd><dt>Stockage</dt><dd>{source.shared ? "Famille partagée" : "Propre à ce dossier"}</dd></dl>}
         {source && source.recovery.length > 0 && <ul aria-label="Besoins de reprise restants">{source.recovery.map(reason => <li key={reason}>{recoveryReasons[reason]}</li>)}</ul>}
-        {source?.recovery.includes("initializing") && !initializationReady && <p>Traitez les autres besoins de reprise avant de terminer l’initialisation. Aucune ouverture ordinaire n’est lancée.</p>}
         {source?.recovery.includes("publication") && <p>La publication reste à confirmer séparément depuis <Link to={`/projects/${segment(workspace.root)}/sync`}>Synchronisation</Link>.</p>}
-        {databaseRecoveryNeeded && <Button disabledReason={workspace.busy || loading ? "Opération ou inspection en cours." : undefined} onClick={() => void recover("databases")}>Reprendre les bases de données locales</Button>}
-        {initializationReady && <Button disabledReason={workspace.busy || loading ? "Opération ou inspection en cours." : undefined} onClick={() => void recover("initialization")}>Reprendre l’initialisation du dossier</Button>}
-        {recovered && <p role="status">{recovered === "databases" ? "Reprise des bases exécutée." : "Reprise de l’initialisation exécutée."} Les besoins restants sont indiqués ci-dessus ; aucune autre reprise n’a été lancée automatiquement.</p>}
+        {databaseRecoveryNeeded && <Button disabledReason={workspace.busy || loading ? "Opération ou inspection en cours." : undefined} onClick={() => void recoverDatabases()}>Reprendre les bases de données locales</Button>}
+        {recovered && <p role="status">Reprise des bases exécutée. Les besoins restants sont indiqués ci-dessus ; aucune autre reprise n’a été lancée automatiquement.</p>}
         {error && <Banner tone="danger" title="Inspection en lecture seule indisponible"><code>{error}</code></Banner>}
         <div>
           <Button size="sm" busy={loading} busyLabel="Inspection en lecture seule…" disabledReason={workspace.busy ? "Opération en cours." : undefined} onClick={() => void inspection.refresh()}>

@@ -1,100 +1,99 @@
 //! A new pinned Conflict comes from a validated Weave or a monotonic resolution
 //! of the exact Conflict at the same path in one of its direct parent Steps.
 use super::*;
-use layrs_core::scm::Step;
-use layrs_sync::v3::ProductEnvelope;
+use layrs_core::scm::{Step, TreeEntry};
+use layrs_sync::v3::{ProductEnvelope, WeaveReceiptRecord};
+use layrs_weave::graph_merge::PlannedConflict;
 use serde_json::Value;
+
+/// Entries that lead to the Conflicts of the new Steps.
+const MAX_ENTRIES: usize = 100_000;
 
 pub(crate) async fn validate(
     repo: &PgV3Repository,
     space: &SpaceId,
     new_steps: &[Step],
-    steps: &BTreeMap<StepId, Step>,
+    steps: &mut SpaceSteps,
     products: &[ProductEnvelope],
     closure: &mut VerifiedClosure,
 ) -> V3StoreResult<()> {
-    if closure
-        .conflict_documents
-        .values()
-        .all(|c| c.document()["lensPin"].is_null() && !c.is_multi_placement())
-    {
+    let VerifiedClosure {
+        objects,
+        trees,
+        conflict_documents,
+        ..
+    } = closure;
+    let checked: BTreeMap<_, _> = (conflict_documents.iter())
+        .filter(|(_, conflict)| conflict.needs_receipt())
+        .collect();
+    if checked.is_empty() {
         return Ok(());
     }
-    let mut visited = 0usize;
     let mut byte_budget = 0;
-    for descriptor in closure.objects.values() {
+    for descriptor in objects.values() {
         charge_closure(&mut byte_budget, descriptor.canonical_byte_len)?;
     }
+    let leading = leading_entries(trees, &checked);
+    let mut weaves = BTreeMap::<_, Vec<_>>::new();
+    for product in products {
+        if let ProductEnvelope::Weave { record, .. } = product {
+            weaves
+                .entry(&record.result_step_id)
+                .or_default()
+                .push(record);
+        }
+    }
+    let mut visited = 0;
     for step in new_steps {
-        let mut pending = vec![(String::new(), step.root_tree_id().clone(), 0usize)];
-        while let Some((prefix, tree_id, depth)) = pending.pop() {
-            visited += 1;
-            if visited > 100_000 || depth > 128 {
-                return Err(V3StoreError::InvalidDescriptor(
-                    "Conflict lineage traversal limit".into(),
-                ));
-            }
-            let tree = closure
-                .trees
-                .iter()
-                .find(|t| t.id() == &tree_id)
-                .ok_or(V3StoreError::NotFound)?;
-            for entry in tree.entries() {
+        let weaves = weaves.get(step.id()).map_or(&[][..], Vec::as_slice);
+        let mut pending = vec![(String::new(), step.root_tree_id())];
+        while let Some((prefix, tree)) = pending.pop() {
+            for entry in leading.get(tree).into_iter().flatten() {
                 visited += 1;
-                if visited > 100_000 {
-                    return Err(V3StoreError::InvalidDescriptor(
-                        "Conflict lineage entry limit".into(),
-                    ));
+                if visited > MAX_ENTRIES {
+                    return Err(V3StoreError::LimitExceeded {
+                        resource: "entries that lead to Conflicts",
+                        limit: MAX_ENTRIES as u64,
+                    });
                 }
-                let path = if prefix.is_empty() {
-                    entry.name().as_str().to_owned()
-                } else {
-                    format!("{prefix}/{}", entry.name().as_str())
+                let name = entry.name().as_str();
+                let path = match prefix.as_str() {
+                    "" => name.to_owned(),
+                    prefix => format!("{prefix}/{name}"),
                 };
-                if let TreeEntryTarget::Tree { tree_id } = entry.target() {
-                    pending.push((path, tree_id.clone(), depth + 1));
-                    continue;
-                }
-                let TreeEntryTarget::Conflict { conflict_id } = entry.target() else {
-                    continue;
+                let id = match entry.target() {
+                    TreeEntryTarget::Tree { tree_id } => {
+                        pending.push((path, tree_id));
+                        continue;
+                    }
+                    TreeEntryTarget::Conflict { conflict_id } => conflict_id,
+                    _ => continue,
                 };
-                let conflict = closure
-                    .conflict_documents
-                    .get(conflict_id)
-                    .ok_or(V3StoreError::NotFound)?;
-                let document = conflict.document();
-                if document["lensPin"].is_null() && !conflict.is_multi_placement() {
-                    continue;
-                }
-                if !conflict
-                    .anchor_paths()
-                    .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?
-                    .iter()
-                    .any(|p| p.as_str() == path)
-                {
+                let conflict = checked[id];
+                let anchors = conflict.anchor_paths();
+                let anchors = anchors.map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
+                if !anchors.iter().any(|anchor| anchor.as_str() == path) {
                     return Err(V3StoreError::IdentityMismatch);
                 }
-                let generated = products.iter().any(|p| matches!(p, ProductEnvelope::Weave { record, .. }
-                    if record.result_step_id == *step.id() && record.conflict_ids.contains(conflict_id)
-                        && (!conflict.is_multi_placement() || super::renames::matches_receipt(conflict,record))));
-                if generated {
+                if weaves.iter().any(|weave| made_by(weave, id, conflict)) {
                     continue;
                 }
                 let mut inherited = false;
                 for parent in step.parent_step_ids() {
-                    let parent_step = steps.get(parent).ok_or(V3StoreError::NotFound)?;
+                    let parent_step = steps.get(parent).await?;
                     let Some(entry) = conflicts::entry_at(repo, space, parent_step, &path).await?
                     else {
                         continue;
                     };
-                    let TreeEntryTarget::Conflict {
-                        conflict_id: old_id,
-                    } = entry.target()
-                    else {
+                    let TreeEntryTarget::Conflict { conflict_id: old } = entry.target() else {
                         continue;
                     };
-                    let id = ObjectId::parse(old_id.as_str()).expect("typed Conflict");
-                    let descriptor = load_space_descriptor(repo.pool(), space, &id).await?;
+                    if old == id {
+                        inherited = true;
+                        break;
+                    }
+                    let old = ObjectId::parse(old.as_str()).expect("typed Conflict");
+                    let descriptor = load_space_descriptor(repo.pool(), space, &old).await?;
                     if descriptor.kind != ObjectKind::Conflict {
                         return Err(V3StoreError::IdentityMismatch);
                     }
@@ -102,17 +101,16 @@ pub(crate) async fn validate(
                     let bytes =
                         read_canonical_object(repo.cas().as_ref(), &descriptor, MAX_OBJECT_BYTES)
                             .await?;
-                    let old =
-                        layrs_weave::graph_merge::PlannedConflict::from_canonical_bytes(&bytes)
-                            .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
-                    if monotonic(old.document(), document) {
-                        if closure.objects.len() >= 100_000 && !closure.objects.contains_key(&id) {
+                    let before = PlannedConflict::from_canonical_bytes(&bytes)
+                        .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
+                    if monotonic(before.document(), conflict.document()) {
+                        if objects.len() >= walk::MAX_OBJECTS && !objects.contains_key(&old) {
                             return Err(V3StoreError::LimitExceeded {
                                 resource: "Conflict lineage closure",
-                                limit: 100_000,
+                                limit: walk::MAX_OBJECTS as u64,
                             });
                         }
-                        closure.objects.insert(id, descriptor);
+                        objects.insert(old, descriptor);
                         inherited = true;
                         break;
                     }
@@ -126,6 +124,44 @@ pub(crate) async fn validate(
         }
     }
     Ok(())
+}
+
+/// The entries of each Tree through which a checked Conflict is reached. What
+/// leads to none, nearly all of a project, is then met once and not once per
+/// Step.
+fn leading_entries<'t>(
+    trees: &'t BTreeMap<TreeId, Tree>,
+    checked: &BTreeMap<&ConflictId, &PlannedConflict>,
+) -> BTreeMap<&'t TreeId, Vec<&'t TreeEntry>> {
+    let mut holders = BTreeMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for tree in trees.values() {
+        for entry in tree.entries() {
+            let target = entry.target();
+            if let Some(child) = target.tree_id() {
+                holders.entry(child).or_default().push((tree.id(), entry));
+            } else if target
+                .conflict_id()
+                .is_some_and(|id| checked.contains_key(id))
+            {
+                pending.push((tree.id(), entry));
+            }
+        }
+    }
+    let mut leading = BTreeMap::<_, Vec<_>>::new();
+    while let Some((tree, entry)) = pending.pop() {
+        let entries = leading.entry(tree).or_default();
+        entries.push(entry);
+        if entries.len() == 1 {
+            pending.extend(holders.get(tree).into_iter().flatten().copied());
+        }
+    }
+    leading
+}
+
+/// Whether this Weave made the Conflict.
+fn made_by(weave: &WeaveReceiptRecord, id: &ConflictId, conflict: &PlannedConflict) -> bool {
+    weave.conflict_ids.contains(id) && renames::matches_receipt(conflict, weave)
 }
 
 fn monotonic(old: &Value, new: &Value) -> bool {

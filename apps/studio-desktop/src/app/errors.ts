@@ -49,8 +49,13 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
       "Votre accès est limité à certains fichiers.",
       "Le clonage et la réception complète sont indisponibles avec ces droits. Récupérez le projet en accès limité ou consultez les fichiers autorisés depuis Équipe. Vos fichiers locaux sont conservés.",
     );
-  if (/projection_dirty|capture or preserve edits/.test(detail))
-    return make("Capturez vos modifications avant ce transfert annulable.", "Aucun fichier n’a été envoyé ni remplacé.");
+  if (detail.includes("checkout has edits"))
+    return make("Des modifications locales empêchent cette opération.", "Capturez-les ou terminez la fusion en cours, puis recommencez. Aucun fichier n’a été remplacé.");
+  if (detail.includes("edits beside its conflict"))
+    return make(
+      "Le dossier contient des modifications en plus du conflit.",
+      "Mettez-les de côté, ou annulez la dernière action : elles restent dans le dossier. Rien n’a été enregistré.",
+    );
   if (detail.includes("remote_transport_failed"))
     return make(
       publication ? "La publication n’a pas été confirmée." : "Le serveur n’a pas répondu.",
@@ -64,6 +69,14 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
       "Le coffre de mots de passe du système est indisponible.",
       "Desktop y conserve le jeton de connexion ; déverrouillez-le puis recommencez. Aucun jeton n’a été enregistré ailleurs.",
     );
+  if (detail.includes("local_object_unreadable"))
+    return make(
+      "Une sauvegarde locale de ce projet est illisible.",
+      "Rien n’a été reçu ni modifié. Ouvrez le diagnostic ; s’il signale un dommage, récupérez de nouveau le projet dans un autre dossier et copiez-y vos fichiers non publiés.",
+    );
+  // A limited checkout says it without a code.
+  if (/stale_capture_base|changed during capture/.test(detail))
+    return make("Le dossier a changé pendant la capture.", "Rien n’a été enregistré. Recommencez ; vos fichiers sont conservés.");
   if (/stale|cas_mismatch|changed since|projection_stale/i.test(detail))
     return make(
       "Le projet a changé depuis l’aperçu.",

@@ -1,11 +1,12 @@
-//! Native SCM preparation/admission boundary shared by future CLI/Desktop flows.
+//! Native SCM preparation and admission, shared by the CLI and Desktop.
 //!
 //! Disk capture verifies checkout identity and bounded reads before preparing
 //! a mutation. Materialization requires a separate recoverable write protocol.
-//! No legacy store migration or direct SQL is performed here. Prepared changes
-//! carry exact expectations and remain retryable after a lost commit response.
+//! No direct SQL is performed here. Prepared changes carry exact expectations
+//! and remain retryable after a lost commit response.
 
 mod admin;
+mod capture;
 mod commands;
 mod credentials;
 mod filesystem;
@@ -29,11 +30,17 @@ pub use history::{
 };
 mod local_identity;
 pub use local_identity::LocalIdentity;
+mod maintenance;
+pub use maintenance::{
+    run_detached_maintenance, run_maintenance_passes, start_due_maintenance, MaintenancePasses,
+    MAINTENANCE_COMMAND,
+};
 mod merge;
 mod rewrite;
 pub use rewrite::{NativeRewriteKind, NativeRewritePlan, NativeRewriteSummary};
 mod references;
 mod restore;
+pub use restore::{RestoredStep, RestoredView};
 mod restore_preview;
 mod restore_projection;
 pub use restore_preview::{NativeRestorePreview, RestoreCollision, RestoreExpectation};
@@ -42,11 +49,13 @@ mod projection;
 pub mod remote;
 mod remote_choose;
 mod remote_products;
+mod tree_projection;
 pub use remote_choose::NativeChoosePreview;
 mod transfer_control;
 pub use transfer_control::{NativeTransferCancelStatus, NativeTransferControl};
 mod selection;
 mod snapshot;
+mod undo;
 mod vfs_source;
 mod workspace;
 pub use vfs_source::{VerifiedVfsSnapshot, VerifiedVfsSnapshotBinding};
@@ -80,7 +89,7 @@ pub use room_location::{
 mod rooms;
 pub use rooms::{
     default_rooms_parent, is_virtual_room_root, room_layer_name, unregister_virtual_room,
-    validate_room_name, virtual_room_origin, RoomKind, RoomRecord, StagedRoomUpdate,
+    virtual_room_origin, RoomKind, RoomRecord, StagedRoomUpdate,
 };
 mod worktree_operations;
 pub use remote::{
@@ -93,12 +102,6 @@ pub use remote::{
 
 pub use commands::{execute_workspace, WorkspaceAction};
 mod partial;
-#[cfg(windows)]
-mod partial_provider;
-#[cfg(windows)]
-pub use partial_provider::{
-    provider_status, ProviderStatus, ProviderStatusError, ProviderStatusTicket,
-};
 mod projection_offline_commands;
 pub use diff::{NativeDiffLine, NativeFileChange, StatusReport};
 pub use filesystem::capture_checkout;
@@ -115,7 +118,7 @@ pub use prepare::{
 pub use projection::warm_step_projections;
 pub use projection_offline_commands::{execute_projection_offline, ProjectionOfflineAction};
 pub use selection::ResolvedStep;
-pub use snapshot::{PreparedSnapshot, SnapshotBuilder, SnapshotLimits};
+pub use snapshot::{PreparedSnapshot, SnapshotBuilder, SnapshotChunkSpool, SnapshotLimits};
 pub use workspace::{NativeWorkspace, WorkspaceState};
 
 use std::fmt;
@@ -133,6 +136,8 @@ pub enum NativeClientError {
     NeedsRepair,
     InvalidState(&'static str),
     Selector(layrs_graph::scm::SelectorError),
+    /// A new project whose Store holds nothing yet, and why.
+    CreationStopped(Box<Self>),
 }
 
 pub type Result<T> = std::result::Result<T, NativeClientError>;
@@ -151,6 +156,7 @@ impl NativeClientError {
             Self::NeedsRepair => "worktree_needs_repair",
             Self::InvalidState(_) => "invalid_worktree_state",
             Self::Selector(_) => "invalid_selector",
+            Self::CreationStopped(cause) => cause.code(),
         }
     }
 }
@@ -166,18 +172,25 @@ impl fmt::Display for NativeClientError {
             Self::Missing(kind) => write!(f, "missing native {kind}"),
             Self::NeedsIntegration => write!(
                 f,
-                "integrate concurrent Operations or Layer heads before capture"
+                "the Layer has several heads: `layrs status` says how to join them"
             ),
             Self::InvalidState(reason) => write!(f, "invalid Worktree state: {reason}"),
             Self::StaleCapture => write!(
                 f,
-                "Worktree or repository changed during capture; read a new base and recapture"
+                "the folder or the project changed while it was read: run the command again"
             ),
             Self::NeedsRepair => write!(
                 f,
-                "Worktree has an interrupted write; run layrs recover before continuing"
+                "another command is writing this folder, or stopped while it did: wait for it, or run `layrs recover`"
             ),
             Self::Selector(error) => error.fmt(f),
+            Self::CreationStopped(cause) => {
+                write!(
+                    f,
+                    "{cause}; {}",
+                    layrs_store_local::scm_v1::INTERRUPTED_CREATION
+                )
+            }
         }
     }
 }

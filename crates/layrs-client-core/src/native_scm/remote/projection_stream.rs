@@ -1,4 +1,5 @@
-//! Resumable metadata-only Store3 publications; each upload carries at most 1MiB.
+//! Resumable metadata-only publications of a partial checkout; each upload carries at most 1MiB.
+use super::projection::*;
 use super::projection_publish::completed_projection_publication;
 use super::*;
 use layrs_store_local::projection::{ProjectionIdentity, ProjectionStore, VersionedProjection};
@@ -10,9 +11,6 @@ pub struct ScopedProjectionPublicationOutcome {
     pub projection: VersionedProjection,
     pub pending_local_acceptance: bool,
     pub historical: bool,
-}
-fn local(error: impl std::fmt::Display) -> NativeRemoteError {
-    NativeRemoteError::Io(std::io::Error::other(error.to_string()))
 }
 fn binding(
     identity: &ProjectionIdentity,
@@ -44,25 +42,10 @@ impl NativeRemote {
         sequence: u64,
         layer: &LayerId,
     ) -> RemoteResult<ProjectionPublicationOutcome> {
-        // Old durable requests/receipts keep their exact protocol and digest.
-        let legacy = if let Some((_, done)) = completed_projection_publication(store, sequence)? {
-            serde_json::from_slice::<serde_json::Value>(&done.receipt_bytes)?
-                .get("intent")
-                .is_none()
-        } else if let Some(pending) = store.pending_publication().map_err(local)? {
-            serde_json::from_slice::<serde_json::Value>(&pending.request_bytes)?
-                .get("request")
-                .is_some()
-        } else {
-            false
-        };
-        if legacy {
-            return self.publish_projection_v1(store, sequence, layer);
-        }
         let result =
             self.publish_projection_scoped(store, sequence, layer, ScopedPathPatchIntent::Advance)?;
         Ok(ProjectionPublicationOutcome {
-            receipt: PathPatchReceipt {
+            receipt: ProjectionPublicationReceipt {
                 request_digest: result.receipt.request_digest,
                 receipt: result.receipt.receipt,
             },
@@ -86,9 +69,7 @@ impl NativeRemote {
         layer: &LayerId,
         intent: ScopedPathPatchIntent,
     ) -> RemoteResult<ScopedProjectionPublicationOutcome> {
-        if self.origin().trim_end_matches('/') != store.identity().origin {
-            return Err(NativeRemoteError::Invalid("projection origin mismatch"));
-        }
+        self.require_origin(store)?;
         let completed = completed_projection_publication(store, sequence)?;
         let capture = store.captured_patch(sequence).map_err(local)?;
         let identity = completed
@@ -100,17 +81,13 @@ impl NativeRemote {
             ));
         }
         let (client, key) = binding(identity, &capture.digest, layer, intent)?;
+        let check = |identity: &ProjectionIdentity, receipt: &ScopedPathPatchReceipt| {
+            let digest = &capture.digest;
+            validate_receipt(identity, receipt, &client, &key, intent, digest, layer)
+        };
         if let Some((identity, done)) = completed {
-            let receipt: ScopedPathPatchReceipt = serde_json::from_slice(&done.receipt_bytes)?;
-            validate_receipt(
-                &identity,
-                &receipt,
-                &client,
-                &key,
-                intent,
-                &capture.digest,
-                layer,
-            )?;
+            let receipt = serde_json::from_slice(&done.receipt_bytes)?;
+            check(&identity, &receipt)?;
             return Ok(ScopedProjectionPublicationOutcome {
                 receipt,
                 projection: done.projection,
@@ -149,43 +126,19 @@ impl NativeRemote {
         let receipt: ScopedPathPatchReceipt = match &pending.receipt_bytes {
             Some(bytes) => serde_json::from_slice(bytes)?,
             None => {
-                let principal: PrincipalId =
-                    serde_json::from_value(self.whoami()?["principal_id"].clone())?;
-                if principal.as_str() != store.identity().principal_id {
-                    return Err(NativeRemoteError::Invalid(
-                        "projection publication principal changed",
-                    ));
-                }
-                let receipt = self.submit_scoped_projection(store, sequence, &request)?;
-                validate_receipt(
-                    store.identity(),
-                    &receipt,
-                    &client,
-                    &key,
-                    intent,
-                    &capture.digest,
-                    layer,
-                )?;
-                if receipt.request_digest != request.request_digest {
-                    return Err(NativeRemoteError::Invalid("scoped receipt digest mismatch"));
-                }
-                store
-                    .record_publication_receipt(sequence, &serde_jcs::to_vec(&receipt)?)
-                    .map_err(local)?;
-                receipt
+                self.require_owner(store)?;
+                self.submit_scoped_projection(store, sequence, &request)?
             }
         };
-        validate_receipt(
-            store.identity(),
-            &receipt,
-            &client,
-            &key,
-            intent,
-            &capture.digest,
-            layer,
-        )?;
+        check(store.identity(), &receipt)?;
         if receipt.request_digest != request.request_digest {
-            return Err(NativeRemoteError::Invalid("saved scoped receipt mismatch"));
+            return Err(NativeRemoteError::Invalid("scoped receipt digest mismatch"));
+        }
+        let receipt_bytes = serde_jcs::to_vec(&receipt)?;
+        if pending.receipt_bytes.is_none() {
+            store
+                .record_publication_receipt(sequence, &receipt_bytes)
+                .map_err(local)?;
         }
         let next = if receipt.receipt.status == ReceiptStatus::Rejected
             || intent == ScopedPathPatchIntent::Candidate
@@ -212,7 +165,7 @@ impl NativeRemote {
             }
         };
         let projection = store
-            .finish_publication(sequence, &serde_jcs::to_vec(&receipt)?, next.as_ref())
+            .finish_publication(sequence, &receipt_bytes, next.as_ref())
             .map_err(local)?;
         Ok(ScopedProjectionPublicationOutcome {
             receipt,
@@ -240,16 +193,11 @@ impl NativeRemote {
                 "partial capture is empty or stale",
             ));
         }
-        let base = self.bootstrap(&store.identity().space_id)?;
-        if base.principal_id.as_str() != store.identity().principal_id
-            || base.current_policy_set_id != state.snapshot.observed_policy_set_id
-            || base.authorization_epoch != state.snapshot.observed_authorization_epoch
-            || !base.layers.iter().any(|l| {
-                l.record.id() == layer && l.head_step_ids == [state.snapshot.base_step_id.clone()]
-            })
-        {
+        let base = self.projection_base(store)?;
+        require_observed(&base, &state.snapshot)?;
+        if layer_heads(&base, layer)? != [state.snapshot.base_step_id.clone()] {
             return Err(NativeRemoteError::Invalid(
-                "receive current head and permissions before publishing",
+                "receive the current head before publishing",
             ));
         }
         let mut files = Vec::new();
@@ -355,7 +303,7 @@ impl NativeRemote {
                     progress.session_id, missing.file_index, missing.ordinal
                 ))?)
                 .bearer_auth(&self.token)
-                .timeout(self.transfer_timeout())
+                .timeout(self.transfer_timeout)
                 .body(chunk.bytes().to_vec())
                 .send()?;
             checked(response)?;
@@ -410,12 +358,7 @@ fn validate_progress(
     progress: &ScopedPatchProgress,
 ) -> RemoteResult<()> {
     if progress.request_digest != request.request_digest
-        || progress.session_id.is_empty()
-        || progress.session_id.len() > 128
-        || !progress
-            .session_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_'))
+        || !is_plain(&progress.session_id, 1..=128, b"-:_")
         || progress.missing.len() > MAX_SCOPED_CHUNKS
     {
         return Err(NativeRemoteError::Invalid(

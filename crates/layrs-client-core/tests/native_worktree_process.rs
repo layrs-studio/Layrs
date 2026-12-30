@@ -64,6 +64,8 @@ fn synchronized_process_worker() {
             workspace.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {

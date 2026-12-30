@@ -148,6 +148,13 @@ pub struct PolicyRootMutation {
     pub proposed_policy_set: ProposedPolicySet,
 }
 
+/// Steps one transaction may carry.
+pub const MAX_TRANSACTION_STEPS: usize = 10_000;
+/// Products one transaction may carry.
+pub const MAX_TRANSACTION_PRODUCTS: usize = 10_000;
+/// JSON bytes of one transaction.
+pub const MAX_TRANSACTION_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncTransactionRequest {
@@ -164,6 +171,28 @@ pub struct SyncTransactionRequest {
     pub products: Vec<ProductEnvelope>,
     pub view_mutation: Option<RepositoryViewMutation>,
     pub policy_root_mutation: Option<PolicyRootMutation>,
+}
+
+/// Names one transaction: what its receipt answers, and what a client asks
+/// about while the server still works on it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransactionReference {
+    pub space_id: SpaceId,
+    pub client_id: ClientId,
+    pub idempotency_key: IdempotencyKey,
+    pub request_digest: ObjectId,
+}
+
+impl From<&SyncTransactionRequest> for TransactionReference {
+    fn from(request: &SyncTransactionRequest) -> Self {
+        Self {
+            space_id: request.space_id.clone(),
+            client_id: request.client_id.clone(),
+            idempotency_key: request.idempotency_key.clone(),
+            request_digest: request.request_digest.clone(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,22 +286,5 @@ impl SyncTransactionRequest {
         hasher.update(&bytes);
         Ok(ObjectId::parse(format!("blake3:{}", hasher.finalize()))
             .expect("BLAKE3 is a valid ObjectId"))
-    }
-
-    /// Returns the closed HTTP 409 DTO for a malformed request digest before
-    /// semantic evaluation or idempotency-row creation.
-    pub fn presemantic_digest_error(
-        &self,
-    ) -> Result<Option<super::SyncTransactionError>, serde_json::Error> {
-        let computed = self.computed_request_digest()?;
-        Ok((computed != self.request_digest).then(|| {
-            super::SyncTransactionError::request_digest_mismatch(
-                self.space_id.clone(),
-                self.client_id.clone(),
-                self.idempotency_key.clone(),
-                self.request_digest.clone(),
-                computed,
-            )
-        }))
     }
 }

@@ -1,53 +1,102 @@
-use layrs_core::scm::StoreId;
-use layrs_store_local::scm_v1::{self, compaction::*};
+use layrs_core::scm::*;
+use layrs_store::scm::*;
+use layrs_store_local::scm_v1::{
+    self, NativeScmRepository, checkout::CheckoutReader, compaction::*, worktree_audit::*,
+};
 use std::{
     fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    path::{Path, PathBuf},
 };
-struct Fixture(PathBuf);
+
+mod common;
+use common::{TestRoot, fragment_metadata, remove_fragments};
+
+/// A checkout with its Store, as its registered Worktree proves it.
+struct Fixture {
+    store: PathBuf,
+    checkout: TestRoot,
+}
 impl Fixture {
     fn new() -> Self {
-        // Parallel tests may read the same clock tick: a counter keeps each
-        // fixture's Store its own.
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-compact-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        drop(scm_v1::init(&root, StoreId::parse("store:compaction").unwrap()).unwrap());
-        Self(root)
+        let checkout = TestRoot::created("checkout");
+        let store = checkout.0.join(".layrs");
+        let id = StoreId::parse("store:compaction").unwrap();
+        drop(scm_v1::init(&store, id.clone()).unwrap());
+        register_worktree(&store, id, &checkout.0);
+        Self { store, checkout }
+    }
+    fn audit(&self) -> AuditedWorktreeStore {
+        audit_worktree_store(&self.checkout.0).unwrap()
     }
     fn database(&self) -> PathBuf {
-        self.0.join("metadata/layrs.sqlite3")
+        self.store.join("metadata/layrs.sqlite3")
     }
-    fn inflate(&self) {
-        let _guard = scm_v1::open_exclusive(&self.0).unwrap();
-        let db = rusqlite::Connection::open(self.database()).unwrap();
-        // Free pages from a table that exists only meanwhile: every schema
-        // (format 8 has no `pending_*` tables) ends up as it was.
-        db.execute_batch("CREATE TABLE fixture_inflate(bytes TEXT NOT NULL)")
-            .unwrap();
-        db.execute(
-            "INSERT INTO fixture_inflate VALUES (?1)",
-            ["x".repeat(2 * 1024 * 1024)],
-        )
-        .unwrap();
-        db.execute_batch("DROP TABLE fixture_inflate").unwrap();
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    fn fragment(&self) {
+        let _guard = scm_v1::open_exclusive(&self.store).unwrap();
+        fragment_metadata(&self.store);
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
+
+/// Initializes a Space whose only Worktree is `checkout`.
+fn register_worktree(store: &Path, store_id: StoreId, checkout: &Path) {
+    let time = Timestamp::parse("2026-07-20T00:00:00Z").unwrap();
+    let space = SpaceId::parse("space:compaction").unwrap();
+    let worktree = WorktreeId::parse("worktree:compaction").unwrap();
+    let state = WorktreeViewState::new(worktree.clone(), None, None, None, WorktreeStatus::Ready);
+    let view = RepositoryView::new(space.clone(), vec![], vec![], vec![], vec![state]).unwrap();
+    let operation = Operation::new(
+        OperationId::parse("operation:initial").unwrap(),
+        space.clone(),
+        vec![],
+        view.id().clone(),
+        OperationKind::Initialize,
+        "initial",
+        vec![],
+        None,
+        None,
+        time.clone(),
+        Metadata::empty(),
+    )
+    .unwrap();
+    let identity = CheckoutReader::open(checkout, None).unwrap().identity();
+    let worktree = Worktree::new(
+        worktree,
+        store_id,
+        space.clone(),
+        operation.id().clone(),
+        checkout.to_str().unwrap(),
+        identity,
+        time.clone(),
+        Metadata::empty(),
+    )
+    .unwrap();
+    let view_id = view.id().clone();
+    let head = operation.id().clone();
+    let batch = WriteBatch::new(
+        TransactionId::new("transaction:initial").unwrap(),
+        vec![CanonicalObject::RepositoryView(view)],
+        vec![
+            EntityRecord::Space(
+                Space::new(space.clone(), "Compaction", time, Metadata::empty()).unwrap(),
+            ),
+            EntityRecord::Operation(operation),
+            EntityRecord::Worktree(worktree),
+        ],
+        vec![SpaceObjectAdmission::new(
+            space.clone(),
+            StoreObjectId::RepositoryView(view_id.clone()),
+        )],
+        vec![
+            StoreMutation::RepositoryView(
+                RepositoryViewCas::new(space.clone(), 0, None, view_id).unwrap(),
+            ),
+            StoreMutation::OperationHeads(
+                OperationHeadsCas::new(space, vec![], head.clone(), vec![head]).unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    NativeScmRepository::new(store).apply_batch(&batch).unwrap();
 }
 struct Stop(CompactionFaultPoint);
 impl CompactionFaults for Stop {
@@ -63,37 +112,24 @@ impl CompactionFaults for Stop {
 #[test]
 fn physical_compaction_reclaims_pages_without_changing_rows_and_retains_backup() {
     let f = Fixture::new();
-    f.inflate();
-    // Formats 6 to 8 return free pages at each commit (`auto_vacuum =
-    // FULL`): only fragmentation is left to reclaim, and none may be.
-    let auto_vacuum: i64 = rusqlite::Connection::open(f.database())
-        .unwrap()
-        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
-        .unwrap();
+    f.fragment();
     let before = fs::read(f.database()).unwrap();
-    let report = compact_metadata(&f.0).unwrap();
+    let report = f.audit().compact_metadata().unwrap();
     println!(
         "physical SQLite compaction: {} -> {} bytes; {} rows retained",
         report.before_bytes, report.after_bytes, report.retained_rows
     );
-    if auto_vacuum == 0 {
-        assert!(report.after_bytes < report.before_bytes);
-    } else {
-        assert!(report.after_bytes <= report.before_bytes);
-    }
+    assert!(report.after_bytes < report.before_bytes);
     assert_eq!(
         fs::read(report.backup_directory.join("before.sqlite3")).unwrap(),
         before
     );
     assert!(!report.history_deleted);
-    // Format 8 cursors are history sequences, which compaction keeps.
-    let format = scm_v1::open(&f.0).unwrap().format_version();
-    assert_eq!(
-        report.restart_history_traversal,
-        format != scm_v1::HISTORY_FORMAT_VERSION
-    );
+    // Cursors are history sequences, which compaction keeps.
+    assert!(!report.restart_history_traversal);
+    remove_fragments(&f.store);
     assert!(
-        scm_v1::fsck_existing(&f.0, scm_v1::FsckOptions::default())
+        scm_v1::fsck_existing(&f.store, scm_v1::FsckOptions::default())
             .unwrap()
             .is_clean()
     );
@@ -108,26 +144,31 @@ fn interruptions_preserve_original_or_verified_replacement_and_resume() {
         CompactionFaultPoint::CompletionDurable,
     ] {
         let f = Fixture::new();
-        f.inflate();
+        f.fragment();
         let before = fs::read(f.database()).unwrap();
-        assert!(compact_metadata_with_faults(&f.0, &Stop(point)).is_err());
+        assert!(
+            f.audit()
+                .compact_metadata_with_faults(&Stop(point))
+                .is_err()
+        );
         if point == CompactionFaultPoint::CandidateReady {
             assert_eq!(fs::read(f.database()).unwrap(), before);
-            drop(scm_v1::open(&f.0).unwrap());
-            compact_metadata(&f.0).unwrap();
+            drop(scm_v1::open(&f.store).unwrap());
+            f.audit().compact_metadata().unwrap();
         } else {
-            assert!(scm_v1::open(&f.0).is_err());
-            assert!(scm_v1::open_exclusive(&f.0).is_err());
-            assert!(scm_v1::open_audit(&f.0).is_err());
-            let report = resume_metadata_compaction(&f.0).unwrap();
+            assert!(scm_v1::open(&f.store).is_err());
+            assert!(scm_v1::open_exclusive(&f.store).is_err());
+            assert!(scm_v1::open_audit(&f.store).is_err());
+            let report = f.audit().resume_metadata_compaction().unwrap();
             assert_eq!(
                 fs::read(report.backup_directory.join("before.sqlite3")).unwrap(),
                 before
             );
-            drop(scm_v1::open(&f.0).unwrap());
+            drop(scm_v1::open(&f.store).unwrap());
         }
+        remove_fragments(&f.store);
         assert!(
-            scm_v1::fsck_existing(&f.0, scm_v1::FsckOptions::default())
+            scm_v1::fsck_existing(&f.store, scm_v1::FsckOptions::default())
                 .unwrap()
                 .is_clean()
         );
@@ -135,40 +176,31 @@ fn interruptions_preserve_original_or_verified_replacement_and_resume() {
 }
 
 #[test]
-fn reads_writes_and_pending_mutations_refuse_compaction_without_mutation() {
+fn reads_writes_and_leases_refuse_compaction_without_mutation() {
     let f = Fixture::new();
     let before = fs::read(f.database()).unwrap();
-    let read = scm_v1::open(&f.0).unwrap();
-    assert!(compact_metadata(&f.0).is_err());
+    let audit = f.audit();
+    let read = scm_v1::open(&f.store).unwrap();
+    assert!(audit.compact_metadata().is_err());
     drop(read);
-    let write = scm_v1::open_exclusive(&f.0).unwrap();
-    assert!(compact_metadata(&f.0).is_err());
+    let write = scm_v1::open_exclusive(&f.store).unwrap();
+    assert!(audit.compact_metadata().is_err());
     drop(write);
     assert_eq!(fs::read(f.database()).unwrap(), before);
     let db = rusqlite::Connection::open(f.database()).unwrap();
-    // Format 8 has no `pending_*` tables: an unreleased lease refuses.
-    let pending: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pending_objects')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    if pending {
-        db.execute("INSERT INTO pending_objects VALUES ('fixture','fixture','chunk_raw','staging/fixture','staged',0)",[]).unwrap();
-    } else {
-        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-        db.execute(
-            "INSERT INTO materialization_leases(worktree_id,resource_key,recovery_operation_id,owner_token,generation,acquired_at_ms,heartbeat_at_ms,expires_at_ms,released_at_ms) VALUES('worktree:fixture','fixture','recovery:fixture','owner',1,0,1,2,NULL)",
-            [],
-        )
-        .unwrap();
-    }
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    db.execute(
+        "INSERT INTO recovery_journals
+         VALUES('recovery:fixture','worktree:fixture','digest','operation:old',
+                '/checkout','identity',NULL,'applying','owner',1,2,1)",
+        [],
+    )
+    .unwrap();
     drop(db);
     let before = fs::read(f.database()).unwrap();
-    assert!(compact_metadata(&f.0).is_err());
+    assert!(audit.compact_metadata().is_err());
     assert_eq!(fs::read(f.database()).unwrap(), before);
-    assert!(!f.0.join("metadata/metadata-compaction.json").exists());
+    assert!(!f.store.join("metadata/metadata-compaction.json").exists());
 }
 
 #[test]
@@ -190,6 +222,7 @@ fn cross_process_reader_blocks_compaction() {
     };
     let f = Fixture::new();
     let before = fs::read(f.database()).unwrap();
+    let audit = f.audit();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--ignored",
@@ -197,7 +230,7 @@ fn cross_process_reader_blocks_compaction() {
             "compaction_lock_child",
             "--nocapture",
         ])
-        .env("LAYRS_COMPACTION_CHILD_ROOT", &f.0)
+        .env("LAYRS_COMPACTION_CHILD_ROOT", &f.store)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -210,23 +243,25 @@ fn cross_process_reader_blocks_compaction() {
             break;
         }
     }
-    let result = compact_metadata(&f.0);
+    let result = audit.compact_metadata();
     child.stdin.take().unwrap().write_all(b"x").unwrap();
     assert!(child.wait().unwrap().success());
     assert!(result.is_err());
     assert_eq!(fs::read(f.database()).unwrap(), before);
-    compact_metadata(&f.0).unwrap();
+    audit.compact_metadata().unwrap();
 }
 
 #[test]
 fn altered_candidate_backup_and_journal_refuse_resume_preserving_live_database() {
     let f = Fixture::new();
-    f.inflate();
+    f.fragment();
     let before = fs::read(f.database()).unwrap();
     assert!(
-        compact_metadata_with_faults(&f.0, &Stop(CompactionFaultPoint::JournalDurable)).is_err()
+        f.audit()
+            .compact_metadata_with_faults(&Stop(CompactionFaultPoint::JournalDurable))
+            .is_err()
     );
-    let active = f.0.join("metadata/metadata-compaction.json");
+    let active = f.store.join("metadata/metadata-compaction.json");
     let original_journal = fs::read(&active).unwrap();
     let record: serde_json::Value = serde_json::from_slice(&original_journal).unwrap();
     let directory = PathBuf::from(record["report"]["backupDirectory"].as_str().unwrap());
@@ -237,10 +272,69 @@ fn altered_candidate_backup_and_journal_refuse_resume_preserving_live_database()
     ] {
         let original = fs::read(&path).unwrap();
         fs::write(&path, b"altered").unwrap();
-        assert!(resume_metadata_compaction(&f.0).is_err());
+        assert!(f.audit().resume_metadata_compaction().is_err());
         assert_eq!(fs::read(f.database()).unwrap(), before);
-        assert!(scm_v1::open(&f.0).is_err());
+        assert!(scm_v1::open(&f.store).is_err());
         fs::write(&path, original).unwrap();
     }
-    resume_metadata_compaction(&f.0).unwrap();
+    f.audit().resume_metadata_compaction().unwrap();
+}
+
+/// Flips one bit of a file of the compaction at `point`.
+struct Alter<'a> {
+    point: CompactionFaultPoint,
+    fixture: &'a Fixture,
+    backup_file: Option<&'static str>,
+}
+impl CompactionFaults for Alter<'_> {
+    fn check(&self, point: CompactionFaultPoint) -> CompactionResult<()> {
+        if point != self.point {
+            return Ok(());
+        }
+        let path = match self.backup_file {
+            None => self.fixture.database(),
+            Some(name) => {
+                let backups = self.fixture.store.join("metadata/repair-backups");
+                let directory = fs::read_dir(backups)?.next().unwrap()?;
+                directory.path().join(name)
+            }
+        };
+        let mut bytes = fs::read(&path)?;
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        Ok(fs::write(path, bytes)?)
+    }
+}
+
+#[test]
+fn a_file_altered_after_its_check_stops_the_compaction() {
+    for (point, backup_file) in [
+        (CompactionFaultPoint::JournalDurable, Some("before.sqlite3")),
+        (
+            CompactionFaultPoint::JournalDurable,
+            Some("compacted.sqlite3"),
+        ),
+        (CompactionFaultPoint::DatabasePublished, None),
+    ] {
+        let fixture = &Fixture::new();
+        fixture.fragment();
+        let before = fs::read(fixture.database()).unwrap();
+        let faults = Alter {
+            point,
+            fixture,
+            backup_file,
+        };
+        assert!(
+            fixture
+                .audit()
+                .compact_metadata_with_faults(&faults)
+                .is_err()
+        );
+        if backup_file.is_some() {
+            assert_eq!(fs::read(fixture.database()).unwrap(), before);
+        }
+        // The journal still fences the Store, and no resume accepts the file.
+        assert!(scm_v1::open(&fixture.store).is_err());
+        assert!(fixture.audit().resume_metadata_compaction().is_err());
+    }
 }

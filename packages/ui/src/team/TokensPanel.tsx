@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { KeyRound } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState, Loading } from "../components/Feedback";
 import { useToast } from "../components/Toast";
 import { timeOf, when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
+import { PanelError } from "./PanelError";
 import type { TeamTransport, Token } from "./types";
 import { useTask } from "./useTask";
 
 const kinds: Record<string, string> = { session: "Session de connexion", device: "Appareil connecté", service: "Jeton de service" };
 const title = (token: Token) => (token.kind === "session" && token.label === "login" ? "Connexion par identifiant" : token.label || kinds[token.kind] || token.kind);
 
-/** P20 · Sessions and tokens of this account; the current session is named when known. */
+/** Sessions and tokens of this account; the current session is named when known. */
 export function TokensPanel({
   scope,
   administration,
@@ -29,27 +30,22 @@ export function TokensPanel({
   const toast = useToast();
   const [tokens, setTokens] = useState<Token[] | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
-  const load = useCallback(
-    () =>
-      task.run("load", async (live) => {
-        const value = await administration<{ tokens: Token[] } | Token[]>({ action: "listTokens" });
-        if (live()) setTokens(Array.isArray(value) ? value : value.tokens);
-      }, "Vos sessions n’ont pas pu être lues."),
-    [administration, task],
-  );
-  const loader = useRef(load);
-  loader.current = load;
+  const load = () =>
+    task.run("load", async (live) => {
+      const value = await administration<{ tokens: Token[] } | Token[]>({ action: "listTokens" });
+      if (live()) setTokens(Array.isArray(value) ? value : value.tokens);
+    }, "Vos sessions n’ont pas pu être lues.");
   useEffect(() => {
-    void loader.current();
+    void load();
   }, [scope]);
 
   const active = (tokens ?? []).filter((token) => !token.revoked && timeOf(token.expiresAt) > Date.now());
   const inactive = (tokens ?? []).filter((token) => !active.includes(token));
   return (
     <div className="team-panel">
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!tokens && load} />
       {!tokens ? (
-        <Loading label="Lecture des sessions…" />
+        !task.error && <Loading label="Lecture des sessions…" />
       ) : !tokens.length ? (
         <EmptyState compact icon={<KeyRound size={22} />} title="Aucune session enregistrée" />
       ) : (

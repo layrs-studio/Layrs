@@ -31,16 +31,16 @@ impl ProjectionStore {
             return Err(invalid("merge draft must be canonical JSON"));
         }
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-        database::require_mutable(&access.connection)?;
-        let current = database::current(&access.connection)?;
-        let capture = capture::storage::load_metadata(&access.connection, self, sequence)?;
-        if current.generation != generation
-            || current.digest != projection_digest
-            || capture.projection_generation != generation
-            || capture.projection_digest != projection_digest
-        {
-            return Err(invalid("merge draft capture or projection is stale"));
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let current = database::current(c)?;
+            let capture = capture::storage::load_metadata(c, held, sequence)?;
+            if current.generation != generation
+                || current.digest != projection_digest
+                || capture.projection_generation != generation
+                || capture.projection_digest != projection_digest
+            {
+                return Err(invalid("merge draft capture or projection is stale"));
         }
         let draft = Draft {
             schema_version: "layrs.projection-rebase-draft.v1".into(),
@@ -54,25 +54,23 @@ impl ProjectionStore {
         if payload.len() > MAX_BYTES {
             return Err(invalid("merge draft exceeds8MiB"));
         }
-        access.verify()?;
-        access.connection.execute("INSERT INTO projection_rebase_previews(singleton,payload) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET payload=excluded.payload", [payload])?;
-        access.verify()?;
+        held.validate(c)?;
+        c.execute("INSERT INTO projection_rebase_previews(singleton,payload) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET payload=excluded.payload", [payload])?;
         Ok(())
         })
     }
     pub fn rebase_draft(&self) -> Result<Option<Vec<u8>>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_idle(&access.connection)?;
-            let result = verify(&access.connection, self)?;
-            access.verify()?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let result = verify(c, held)?;
             Ok(result)
         })
     }
 }
 pub(super) fn verify(
     connection: &rusqlite::Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
 ) -> Result<Option<Vec<u8>>> {
     let length: Option<i64> = connection
         .query_row(
@@ -89,7 +87,7 @@ pub(super) fn verify(
     }
     let payload: Vec<u8> = connection.query_row("SELECT payload FROM projection_rebase_previews WHERE singleton=1 AND length(payload)<=8388608", [], |row| row.get(0))?;
     let draft: Draft = serde_json::from_slice(&payload).map_err(invalid)?;
-    let capture = capture::storage::load_metadata(connection, store, draft.capture_sequence)?;
+    let capture = capture::storage::load_metadata(connection, held, draft.capture_sequence)?;
     if draft.schema_version != "layrs.projection-rebase-draft.v1"
         || canonical_json(&draft).map_err(invalid)? != payload
         || capture.projection_generation != draft.generation

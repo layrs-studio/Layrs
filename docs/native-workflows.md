@@ -1,6 +1,6 @@
 # Parcours natifs actuellement raccordés
 
-Mis à jour le 6 octobre 2026. Les limites et validations détaillées se trouvent
+Mis à jour le 6 octobre 2026. Les limites se trouvent
 dans [l’état courant](STATUS.md) et le [registre de livraison](design/redesign/03-delivery.md).
 Ce guide décrit les parcours disponibles dans les sources ; il ne constitue
 pas une annonce de disponibilité générale.
@@ -62,7 +62,7 @@ et la publication vers le serveur dans **Synchronisation**.
 
 Le fichier racine `.layrsignore` ignore les fichiers non suivis : une règle par ligne, commentaires `#`, jokers `*` et `?`, composant `**`, suffixe `/` pour les dossiers, préfixe `/` pour ancrer à la racine et `!` pour réinclure. Les règles sont appliquées dans l'ordre ; la dernière correspondance prévaut. Les motifs avec `/` sont relatifs à la racine. Les classes `[...]` et les échappements `\` sont refusés explicitement. Le fichier est limité à 64 KiB UTF-8 et 512 règles ; il reste toujours capturé. Un fichier déjà suivi reste suivi même si une règle l'exclut. Une restauration qui écraserait un fichier ignoré non suivi est refusée avant écriture.
 
-Le chemin peut être sélectionné avec `--space DOSSIER`. `--json` retourne une enveloppe structurée. Le format disque natif courant est la version 2 ; un format incompatible est refusé sans conversion ni suppression. Conserver les anciens stores pour une reprise/conversion explicite.
+Le chemin peut être sélectionné avec `--space DOSSIER`. `--json` retourne une enveloppe structurée. Un Store d'un autre [format](decisions/0029-store-format.md) est refusé sans être modifié, avec la marche à suivre.
 
 ## Restaurer et explorer
 
@@ -79,7 +79,7 @@ layrs release create 1.0.0
 
 Sélecteurs : ID `blake3:…`, nom exact `@layer:…`, `@marker:…` ou `@release:…`. Aucun choix implicite parmi des doublons ou plusieurs têtes. Une page d'historique fournit un curseur JSON réutilisable avec `--cursor` ; il reste ancré sur son Step initial pendant de nouvelles captures. Le filtre chemin suit le chemin exact et ne déduit pas les renommages.
 
-Undo/redo et restauration de View ajoutent des Operations ; l'histoire n'est pas supprimée. Après un nouveau travail, `redo OPERATION_ID` exige une cible explicite. Desktop propose les aperçus avant restauration et transformation. Si un journal de matérialisation reste ouvert après panne, `status` signale `needsRepair` et `layrs recover` vérifie les fichiers puis restaure les originaux ou finalise le résultat déjà commité. Une modification extérieure ambiguë bloque la réparation et conserve les sauvegardes.
+Undo/redo et restauration de View ajoutent des Operations ; l'histoire n'est pas supprimée. Chaque `undo` répété remonte d'une étape de plus, et chaque `redo` en refait une. Les modifications non capturées du dossier deviennent d'abord un Step, que la réponse nomme ; `undo` n'enlève alors qu'elles. L'undo d'un conflit garde dans le dossier les modifications faites depuis. Après un nouveau travail, `redo OPERATION_ID` exige une cible explicite. Desktop propose les aperçus avant restauration et transformation. Si un journal de matérialisation reste ouvert après panne, `status` signale `needsRepair` et `layrs recover` vérifie les fichiers puis restaure les originaux ou finalise le résultat déjà commité. Une modification extérieure ambiguë bloque la réparation et conserve les sauvegardes.
 
 ## Rejouer, inverser et regrouper
 
@@ -91,7 +91,7 @@ layrs revert blake3:IDENTIFIANT
 layrs squash blake3:PREMIERE_CAPTURE --preview
 ```
 
-Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`. Squash accepte une plage linéaire contiguë de la première capture jusqu'à la tête active. Les points nommés existants conservent leurs cibles. Une réécriture conflictuelle crée un descendant qui conserve les variantes. Le checkout garde sa projection précédente avec un statut conflictuel jusqu'à résolution explicite, comme pour une fusion.
+Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`. Squash accepte une plage linéaire contiguë de la première capture jusqu'à la tête active. Les points nommés existants conservent leurs cibles. Une réécriture conflictuelle crée un descendant qui conserve les variantes. Le checkout garde sa projection précédente avec un statut conflictuel jusqu'à résolution explicite, comme pour une fusion. Une réécriture ne laisse pas de reçu de Lens : un fichier que ses deux côtés changent au même endroit y reste un conflit entier, sans blocs. Pour la même raison, elle refuse de ramener un conflit de Lens ou de renommage : modifiez les fichiers, ou revenez en arrière avec `layrs undo`.
 
 ## Fusion et résolution
 
@@ -117,7 +117,7 @@ La CLI peut utiliser la Lens WASM sous Windows et Linux x86_64 en définissant `
 
 ## Serveur HTTPS
 
-Installer une instance avec [le guide self-host](../deploy/selfhost/README.md). La même origine sert l'API et Studio Web. CLI et Desktop gardent leurs jetons dans le coffre du système, isolés par origine HTTPS ; Studio Web les garde uniquement en mémoire.
+Installer une instance avec [le guide self-host](../deploy/selfhost/README.md). La même origine sert l'API et Studio Web. CLI et Desktop gardent leurs jetons dans le coffre du système, isolés par origine HTTPS (sous Linux, dans un fichier privé non chiffré si la session n’a pas de coffre : `layrs remote whoami` le dit) ; Studio Web les garde uniquement en mémoire.
 
 ```text
 layrs remote login --endpoint https://layrs.example.com
@@ -130,7 +130,7 @@ layrs remote logout --endpoint https://layrs.example.com
 
 `login` affiche un code à approuver sur la page HTTPS de l'instance. `LAYRS_SERVER_ENDPOINT` évite de répéter `--endpoint`. Une autorité privée peut être fournie avec `--ca certificat.pem` ; la vérification du certificat reste activée. Le dossier de clonage doit déjà exister et être vide.
 
-Une publication dont la réponse a été perdue reste inscrite localement : relancer la publication réutilise sa transaction. `publish --integrate` conserve les têtes concurrentes, sans choisir arbitrairement un contenu. Les Operations et chemins Worktree restent locaux. Layers, markers et releases sont publiés avec leurs identités natives. Les protections et droits sont vérifiés par le serveur, y compris pour les appels directs à l'API.
+Une publication dont la réponse a été perdue reste inscrite localement : relancer la publication réutilise sa transaction. `publish --integrate` conserve les têtes concurrentes, sans choisir arbitrairement un contenu. Quand les deux côtés ont avancé, un Layer a plusieurs têtes après une réception ou cette publication. Faites `receive` si ce n'est pas fait, puis `layrs weave main --target main` les réunit et `publish` envoie le résultat. Les Operations et chemins Worktree restent locaux. Layers, markers et releases sont publiés avec leurs identités natives. Les protections et droits sont vérifiés par le serveur, y compris pour les appels directs à l'API.
 
 Desktop et Studio Web exposent les propositions de revue, versions, commentaires, approbations et demandes de modification. Les décisions se rapportent à la version exacte ; une nouvelle proposition ne récupère pas automatiquement les anciennes approbations. Le panneau CI lit les exécutions et preuves produites par le service.
 
@@ -149,7 +149,7 @@ Recopiez `lastEventObjectId` fourni par `release-events` dans `--expected-last` 
 
 ## Vérifier l’intégrité locale
 
-`layrs doctor --json` inspecte le store en lecture seule, même lorsque l’ouverture habituelle échoue. Desktop propose la même action dans « Diagnostic du projet », sous le choix du dossier. Le rapport contient les objets/lignes vérifiés, les racines de rétention et les anomalies identifiées. Aucune réparation implicite : conservez le dépôt et ses preuves avant toute intervention.
+`layrs doctor --json` inspecte le store en lecture seule, même lorsque l’ouverture habituelle échoue. Desktop propose la même action dans **Diagnostic**, parmi les pages du projet. Le rapport contient les objets/lignes vérifiés, les racines de rétention et les anomalies identifiées. Aucune réparation implicite : conservez le dépôt et ses preuves avant toute intervention.
 
 La CLI retourne 0 pour un diagnostic complet sans erreur, 1 pour une corruption, une inspection incomplète ou une erreur d’exécution. Un rapport d’intégrité valide peut donc avoir `ok: true` et `data.clean: false` : le diagnostic a fonctionné, mais le dépôt présente des erreurs. `layrs recover` reste la reprise explicite d’une écriture interrompue.
 
@@ -204,18 +204,16 @@ L'import conserve une provenance explicite et ne remplace pas le checkout couran
 
 La progression est écrite sur stderr ; stdout conserve l'enveloppe JSON. `--resume` exige la destination et le plan exacts de l'export interrompu ; il ne transforme pas un dépôt arbitraire en destination autorisée. Les filtres `operation-history --actor ACTOR_ID --since RFC3339 --until RFC3339` portent sur les Operations locales. Les bornes temporelles sont inclusives et comparent les instants, indépendamment du fuseau ; les Steps anonymes ne reçoivent pas de date artificielle.
 
-Le scan/export Git dispose de 60 secondes par défaut, réglables par `--timeout-seconds N` (1 à 86 400). L’export de 2 000 commits a été mesuré à 15,246 secondes après passage au format pack Git ; la mesure précédente de 278,687 secondes reste conservée dans T7. Ces mesures synthétiques ne garantissent pas un délai pour tout dépôt. L'installation atomique native après le scan possède ses propres limites d'admission et n'est pas couverte par ce délai Git.
+Le scan/export Git dispose de 60 secondes par défaut, réglables par `--timeout-seconds N` (1 à 86 400). L’export de 2 000 commits a été mesuré à 15,246 secondes après passage au format pack Git. Cette mesure synthétique ne garantit pas un délai pour tout dépôt. L'installation atomique native après le scan possède ses propres limites d'admission et n'est pas couverte par ce délai Git.
 
 ## Limites encore ouvertes
 
-Les mesures de temps, mémoire et concurrence sont consignées dans
-[la recette de volumes](plans/pme/measurements/T8-local-volumes.md), avec leur
-configuration et leurs limites.
+La liste complète est dans le [travail ouvert](plans/open-work.md).
 
 - Changements fichier/dossier et symlinks Linux matérialisés avec sauvegarde et reprise, y compris après interruption. Modifications de symlinks refusées sous Windows/macOS ; bit exécutable non matérialisable sous Windows.
-- Capture et restauration en flux bornées à 100 000 entrées, dossiers compris, 1 GiB par fichier et 4 GiB de contenu par projection. Les parcours locaux de 1 GiB sont qualifiés Windows/Linux ; les parcours HTTPS complets de 100 MiB et 1 GiB sont qualifiés sous Windows, avec modification incrémentale et restauration exactes. Mesures et limites dans les journaux T4/T8 ; les temps observés ne garantissent pas ceux d'une installation en production.
-- Les budgets de vérification du contenu historique restent bornés : 4 GiB logiques par parcours, 256 MiB de métadonnées, 64 MiB par objet. Les versions distinctes et reconstructions répétées consomment ce budget même si leurs chunks sont dédupliqués ; le dépasser entraîne un refus explicite. Ce ne sont pas des quotas de disque ni une garantie pour un historique arbitrairement volumineux.
-- Les gros diffs affichent chemins, identités, tailles et modes sans charger tout le texte ; le rendu détaillé est conservé pour les comparaisons totalisant au plus 8 MiB. Les API historiques retournant tous les octets et la résolution sémantique gardent leurs propres limites de 64/256 MiB.
+- Capture et restauration en flux bornées à 4 000 000 d'entrées, dossiers compris ; seul le disque borne la taille des fichiers. Un checkout partiel garde ses [propres bornes](contracts/partial-projections.md#local-operations). Les parcours locaux de 1 GiB sont qualifiés Windows/Linux ; les parcours HTTPS complets de 100 MiB et 1 GiB sont qualifiés sous Windows, avec modification incrémentale et restauration exactes. Le [guide de tests](development/testing.md#large-files-over-https) décrit la recette ; les temps observés ne garantissent pas ceux d'une installation en production.
+- Le serveur borne ce qu'il vérifie pour une publication : 64 MiB par objet, 256 MiB de métadonnées, et 4 GiB de contenu relu pour des fichiers qui répètent les mêmes chunks plus de 64 fois. Dépasser entraîne un refus explicite. Ce ne sont pas des quotas de disque.
+- Les gros diffs affichent chemins, identités, tailles et modes sans charger tout le texte ; le rendu détaillé est conservé tant que les fichiers changés totalisent au plus 8 MiB, quelle que soit la taille du projet. Les API historiques retournant tous les octets et la résolution sémantique gardent leurs propres limites de 64/256 MiB.
 - Lens WASM isolée et reçus testés sous Windows et Linux x86_64 ; distribution signée, recette macOS et pilote PME externe restent à effectuer.
 - Les accès limités gardent leurs composants et commandes spécifiques ; les vues complètes Web/Desktop partagent les composants de collaboration et d’administration. Le pilote Compose HTTPS local est documenté dans `deploy/selfhost/LOCAL-PILOT.md`. La recette visuelle Web reste distincte de la recette Desktop native.
 
@@ -230,7 +228,8 @@ options. Desktop transmet ce contrôle automatiquement après son aperçu.
 
 `layrs marker show MARKER_ID` rétablit la visibilité de l'objet immuable masqué,
 sans déplacer les Layers ni capturer les fichiers présents. Desktop propose
-« Rétablir un marker masqué » avec son identifiant exact. Les noms de markers
+« Rétablir un repère masqué » avec son identifiant exact, que `layrs markers`
+affiche tant qu'il est visible. Les noms de markers
 peuvent être ambigus : dans ce cas, utilisez l'identifiant. Une Release corrigée
 utilise un nouvel objet et un nouveau numéro de version ; la révocation conserve
 l'ancien manifeste.

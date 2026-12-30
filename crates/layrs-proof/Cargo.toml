@@ -1,8 +1,0 @@
-[package]
-name = "layrs-proof"
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
-version.workspace = true
-
-[dependencies]

@@ -1,133 +1,12 @@
 use super::*;
-use layrs_core::scm::{Chunk, FileManifest, FileManifestBuilder};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use layrs_core::scm::{Chunk, FileManifest};
+mod hash;
+mod scan;
+mod subtrees;
 
 /// Vouches for a regular file from its listing metadata alone (a change
 /// index, ADR 0025). Shared by the threads that walk subtrees in parallel.
 pub type Trust<'t> = dyn Fn(&str, &fs::Metadata) -> Option<TrustedFile> + Sync + 't;
-
-/// Threads hashing one walk's files. Measured on NTFS (2026-11-04): warm
-/// files scale to ~2 threads and contend beyond; freshly written files
-/// (antivirus scan on first open) keep scaling. Four balances both.
-const HASH_THREADS: usize = 4;
-
-/// At most `HASH_THREADS` files hashed at once across the parallel subtrees
-/// of one walk (council s5 r1).
-struct HashSlots {
-    free: std::sync::Mutex<usize>,
-    released: std::sync::Condvar,
-}
-
-impl HashSlots {
-    fn new(count: usize) -> Self {
-        Self {
-            free: std::sync::Mutex::new(count.max(1)),
-            released: std::sync::Condvar::new(),
-        }
-    }
-
-    fn acquire(&self) -> HashSlot<'_> {
-        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        while *free == 0 {
-            free = self.released.wait(free).unwrap_or_else(|e| e.into_inner());
-        }
-        *free -= 1;
-        HashSlot(self)
-    }
-}
-
-/// One file being hashed; frees its slot when dropped.
-struct HashSlot<'a>(&'a HashSlots);
-
-impl Drop for HashSlot<'_> {
-    fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.0.released.notify_one();
-    }
-}
-
-/// Subtrees walked at once: up to eight, and never more than the process's
-/// open-file limit allows. A walk keeps at most its chain of directories
-/// (one per level, `max_depth` at most), a batch of completed directories
-/// and a few files open; all walks together stay within half the limit
-/// (council s5 r2). Windows handles have no such low limit.
-fn subtree_threads(subtrees: usize, max_depth: usize) -> usize {
-    walkers_within(
-        std::thread::available_parallelism().map_or(4, |n| n.get()),
-        subtrees,
-        max_depth,
-        open_file_limit(),
-    )
-}
-
-/// `subtree_threads` for `available` threads and an open-file `limit`
-/// (`None`: no such low limit).
-fn walkers_within(
-    available: usize,
-    subtrees: usize,
-    max_depth: usize,
-    limit: Option<usize>,
-) -> usize {
-    let wanted = available.clamp(1, 8).min(subtrees);
-    let Some(limit) = limit else {
-        return wanted;
-    };
-    let per_walk = max_depth.min(128) + 1 + FLUSH_DIRECTORIES + HASH_THREADS + 4;
-    wanted.min((limit / 2 / per_walk).max(1))
-}
-
-/// The soft limit on open files of this process (`getrlimit`); `None` on
-/// Windows, whose handles have no such low limit, or when unlimited.
-fn open_file_limit() -> Option<usize> {
-    #[cfg(unix)]
-    {
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit writes one rlimit through a valid pointer.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-            return Some(256);
-        }
-        if limit.rlim_cur == libc::RLIM_INFINITY {
-            return None;
-        }
-        Some(usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
-
-/// The error of a walk stopped because another part of it failed (or its
-/// observer did): never the error the walk reports when another exists.
-#[derive(Debug)]
-struct WalkStopped;
-
-impl std::fmt::Display for WalkStopped {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("checkout walk stopped")
-    }
-}
-
-impl std::error::Error for WalkStopped {}
-
-fn stopped() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, WalkStopped)
-}
-
-fn is_stopped(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<WalkStopped>())
-}
-
-/// A root subdirectory walked on its own: its name, its path on disk and in
-/// the checkout, and its listing metadata. It is opened (relative to the
-/// pinned root) only when its walk starts, so open handles stay bounded by
-/// the walks in progress, not by the width of the root (council s5 r1).
-type Subtree = (String, std::path::PathBuf, String, fs::Metadata);
 
 impl CheckoutReader {
     /// Optimistic two-pass capture, bounded to one chunk at a time per worker
@@ -145,9 +24,11 @@ impl CheckoutReader {
     }
 
     /// As `capture_streaming`, given the projection the checkout is expected
-    /// to hold (e.g. its base Step). A first pass exactly equal to `expected`
-    /// is accepted alone, by the argument of `matches_projection`; any other
-    /// result needs two equal passes as before.
+    /// to hold (e.g. its base Step). Two equal passes are what make a capture
+    /// with no expectation meaningful; here every file read is itself checked
+    /// stable (same inode, metadata and listing before/after), so a first pass
+    /// exactly equal to `expected` proves the match and is accepted alone. Any
+    /// other result needs two equal passes.
     pub fn capture_streaming_expecting(
         &self,
         limits: CheckoutLimits,
@@ -156,35 +37,22 @@ impl CheckoutReader {
         observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
         progress: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<(Vec<CheckoutProjectionEntry>, Vec<FileManifest>)> {
-        let _span = crate::perf::span("checkout.capture_streaming");
-        let mut previous = None;
-        for attempt in 0..3 {
-            progress()?;
-            // A pass equal to the previous one was validated with it.
-            let validated = previous
-                .as_ref()
-                .map(|(entries, _): &(Vec<CheckoutProjectionEntry>, _)| entries.as_slice())
-                .or(expected);
-            match self.scan_streaming(limits, tracked, observe, None, validated, progress) {
-                Ok(current) => {
-                    if previous.as_ref() == Some(&current)
-                        || (attempt == 0 && expected == Some(current.0.as_slice()))
-                    {
-                        return Ok(current);
-                    }
-                    previous = Some(current);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => previous = None,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(unstable())
+        let captured = self.capture_passes(
+            limits,
+            tracked,
+            expected,
+            None,
+            observe,
+            progress,
+            Passes::EQUAL,
+        )?;
+        Ok((captured.entries, captured.manifests))
     }
 
     /// As `capture_streaming_expecting`, where `trust` may vouch for a regular
     /// file from its listing metadata alone (a change index, ADR 0025): such a
-    /// file is not opened. Every other file, listing and identity is checked
-    /// as before. Returns the listing metadata of each file actually hashed,
+    /// file is not opened. Every other file, listing and identity is checked.
+    /// Returns the listing metadata of each file actually hashed,
     /// observed before it was read, so the caller can record what it proved.
     pub fn capture_streaming_trusting(
         &self,
@@ -195,35 +63,30 @@ impl CheckoutReader {
         observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
         progress: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<TrustedCapture> {
-        self.capture_trusting_passes(
+        self.capture_passes(
             limits,
             tracked,
             expected,
-            trust,
+            Some(trust),
             observe,
             progress,
-            Passes {
-                single: false,
-                relist: true,
-            },
+            Passes::EQUAL,
         )
     }
 
-    /// As `capture_streaming_trusting`, accepting the first complete pass
-    /// (council r5, D4): for a capture that only records content, as git
-    /// add does. Every hashed file is still one stable observation, every
-    /// pinned directory's identity is checked again, an unstable pass is
-    /// retried, and every Tree is built and checked; but directories are not
-    /// listed a second time (council s13 Q3, git's trade-off): an entry
-    /// created or removed in a directory while it is read may be recorded or
-    /// not, and the next capture sees it. Every capture that records content
-    /// uses it (`step`, `room step`, `init`, and the captures before a Layer
-    /// switch, an Operation, publication or reception). Nothing is deleted or
-    /// replaced on the strength of such a capture: a later materialization
-    /// checks every path it touches against its expected content and refuses
-    /// untracked entries in its way (council s14 r1). Never use it for the
-    /// verification preceding a deletion or replacement, which relists and
-    /// asks for two equal passes.
+    /// As `capture_streaming_trusting`, accepting the first complete pass: for
+    /// a capture that only records content, as git add does. Every hashed file
+    /// is still one stable observation, every pinned directory's identity is
+    /// checked again, an unstable pass is retried, and every Tree is built and
+    /// checked; but directories are not listed a second time: an entry created
+    /// or removed in a directory while it is read may be recorded or not, and
+    /// the next capture sees it. Every capture that records content uses it
+    /// (`step`, `room step`, `init`, and the captures before a Layer switch, an
+    /// Operation, publication or reception). Nothing is deleted or replaced on
+    /// the strength of such a capture: a later materialization checks every
+    /// path it touches against its expected content and refuses untracked
+    /// entries in its way. Never use it for the verification preceding a
+    /// deletion or replacement, which relists and asks for two equal passes.
     pub fn capture_streaming_trusting_single_pass(
         &self,
         limits: CheckoutLimits,
@@ -233,17 +96,14 @@ impl CheckoutReader {
         observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
         progress: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<TrustedCapture> {
-        self.capture_trusting_passes(
+        self.capture_passes(
             limits,
             tracked,
             expected,
-            trust,
+            Some(trust),
             observe,
             progress,
-            Passes {
-                single: true,
-                relist: false,
-            },
+            Passes::SINGLE,
         )
     }
 
@@ -261,61 +121,64 @@ impl CheckoutReader {
         expected: Option<&[CheckoutProjectionEntry]>,
         trust: &Trust<'_>,
     ) -> io::Result<TrustedCapture> {
-        self.capture_trusting_passes(
+        self.capture_passes(
             limits,
             tracked,
             expected,
-            trust,
+            Some(trust),
             &mut |_| Ok(()),
             &mut || Ok(()),
-            Passes {
-                single: true,
-                relist: false,
-            },
+            Passes::SINGLE,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn capture_trusting_passes(
+    fn capture_passes(
         &self,
         limits: CheckoutLimits,
         tracked: &dyn Tracked,
         expected: Option<&[CheckoutProjectionEntry]>,
-        trust: &Trust<'_>,
+        trust: Option<&Trust<'_>>,
         observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
         progress: &mut dyn FnMut() -> io::Result<()>,
         passes: Passes,
     ) -> io::Result<TrustedCapture> {
-        let Passes {
-            single: single_pass,
-            relist,
-        } = passes;
-        let _span = crate::perf::span("checkout.capture_trusting");
+        let _span = crate::perf::span("checkout.capture");
+        // The caller's projection only: a pass is compared with the previous
+        // one, whose new content no Store holds.
+        let stored = expected
+            .filter(|_| self.expected_stored)
+            .and_then(SortedPaths::new);
         let mut previous: Option<TrustedCapture> = None;
         for attempt in 0..3 {
             progress()?;
-            // A pass equal to the previous one was validated with it.
-            let validated = previous
-                .as_ref()
-                .map(|previous| previous.entries.as_slice())
-                .or(expected);
-            match self.scan_streaming_listed(
-                limits,
-                tracked,
+            let first = attempt == 0;
+            let current = self.scan_once(
+                scan::Request {
+                    limits,
+                    tracked,
+                    trust,
+                    stored,
+                    listings: self.listings.as_ref().filter(|_| first && !passes.relist),
+                    relist: passes.relist,
+                },
                 observe,
-                Some(trust),
-                validated,
                 progress,
-                relist,
-            ) {
+                // A pass equal to the previous one was validated with it.
+                previous
+                    .as_ref()
+                    .map(|previous| previous.entries.as_slice())
+                    .or(expected),
+            );
+            match current {
                 Ok(current) => {
                     let same = previous.as_ref().is_some_and(|previous| {
                         previous.entries == current.entries
                             && previous.manifests == current.manifests
                     });
-                    if single_pass
+                    if passes.single
                         || same
-                        || (attempt == 0 && expected == Some(current.entries.as_slice()))
+                        || (first && expected == Some(current.entries.as_slice()))
                     {
                         return Ok(current);
                     }
@@ -328,165 +191,79 @@ impl CheckoutReader {
         Err(unstable())
     }
 
-    /// Verification against a known projection. Two equal passes are what
-    /// make a capture with no expectation meaningful; here the expectation is
-    /// given, every file read is itself checked stable (same inode, metadata
-    /// and listing before/after), so one pass equal to `expected` proves the
-    /// match at that point. Any mismatch or instability falls back to the
-    /// full two-pass capture, so a refusal decides exactly as before.
-    pub fn matches_projection(
+    /// One pass over the whole folder, whose result is representable.
+    fn scan_once(
         &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        expected: &[CheckoutProjectionEntry],
-        progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<bool> {
-        self.matches_projection_trusting(limits, tracked, expected, None, progress)
-    }
-
-    /// As `matches_projection`, where `trust` may vouch for a regular file
-    /// without it being opened by path: the caller wrote that file itself
-    /// (bytes proven while written) and still holds it, and answers only if
-    /// its own handle shows the file unchanged and reachable at exactly that
-    /// path. Every other entry, the listings and the identities are checked
-    /// as before; a mismatch falls back to the untrusting two-pass capture.
-    #[allow(clippy::type_complexity)]
-    pub fn matches_projection_trusting(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        expected: &[CheckoutProjectionEntry],
-        trust: Option<&Trust<'_>>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<bool> {
-        let _span = crate::perf::span("checkout.matches_projection");
-        progress()?;
-        match self.scan_streaming(
-            limits,
-            tracked,
-            &mut |_| Ok(()),
-            trust,
-            Some(expected),
-            progress,
-        ) {
-            Ok((entries, _)) if entries == expected => return Ok(true),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e),
-        }
-        Ok(self
-            .capture_streaming(limits, tracked, &mut |_| Ok(()), progress)?
-            .0
-            == expected)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn scan_streaming(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
+        request: scan::Request<'_>,
         observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-        trust: Option<&Trust<'_>>,
-        expected: Option<&[CheckoutProjectionEntry]>,
         progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<(Vec<CheckoutProjectionEntry>, Vec<FileManifest>)> {
-        let scanned =
-            self.scan_streaming_listed(limits, tracked, observe, trust, expected, progress, true)?;
-        Ok((scanned.entries, scanned.manifests))
-    }
-
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    fn scan_streaming_listed(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-        trust: Option<&Trust<'_>>,
         expected: Option<&[CheckoutProjectionEntry]>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
-        relist: bool,
     ) -> io::Result<TrustedCapture> {
         let _span = crate::perf::span("checkout.scan_pass");
         self.directory.verify_path_identity()?;
         let ignored = super::super::checkout_ignore::IgnoreRules::load(&self.directory)?;
-        let (visited, bytes, observer_failed) = (
-            AtomicUsize::new(0),
-            AtomicU64::new(0),
-            AtomicBool::new(false),
-        );
-        let mut scan = StreamScan {
-            limits,
-            whole_files: self.whole_files,
-            tracked,
-            observe,
-            trust,
-            progress,
+        let totals = scan::Totals::default();
+        let context = scan::Context {
+            request,
             ignored: &ignored,
-            entries: Vec::new(),
-            manifests: Vec::new(),
-            visited: &visited,
-            bytes: &bytes,
-            observer_failed: &observer_failed,
-            directories: Vec::new(),
-            completed: 0,
-            files: Vec::new(),
-            hashed: Vec::new(),
-            trusted: 0,
-            relist,
-            deferred: Some(Vec::new()),
-            forward: None,
-            hash_threads: HASH_THREADS,
-            hash_slots: None,
+            totals: &totals,
         };
-        // The root is walked first, its subdirectories then, in parallel when
-        // there are several; the root is checked again after all of them.
-        scan.walk(self.directory.try_clone()?, self.root.clone(), "", 0)?;
-        let subtrees = scan.deferred.take().unwrap_or_default();
-        scan.walk_subtrees(subtrees)?;
-        scan.complete_root();
-        scan.flush()?;
-        let sort_span = crate::perf::span("scan.sort");
-        scan.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        scan.manifests.sort_by(|a, b| a.id().cmp(b.id()));
-        scan.manifests.dedup_by(|a, b| a.id() == b.id());
-        drop(sort_span);
+        let found = scan::scan(
+            context,
+            observe,
+            progress,
+            self.directory.try_clone()?,
+            self.root.clone(),
+        )
+        .map_err(|error| match error.kind() {
+            // Listed, then gone before it was read: the next pass sees it gone,
+            // or finds the folder itself gone.
+            io::ErrorKind::NotFound => unstable(),
+            _ => error,
+        })?;
         let _validate_span = crate::perf::span("scan.validate");
         // A pass equal to the expected projection (read from an admitted Step,
-        // where it was validated) is representable; any other is validated:
-        // its paths, lengths and symlink targets here, only what it adds to
-        // the expected one when there is one. No Tree is built: a capture
-        // that records (`init`, a step) builds and checks every Tree itself
-        // (its snapshot) before recording anything, so building them here
-        // too cost a second whole-checkout pass (council s20).
+        // where it was validated) is representable; any other is validated: its
+        // paths, lengths and symlink targets here, only what it adds to the
+        // expected one when there is one. No Tree is built: a capture that
+        // records (`init`, a step) builds and checks every Tree itself (its
+        // snapshot) before recording anything, so building them here too cost a
+        // second whole-checkout pass.
         match expected {
-            Some(expected) if expected == scan.entries.as_slice() => {}
+            Some(expected) if expected == found.entries.as_slice() => {}
             Some(expected) => {
-                super::projection::validate_observed_projection_beside(&scan.entries, expected)?
+                super::projection::validate_observed_projection_beside(&found.entries, expected)?
             }
-            None => super::validate_observed_projection(&scan.entries)?,
+            None => super::validate_observed_projection(&found.entries)?,
         }
         self.directory.verify_path_identity()?;
-        Ok(TrustedCapture {
-            entries: scan.entries,
-            manifests: scan.manifests,
-            hashed: scan.hashed,
-            trusted: scan.trusted,
-        })
+        Ok(found)
     }
 }
 
-/// How a trusting capture reads the folder.
+/// How a capture reads the folder.
 #[derive(Clone, Copy)]
 struct Passes {
-    /// The first complete pass is accepted (council r5, D4).
+    /// The first complete pass is accepted.
     single: bool,
-    /// Every completed directory is listed again and must be unchanged
-    /// (kept wherever a deletion or replacement depends on the result:
-    /// council s13 Q3).
+    /// Every completed directory is listed again and must be unchanged.
     relist: bool,
 }
 
-/// Result of `capture_streaming_trusting`.
+impl Passes {
+    /// Two equal passes, or one equal to what is expected.
+    const EQUAL: Self = Self {
+        single: false,
+        relist: true,
+    };
+    const SINGLE: Self = Self {
+        single: true,
+        relist: false,
+    };
+}
+
+/// What a capture found.
+#[derive(Default)]
 pub struct TrustedCapture {
     pub entries: Vec<CheckoutProjectionEntry>,
     pub manifests: Vec<FileManifest>,
@@ -494,709 +271,25 @@ pub struct TrustedCapture {
     pub hashed: Vec<(String, fs::Metadata)>,
     /// Regular files vouched for by the trust hook (not opened).
     pub trusted: usize,
+    /// What the checkout leaves out, unsorted: ignored entries, each folder
+    /// named without being walked where no rule brings back what it holds,
+    /// and the metadata of Layrs and git.
+    pub left_out: Vec<String>,
 }
 
-/// One pass walks and classifies every entry in order, reading links and
-/// recording regular files. In bounded batches it then hashes the recorded
-/// files on a few worker threads (each file read is checked stable exactly as
-/// before) and rechecks the identity and listing of every directory whose
-/// subtree is complete, children before parents, closing its handle. Each
-/// directory's listing is thus compared over a window covering all reads
-/// below it, as in a sequential walk, and only the current directory chain
-/// plus a bounded batch of directories stay open.
-///
-/// The root's subdirectories are walked as separate subtrees, in parallel
-/// when there are several (`walk_subtrees`), each exactly as above; their
-/// chunks reach the observer on the calling thread. The entry and byte
-/// limits are shared by all of them.
-#[allow(clippy::type_complexity)]
-struct StreamScan<'a> {
-    limits: CheckoutLimits,
-    tracked: &'a dyn Tracked,
-    observe: &'a mut dyn FnMut(&Chunk) -> io::Result<()>,
-    trust: Option<&'a Trust<'a>>,
-    progress: &'a mut dyn FnMut() -> io::Result<()>,
-    ignored: &'a super::super::checkout_ignore::IgnoreRules,
-    entries: Vec<CheckoutProjectionEntry>,
-    manifests: Vec<FileManifest>,
-    /// Entries visited and bytes charged by the whole walk.
-    visited: &'a AtomicUsize,
-    bytes: &'a AtomicU64,
-    /// Set when the observer failed: every hashing worker stops.
-    observer_failed: &'a AtomicBool,
-    /// Walked directories in walk order; `None` once rechecked and closed.
-    directories: Vec<Option<ScannedDirectory>>,
-    /// Directories whose subtree is walked but not yet rechecked.
-    completed: usize,
-    /// Regular files to hash, in walk order.
-    files: Vec<FileTask>,
-    /// Listing metadata of hashed files, in walk order.
-    hashed: Vec<(String, fs::Metadata)>,
-    trusted: usize,
-    /// Whether each completed directory is listed again (captures).
-    relist: bool,
-    /// At the root: its subdirectories, walked after it (`walk_subtrees`)
-    /// instead of recursively.
-    deferred: Option<Vec<Subtree>>,
-    /// A subtree's chunks go to the walk's observer through this channel.
-    forward: Option<std::sync::mpsc::SyncSender<Chunk>>,
-    hash_threads: usize,
-    /// Shared by the parallel subtrees of one walk.
-    hash_slots: Option<&'a HashSlots>,
-    /// Small files are hashed as one `whole` chunk (Store format 7).
-    whole_files: bool,
+impl TrustedCapture {
+    fn extend(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+        self.manifests.extend(other.manifests);
+        self.hashed.extend(other.hashed);
+        self.trusted += other.trusted;
+        self.left_out.extend(other.left_out);
+    }
 }
 
-struct ScannedDirectory {
-    handle: PinnedDirectory,
-    disk: std::path::PathBuf,
-    before: Vec<String>,
-    complete: bool,
-}
-
-/// Batch bounds: pending files to hash, and walked directories kept open.
-const FLUSH_FILES: usize = 2_048;
-const FLUSH_DIRECTORIES: usize = 32;
-
-/// A regular file vouched for by `matches_projection_trusting`'s caller.
+/// A regular file the caller vouches for (`Trust`).
 pub struct TrustedFile {
     pub file_id: layrs_core::scm::FileId,
     pub length: u64,
     pub executable: bool,
-}
-
-struct FileTask {
-    directory: usize,
-    name: String,
-    full: std::path::PathBuf,
-    path: String,
-    listed: fs::Metadata,
-}
-
-struct HashedFile {
-    manifest: FileManifest,
-    length: u64,
-    executable: bool,
-}
-
-impl StreamScan<'_> {
-    fn walk(
-        &mut self,
-        directory: PinnedDirectory,
-        disk: std::path::PathBuf,
-        relative: &str,
-        depth: usize,
-    ) -> io::Result<()> {
-        if depth > self.limits.max_depth.min(128) {
-            return Err(invalid("checkout depth limit exceeded"));
-        }
-        directory.verify_path_identity()?;
-        let list_span = crate::perf::span("scan.list");
-        let listed = list_with_metadata(
-            &disk,
-            self.limits
-                .max_entries
-                .min(layrs_core::scm::MAX_CHECKOUT_ENTRIES),
-        )?;
-        drop(list_span);
-        let _entries_span = crate::perf::span("scan.entries");
-        let index = self.directories.len();
-        self.directories.push(Some(ScannedDirectory {
-            handle: directory,
-            disk: disk.clone(),
-            // Kept only to list the directory again (captures).
-            before: if self.relist {
-                listed.iter().map(|(name, _)| name.clone()).collect()
-            } else {
-                Vec::new()
-            },
-            complete: false,
-        }));
-        for (name, metadata) in listed {
-            if self.observer_failed.load(Ordering::Relaxed) {
-                return Err(stopped());
-            }
-            (self.progress)()?;
-            if name.eq_ignore_ascii_case(".layrs") || name.eq_ignore_ascii_case(".git") {
-                continue;
-            }
-            let visited = self.visited.fetch_add(1, Ordering::Relaxed) + 1;
-            if visited
-                > self
-                    .limits
-                    .max_entries
-                    .min(layrs_core::scm::MAX_CHECKOUT_ENTRIES)
-            {
-                return Err(invalid("checkout entry limit exceeded"));
-            }
-            let path = if relative.is_empty() {
-                name.clone()
-            } else {
-                format!("{relative}/{name}")
-            };
-            // A tracked path is a path of the validated base projection, so
-            // already canonical; any other is validated here.
-            let exact = self.tracked.contains(path.as_str());
-            if !exact {
-                let canonical =
-                    layrs_core::scm::RepoPath::parse(&path).map_err(|e| invalid(&e.to_string()))?;
-                if canonical.as_str() != path {
-                    return Err(invalid("checkout path is not canonical NFC"));
-                }
-            }
-            // Only a directory can hold tracked descendants.
-            let tracked =
-                exact || (metadata.is_dir() && self.tracked.holds_below(&format!("{path}/")));
-            if !tracked
-                && self.ignored.ignores(&path, metadata.is_dir())
-                && !(metadata.is_dir() && self.ignored.has_exceptions)
-            {
-                continue;
-            }
-            if metadata.file_type().is_symlink() {
-                let full = disk.join(&name);
-                // Entry metadata only classifies; a link is re-read freshly.
-                let metadata = &fs::symlink_metadata(&full)?;
-                if !metadata.file_type().is_symlink() {
-                    return Err(unstable());
-                }
-                let target = fs::read_link(&full)?;
-                let target = target
-                    .to_str()
-                    .ok_or_else(|| invalid("symlink target is not UTF-8"))?
-                    .to_owned();
-                self.add_bytes(target.len() as u64)?;
-                if !same_metadata(metadata, &fs::symlink_metadata(&full)?)
-                    || fs::read_link(&full)?.to_str() != Some(&target)
-                {
-                    return Err(unstable());
-                }
-                self.entries.push(CheckoutProjectionEntry {
-                    path,
-                    content: CheckoutProjectionContent::Symlink { target },
-                });
-            } else if metadata.is_dir() {
-                let full = disk.join(&name);
-                if let Some(deferred) = self.deferred.as_mut().filter(|_| depth == 0) {
-                    deferred.push((name, full, path, metadata));
-                    continue;
-                }
-                let child = self.directories[index]
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("walked directory closed early"))?
-                    .handle
-                    .open_child_for_traversal(name.as_ref())
-                    .map_err(|e| retype_error(e, &full, &metadata))?;
-                self.walk(child, full, &path, depth + 1)?;
-            } else if metadata.is_file() {
-                if let Some(trusted) = self
-                    .trust
-                    .as_mut()
-                    .and_then(|trust| trust(&path, &metadata))
-                {
-                    self.trusted += 1;
-                    self.add_bytes(trusted.length)?;
-                    self.entries.push(CheckoutProjectionEntry {
-                        path,
-                        content: CheckoutProjectionContent::File {
-                            file_id: trusted.file_id,
-                            byte_length: trusted.length,
-                            executable: trusted.executable,
-                        },
-                    });
-                    continue;
-                }
-                self.files.push(FileTask {
-                    directory: index,
-                    full: disk.join(&name),
-                    name,
-                    path,
-                    listed: metadata,
-                });
-            } else {
-                return Err(invalid("unsupported checkout filesystem entry"));
-            }
-        }
-        if depth == 0 && self.deferred.is_some() {
-            // Complete once its subtrees are (`complete_root`).
-            return Ok(());
-        }
-        if let Some(directory) = self.directories[index].as_mut() {
-            directory.complete = true;
-        }
-        self.completed += 1;
-        if self.files.len() >= FLUSH_FILES || self.completed >= FLUSH_DIRECTORIES {
-            self.flush()?;
-        }
-        Ok(())
-    }
-
-    /// The root, walked with its subdirectories deferred, is complete.
-    fn complete_root(&mut self) {
-        if let Some(Some(root)) = self.directories.first_mut() {
-            root.complete = true;
-        }
-        self.completed += 1;
-    }
-
-    /// Walks each deferred root subdirectory as its own subtree, on up to
-    /// eight threads when there are several. Each subtree is walked, hashed
-    /// and checked again exactly as a recursive walk would; this thread
-    /// forwards their chunks to the observer and reports progress. The first
-    /// failing subtree, in name order, decides the error.
-    fn walk_subtrees(&mut self, subtrees: Vec<Subtree>) -> io::Result<()> {
-        if subtrees.len() < 2 {
-            for (name, disk, path, listed) in subtrees {
-                let child = self
-                    .directories
-                    .first()
-                    .and_then(Option::as_ref)
-                    .ok_or_else(|| io::Error::other("walked root closed early"))?
-                    .handle
-                    .open_child_for_traversal(name.as_ref())
-                    .map_err(|e| retype_error(e, &disk, &listed))?;
-                self.walk(child, disk, &path, 1)?;
-            }
-            return Ok(());
-        }
-        let _span = crate::perf::span("scan.subtrees");
-        let threads = subtree_threads(subtrees.len(), self.limits.max_depth);
-        let slots = HashSlots::new(HASH_THREADS);
-        let slots = &slots;
-        let jobs: Vec<std::sync::Mutex<Option<Subtree>>> = subtrees
-            .into_iter()
-            .map(|subtree| std::sync::Mutex::new(Some(subtree)))
-            .collect();
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-        let (limits, tracked, trust, ignored) =
-            (self.limits, self.tracked, self.trust, self.ignored);
-        let whole_files = self.whole_files;
-        let (visited, bytes, observer_failed, relist) =
-            (self.visited, self.bytes, self.observer_failed, self.relist);
-        let root = &self
-            .directories
-            .first()
-            .and_then(Option::as_ref)
-            .ok_or_else(|| io::Error::other("walked root closed early"))?
-            .handle;
-        let observe = &mut self.observe;
-        let progress = &mut self.progress;
-        // Only hashers send, four at once.
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Chunk>(HASH_THREADS * 2);
-        type Walked = (
-            Vec<CheckoutProjectionEntry>,
-            Vec<FileManifest>,
-            Vec<(String, fs::Metadata)>,
-            usize,
-        );
-        let (mut results, failure) = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|_| {
-                    let sender = sender.clone();
-                    let (jobs, next, stop) = (&jobs, &next, &stop);
-                    scope.spawn(move || {
-                        let mut done: Vec<(usize, io::Result<Walked>)> = Vec::new();
-                        while !stop.load(Ordering::Relaxed) {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(job) = jobs.get(index) else { break };
-                            let Some((name, disk, path, listed)) =
-                                job.lock().ok().and_then(|mut job| job.take())
-                            else {
-                                break;
-                            };
-                            // Chunks are forwarded (`forward`); progress is
-                            // reported by the calling thread.
-                            let mut unused = |_: &Chunk| Ok(());
-                            let mut quiet = || Ok(());
-                            let mut scan = StreamScan {
-                                limits,
-                                whole_files,
-                                tracked,
-                                observe: &mut unused,
-                                trust,
-                                progress: &mut quiet,
-                                ignored,
-                                entries: Vec::new(),
-                                manifests: Vec::new(),
-                                visited,
-                                bytes,
-                                observer_failed,
-                                directories: Vec::new(),
-                                completed: 0,
-                                files: Vec::new(),
-                                hashed: Vec::new(),
-                                trusted: 0,
-                                relist,
-                                deferred: None,
-                                forward: Some(sender.clone()),
-                                // Four hash at once across the walk
-                                // (`slots`); a large subtree left alone
-                                // still uses all four.
-                                hash_threads: HASH_THREADS,
-                                hash_slots: Some(slots),
-                            };
-                            let result = root
-                                .open_child_for_traversal(name.as_ref())
-                                .map_err(|e| retype_error(e, &disk, &listed))
-                                .and_then(|handle| scan.walk(handle, disk, &path, 1))
-                                .and_then(|()| scan.flush())
-                                .map(|()| {
-                                    (
-                                        std::mem::take(&mut scan.entries),
-                                        std::mem::take(&mut scan.manifests),
-                                        std::mem::take(&mut scan.hashed),
-                                        scan.trusted,
-                                    )
-                                });
-                            if result.is_err() {
-                                // The other walkers stop too.
-                                stop.store(true, Ordering::Relaxed);
-                                observer_failed.store(true, Ordering::Relaxed);
-                            }
-                            done.push((index, result));
-                        }
-                        done
-                    })
-                })
-                .collect();
-            drop(sender);
-            let mut failure = None;
-            loop {
-                match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Ok(chunk) => {
-                        if failure.is_none() {
-                            if let Err(e) = observe(&chunk) {
-                                failure = Some(e);
-                            }
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-                if failure.is_none() {
-                    if let Err(e) = progress() {
-                        failure = Some(e);
-                    }
-                }
-                if failure.is_some() {
-                    stop.store(true, Ordering::Relaxed);
-                    observer_failed.store(true, Ordering::Relaxed);
-                }
-            }
-            let mut results = Vec::with_capacity(jobs.len());
-            for worker in workers {
-                match worker.join() {
-                    Ok(done) => results.extend(done),
-                    Err(_) => {
-                        failure.get_or_insert_with(|| {
-                            io::Error::other("checkout walk worker panicked")
-                        });
-                    }
-                }
-            }
-            (results, failure)
-        });
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        results.sort_by_key(|(index, _)| *index);
-        // The first real failure in name order; walks it stopped report it.
-        let mut first_stop = None;
-        for (_, result) in results {
-            match result {
-                Ok((entries, manifests, hashed, trusted)) => {
-                    self.entries.extend(entries);
-                    self.manifests.extend(manifests);
-                    self.hashed.extend(hashed);
-                    self.trusted += trusted;
-                }
-                Err(error) if is_stopped(&error) => {
-                    first_stop.get_or_insert(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        first_stop.map_or(Ok(()), Err)
-    }
-
-    /// Hashes every pending file, then rechecks and closes every directory
-    /// whose subtree is complete (children before parents).
-    fn flush(&mut self) -> io::Result<()> {
-        self.hash_files()?;
-        let limit = self
-            .limits
-            .max_entries
-            .min(layrs_core::scm::MAX_CHECKOUT_ENTRIES);
-        for slot in self.directories.iter_mut().rev() {
-            let Some(directory) = slot.as_ref().filter(|d| d.complete) else {
-                continue;
-            };
-            (self.progress)()?;
-            directory.handle.verify_path_identity()?;
-            if self.relist {
-                let _relist = crate::perf::span("scan.relist");
-                if list(&directory.disk, limit)? != directory.before {
-                    return Err(unstable());
-                }
-            }
-            *slot = None;
-        }
-        self.completed = 0;
-        Ok(())
-    }
-
-    /// Hashes recorded files concurrently. Chunks are forwarded to the
-    /// observer on this thread; results are applied in walk order and the
-    /// first failing file in walk order is reported, as a sequential pass
-    /// would (files are claimed in order and every claimed file completes).
-    fn hash_files(&mut self) -> io::Result<()> {
-        let _span = crate::perf::span("checkout.hash_files");
-        let tasks = std::mem::take(&mut self.files);
-        if tasks.is_empty() {
-            return Ok(());
-        }
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(1, self.hash_threads.max(1))
-            .min(tasks.len());
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-        let observer_failed = self.observer_failed;
-        let limits = self.limits;
-        let whole_files = self.whole_files;
-        // Running total charged by each worker before it reads a file.
-        let total = self.bytes;
-        let directories = &self.directories;
-        let slots = self.hash_slots;
-        let observe = &mut self.observe;
-        let progress = &mut self.progress;
-        // A subtree's chunks go straight to the walk's observer.
-        let (sender, receiver) = match &self.forward {
-            Some(forward) => (forward.clone(), None),
-            None => {
-                let (sender, receiver) = std::sync::mpsc::sync_channel::<Chunk>(threads * 2);
-                (sender, Some(receiver))
-            }
-        };
-        let (mut results, failure) = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|_| {
-                    let sender = sender.clone();
-                    let (tasks, next, stop) = (&tasks, &next, &stop);
-                    scope.spawn(move || {
-                        let mut done = Vec::new();
-                        while !stop.load(Ordering::Relaxed) {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(task) = tasks.get(index) else { break };
-                            let _slot = slots.map(HashSlots::acquire);
-                            let result = match &directories[task.directory] {
-                                Some(directory) => hash_file(
-                                    &directory.handle,
-                                    task,
-                                    limits,
-                                    whole_files,
-                                    total,
-                                    &sender,
-                                    observer_failed,
-                                ),
-                                None => Err(io::Error::other("walked directory closed early")),
-                            };
-                            if result.is_err() {
-                                stop.store(true, Ordering::Relaxed);
-                            }
-                            done.push((index, result));
-                        }
-                        done
-                    })
-                })
-                .collect();
-            drop(sender);
-            let mut failure = None;
-            while let Some(receiver) = &receiver {
-                match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Ok(chunk) => {
-                        if failure.is_none() {
-                            if let Err(e) = observe(&chunk) {
-                                failure = Some(e);
-                            }
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-                if failure.is_none() {
-                    if let Err(e) = progress() {
-                        failure = Some(e);
-                    }
-                }
-                if failure.is_some() {
-                    stop.store(true, Ordering::Relaxed);
-                    observer_failed.store(true, Ordering::Relaxed);
-                }
-            }
-            let mut results = Vec::with_capacity(tasks.len());
-            for worker in workers {
-                match worker.join() {
-                    Ok(done) => results.extend(done),
-                    Err(_) => {
-                        failure.get_or_insert_with(|| {
-                            io::Error::other("checkout hash worker panicked")
-                        });
-                    }
-                }
-            }
-            (results, failure)
-        });
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        results.sort_by_key(|(index, _)| *index);
-        for (index, result) in results {
-            let hashed = result?;
-            self.hashed
-                .push((tasks[index].path.clone(), tasks[index].listed.clone()));
-            self.entries.push(CheckoutProjectionEntry {
-                path: tasks[index].path.clone(),
-                content: CheckoutProjectionContent::File {
-                    file_id: hashed.manifest.file_id().clone(),
-                    byte_length: hashed.length,
-                    executable: hashed.executable,
-                },
-            });
-            self.manifests.push(hashed.manifest);
-        }
-        Ok(())
-    }
-
-    fn add_bytes(&mut self, count: u64) -> io::Result<()> {
-        let total = self
-            .bytes
-            .fetch_add(count, Ordering::Relaxed)
-            .checked_add(count)
-            .ok_or_else(|| invalid("checkout size overflow"))?;
-        if count > self.limits.max_file_bytes as u64 || total > self.limits.max_total_bytes as u64 {
-            return Err(invalid("streaming checkout byte limit exceeded"));
-        }
-        Ok(())
-    }
-}
-
-/// Reads one regular file as one stable observation: same file reopened by
-/// name, unchanged metadata, exact length, end of file. Chunks go to `sink`.
-fn hash_file(
-    directory: &PinnedDirectory,
-    task: &FileTask,
-    limits: CheckoutLimits,
-    whole_files: bool,
-    total: &AtomicU64,
-    sink: &std::sync::mpsc::SyncSender<Chunk>,
-    observer_failed: &AtomicBool,
-) -> io::Result<HashedFile> {
-    let mut file = directory
-        .open_file(task.name.as_ref())
-        .map_err(|e| retype_error(e, &task.full, &task.listed))?;
-    let first = file.file().metadata()?;
-    // Both bounds are charged before any byte of this file is read.
-    let charged = total
-        .fetch_add(first.len(), std::sync::atomic::Ordering::Relaxed)
-        .saturating_add(first.len());
-    if first.len() > limits.max_file_bytes as u64 || charged > limits.max_total_bytes as u64 {
-        return Err(invalid("streaming checkout byte limit exceeded"));
-    }
-    let chunk_bytes = layrs_core::scm::fixed_chunk_bytes(first.len());
-    let chunks = usize::try_from(first.len().div_ceil(chunk_bytes))
-        .map_err(|_| invalid("file chunk count exceeds this platform"))?;
-    // A small file of a format 7 Store is one chunk named by its FileId
-    // (council s13 Q5): one digest, computed once.
-    let chunking = layrs_core::scm::capture_chunking(first.len(), whole_files);
-    let whole = chunking.is_whole();
-    let mut builder = FileManifestBuilder::new(chunking, first.len(), chunks)
-        .map_err(|e| invalid(&e.to_string()))?;
-    let mut remaining = first.len();
-    while remaining != 0 {
-        if observer_failed.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(stopped());
-        }
-        let count = remaining.min(chunk_bytes) as usize;
-        let mut bytes = vec![0; count];
-        file.file_mut().read_exact(&mut bytes).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                unstable()
-            } else {
-                e
-            }
-        })?;
-        let chunk = if whole {
-            Chunk::whole(bytes)
-        } else {
-            Chunk::new(bytes)
-        }
-        .map_err(|e| invalid(&e.to_string()))?;
-        builder
-            .push_chunk(&chunk)
-            .map_err(|e| invalid(&e.to_string()))?;
-        sink.send(chunk)
-            .map_err(|_| io::Error::other("checkout scan stopped"))?;
-        remaining -= count as u64;
-    }
-    if file.file_mut().read(&mut [0u8; 1])? != 0 {
-        return Err(unstable());
-    }
-    let reopened = directory.open_file(task.name.as_ref())?;
-    if !file.same_file(&reopened)
-        || !same_metadata(&first, &file.file().metadata()?)
-        || !same_metadata(&first, &reopened.file().metadata()?)
-    {
-        return Err(unstable());
-    }
-    let manifest = builder.finish().map_err(|e| invalid(&e.to_string()))?;
-    Ok(HashedFile {
-        manifest,
-        length: first.len(),
-        executable: executable(&first),
-    })
-}
-
-/// The listing's entry metadata classifies each name without another path
-/// stat. If opening by that class fails because the entry changed kind since
-/// the listing, the pass is unstable (retried), as a fresh stat would have
-/// classified it differently; any other failure is reported unchanged.
-///
-/// An entry gone since the listing (a folder deleted while the walk ran)
-/// is the same kind of change: the pass is retried (council s5 r2).
-fn retype_error(error: io::Error, full: &Path, listed: &fs::Metadata) -> io::Error {
-    match fs::symlink_metadata(full) {
-        Ok(fresh) if fresh.file_type() != listed.file_type() => unstable(),
-        Err(gone) if gone.kind() == io::ErrorKind::NotFound => unstable(),
-        _ => error,
-    }
-}
-
-#[cfg(test)]
-mod walker_tests {
-    use super::*;
-
-    #[test]
-    fn walkers_stay_within_half_the_open_file_limit() {
-        // No low limit: up to eight, never more than the subtrees.
-        assert_eq!(walkers_within(16, 10, 128, None), 8);
-        assert_eq!(walkers_within(16, 3, 128, None), 3);
-        // 1,024 files, depth 128: three walks of at most 169 handles each.
-        assert_eq!(walkers_within(8, 10, 128, Some(1024)), 3);
-        // A shallow limit allows all eight.
-        assert_eq!(walkers_within(8, 10, 8, Some(1024)), 8);
-        // A tiny limit still walks, one subtree at a time.
-        assert_eq!(walkers_within(8, 10, 128, Some(256)), 1);
-    }
-
-    #[test]
-    fn a_stopped_walk_is_recognised() {
-        assert!(is_stopped(&stopped()));
-        assert!(!is_stopped(&unstable()));
-        assert!(!is_stopped(&io::Error::new(
-            io::ErrorKind::Interrupted,
-            "other"
-        )));
-    }
 }

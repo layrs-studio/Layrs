@@ -7,7 +7,7 @@ pub(super) use engine::resume_with_access;
 pub(super) use engine::verify_history;
 use layrs_core::{
     projection::{EntryState, ProjectionEntry},
-    scm::{RepoPath, TreeEntryTarget, canonical_json},
+    scm::{RepoPath, canonical_json},
 };
 use rusqlite::params;
 
@@ -88,10 +88,10 @@ impl ProjectionStore {
             return Err(invalid("absence observation requires1..1024 paths"));
         }
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let current = database::current(&access.connection)?;
-            selection::check_paths(&access.connection, paths)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let current = database::current(c)?;
+            selection::check_paths(c, paths)?;
             if current.generation != expected_generation || current.digest != expected_digest {
                 return Err(invalid("absence observation projection changed"));
             }
@@ -129,32 +129,11 @@ impl ProjectionStore {
             if !changed {
                 return Ok(current);
             }
-            let bytes = next.canonical_bytes()?;
-            let generation = current
-                .generation
-                .checked_add(1)
-                .filter(|n| *n <= i64::MAX as u64)
-                .ok_or_else(|| invalid("projection generation exhausted"))?;
-            let digest = database::digest(generation, Some(&current.digest), &bytes);
-            access.verify()?;
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-                params![generation, digest, current.digest, bytes],
-            )?;
-            tx.execute(
-                "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-                [generation],
-            )?;
+            held.validate(c)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let accepted = database::advance(&tx, &current, &next)?;
             tx.commit()?;
-            access.verify()?;
-            Ok(VersionedProjection {
-                generation,
-                digest,
-                snapshot: next,
-            })
+            Ok(accepted)
         })
     }
     pub fn preview_namespace(
@@ -163,18 +142,16 @@ impl ProjectionStore {
         mutation: &NamespaceMutation,
     ) -> Result<NamespacePreview> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_mutable(&access.connection)?;
-            let state = database::current(&access.connection)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let state = database::current(c)?;
             if state.generation != expected_generation {
                 return Err(ProjectionStoreError::Stale {
                     expected: expected_generation,
                     actual: state.generation,
                 });
             }
-            let result = preview(self, &access.connection, &state, mutation)?;
-            access.verify()?;
-            Ok(result)
+            preview(c, held, &state, mutation)
         })
     }
     pub fn apply_namespace(
@@ -191,11 +168,6 @@ impl ProjectionStore {
         faults: &dyn NamespaceFaults,
     ) -> Result<CapturedPatch> {
         engine::apply(self, preview, create_bytes, faults)
-    }
-    pub fn resume_namespace(checkout_root: impl AsRef<Path>) -> Result<CapturedPatch> {
-        let root = std::path::absolute(checkout_root)?;
-        let marker = format::read_marker(&root)?;
-        engine::resume(&Self { root, marker })
     }
 }
 fn validate_mutation(snapshot: &ProjectionSnapshot, mutation: &NamespaceMutation) -> Result<()> {
@@ -225,12 +197,7 @@ fn validate_mutation(snapshot: &ProjectionSnapshot, mutation: &NamespaceMutation
             .ok()
             .map(|n| &snapshot.entries[n])
             .ok_or_else(|| invalid("namespace source is unknown"))?;
-        let regular_source = matches!(
-            (&source_entry.state, &source_entry.target),
-            (EntryState::Materialized, Some(TreeEntryTarget::File { .. }))
-                | (EntryState::Absent, None)
-        );
-        if !source_entry.writable || !regular_source {
+        if !source_entry.writable || !capture::is_regular(source_entry) {
             return Err(invalid(
                 "namespace move requires an observed writable regular file",
             ));
@@ -239,24 +206,25 @@ fn validate_mutation(snapshot: &ProjectionSnapshot, mutation: &NamespaceMutation
     Ok(())
 }
 fn preview(
-    store: &ProjectionStore,
     c: &rusqlite::Connection,
+    held: &format::Held,
     state: &VersionedProjection,
     mutation: &NamespaceMutation,
 ) -> Result<NamespacePreview> {
     validate_mutation(&state.snapshot, mutation)?;
-    let root = PinnedDirectory::open(&store.root)?;
-    super::install::files::destination_absent(&root, &store.root, mutation.destination().as_str())?;
-    let scan = super::capture::scan::scan(store, c, &state.snapshot, false)?;
+    let root = PinnedDirectory::open(&held.store.root)?;
+    super::install::files::destination_absent(
+        &root,
+        &held.store.root,
+        mutation.destination().as_str(),
+    )?;
+    let scan = super::capture::scan::scan(c, held, &state.snapshot)?;
     let source_file = if let NamespaceMutation::Move { source, .. } = mutation {
         let file = scan
             .files
             .get(source.as_str())
             .and_then(|f| f.clone())
             .ok_or_else(|| invalid("namespace source is absent"))?;
-        if file.bytes > MAX_PATCH_BYTES as u64 {
-            return Err(invalid("namespace move exceeds16MiB patch limit"));
-        }
         Some(file)
     } else {
         None
@@ -266,7 +234,7 @@ fn preview(
         &canonical_json(&scan.files).map_err(invalid)?,
     );
     let mut result = NamespacePreview {
-        operation_id: engine::unique_id()?,
+        operation_id: unique_id()?,
         projection_generation: state.generation,
         projection_digest: state.digest.clone(),
         mutation: mutation.clone(),

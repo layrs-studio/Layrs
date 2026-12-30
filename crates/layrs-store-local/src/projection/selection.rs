@@ -1,5 +1,4 @@
-//! Selection history is local metadata. Schema6 makes every older mutation
-//! reader fail closed, including readers holding an already-open store handle.
+//! The history of what a checkout selects. It is local metadata.
 use super::*;
 use layrs_core::projection::ProjectionSelection;
 use rusqlite::{Connection, params};
@@ -91,47 +90,33 @@ pub(super) fn for_scan(
 }
 
 impl ProjectionStore {
-    pub fn selection(&self) -> Result<ProjectionSelection> {
-        Ok(self.state_with_selection()?.1)
-    }
     /// One shared lock binds the selection and snapshot to the same generation.
     pub fn state_with_selection(&self) -> Result<(VersionedProjection, ProjectionSelection)> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let state = database::current(&access.connection)?;
-            let selection = current(&access.connection)?;
+        access.run(|c, _| {
+            database::require_idle(c)?;
+            let state = database::current(c)?;
+            let selection = current(c)?;
             selection.validate_snapshot(&state.snapshot)?;
-            access.verify()?;
             Ok((state, selection))
         })
     }
+    /// Fresh `.layrs` only: never converts or overwrites an existing Store.
     pub fn create_selected(
         root: impl AsRef<Path>,
         identity: ProjectionIdentity,
         initial: ProjectionSnapshot,
         selection: ProjectionSelection,
     ) -> Result<Self> {
-        Self::create_selected_with_faults(root, identity, initial, selection, &NoCreationFaults)
-    }
-    pub fn create_selected_with_faults(
-        root: impl AsRef<Path>,
-        identity: ProjectionIdentity,
-        initial: ProjectionSnapshot,
-        selection: ProjectionSelection,
-        faults: &dyn CreationFaults,
-    ) -> Result<Self> {
         let selection = selection.normalized(initial.path_semantics)?;
         selection.validate_snapshot(&initial)?;
-        format::create_selected(root.as_ref(), identity, initial, &selection, faults)
-    }
-    pub fn resume_create_selected(
-        root: impl AsRef<Path>,
-        identity: &ProjectionIdentity,
-        initial: &ProjectionSnapshot,
-        selection: &ProjectionSelection,
-    ) -> Result<Self> {
-        format::resume_selected(root.as_ref(), identity, initial, selection)
+        format::create_selected(
+            root.as_ref(),
+            identity,
+            initial,
+            &selection,
+            &NoCreationFaults,
+        )
     }
     /// Only expands intent. Hydration and intent commit in the same journal/CAS;
     /// existing checkout files and captured bytes are never rewritten by expansion.

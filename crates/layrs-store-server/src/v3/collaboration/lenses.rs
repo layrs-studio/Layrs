@@ -318,7 +318,7 @@ async fn active_principal(
 ) -> V3StoreResult<()> {
     let kind: Option<String> = sqlx::query_scalar("SELECT principal_kind FROM principals WHERE principal_id=$1 AND deployment_id=$2 AND subject_digest=$3 AND status='active' FOR SHARE")
         .bind(principal.principal_id.as_str()).bind(&principal.deployment_id).bind(&principal.subject_digest)
-        .fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        .fetch_optional(&mut **tx).await?;
     if !kind.as_deref().is_some_and(|kind| {
         if administrator {
             kind == "bootstrap_admin"
@@ -342,10 +342,10 @@ async fn install_packet_tx(
     sqlx::query("INSERT INTO layrs_collaboration.lens_versions(deployment_id,lens_id,version,digest,manifest_jcs,packet_jcs,origin,installed_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
         .bind(deployment).bind(&verified.pin.lens_id).bind(&verified.pin.version).bind(&verified.pin.digest)
         .bind(&verified.manifest_jcs).bind(&verified.packet_jcs).bind(origin).bind(installed_by)
-        .execute(&mut **tx).await.map_err(pg_error)?;
+        .execute(&mut **tx).await?;
     let row = sqlx::query("SELECT digest,manifest_jcs,packet_jcs,origin,state FROM layrs_collaboration.lens_versions WHERE deployment_id=$1 AND lens_id=$2 AND version=$3 FOR SHARE")
         .bind(deployment).bind(&packet.manifest.id).bind(&packet.manifest.version)
-        .fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .fetch_one(&mut **tx).await?;
     if row.get::<String, _>("digest") != verified.pin.digest
         || row.get::<String, _>("manifest_jcs") != verified.manifest_jcs
         || row.get::<String, _>("packet_jcs") != verified.packet_jcs
@@ -374,7 +374,7 @@ async fn deployment_for_space(
     space: &SpaceId,
 ) -> V3StoreResult<String> {
     sqlx::query_scalar("SELECT w.deployment_id FROM spaces s JOIN workspaces w USING(workspace_id) WHERE s.space_id=$1")
-        .bind(space.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?
+        .bind(space.as_str()).fetch_optional(&mut **tx).await?
         .ok_or(V3StoreError::NotFound)
 }
 
@@ -388,7 +388,7 @@ async fn validate_pins(
     for pin in &config.pins {
         let row = sqlx::query("SELECT manifest_jcs,state FROM layrs_collaboration.lens_versions WHERE deployment_id=$1 AND lens_id=$2 AND version=$3 AND digest=$4 FOR SHARE")
             .bind(deployment).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest)
-            .fetch_optional(&mut **tx).await.map_err(pg_error)?.ok_or_else(|| invalid("lens_pin_unavailable"))?;
+            .fetch_optional(&mut **tx).await?.ok_or_else(|| invalid("lens_pin_unavailable"))?;
         let state: String = row.get("state");
         if state == "revoked" {
             return Err(invalid("revoked_lens_cannot_be_pinned"));
@@ -396,7 +396,7 @@ async fn validate_pins(
         if state != "active" {
             let already: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.space_lens_pins WHERE space_id=$1 AND deployment_id=$2 AND lens_id=$3 AND version=$4 AND digest=$5)")
                 .bind(space.as_str()).bind(deployment).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest)
-                .fetch_one(&mut **tx).await.map_err(pg_error)?;
+                .fetch_one(&mut **tx).await?;
             if !already {
                 return Err(invalid("retired_lens_cannot_be_newly_pinned"));
             }
@@ -434,19 +434,18 @@ async fn write_config(
         serde_jcs::to_string(&config.associations).map_err(|_| invalid("lens_config_encode"))?;
     sqlx::query("INSERT INTO layrs_collaboration.space_lens_configs(space_id,revision,pins_jcs,associations_jcs,updated_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT(space_id) DO UPDATE SET revision=EXCLUDED.revision,pins_jcs=EXCLUDED.pins_jcs,associations_jcs=EXCLUDED.associations_jcs,updated_by=EXCLUDED.updated_by,updated_at=transaction_timestamp()")
         .bind(space.as_str()).bind(revision).bind(pins_jcs).bind(associations_jcs).bind(updated_by)
-        .execute(&mut **tx).await.map_err(pg_error)?;
+        .execute(&mut **tx).await?;
     sqlx::query("DELETE FROM layrs_collaboration.space_lens_pins WHERE space_id=$1")
         .bind(space.as_str())
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
     for pin in &config.pins {
         sqlx::query("INSERT INTO layrs_collaboration.space_lens_pins(space_id,deployment_id,lens_id,version,digest) VALUES($1,$2,$3,$4,$5)")
             .bind(space.as_str()).bind(deployment).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest)
-            .execute(&mut **tx).await.map_err(pg_error)?;
+            .execute(&mut **tx).await?;
         sqlx::query("INSERT INTO layrs_collaboration.space_lens_history(space_id,deployment_id,lens_id,version,digest) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
             .bind(space.as_str()).bind(deployment).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest)
-            .execute(&mut **tx).await.map_err(pg_error)?;
+            .execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -469,7 +468,7 @@ pub async fn initial_lens_config_matches(
 ) -> V3StoreResult<bool> {
     let expected = normalized(config.clone())?;
     let row = sqlx::query("SELECT pins_jcs,associations_jcs FROM layrs_collaboration.space_lens_configs WHERE space_id=$1")
-        .bind(space.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Ok(expected.pins.is_empty() && expected.associations.is_empty());
     };
@@ -488,7 +487,7 @@ async fn catalog_tx(
     reveal_usage: bool,
 ) -> V3StoreResult<Vec<LensCatalogItem>> {
     let rows = sqlx::query("SELECT v.lens_id,v.version,v.digest,v.manifest_jcs,v.origin,v.state,COUNT(p.space_id) AS usage_count FROM layrs_collaboration.lens_versions v LEFT JOIN layrs_collaboration.space_lens_pins p ON p.deployment_id=v.deployment_id AND p.lens_id=v.lens_id AND p.version=v.version AND p.digest=v.digest WHERE v.deployment_id=$1 AND ($2=false OR v.state='active') GROUP BY v.deployment_id,v.lens_id,v.version,v.digest ORDER BY v.lens_id,v.version")
-        .bind(deployment).bind(active_only).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .bind(deployment).bind(active_only).fetch_all(&mut **tx).await?;
     rows.into_iter()
         .map(|row| {
             let manifest: LensManifest =
@@ -517,7 +516,7 @@ async fn read_config_tx(
     space: &SpaceId,
 ) -> V3StoreResult<(u64, InitialLensConfig)> {
     let row = sqlx::query("SELECT revision,pins_jcs,associations_jcs FROM layrs_collaboration.space_lens_configs WHERE space_id=$1")
-        .bind(space.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        .bind(space.as_str()).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Ok((0, InitialLensConfig::default()));
     };
@@ -531,28 +530,13 @@ async fn read_config_tx(
     ))
 }
 
-async fn lock_authorized_read(
-    tx: &mut Transaction<'_, Postgres>,
-    principal: &PrincipalContext,
-    authority: &SpaceAuthority,
-) -> V3StoreResult<()> {
-    super::super::transaction_store::lock_identity(tx, principal, &authority.space_id).await?;
-    let epoch: Option<i64> = sqlx::query_scalar("SELECT authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' AND current_policy_set_id=$2 FOR SHARE")
-        .bind(authority.space_id.as_str()).bind(authority.policy_set_id.as_str())
-        .fetch_optional(&mut **tx).await.map_err(pg_error)?;
-    if epoch != Some(authority.authorization_epoch as i64) {
-        return Err(V3StoreError::AuthorizationEpochChanged);
-    }
-    Ok(())
-}
-
 impl PgCollaborationStore {
     pub async fn lens_catalog(
         &self,
         principal: &PrincipalContext,
         administrator: bool,
     ) -> V3StoreResult<Vec<LensCatalogItem>> {
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         active_principal(&mut tx, principal, administrator).await?;
         let items = catalog_tx(
             &mut tx,
@@ -561,7 +545,7 @@ impl PgCollaborationStore {
             administrator,
         )
         .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(items)
     }
 
@@ -576,7 +560,7 @@ impl PgCollaborationStore {
         if !trusted_keys.verify(&packet.manifest)? && !approve_unsigned {
             return Err(invalid("unsigned_lens_requires_explicit_approval"));
         }
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         active_principal(&mut tx, principal, true).await?;
         install_packet_tx(
             &mut tx,
@@ -592,7 +576,7 @@ impl PgCollaborationStore {
             .into_iter()
             .find(|item| item.pin == verified.pin)
             .ok_or(V3StoreError::NotFound)?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(item)
     }
 
@@ -606,11 +590,11 @@ impl PgCollaborationStore {
             return Err(invalid("invalid_lens_state"));
         }
         pin.validate().map_err(|_| invalid("invalid_lens_pin"))?;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         active_principal(&mut tx, principal, true).await?;
         let previous: Option<String> = sqlx::query_scalar("SELECT state FROM layrs_collaboration.lens_versions WHERE deployment_id=$1 AND lens_id=$2 AND version=$3 AND digest=$4 FOR UPDATE")
             .bind(&principal.deployment_id).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest)
-            .fetch_optional(&mut *tx).await.map_err(pg_error)?;
+            .fetch_optional(&mut *tx).await?;
         let previous = previous.ok_or(V3StoreError::NotFound)?;
         if previous == "revoked" && target != "revoked" {
             return Err(invalid("revoked_lens_cannot_be_restored"));
@@ -621,17 +605,17 @@ impl PgCollaborationStore {
         if previous != target {
             sqlx::query("UPDATE layrs_collaboration.lens_versions SET state=$5 WHERE deployment_id=$1 AND lens_id=$2 AND version=$3 AND digest=$4")
                 .bind(&principal.deployment_id).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest).bind(target)
-                .execute(&mut *tx).await.map_err(pg_error)?;
+                .execute(&mut *tx).await?;
             sqlx::query("INSERT INTO layrs_collaboration.lens_state_events(deployment_id,lens_id,version,digest,state,actor_principal_id) VALUES($1,$2,$3,$4,$5,$6)")
                 .bind(&principal.deployment_id).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest).bind(target).bind(principal.principal_id.as_str())
-                .execute(&mut *tx).await.map_err(pg_error)?;
+                .execute(&mut *tx).await?;
         }
         let item = catalog_tx(&mut tx, &principal.deployment_id, false, true)
             .await?
             .into_iter()
             .find(|item| &item.pin == pin)
             .ok_or(V3StoreError::NotFound)?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(item)
     }
 
@@ -653,8 +637,7 @@ impl PgCollaborationStore {
                 .decide(principal, &authority, V3Action::AdministerPolicy)
                 .await?,
         );
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        lock_authorized_read(&mut tx, principal, &authority).await?;
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
         let deployment = deployment_for_space(&mut tx, space).await?;
         if deployment != principal.deployment_id {
             return Err(V3StoreError::NotFound);
@@ -669,7 +652,7 @@ impl PgCollaborationStore {
             item.available = item.state != "revoked"
                 && (item.state == "active" || config.pins.contains(&item.pin));
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(SpaceLensConfig {
             revision,
             pins: config.pins,
@@ -695,7 +678,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         if !super::super::space_access::workspace_administrator(&mut *tx, principal, space).await? {
             return Err(V3StoreError::InvalidCapability);
         }
@@ -723,7 +706,7 @@ impl PgCollaborationStore {
             item.available = item.state != "revoked"
                 && (item.state == "active" || config.pins.contains(&item.pin));
         }
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(SpaceLensConfig {
             revision: revision + 1,
             pins: config.pins,
@@ -748,15 +731,14 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::NotFound);
         }
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        lock_authorized_read(&mut tx, principal, &authority).await?;
-        let packet: Option<String> = sqlx::query_scalar("SELECT v.packet_jcs FROM layrs_collaboration.space_lens_pins p JOIN layrs_collaboration.lens_versions v ON (v.deployment_id,v.lens_id,v.version,v.digest)=(p.deployment_id,p.lens_id,p.version,p.digest) JOIN spaces s ON s.space_id=p.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id WHERE p.space_id=$1 AND p.lens_id=$2 AND p.version=$3 AND p.digest=$4 AND p.deployment_id=$5 AND w.deployment_id=$5 AND v.state<>'revoked' FOR SHARE OF p,v")
+        let (mut tx, _) = self.repository.snapshot(&authority).await?;
+        let packet: Option<String> = sqlx::query_scalar("SELECT v.packet_jcs FROM layrs_collaboration.space_lens_pins p JOIN layrs_collaboration.lens_versions v ON (v.deployment_id,v.lens_id,v.version,v.digest)=(p.deployment_id,p.lens_id,p.version,p.digest) JOIN spaces s ON s.space_id=p.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id WHERE p.space_id=$1 AND p.lens_id=$2 AND p.version=$3 AND p.digest=$4 AND p.deployment_id=$5 AND w.deployment_id=$5 AND v.state<>'revoked'")
             .bind(space.as_str()).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest).bind(&principal.deployment_id)
-            .fetch_optional(&mut *tx).await.map_err(pg_error)?;
+            .fetch_optional(&mut *tx).await?;
         let packet = packet.ok_or(V3StoreError::NotFound)?;
         let packet = serde_json::from_str(&packet)
             .map_err(|_| V3StoreError::CorruptObject("stored Lens packet".into()))?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(packet)
     }
 }
@@ -776,10 +758,11 @@ fn check_execution_manifest(raw: &str, implementation_digest: &str) -> V3StoreRe
 }
 
 impl PgV3Repository {
-    /// Compatibility is only for projects which have never configured lenses.
-    /// The admission caller holds the Space lock through commit, also used by
-    /// configure_space_lenses, so a newly inserted configuration cannot race it.
-    pub async fn validate_legacy_execution_in(
+    /// The Lenses built into every client serve a project that has never
+    /// configured its own. The admission caller holds the Space lock through
+    /// commit, also used by configure_space_lenses, so a newly inserted
+    /// configuration cannot race it.
+    pub async fn validate_builtin_execution_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         space: &SpaceId,
@@ -789,18 +772,17 @@ impl PgV3Repository {
         )
         .bind(space.as_str())
         .fetch_one(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if configured {
             return Err(V3StoreError::InvalidCapability);
         }
         Ok(())
     }
 
-    pub async fn validate_legacy_execution(&self, space: &SpaceId) -> V3StoreResult<()> {
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
-        self.validate_legacy_execution_in(&mut tx, space).await?;
-        tx.commit().await.map_err(pg_error)?;
+    pub async fn validate_builtin_execution(&self, space: &SpaceId) -> V3StoreResult<()> {
+        let mut tx = self.pool().begin().await?;
+        self.validate_builtin_execution_in(&mut tx, space).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -815,7 +797,7 @@ impl PgV3Repository {
         pin.validate().map_err(|_| invalid("invalid_lens_pin"))?;
         let row = sqlx::query("SELECT v.manifest_jcs FROM layrs_collaboration.space_lens_pins p JOIN layrs_collaboration.lens_versions v ON (v.deployment_id,v.lens_id,v.version,v.digest)=(p.deployment_id,p.lens_id,p.version,p.digest) JOIN spaces s ON s.space_id=p.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id AND w.deployment_id=p.deployment_id WHERE p.space_id=$1 AND p.lens_id=$2 AND p.version=$3 AND p.digest=$4 AND v.state<>'revoked' FOR SHARE OF p,v")
             .bind(space.as_str()).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest)
-            .fetch_optional(&mut **tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+            .fetch_optional(&mut **tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         check_execution_manifest(&row.get::<String, _>("manifest_jcs"), implementation_digest)
     }
 
@@ -825,10 +807,10 @@ impl PgV3Repository {
         pin: &LensPin,
         implementation_digest: &str,
     ) -> V3StoreResult<()> {
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.pool().begin().await?;
         self.validate_installed_execution_in(&mut tx, space, pin, implementation_digest)
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -843,7 +825,7 @@ impl PgV3Repository {
         pin.validate().map_err(|_| invalid("invalid_lens_pin"))?;
         let raw: Option<String> = sqlx::query_scalar("SELECT v.manifest_jcs FROM layrs_collaboration.space_lens_history h JOIN layrs_collaboration.lens_versions v ON (v.deployment_id,v.lens_id,v.version,v.digest)=(h.deployment_id,h.lens_id,h.version,h.digest) JOIN spaces s ON s.space_id=h.space_id JOIN workspaces w ON w.workspace_id=s.workspace_id AND w.deployment_id=h.deployment_id WHERE h.space_id=$1 AND h.lens_id=$2 AND h.version=$3 AND h.digest=$4")
             .bind(space.as_str()).bind(&pin.lens_id).bind(&pin.version).bind(&pin.digest)
-            .fetch_optional(self.pool()).await.map_err(pg_error)?;
+            .fetch_optional(self.pool()).await?;
         check_execution_manifest(
             &raw.ok_or(V3StoreError::InvalidCapability)?,
             implementation_digest,

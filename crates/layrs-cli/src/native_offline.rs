@@ -4,7 +4,8 @@ use crate::{
         Cli, OfflineCommand,
         offline::{OfflineRequest, RemoteOfflineCommand},
     },
-    error::CliError,
+    error::{CliError, error},
+    input::absolute,
     render::Rendered,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -48,13 +49,7 @@ pub fn run(cli: &Cli, command: &OfflineCommand) -> Result<Rendered, CliError> {
             data,
         });
     }
-    let start = cli
-        .globals
-        .space
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-        .map_err(error)?;
+    let start = cli.root()?;
     if matches!(command, OfflineCommand::CancelReservation) {
         let (root, expected) = discover_validated_root(&start, |candidate| {
             ProjectionStore::inspect_recovery(candidate)
@@ -118,7 +113,7 @@ pub fn run(cli: &Cli, command: &OfflineCommand) -> Result<Rendered, CliError> {
         OfflineCommand::Preparations => Action::Preparations {},
         OfflineCommand::Release { id } => Action::ReleasePreparation { id: id.clone() },
         OfflineCommand::CancelReservation => {
-            unreachable!("handled through nonmigrating recovery inspection")
+            unreachable!("handled through recovery inspection")
         }
         OfflineCommand::ReleaseGeneration { generation } => Action::ReleaseGenerationRetention {
             generation: *generation,
@@ -291,13 +286,6 @@ fn write_read_result(mut data: Value, output: &Path, max_bytes: u32) -> Result<R
         human: format!("Wrote {} bytes to {}", bytes.len(), output.display()),
         data,
     })
-}
-
-fn absolute(path: &Path) -> Result<PathBuf, CliError> {
-    std::path::absolute(path).map_err(error)
-}
-fn error(value: impl std::fmt::Display) -> CliError {
-    CliError::runtime(value.to_string())
 }
 
 #[cfg(test)]

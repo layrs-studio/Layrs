@@ -1,4 +1,5 @@
 //! Real TLS client preview, durable exact retry and explicit remote-only effect.
+use crate::endpoint::applied;
 use layrs_client_core::native_scm::{NativeChoosePreview, NativeRemote, NativeWorkspace};
 use layrs_sync::v3::{LayerMutationMode, PrincipalId, ReceiptStatus, RejectionCode};
 use std::path::Path;
@@ -11,15 +12,9 @@ pub fn run(remote: &NativeRemote, root: &Path) {
     std::fs::write(aroot.join("choice.txt"), b"base").unwrap();
     let a = NativeWorkspace::initialize(&aroot, "Choose client fixture").unwrap();
     let project = remote
-        .provision(&a, "client-choose", "exact-heads")
+        .provision(&a, "client-choose", "exact-heads", None)
         .unwrap();
-    assert_eq!(
-        remote
-            .publish(&a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&a, LayerMutationMode::Advance));
     let b = remote
         .clone_into(&broot, &project.space_id, "Choose second client")
         .unwrap();
@@ -29,20 +24,8 @@ pub fn run(remote: &NativeRemote, root: &Path) {
     std::fs::write(broot.join("choice.txt"), b"retained discarded branch").unwrap();
     b.capture().unwrap();
     let discarded = b.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
-    assert_eq!(
-        remote
-            .publish(&a, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
-    assert_eq!(
-        remote
-            .publish(&b, LayerMutationMode::Integrate)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(remote.publish(&a, LayerMutationMode::Advance));
+    applied(remote.publish(&b, LayerMutationMode::Integrate));
     let before = remote.bootstrap(&project.space_id).unwrap();
     assert_eq!(
         before.current_repository_view.record.layer_heads()[0]
@@ -99,8 +82,7 @@ pub fn run(remote: &NativeRemote, root: &Path) {
     std::fs::write(&path, json).unwrap();
     let restored: NativeChoosePreview =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let receipt = remote.apply_choose(&restored).unwrap();
-    assert_eq!(receipt.status, ReceiptStatus::Applied);
+    let receipt = applied(remote.apply_choose(&restored));
     assert_eq!(
         remote.apply_choose(&restored).unwrap(),
         receipt,

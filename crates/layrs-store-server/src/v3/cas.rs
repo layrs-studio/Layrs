@@ -2,7 +2,8 @@ use super::{V3StoreError, V3StoreResult, conflict::verify_conflict_object};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_core::Stream;
-use layrs_core::scm::{FileManifest, RepositoryView, Step, Symlink, Tombstone, Tree};
+use futures_util::stream;
+use layrs_core::scm::{FileManifest, ObjectId, RepositoryView, Step, Symlink, Tombstone, Tree};
 use layrs_sync::v3::{AuthorizationSnapshot, PolicySet, ProductEnvelope, ValidateV3};
 use layrs_sync::v3::{Compression, ObjectDescriptor, ObjectKind};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,6 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -66,17 +66,17 @@ pub enum PutOutcome {
     AlreadyPresent,
 }
 
+/// An object the CAS holds, as the catalog records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CasHead {
+pub struct PreparedCasObject {
     pub descriptor: ObjectDescriptor,
+    pub store_id: String,
+    pub storage_key: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScrubOutcome {
-    Healthy,
-    Corrupt(String),
-}
-
+/// The CAS of the server's catalog. An object is durable and verified before
+/// its [`PreparedCasObject`] is returned: a later PostgreSQL rollback leaves
+/// at worst an object nothing refers to.
 #[async_trait]
 pub trait ServerCas: Send + Sync {
     async fn put_if_absent(
@@ -84,34 +84,34 @@ pub trait ServerCas: Send + Sync {
         descriptor: &ObjectDescriptor,
         body: CasByteStream,
     ) -> V3StoreResult<PutOutcome>;
-    async fn head(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<Option<CasHead>>;
-    async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream>;
+
     async fn verified_range(
         &self,
         descriptor: &ObjectDescriptor,
         range: ByteRange,
     ) -> V3StoreResult<CasByteStream>;
-    async fn scrub(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<ScrubOutcome>;
-}
 
-/// Extension point for versioned Product and Evidence encoders. The base V3
-/// contract fails closed until each encoder can recompute its typed ObjectId.
-pub trait TypedObjectVerifier: Send + Sync {
-    fn verify(&self, descriptor: &ObjectDescriptor, canonical: &mut dyn Read) -> V3StoreResult<()>;
-}
-
-#[derive(Debug, Default)]
-pub struct FailClosedTypedObjectVerifier;
-
-impl TypedObjectVerifier for FailClosedTypedObjectVerifier {
-    fn verify(
+    async fn verify_existing(
         &self,
-        _descriptor: &ObjectDescriptor,
-        _canonical: &mut dyn Read,
-    ) -> V3StoreResult<()> {
-        Err(V3StoreError::InvalidDescriptor(
-            "the V3 contract does not yet define this typed identity encoder".into(),
-        ))
+        descriptor: &ObjectDescriptor,
+    ) -> V3StoreResult<PreparedCasObject>;
+
+    async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream> {
+        self.verified_range(descriptor, ByteRange::full(descriptor.encoded_byte_len)?)
+            .await
+    }
+
+    /// Makes an object durable as its canonical bytes, which `id` names.
+    async fn store_canonical(
+        &self,
+        kind: ObjectKind,
+        id: ObjectId,
+        bytes: Vec<u8>,
+    ) -> V3StoreResult<PreparedCasObject> {
+        let descriptor = ObjectDescriptor::uncompressed(kind, id, bytes.len() as u64);
+        let body = Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) }));
+        self.put_if_absent(&descriptor, body).await?;
+        self.verify_existing(&descriptor).await
     }
 }
 
@@ -195,11 +195,30 @@ pub(crate) async fn verify_file(
     path: PathBuf,
     descriptor: ObjectDescriptor,
     limits: CasLimits,
-    typed_verifier: Arc<dyn TypedObjectVerifier>,
 ) -> V3StoreResult<()> {
     validate_descriptor(&descriptor, limits)?;
+    tokio::task::spawn_blocking(move || verify_file_blocking(&path, &descriptor, limits))
+        .await
+        .map_err(|error| V3StoreError::Backend(error.to_string()))?
+}
+
+/// Verifies the whole object. The bytes of a small one are returned, read once.
+pub(crate) async fn verify_and_hold(
+    path: PathBuf,
+    descriptor: ObjectDescriptor,
+    limits: CasLimits,
+) -> V3StoreResult<Option<Bytes>> {
+    const HELD: u64 = 256 * 1024;
+    if descriptor.encoded_byte_len > HELD {
+        verify_file(path, descriptor, limits).await?;
+        return Ok(None);
+    }
+    validate_descriptor(&descriptor, limits)?;
     tokio::task::spawn_blocking(move || {
-        verify_file_blocking(&path, &descriptor, limits, typed_verifier.as_ref())
+        let mut encoded = Vec::with_capacity(descriptor.encoded_byte_len as usize);
+        open_object(&path, &descriptor)?.read_to_end(&mut encoded)?;
+        verify_encoded(encoded.as_slice(), &descriptor, limits)?;
+        Ok(Some(encoded.into()))
     })
     .await
     .map_err(|error| V3StoreError::Backend(error.to_string()))?
@@ -209,10 +228,14 @@ fn verify_file_blocking(
     path: &Path,
     descriptor: &ObjectDescriptor,
     limits: CasLimits,
-    typed_verifier: &dyn TypedObjectVerifier,
 ) -> V3StoreResult<()> {
-    use std::io::Read;
-    let file_len = std::fs::metadata(path)?.len();
+    verify_encoded(open_object(path, descriptor)?, descriptor, limits)
+}
+
+/// A file of exactly the encoded length.
+fn open_object(path: &Path, descriptor: &ObjectDescriptor) -> V3StoreResult<impl Read> {
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
     if file_len != descriptor.encoded_byte_len {
         return Err(V3StoreError::LengthMismatch {
             field: "encoded",
@@ -220,11 +243,18 @@ fn verify_file_blocking(
             actual: file_len,
         });
     }
-    let file = std::fs::File::open(path)?;
-    let mut input: Box<dyn Read> = match descriptor.compression {
-        Compression::Identity => Box::new(file),
+    Ok(file.take(file_len))
+}
+
+fn verify_encoded(
+    encoded: impl Read,
+    descriptor: &ObjectDescriptor,
+    limits: CasLimits,
+) -> V3StoreResult<()> {
+    let mut input: Box<dyn Read + '_> = match descriptor.compression {
+        Compression::Identity => Box::new(encoded),
         Compression::Zstd => Box::new(
-            zstd::stream::read::Decoder::new(file)
+            zstd::stream::read::Decoder::new(encoded)
                 .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?,
         ),
     };
@@ -263,14 +293,10 @@ fn verify_file_blocking(
             actual: decoded,
         });
     }
-    verify_canonical_record(descriptor, &canonical, typed_verifier)
+    verify_canonical_record(descriptor, &canonical)
 }
 
-fn verify_canonical_record(
-    descriptor: &ObjectDescriptor,
-    canonical: &[u8],
-    _typed_verifier: &dyn TypedObjectVerifier,
-) -> V3StoreResult<()> {
+fn verify_canonical_record(descriptor: &ObjectDescriptor, canonical: &[u8]) -> V3StoreResult<()> {
     match descriptor.kind {
         ObjectKind::Chunk => verify_domain_bytes(b"layrs-chunk-v1", canonical, descriptor),
         ObjectKind::Step => {

@@ -18,14 +18,9 @@ pub(super) fn json_digest(domain: &[u8], bytes: &[u8]) -> Result<String> {
 }
 pub(in crate::projection) fn pending(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
 ) -> Result<Option<PendingPublication>> {
-    let exists: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projection_publication_pending)",
-        [],
-        |r| r.get(0),
-    )?;
-    if !exists {
+    if !journal::publication_pending(c)? {
         return Ok(None);
     }
     let (length,receipt_length): (u64,Option<u64>) = c.query_row(
@@ -45,7 +40,7 @@ pub(in crate::projection) fn pending(
     if actual_digest != receipt_digest {
         return Err(invalid("pending publication receipt corruption"));
     }
-    let capture = super::super::capture::storage::load(c, store, pending.sequence)?;
+    let capture = super::super::capture::storage::load(c, held, pending.sequence)?;
     if pending.capture_digest != capture.digest
         || pending.projection_generation != capture.projection_generation
         || pending.projection_digest != capture.projection_digest
@@ -58,12 +53,12 @@ pub(in crate::projection) fn pending(
 }
 pub(super) fn completed(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     sequence: u64,
     receipt: &[u8],
     next: Option<&[u8]>,
 ) -> Result<Option<VersionedProjection>> {
-    let Some((record, stored_next)) = completed_record(c, store, sequence)? else {
+    let Some((record, stored_next)) = completed_record(c, held, sequence)? else {
         return Ok(None);
     };
     if record.receipt_bytes != receipt || stored_next.as_deref() != next {
@@ -73,36 +68,8 @@ pub(super) fn completed(
 }
 pub(in crate::projection) fn completed_record(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     sequence: u64,
-) -> Result<Option<(CompletedPublication, Option<Vec<u8>>)>> {
-    completed_record_with_capture(c, sequence, || {
-        super::super::capture::storage::load(c, store, sequence)
-    })
-}
-
-/// Read-only inherited publication interpretation using an origin already
-/// resolved from immutable lineage. Content protection remains a separate proof.
-pub(in crate::projection) fn completed_record_for_origin(
-    c: &Connection,
-    sequence: u64,
-    identity: &ProjectionIdentity,
-    maximum_generation: u64,
-) -> Result<Option<(CompletedPublication, Option<Vec<u8>>)>> {
-    completed_record_with_capture(c, sequence, || {
-        super::super::capture::storage::load_metadata_for_origin(
-            c,
-            sequence,
-            identity,
-            maximum_generation,
-        )
-    })
-}
-
-fn completed_record_with_capture(
-    c: &Connection,
-    sequence: u64,
-    load_capture: impl FnOnce() -> Result<CapturedPatch>,
 ) -> Result<Option<(CompletedPublication, Option<Vec<u8>>)>> {
     let exists: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM projection_publications WHERE sequence=?1)",
@@ -150,7 +117,7 @@ fn completed_record_with_capture(
     {
         return Err(invalid("completed publication snapshot changed"));
     }
-    let capture = load_capture()?;
+    let capture = super::super::capture::storage::load(c, held, sequence)?;
     match &stored_next {
         Some(next) => {
             if next != &snapshot

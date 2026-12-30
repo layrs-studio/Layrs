@@ -4,6 +4,7 @@ import { Button } from "../components/Button";
 import { Dialog } from "../components/Dialog";
 import { Badge, Banner, Card } from "../components/Feedback";
 import { SelectField } from "../components/Field";
+import { When } from "../components/RelativeTime";
 import { Tabs } from "../components/Tabs";
 import { useToast } from "../components/Toast";
 import { formatDateTime } from "../foundation/format";
@@ -12,7 +13,7 @@ import type { ReviewDraftIdentity } from "../native-review-drafts";
 import { PageHeader } from "../shell/AppShell";
 import { ComparePanel } from "./ComparePanel";
 import { captureNames, captureTitle, decisionSummary, decisionSuperseded, denied, layerName, namedCaptures, personInSentence, reviewLifecycle } from "./model";
-import { CollabError, DelayedRows, TechnicalDetails, When } from "./parts";
+import { CollabError, DelayedRows, TechnicalDetails } from "./parts";
 import { ProposalForm } from "./ProposalForm";
 import { ReviewDiscussion } from "./ReviewDiscussion";
 import { ReviewValidations } from "./ReviewRuns";
@@ -22,7 +23,7 @@ import { useScopedTasks } from "./useScopedTasks";
 export type ReviewTab = "discussion" | "files" | "validations";
 
 /**
- * P13 — one review at an exact proposal version. A version requested by a
+ * One review at an exact proposal version. A version requested by a
  * link (e.g. a notification) must exist exactly; it is shown read-only with a
  * warning instead of silently jumping to the latest one.
  */
@@ -74,7 +75,10 @@ export function ReviewDetail({
   async function fetchDetail(alive: () => boolean) {
     const loaded = await transport<ReviewDetailData>({ action: "review", review: reviewId });
     if (version !== null) exactReviewVersion(loaded.versions, { reviewId, version });
-    if (alive()) setDetail(loaded);
+    if (!alive()) return;
+    setDetail(loaded);
+    setError(null);
+    setRefreshError(null);
   }
 
   function load() {

@@ -14,17 +14,12 @@ pub fn router(state: V3HttpState) -> Router {
     Router::new()
         .route("/v3/spaces/:space_id/preview", post(endpoints::file_preview))
         .route("/v3/workspaces/provision", post(endpoints::provision_space))
-        .route("/v3/workspaces", get(endpoints::creatable_workspaces))
         .route("/v3/contexts", get(endpoints::project_contexts))
         .route("/v3/admin/organisations/settings", get(endpoints::organisation_mode_settings).put(endpoints::update_organisation_mode))
         .route("/v3/organisations", post(endpoints::create_organisation))
         .route("/v3/projects", post(endpoints::create_project))
         .route("/v3/projects/check-local", post(endpoints::check_local_project))
         .route("/v3/spaces/:space_id/bootstrap", get(endpoints::bootstrap))
-        .route(
-            "/v3/spaces/:space_id/path-patches",
-            post(endpoints::submit_path_patch),
-        )
         .route("/v3/spaces/:space_id/path-patches/scoped", post(endpoints::begin_scoped_patch))
         .route("/v3/spaces/:space_id/path-patches/scoped/:session_id", get(endpoints::scoped_patch_progress))
         .route("/v3/spaces/:space_id/path-patches/scoped/:session_id/files/:file_index/chunks/:ordinal", put(endpoints::upload_scoped_patch_chunk))
@@ -55,8 +50,16 @@ pub fn router(state: V3HttpState) -> Router {
             post(endpoints::fetch_plan),
         )
         .route(
+            "/v3/spaces/:space_id/step-closures",
+            post(endpoints::step_closure),
+        )
+        .route(
             "/v3/spaces/:space_id/transactions",
             post(endpoints::transact),
+        )
+        .route(
+            "/v3/spaces/:space_id/transactions/receipt",
+            post(endpoints::transaction_receipt),
         )
         .route("/v3/spaces/:space_id/events/page", post(endpoints::events))
         .route("/v3/transfers/uploads", put(endpoints::upload))

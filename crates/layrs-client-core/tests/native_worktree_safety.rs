@@ -1,8 +1,10 @@
+mod stored_object;
 mod worktree_support;
 use layrs_client_core::native_scm::*;
 use layrs_store::scm::StoreObjectId;
 use layrs_store_local::scm_v1::{self, materialize::NoMaterializationFaults};
 use std::{fs, io, path::Path};
+use stored_object::stored_object;
 
 #[test]
 fn metadata_directory_copy_is_rejected_by_open_workspace_and_locator() {
@@ -17,6 +19,8 @@ fn metadata_directory_copy_is_rejected_by_open_workspace_and_locator() {
             secondary.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {
@@ -154,7 +158,6 @@ fn bound_reads_wait_for_writer_release_and_preserve_own_operation() {
 
 #[test]
 fn staged_reservation_survives_source_restoring_an_older_view() {
-    use layrs_core::scm::OperationKind;
     let fixture = Fixture::new();
     let primary = fixture.primary();
     let initial = primary.state().unwrap().operation.id().clone();
@@ -176,9 +179,7 @@ fn staged_reservation_survives_source_restoring_an_older_view() {
             &BeforePublication
         )
         .is_err());
-    let restore = primary
-        .restore_operation(&initial, OperationKind::Restore)
-        .unwrap();
+    let restore = primary.restore_operation(&initial).unwrap().operation_id;
     assert_eq!(
         primary.state().unwrap().operation.parent_operation_ids(),
         &[source]
@@ -601,6 +602,8 @@ fn already_open_workspace_rejects_copied_store_with_same_logical_ids() {
             secondary.worktree_id(),
             SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {
@@ -634,16 +637,9 @@ fn secondary_audit_resolves_registered_identity_when_selected_view_is_corrupt() 
     let secondary = fixture.secondary(&primary);
     let root = secondary.checkout_root().unwrap();
     let view = secondary.state().unwrap().view.id().clone();
-    let store = secondary.open_store().unwrap();
-    let path = scm_v1::NativeCas::open(&store)
-        .unwrap()
-        .object_path(&StoreObjectId::RepositoryView(view.clone()))
+    stored_object(secondary.store_root(), &StoreObjectId::RepositoryView(view))
+        .flip_stored_byte()
         .unwrap();
-    drop(store);
-    if damage_compact_object(secondary.store_root(), &StoreObjectId::RepositoryView(view)).is_none()
-    {
-        fs::write(path, b"corrupt selected View").unwrap();
-    }
     assert!(NativeWorkspace::open(&root).is_err());
     assert_eq!(
         NativeWorkspace::resolve_store_for_audit(&root).unwrap(),
@@ -678,13 +674,14 @@ fn secondary_audit_resolves_registered_identity_across_compaction_fence() {
         let primary = fixture.primary();
         let secondary = fixture.secondary(&primary);
         let root = secondary.checkout_root().unwrap();
-        assert!(
-            compact_metadata_with_faults(primary.store_root(), &StopCompaction(point)).is_err()
-        );
+        let audit = NativeWorkspace::audit_worktree_store(&root).unwrap();
+        assert!(audit
+            .compact_metadata_with_faults(&StopCompaction(point))
+            .is_err());
         assert!(NativeWorkspace::open(&root).is_err());
         let store_root = NativeWorkspace::resolve_store_for_audit(&root).unwrap();
         assert_eq!(store_root, primary.store_root());
-        resume_metadata_compaction(&store_root).unwrap();
+        audit.resume_metadata_compaction().unwrap();
         assert_eq!(
             NativeWorkspace::open(root).unwrap().worktree_id(),
             secondary.worktree_id()
@@ -722,28 +719,4 @@ fn different_volume_is_rejected_before_locator_even_for_an_empty_step() {
     assert!(fs::read_dir(&root).unwrap().next().is_none());
     assert_eq!(primary.list_worktrees().unwrap().len(), 1);
     fs::remove_dir(&root).unwrap();
-}
-
-/// Format 6 (ADR 0028) stores objects in compressed pack v2 blocks rather
-/// than one loose file each: this damages `object`'s stored bytes by
-/// flipping one byte of the block that holds it (every record of that block
-/// then fails verification) and returns that pack. `None` for other formats,
-/// whose tests damage the loose file as before.
-fn damage_compact_object(
-    store_root: &std::path::Path,
-    object: &layrs_store::scm::StoreObjectId,
-) -> Option<std::path::PathBuf> {
-    let store = layrs_store_local::scm_v1::open(store_root).unwrap();
-    if store.format_version() < layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION {
-        return None;
-    }
-    let location = layrs_store_local::scm_v1::NativeCas::open(&store)
-        .unwrap()
-        .locate(object)
-        .unwrap()
-        .unwrap();
-    drop(store);
-    // A pack file or an inline pack image (council s7 Q1).
-    location.flip_stored_byte().unwrap();
-    Some(location.path().to_path_buf())
 }

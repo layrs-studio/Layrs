@@ -20,10 +20,9 @@ pnpm test
 
 This deliberately runs all of the following:
 
-1. migration checksums, source-size limits, Rust format and Clippy with
-   warnings denied;
+1. migration checksums, Rust format and Clippy with warnings denied;
 2. every TypeScript workspace check, both Studio production builds and the
-   Lens package contract tests;
+   Node script tests, the Lens schema among them;
 3. the whole Rust workspace against mandatory disposable PostgreSQL;
 4. Studio Desktop Tauri shell tests;
 5. both renderer projects, real native Desktop and real Studio Web.
@@ -71,9 +70,16 @@ pnpm test:tauri
 ```
 
 `test:rust` starts an isolated `postgres:16.14-alpine3.23` container when no
-database URL is supplied, then runs the whole Rust workspace with database
-tests required. `test:postgres` runs only `layrs-server` against the same kind
-of disposable database.
+database URL is supplied, then runs the whole Rust workspace and the ignored
+PostgreSQL tests that `scripts/test-native-postgres.mjs` runs. `test:postgres`
+runs only `layrs-server` and those tests.
+
+On Linux, the test of the desktop keyring runs in a session of its own and never
+opens yours. It needs `dbus`, `gnome-keyring` and `libsecret-1-0`:
+
+```sh
+cargo test -p layrs-client-core --test secret_store -- --ignored
+```
 
 To provide a database instead, it must be disposable and explicit:
 
@@ -90,12 +96,11 @@ Use `RUST_TEST_THREADS=1` until all temp-path-sensitive tests are parallel-safe.
 
 ```powershell
 pnpm check:typescript
-pnpm test:packages
 pnpm build:apps
 ```
 
-Lens package tests are separate because TypeScript compilation does not execute
-contract and diff assertions.
+`pnpm test:node` runs the Node script tests, among them the published Lens
+schema against the shared fixtures.
 
 ## Migration Integrity
 
@@ -136,15 +141,58 @@ CI-mode Playwright has zero retries. Each target writes to its own
 `test-results/<target>` and `playwright-report/<target>` directory. Failed
 traces, screenshots and videos are retained as CI artifacts for 14 days.
 
+## Long Drills
+
+These run by hand, on disposable data. Keep their reports outside the
+repository. The variables are described in
+[environment variables](environment-variables.md).
+
+### Large files over HTTPS
+
+Publishes, clones and receives one large file between two native clients and a
+real server.
+
+```powershell
+cargo test --offline -p layrs-server --test native_clients_v3 --no-run
+$env:LAYRS_TEST_DATABASE_URL = "<private URL of a disposable database>"
+node scripts/test-native-streaming-volume.mjs --binary <test executable> --report <new file>.jsonl --sizes 100,1024
+```
+
+- `--sizes` takes `100`, `1024` or both, in MiB. `--timeout-minutes` is 90 by
+  default and 180 at most. `--restore` adds the restore of the first Step;
+  without it that phase is reported as `skipped`.
+- The report must not exist. The output of the test goes to `<report>.log`, up
+  to 16 MiB. The report names the SHA-256 of the executable.
+- Content is unique in each block of 1 MiB. The phases are: capture, publish,
+  clone, check of bytes and FileId, receive without change (no new Operation),
+  edit of one block, capture, publish, receive.
+- Each phase is written and synced when it starts and ends. After a brutal stop
+  the last phase stays `running`: that run proves nothing past it.
+- Memory is sampled every 50 ms for the one process that holds the server and
+  the clients. PostgreSQL and the cache of the system are not counted, and macOS
+  has no counters.
+
+Reference, debug build, 20 September 2026: 100 MiB in 143 s with a peak of
+54.7 MiB of resident memory, 1 GiB in 1,093 s with 59.6 MiB. Memory must not
+follow the size of the file. These times are not a budget.
+
+### PostgreSQL with a full disk
+
+`node scripts/test-postgres-disk-full.mjs` fills the volume of its own container
+during a publication, then frees it and retries. It needs an extracted native
+package (`LAYRS_TEST_NATIVE_PACKAGE`) and Docker (`LAYRS_TEST_DOCKER_CONFIG`,
+`LAYRS_TEST_DOCKER_HOST`). The data are on a tmpfs of 256 MiB: never restart the
+container to recover, that would destroy them.
+
 ## CI Jobs
 
 `Plan` selects the jobs each run needs (`scripts/ci-plan.mjs`); the others run
 in parallel.
 
-- `Linux / static gates`: static checks, Lens package contracts, Rust doctests.
-- `Linux / Rust workspace and PostgreSQL`: all workspace Rust tests on PostgreSQL.
-- `Linux / native PostgreSQL`: native install, identity, maintenance and
-  concurrent TLS clients.
+- `Linux / static gates`: static checks, Node script tests, Rust doctests.
+- `Linux / Rust workspace`: all workspace Rust tests that need no database.
+- `Linux / native PostgreSQL`: native install, then the server tests of
+  `scripts/test-native-postgres.mjs`, the two TLS clients in a job of their own.
 - `Linux / disk-full and GC drills`: real disk-full refusal and GC recovery.
 - `Linux / Studio Web`: renderer suites and real native Studio Web tests.
 - `Windows / Tauri shell`: Desktop typecheck, Tauri shell tests, packaged WASM

@@ -1,72 +1,50 @@
 use axum::{
     Json,
     body::Body,
-    extract::{Path, Query, Request, State},
+    extract::{Path, Request, State},
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
     },
     response::{IntoResponse, Response},
 };
 use futures_util::TryStreamExt;
 use layrs_sync::v3::{
-    FetchPlanRequest, ObjectPlanRequest, SpaceEventPageRequest, SyncTransactionRequest,
+    FetchPlanRequest, ObjectPlanRequest, STEP_CLOSURE_MEDIA_TYPE, SpaceEventPageRequest,
+    StepClosureRequest, SyncTransactionRequest, TransactionReference,
 };
+
+use std::time::Duration;
 
 use super::{
     adapters::{
-        EventCorrelation, PlanCorrelation, TransactionCorrelation, parse_space_id,
-        validate_bootstrap_response, validate_event_response, validate_fetch_plan_response,
-        validate_object_plan_response, validate_transaction_response,
-        validate_transaction_transport, validate_wire_request,
+        EventCorrelation, PlanCorrelation, parse_space_id, validate_bootstrap_response,
+        validate_event_response, validate_fetch_plan_response, validate_object_plan_response,
+        validate_transaction_response, validate_transaction_transport, validate_wire_request,
     },
     auth::{bearer_token, capability_token},
     body::{limited_json, limited_upload_stream},
     error::V3HttpError,
     range::{RequestedRange, parse_range_header, resolve_range},
-    state::{AuthenticatedPrincipal, DownloadResult, V3HttpState, V3ServiceError},
+    running::TransactionOutcome,
+    state::{AuthenticatedPrincipal, DownloadResult, DownloadStream, V3HttpState, V3ServiceError},
 };
 
 pub async fn provision_space(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::ProvisionSpaceRequest = limited_json(request, 4096).await?;
     let response = state.facade().provision_space(&principal, body).await?;
     Ok((StatusCode::CREATED, Json(response)).into_response())
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CreatableWorkspacesQuery {
-    cursor: Option<String>,
-}
-
-pub async fn creatable_workspaces(
-    State(state): State<V3HttpState>,
-    Query(query): Query<CreatableWorkspacesQuery>,
-    request: Request,
-) -> Result<Response, V3HttpError> {
-    let principal = authenticate(&state, principal_token(&request)?).await?;
-    Ok(Json(
-        state
-            .facade()
-            .creatable_workspaces(&principal, query.cursor)
-            .await?,
-    )
-    .into_response())
 }
 
 pub async fn create_project(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::CreateProjectRequest = limited_json(request, 4096).await?;
     let response = state.facade().create_project(&principal, body).await?;
     Ok((StatusCode::CREATED, Json(response)).into_response())
@@ -76,9 +54,7 @@ pub async fn check_local_project(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::CheckLocalProjectRequest =
         limited_json(request, 4096).await?;
     Ok(Json(state.facade().check_local_project(&principal, body).await?).into_response())
@@ -112,9 +88,7 @@ pub async fn update_organisation_mode(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::UpdateOrganisationModeRequest =
         limited_json(request, 4096).await?;
     Ok(Json(
@@ -130,9 +104,7 @@ pub async fn create_organisation(
     State(state): State<V3HttpState>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let body: layrs_store_server::v3::CreateOrganisationRequest =
         limited_json(request, 4096).await?;
     Ok((
@@ -147,9 +119,7 @@ pub async fn compare_steps(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body = limited_json(request, 1024).await?;
     Ok(Json(
@@ -166,9 +136,7 @@ pub async fn file_preview(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body = limited_json(request, 8192).await?;
     Ok(Json(
@@ -185,9 +153,7 @@ pub async fn projection_access(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::ProjectionAccessRequest = limited_json(request, 1024 * 1024).await?;
     body.validate()
@@ -222,9 +188,7 @@ pub async fn projection_page(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::ProjectionPageRequest = limited_json(request, 8192).await?;
     let response = state
@@ -247,47 +211,12 @@ pub async fn projection_page(
     Ok(Json(response).into_response())
 }
 
-pub async fn submit_path_patch(
-    State(state): State<V3HttpState>,
-    Path(space): Path<String>,
-    request: Request,
-) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
-    let space_id = parse_space_id(&space)?;
-    let body: layrs_sync::v3::PathPatchSubmission = limited_json(request, 24 * 1024 * 1024).await?;
-    if body.request.space_id != space_id {
-        return Err(V3HttpError::invalid_request("space_mismatch"));
-    }
-    body.request
-        .validate()
-        .map_err(|_| V3HttpError::invalid_request("invalid_path_patch"))?;
-    let digest = body.request.request_digest.clone();
-    let client = body.request.client_id.clone();
-    let key = body.request.idempotency_key.clone();
-    let response = state.facade().submit_path_patch(&principal, body).await?;
-    if response.request_digest != digest
-        || response.receipt.principal_id != principal.principal_id
-        || response.receipt.space_id != space_id
-        || response.receipt.client_id != client
-        || response.receipt.idempotency_key != key
-    {
-        return Err(V3ServiceError::Internal.into());
-    }
-    layrs_sync::v3::ValidateV3::validate_v3(&response.receipt)
-        .map_err(|_| V3ServiceError::Internal)?;
-    Ok(Json(response).into_response())
-}
-
 pub async fn begin_scoped_patch(
     State(state): State<V3HttpState>,
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::ScopedPathPatchRequest =
         limited_json(request, 4 * 1024 * 1024).await?;
@@ -384,9 +313,7 @@ pub async fn integrate_scoped_review(
     Path((space, review_id)): Path<(String, String)>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body: layrs_sync::v3::ScopedReviewIntegrationRequest = limited_json(request, 1024).await?;
     let receipt = state
@@ -405,9 +332,7 @@ pub async fn step_history(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let space_id = parse_space_id(&space)?;
     let body = limited_json(request, 2048).await?;
     Ok(Json(
@@ -437,9 +362,7 @@ pub async fn object_plan(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let limit = state.limits().object_plan_json_bytes;
     let body: ObjectPlanRequest = limited_json(request, limit).await?;
     validate_wire_request(&space, &body)?;
@@ -454,9 +377,7 @@ pub async fn fetch_plan(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let limit = state.limits().fetch_plan_json_bytes;
     let body: FetchPlanRequest = limited_json(request, limit).await?;
     validate_wire_request(&space, &body)?;
@@ -466,22 +387,87 @@ pub async fn fetch_plan(
     Ok(Json(response).into_response())
 }
 
+pub async fn step_closure(
+    State(state): State<V3HttpState>,
+    Path(space): Path<String>,
+    request: Request,
+) -> Result<Response, V3HttpError> {
+    let principal = authenticate(&state, json_token(&request)?).await?;
+    let limit = state.limits().step_closure_json_bytes;
+    let body: StepClosureRequest = limited_json(request, limit).await?;
+    validate_wire_request(&space, &body)?;
+    let records = state.facade().step_closure(&principal, body).await?;
+    let media_type = HeaderValue::from_static(STEP_CLOSURE_MEDIA_TYPE);
+    Ok(([(CONTENT_TYPE, media_type)], streamed(records)).into_response())
+}
+
 pub async fn transact(
     State(state): State<V3HttpState>,
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
+    let wait = preferred_wait(request.headers());
     let limit = state.limits().transaction_json_bytes;
     let body: SyncTransactionRequest = limited_json(request, limit).await?;
     validate_transaction_transport(&space, &body)?;
-    let correlation = TransactionCorrelation::from(&body);
-    let response = state.facade().transact(&principal, body).await?;
-    response.verify()?;
-    validate_transaction_response(&principal, &correlation, response.receipt())?;
-    let canonical_jcs = response.into_canonical_jcs();
+    let transaction = TransactionReference::from(&body);
+    let running = state
+        .transactions()
+        .start(state.facade().clone(), principal.clone(), body)?;
+    transaction_response(&principal, &transaction, running.outcome(wait).await)
+}
+
+pub async fn transaction_receipt(
+    State(state): State<V3HttpState>,
+    Path(space): Path<String>,
+    request: Request,
+) -> Result<Response, V3HttpError> {
+    let principal = authenticate(&state, json_token(&request)?).await?;
+    let wait = preferred_wait(request.headers());
+    let transaction: TransactionReference = limited_json(request, 4096).await?;
+    if parse_space_id(&space)? != transaction.space_id {
+        return Err(V3HttpError::invalid_request("space_id_mismatch"));
+    }
+    let outcome = match state.transactions().find(&principal, &transaction) {
+        Some(running) => running.outcome(wait).await,
+        None => {
+            let finished = state
+                .facade()
+                .transaction_receipt(&principal, &transaction)
+                .await?;
+            Some(Ok(finished.ok_or(V3HttpError::transaction_unknown())?))
+        }
+    };
+    transaction_response(&principal, &transaction, outcome)
+}
+
+/// `Prefer: wait=SECONDS` (RFC 7240): answer by then, finished or not. The
+/// answer to a client that does not ask is always the receipt.
+fn preferred_wait(headers: &HeaderMap) -> Option<Duration> {
+    const LONGEST: u64 = 30;
+    headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|preference| preference.trim().strip_prefix("wait=")?.parse().ok())
+        .map(|seconds: u64| Duration::from_secs(seconds.min(LONGEST)))
+}
+
+fn transaction_response(
+    principal: &AuthenticatedPrincipal,
+    transaction: &TransactionReference,
+    outcome: Option<TransactionOutcome>,
+) -> Result<Response, V3HttpError> {
+    let Some(outcome) = outcome else {
+        let running = Json(serde_json::json!({"status": "running"}));
+        return Ok((StatusCode::ACCEPTED, running).into_response());
+    };
+    let receipt = outcome?;
+    receipt.verify()?;
+    validate_transaction_response(principal, transaction, receipt.receipt())?;
+    let canonical_jcs = receipt.into_canonical_jcs();
     let length = canonical_jcs.len();
     let mut response = Response::new(Body::from(canonical_jcs));
     response
@@ -499,9 +485,7 @@ pub async fn events(
     Path(space): Path<String>,
     request: Request,
 ) -> Result<Response, V3HttpError> {
-    reject_query(&request)?;
-    require_json(request.headers())?;
-    let principal = authenticate(&state, principal_token(&request)?).await?;
+    let principal = authenticate(&state, json_token(&request)?).await?;
     let limit = state.limits().events_json_bytes;
     let body: SpaceEventPageRequest = limited_json(request, limit).await?;
     validate_wire_request(&space, &body)?;
@@ -571,6 +555,13 @@ fn principal_token(request: &Request) -> Result<String, V3HttpError> {
     bearer_token(request.headers()).map(str::to_owned)
 }
 
+/// The query and the media type are refused before the token is read.
+fn json_token(request: &Request) -> Result<String, V3HttpError> {
+    reject_query(request)?;
+    require_json(request.headers())?;
+    principal_token(request)
+}
+
 fn reject_query(request: &Request) -> Result<(), V3HttpError> {
     if request.uri().query().is_some() {
         Err(V3HttpError::invalid_request("query_forbidden"))
@@ -628,6 +619,10 @@ fn requested_range(headers: &axum::http::HeaderMap) -> Result<Option<RequestedRa
         .map_err(|_| V3HttpError::invalid_request("invalid_range"))
 }
 
+fn streamed(body: DownloadStream) -> Body {
+    Body::from_stream(body.map_err(|_| std::io::Error::other("download stream failed")))
+}
+
 fn download_response(
     result: DownloadResult,
     requested_range: Option<RequestedRange>,
@@ -651,12 +646,7 @@ fn download_response(
         StatusCode::OK
     };
     let length = result.served_range.len();
-    let body = Body::from_stream(
-        result
-            .body
-            .map_err(|_| std::io::Error::other("download stream failed")),
-    );
-    let mut response = Response::new(body);
+    let mut response = Response::new(streamed(result.body));
     *response.status_mut() = status;
     response
         .headers_mut()

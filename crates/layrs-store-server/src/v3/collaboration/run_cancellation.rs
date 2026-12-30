@@ -56,15 +56,15 @@ impl PgCollaborationStore {
             Err(error) => return Err(error),
         };
         let request_digest = digest(&(&principal.principal_id, &request))?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row=sqlx::query("SELECT step_id,recipe_object_id,runner_principal_id,policy_set_id,authorization_epoch,proof_object_id FROM layrs_collaboration.runs WHERE space_id=$1 AND run_id=$2 FOR UPDATE")
-            .bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let producer: String = row.get("runner_principal_id");
         if !administrator && producer != principal.principal_id.as_str() {
             return Err(V3StoreError::InvalidCapability);
         }
         if let Some(previous)=sqlx::query("SELECT request_digest,evidence_object_id,canonical_document_jcs FROM layrs_collaboration.run_cancellations WHERE space_id=$1 AND run_id=$2")
-            .bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+            .bind(space.as_str()).bind(run).fetch_optional(&mut *tx).await? {
             if previous.get::<String,_>("request_digest") != request_digest {
                 return Err(types::invalid("run_already_cancelled"));
             }
@@ -85,21 +85,11 @@ impl PgCollaborationStore {
             "policySetId":authority.policy_set_id,"authorizationEpoch":authority.authorization_epoch,
         });
         let object = self.evidence(&record).await?;
-        self.install(&mut tx, space, &object).await?;
-        let mut references = vec![
-            step,
-            recipe,
-            started_policy,
-            authority.policy_set_id.as_str().to_owned(),
-        ];
-        references.sort();
-        references.dedup();
-        for (ordinal, reference) in references.iter().enumerate() {
-            sqlx::query("INSERT INTO canonical_object_edges(source_object_id,ordinal,edge_kind,target_object_id) VALUES($1,$2,'evidence',$3)")
-                .bind(object.descriptor.object_id.as_str()).bind(ordinal as i32).bind(reference).execute(&mut *tx).await.map_err(pg_error)?;
-        }
+        let policy = authority.policy_set_id.as_str();
+        let named = [step.as_str(), &recipe, &started_policy, policy];
+        self.install_naming(&mut tx, space, &object, named).await?;
         sqlx::query("INSERT INTO layrs_collaboration.run_cancellations(run_id,space_id,cancelled_by,request_digest,evidence_object_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6)")
-            .bind(run).bind(space.as_str()).bind(principal.principal_id.as_str()).bind(request_digest).bind(object.descriptor.object_id.as_str()).bind(jcs(&record)?).execute(&mut *tx).await.map_err(pg_error)?;
+            .bind(run).bind(space.as_str()).bind(principal.principal_id.as_str()).bind(request_digest).bind(object.descriptor.object_id.as_str()).bind(jcs(&record)?).execute(&mut *tx).await?;
         self.notify(
             &mut tx,
             principal,
@@ -109,7 +99,7 @@ impl PgCollaborationStore {
             &object.descriptor.object_id,
         )
         .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(
             serde_json::json!({"runId":run,"status":"cancelled","cancellation":{"evidenceObjectId":object.descriptor.object_id,"record":record}}),
         )

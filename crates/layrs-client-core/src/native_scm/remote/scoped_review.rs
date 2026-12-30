@@ -38,12 +38,7 @@ impl NativeRemote {
     ) -> RemoteResult<serde_json::Value> {
         let endpoint = format!("v3/spaces/{space}/scoped-reviews");
         let review_path = |id: &str| -> RemoteResult<String> {
-            if id.is_empty()
-                || id.len() > 128
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'))
-            {
+            if !is_plain(id, 1..=128, b":-_") {
                 return Err(NativeRemoteError::Invalid(
                     "invalid scoped review identifier",
                 ));
@@ -57,7 +52,7 @@ impl NativeRemote {
                     .get(self.url(&endpoint)?)
                     .bearer_auth(&self.token)
                     .query(query)
-                    .timeout(self.transfer_timeout())
+                    .timeout(self.transfer_timeout)
                     .send()?;
                 let page: ScopedReviewPage = json(response)?;
                 Ok(serde_json::to_value(page)?)

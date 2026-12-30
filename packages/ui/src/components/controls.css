@@ -130,6 +130,15 @@
   transform: translate(-50%, 0);
 }
 
+/* At the right edge of a page the reason opens to the left: centred, it would widen the page even while hidden. */
+@media (min-width: 901px) {
+  :is(.layrs-page-header__aside, .collab-gate__integrate, .team-row__aside) > .layrs-reason::after {
+    right: 0;
+    left: auto;
+    translate: 50%;
+  }
+}
+
 /* ---------- Fields ---------- */
 .layrs-field {
   display: flex;

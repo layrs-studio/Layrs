@@ -3,7 +3,7 @@ import { useCollabContext } from "../app/collab";
 
 const filters: ReviewFilter[] = ["open", "integrated", "closed", "all"];
 
-/** P12 — the project's review queue. The state filter is kept in the address. */
+/** The project's review queue. The state filter is kept in the address. */
 export function ReviewsPage() {
   const { project, scope, base, references, people, capabilities, draftIdentity } = useCollabContext();
   const { query } = useLocation();

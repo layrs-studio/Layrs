@@ -1,31 +1,12 @@
 use layrs_store_local::download_cache::DownloadCacheLease;
-use std::{fs, io::Read, path::PathBuf};
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        // Parallel tests can read the same 100ns clock tick: add a counter.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "layrs-download-cache-test-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use std::{fs, io::Read};
+
+mod common;
+use common::TestRoot;
+
 #[test]
 fn checkpoints_are_private_persistent_immutable_and_quota_accounts_for_abandoned_records() {
-    let fixture = Fixture::new();
+    let fixture = TestRoot::created("cache");
     let path = fixture.0.join("cache");
     let binding = "a".repeat(64);
     let first = DownloadCacheLease::open(&path, &binding, 2048).unwrap();
@@ -57,7 +38,7 @@ fn checkpoints_are_private_persistent_immutable_and_quota_accounts_for_abandoned
 }
 #[test]
 fn foreign_cache_content_is_preserved_and_rejected() {
-    let fixture = Fixture::new();
+    let fixture = TestRoot::created("cache");
     let path = fixture.0.join("cache");
     let lease = DownloadCacheLease::open(&path, &"a".repeat(64), 4096).unwrap();
     let foreign = path
@@ -71,7 +52,7 @@ fn foreign_cache_content_is_preserved_and_rejected() {
 #[cfg(windows)]
 #[test]
 fn windows_weakened_acl_is_refused_without_reading_or_removing_records() {
-    let fixture = Fixture::new();
+    let fixture = TestRoot::created("cache");
     let path = fixture.0.join("cache");
     let binding = "a".repeat(64);
     let lease = DownloadCacheLease::open(&path, &binding, 4096).unwrap();
@@ -93,7 +74,7 @@ fn windows_weakened_acl_is_refused_without_reading_or_removing_records() {
 #[test]
 fn unix_permissions_and_symlink_targets_are_never_weakened() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let fixture = Fixture::new();
+    let fixture = TestRoot::created("cache");
     let path = fixture.0.join("cache");
     let lease = DownloadCacheLease::open(&path, &"a".repeat(64), 4096).unwrap();
     assert_eq!(

@@ -54,12 +54,12 @@ fn case_matrix_tree_cache_and_bare_export_preserve_names_checkout_obeys_platform
     let native = NativeWorkspace::initialize(&checkout, "Case matrix").unwrap();
     plan.install(&native).unwrap();
     let destination = temp.0.join("bare-output");
-    let report = export_workspace(&native, &destination, ExportMode::History, limits).unwrap();
+    let report = export(&native, &destination, ExportMode::History, limits).unwrap();
     assert_eq!(report.references["refs/heads/main"], head);
     let output = process::Git::new(&destination, limits).unwrap();
     assert_eq!(
-        output.object("tree", &root, limits).unwrap(),
-        git.object("tree", &root, limits).unwrap()
+        output.object("tree", &root).unwrap(),
+        git.object("tree", &root).unwrap()
     );
     for (path, bytes) in [
         ("A", b"UPPER\0\xff".as_slice()),
@@ -162,11 +162,10 @@ fn case_matrix_ref_aliases_remain_in_cache_and_export_never_renames_them() {
     let destination = temp.0.join("output");
     #[cfg(windows)]
     {
-        let error =
-            export_workspace(&native, &destination, ExportMode::History, limits).unwrap_err();
+        let error = export(&native, &destination, ExportMode::History, limits).unwrap_err();
         assert!(error.to_string().contains("case collision"), "{error}");
         assert!(!destination.exists());
-        let selected = export_workspace(
+        let selected = export(
             &native,
             &destination,
             ExportMode::SelectedHistory {
@@ -180,8 +179,7 @@ fn case_matrix_ref_aliases_remain_in_cache_and_export_never_renames_them() {
     }
     #[cfg(unix)]
     {
-        let exported =
-            export_workspace(&native, &destination, ExportMode::History, limits).unwrap();
+        let exported = export(&native, &destination, ExportMode::History, limits).unwrap();
         // The newly initialized workspace also has its own empty native Layer.
         assert_eq!(exported.references.len(), 3);
         assert_eq!(exported.references["refs/heads/Main"], first);

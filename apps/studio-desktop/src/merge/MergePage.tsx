@@ -7,7 +7,7 @@ import { ConflictView } from "./ConflictView";
 import { LimitedMerge } from "./LimitedMerge";
 import { conflictPaths, remainingLabel, type Conflict, type MergePreview, type PendingMerge, type Request } from "./model";
 
-/** P10: dedicated merge workspace. Limited-access folders use their own supported rebase. */
+/** Dedicated merge workspace. Limited-access folders use their own supported rebase. */
 export function MergePage({ conflictId }: { conflictId?: string }) {
   const { kind } = useWorkspace();
   return kind === "projection" ? <LimitedMerge /> : <CompleteMerge conflictId={conflictId} />;
@@ -78,15 +78,19 @@ function CompleteMerge({ conflictId }: { conflictId?: string }) {
           ? `${result.conflicts.length} conflit${result.conflicts.length > 1 ? "s" : ""} restant${result.conflicts.length > 1 ? "s" : ""}. L’état précédent reste dans l’historique.`
           : "Les fichiers résultants sont installés ; l’état précédent reste dans l’historique.",
       });
-      const next = result.conflicts.find((item) => item.conflictId === conflictId) ?? result.conflicts[0];
-      navigate(next ? `/projects/${key}/merge/${segment(next.conflictId)}` : `/projects/${key}/merge`, { replace: true });
     }
   }
 
   const invalidate = useCallback(() => setPending(null), []);
   const list = conflicts ?? [];
   const selected = list.find((item) => item.conflictId === conflictId) ?? list[0];
+  const shownId = selected?.conflictId;
   const locked = Boolean(busy) || Boolean(data?.needsRepair);
+
+  // The address names the conflict shown. In an effect: the end of a merge must not bring back a page that was left.
+  useEffect(() => {
+    if (conflicts && shownId !== conflictId) navigate(`/projects/${key}/merge${shownId ? `/${segment(shownId)}` : ""}`, { replace: true });
+  }, [conflicts, shownId, conflictId, key]);
 
   return (
     <div className="merge">
@@ -140,7 +144,7 @@ function CompleteMerge({ conflictId }: { conflictId?: string }) {
                     <Link
                       to={`/projects/${key}/merge/${segment(conflict.conflictId)}`}
                       replace
-                      className="merge__item"
+                      className="merge__item layrs-row-mark"
                       aria-current={conflict.conflictId === selected?.conflictId ? "true" : undefined}
                     >
                       <FileWarning aria-hidden size={18} />

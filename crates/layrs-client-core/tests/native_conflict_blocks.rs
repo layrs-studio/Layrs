@@ -1,4 +1,6 @@
 #![cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::ScmReader;
@@ -8,19 +10,11 @@ use layrs_weave::{
     reconciliation::*,
     wasm_host::*,
 };
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs};
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
-fn fixture() -> (Fixture, NativeWorkspace, LayerId, serde_json::Value) {
-    let root = std::env::temp_dir().join(format!("layrs-blocks-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&root).unwrap();
+fn fixture() -> (TempDir, NativeWorkspace, LayerId, serde_json::Value) {
+    let root = TempDir::best_effort("blocks");
     fs::write(root.join("code.ts"), b"zero\r\nsame\r\nzero\r\n").unwrap();
     let w = NativeWorkspace::initialize(&root, "blocks").unwrap();
     w.create_layer("topic").unwrap();
@@ -90,7 +84,7 @@ fn fixture() -> (Fixture, NativeWorkspace, LayerId, serde_json::Value) {
     assert_eq!(document["blocks"].as_array().unwrap().len(), 2);
     let accepted = w.accept_merge(&preview).unwrap();
     assert!(!accepted.materialized);
-    (Fixture(root), w, target, document)
+    (root, w, target, document)
 }
 fn select(
     document: &serde_json::Value,
@@ -114,14 +108,14 @@ fn canonical_blocks_survive_store_reopen_and_final_resolution_is_exact_and_idemp
     let preview = w
         .preview_conflict_blocks(&target, &select(&original, 0), GraphMergeLimits::default())
         .unwrap();
-    let preview_bytes = preview.bundle().canonical_bytes().unwrap();
+    let preview_bytes = canonical_json(preview.bundle()).unwrap();
     let partial = w.accept_conflict_resolution(&preview).unwrap();
     assert!(!partial.materialized);
     assert_eq!(
         fs::read(f.0.join("code.ts")).unwrap(),
         b"B\r\nsame\r\nB\r\n"
     );
-    assert_eq!(preview.bundle().canonical_bytes().unwrap(), preview_bytes);
+    assert_eq!(canonical_json(preview.bundle()).unwrap(), preview_bytes);
     assert!(
         w.accept_conflict_resolution(&preview)
             .unwrap()
@@ -145,18 +139,12 @@ fn canonical_blocks_survive_store_reopen_and_final_resolution_is_exact_and_idemp
     );
     let store = open(w.store_root()).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
-    // The resolution rebuilt the first File: a compact Store (formats 6 and
-    // 7) keeps one form of it (council s16 r3). Format 5 proves no closure
-    // by admission bits and keeps the resolution's manifest as before.
+    // The resolution rebuilt the first File: the Store keeps one form of it.
     let forms = reader
         .file_manifest_ids_metadata(&FileId::from_bytes(b"zero\r\nsame\r\nzero\r\n"))
         .unwrap()
         .len();
-    if store.format_version() >= layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION {
-        assert_eq!(forms, 1);
-    } else {
-        assert!(forms <= 2, "{forms}");
-    }
+    assert_eq!(forms, 1);
     assert_eq!(
         reader
             .get_step(&resolved.step_id)
@@ -189,7 +177,7 @@ fn block_preview_rejects_dirty_projection_and_stale_operation_without_capture() 
     fs::write(f.0.join("code.ts"), b"unrecorded exact bytes\0\xff").unwrap();
     assert!(matches!(
         w.accept_conflict_resolution(&first),
-        Err(NativeClientError::StaleCapture)
+        Err(NativeClientError::InvalidState(reason)) if reason.contains("has edits")
     ));
     assert_eq!(w.state().unwrap().operation.id(), &before);
     assert_eq!(

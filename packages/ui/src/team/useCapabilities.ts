@@ -58,5 +58,3 @@ export function useCapabilities(scope: string, load?: () => Promise<SpaceCapabil
   const flag = useCallback((name: keyof SpaceCapabilityFlags): boolean | null => (value ? value.capabilities[name] === true : null), [value]);
   return { value, flags: value?.capabilities ?? null, flag, loading, initialLoad, reload };
 }
-
-export type Capabilities = ReturnType<typeof useCapabilities>;

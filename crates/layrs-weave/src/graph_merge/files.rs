@@ -1,15 +1,16 @@
 //! Resident File content for one planning call.
 //!
-//! In-memory callers keep supplying every closure File in `MergeObjects.files`
-//! and observe the historical behavior: each such File is verified against its
-//! FileId and charged to `max_input_bytes` once, during closure validation.
+//! A File in `MergeObjects.files` is verified against its FileId and charged to
+//! `max_input_bytes` once, during closure validation.
 //!
 //! A lazy [`MergeFileSource`] instead proves presence without reading content
 //! (for a local Store: the File is reachable from an admitted Tree, and durable
 //! admission is closed by induction). Bytes are loaded only where planning
 //! actually inspects content (multi-side content leaves, semantic payloads,
-//! block resolution), verified against the FileId on every load, cached so each
-//! File is loaded at most once per plan, and charged to the same input budget.
+//! block resolution), verified against the FileId on every load, and charged to
+//! the same input budget until what needed them is settled (`release`).
+//! The Lens calls started ahead of the walk read theirs early (`read_ahead`),
+//! within that budget; each File is charged when the walk reaches it.
 //! `max_input_bytes` therefore bounds resident bytes, never unread closure Files.
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -21,6 +22,8 @@ pub trait MergeFileSource {
     /// exact File is durably available to [`MergeFileSource::load`], e.g.
     /// because it is reachable from a Tree admitted to the caller's Space.
     fn contains(&self, id: &FileId) -> bool;
+    /// The length of that content, without reading it.
+    fn length(&self, id: &FileId) -> std::result::Result<u64, String>;
     /// Exact content bytes. The planner re-derives and checks the FileId of
     /// every loaded value; a mismatch rejects the plan.
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String>;
@@ -46,6 +49,8 @@ pub(crate) struct Files<'a> {
     memory: &'a BTreeMap<FileId, Vec<u8>>,
     source: Option<&'a dyn MergeFileSource>,
     loaded: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
+    /// Verified content that planning has not asked for yet, not charged.
+    early: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
     /// In-memory Files already verified and charged.
     resident: RefCell<BTreeSet<FileId>>,
     bytes: Cell<usize>,
@@ -62,15 +67,11 @@ impl<'a> Files<'a> {
             memory,
             source,
             loaded: RefCell::new(BTreeMap::new()),
+            early: RefCell::new(BTreeMap::new()),
             resident: RefCell::new(BTreeSet::new()),
             bytes: Cell::new(0),
             limit,
         }
-    }
-
-    /// Unbounded in-memory view for standalone payload validation.
-    pub(crate) fn memory_only(memory: &'a BTreeMap<FileId, Vec<u8>>) -> Self {
-        Self::new(memory, None, usize::MAX)
     }
 
     /// Charge resident input bytes (Steps, metadata, File content).
@@ -88,8 +89,7 @@ impl<'a> Files<'a> {
     }
 
     /// Closure validation of a File entry. In-memory content is verified and
-    /// charged exactly as before; source-only content is proven present
-    /// without being read or charged.
+    /// charged; source-only content is proven present without being read.
     pub(crate) fn require(&self, id: &FileId, mismatch: &'static str) -> MergeResult<()> {
         if let Some(bytes) = self.memory.get(id) {
             return self.admit_memory(id, bytes, mismatch);
@@ -112,7 +112,27 @@ impl<'a> Files<'a> {
         Ok(())
     }
 
-    /// Verified content; loaded from the source at most once per plan.
+    /// The length of content that `require` proved present.
+    pub(crate) fn length(&self, id: &FileId) -> MergeResult<usize> {
+        if let Some(bytes) = self.memory.get(id) {
+            return Ok(bytes.len());
+        }
+        let source = self
+            .source
+            .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
+        let length = source.length(id).map_err(invalid)?;
+        Ok(usize::try_from(length).unwrap_or(usize::MAX))
+    }
+
+    /// Lets go of the loaded content, once the file or the Conflict that needed
+    /// it is settled: few share theirs.
+    pub(crate) fn release(&self) {
+        let loaded = self.loaded.take();
+        let bytes: usize = loaded.values().map(|bytes| bytes.len()).sum();
+        self.bytes.set(self.bytes.get() - bytes);
+    }
+
+    /// Verified content, loaded from the source unless it still is.
     pub(crate) fn get(&self, id: &FileId, mismatch: &'static str) -> MergeResult<FileBytes<'a>> {
         if let Some(bytes) = self.memory.get(id) {
             self.admit_memory(id, bytes, mismatch)?;
@@ -120,6 +140,11 @@ impl<'a> Files<'a> {
         }
         if let Some(bytes) = self.loaded.borrow().get(id) {
             return Ok(FileBytes::Shared(bytes.clone()));
+        }
+        if let Some(bytes) = self.early.borrow_mut().remove(id) {
+            self.charge(bytes.len())?;
+            self.loaded.borrow_mut().insert(id.clone(), bytes.clone());
+            return Ok(FileBytes::Shared(bytes));
         }
         let source = self
             .source
@@ -135,5 +160,26 @@ impl<'a> Files<'a> {
         let bytes = Rc::new(bytes);
         self.loaded.borrow_mut().insert(id.clone(), bytes.clone());
         Ok(FileBytes::Shared(bytes))
+    }
+
+    /// Content that `get` will be asked for later, which charges it then. `None`
+    /// if it cannot be loaded, is wrong or does not fit the budget with what is
+    /// resident: `get` decides and reports.
+    pub(crate) fn read_ahead(&self, id: &FileId) -> Option<FileBytes<'a>> {
+        if self.memory.contains_key(id) || self.loaded.borrow().contains_key(id) {
+            return self.get(id, "File content ID mismatch").ok();
+        }
+        let mut early = self.early.borrow_mut();
+        if let Some(bytes) = early.get(id) {
+            return Some(FileBytes::Shared(bytes.clone()));
+        }
+        let resident = early.values().map(|bytes| bytes.len()).sum::<usize>() + self.bytes.get();
+        let bytes = self.source?.load(id).ok()?;
+        if bytes.len() > self.limit.saturating_sub(resident) || FileId::from_bytes(&bytes) != *id {
+            return None;
+        }
+        let bytes = Rc::new(bytes);
+        early.insert(id.clone(), bytes.clone());
+        Some(FileBytes::Shared(bytes))
     }
 }

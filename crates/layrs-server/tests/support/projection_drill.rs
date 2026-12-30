@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 mod selection;
 
 pub(super) fn verify(
-    read: &Http<'_>,
+    read: &Http,
     remote: &NativeRemote,
     base: &SpaceBootstrap,
     step: &StepId,
@@ -60,9 +60,8 @@ pub(super) fn verify(
         ("public/blocked.txt", false),
         ("private.txt", false),
     ] {
-        let preview = read.call(
-            "POST",
-            &format!("/v3/spaces/{}/preview", read.space),
+        let preview = read.post(
+            "preview",
             json!({
                 "stepId": step, "path": path, "expectedPolicySetId": base.current_policy_set_id,
                 "expectedAuthorizationEpoch": base.authorization_epoch
@@ -96,44 +95,25 @@ pub(super) fn verify(
     .unwrap();
     cursor["principalId"] = json!("principal:other-member");
     forged.cursor = Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).unwrap()));
-    assert!(
-        !read
-            .call(
-                "POST",
-                &format!("/v3/spaces/{}/projection", read.space),
-                serde_json::to_value(forged).unwrap()
-            )
-            .status()
-            .is_success()
-    );
+    assert!(!read.post("projection", forged).status().is_success());
     let mut invalid_limit = saved.clone();
     invalid_limit.limit = 201;
-    assert!(
-        !read
-            .call(
-                "POST",
-                &format!("/v3/spaces/{}/projection", read.space),
-                serde_json::to_value(invalid_limit).unwrap()
-            )
-            .status()
-            .is_success()
-    );
+    assert!(!read.post("projection", invalid_limit).status().is_success());
     saved
 }
 
 pub(super) fn selected_publication(
     remote: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     layer: &layrs_core::scm::LayerId,
 ) {
     selection::publication(remote, read, layer);
 }
 
-pub(super) fn stale(read: &Http<'_>, request: ProjectionPageRequest) {
+pub(super) fn stale(read: &Http, request: ProjectionPageRequest) {
     assert_eq!(
-        read.call(
-            "POST",
-            &format!("/v3/spaces/{}/preview", read.space),
+        read.post(
+            "preview",
             json!({
                 "stepId": request.step_id, "path": "public/allowed.txt",
                 "expectedPolicySetId": request.expected_policy_set_id,
@@ -144,14 +124,5 @@ pub(super) fn stale(read: &Http<'_>, request: ProjectionPageRequest) {
         .as_u16(),
         409
     );
-    assert_eq!(
-        read.call(
-            "POST",
-            &format!("/v3/spaces/{}/projection", read.space),
-            serde_json::to_value(request).unwrap()
-        )
-        .status()
-        .as_u16(),
-        409
-    );
+    assert_eq!(read.post("projection", request).status().as_u16(), 409);
 }

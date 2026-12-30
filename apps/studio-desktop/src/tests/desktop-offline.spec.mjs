@@ -11,6 +11,8 @@ async function open(page, view = "files", scenario = {}) {
 }
 async function paths(page, value = "chosen.txt") { await page.getByLabel("Chemins à vérifier", { exact: true }).fill(value); }
 
+const refusal = "projection schema is of an earlier Layrs, and nothing was changed: publish the work of this partial checkout with the Layrs that made it, then make a new one with this Layrs";
+
 test("opening surfaces only reads; local availability preserves independent states", async ({ page }) => {
   await open(page);
   expect(await localCalls(page)).toEqual([]);
@@ -167,7 +169,6 @@ test("already shared copy does not offer the unqualified new Worktree backend", 
 });
 
 test("unsupported conversion source never invokes ordinary status, including explicit reinspection", async ({ page }) => {
-  const refusal = "source-preserving conversion supports private schema6 only; no automatic source migration";
   await open(page, "worktrees", { shared: false, inspectionError: refusal, forbidOrdinaryStatus: true });
   await expect(page.getByText(refusal, { exact: true })).toBeVisible();
   await page.getByLabel("Dossier du stockage partagé", { exact: true }).fill("C:/family");
@@ -190,7 +191,6 @@ test("malformed conversion inspection fails closed without opening ordinary stat
 });
 
 test("following a conversion refusal into Diagnostic stays read-only across reinspection, reload and sidebar navigation", async ({ page }) => {
-  const refusal = "source-preserving conversion supports private schema6 only; no automatic source migration";
   await open(page, "worktrees", { shared: false, inspectionError: refusal, forbidOrdinaryStatus: true });
   await expect(page.getByText(refusal, { exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Consulter le diagnostic et les reprises", exact: true }).click();
@@ -411,24 +411,8 @@ test("typed hot-database recovery is explicit and leaves application recovery ne
   await expect(page.getByText("Des reprises restent nécessaires", { exact: true })).toBeVisible();
   for (const label of ["Opération sur les fichiers à reprendre", "Publication à confirmer", "Conversion inachevée", "Initialisation du dossier inachevée"]) await expect(page.getByLabel("Besoins de reprise restants").getByText(label, { exact: true })).toBeVisible();
   await expect(recover).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Reprendre l’initialisation du dossier", exact: true })).toHaveCount(0);
   await expect(page.getByText("Aucun besoin de reprise signalé par l’inspection", { exact: true })).toHaveCount(0);
   expect((await calls(page)).filter(c => c.command === "native_projection").map(c => c.args.request)).toEqual([{ action: "offline", request: { action: "inspectRecovery" } }, { action: "offline", request: { action: "recoverDatabases", expected } }]);
-});
-
-test("initialization-only recovery is explicit and accepts the typed remaining-state reply", async ({ page }) => {
-  await installDesktop(page, { projection: true, offline: { recovery: ["initializing"], forbidOrdinaryStatus: true } });
-  await page.goto(route(first, "health"));
-  const button = page.getByRole("button", { name: "Reprendre l’initialisation du dossier", exact: true });
-  await expect(button).toBeEnabled();
-  await expect(page.getByRole("button", { name: "Reprendre les bases de données locales", exact: true })).toHaveCount(0);
-  expect(await localCalls(page)).toEqual([{ action: "inspectRecovery" }]);
-  const expected = await inspectedBinding(page);
-  await button.click();
-  await expect(page.getByText(/Reprise de l’initialisation exécutée\./)).toBeVisible();
-  await expect(page.getByText("Aucun besoin de reprise signalé par l’inspection", { exact: true })).toBeVisible();
-  await expect(button).toHaveCount(0);
-  expect((await calls(page)).filter(c => c.command === "native_projection").map(c => c.args.request)).toEqual([{ action: "offline", request: { action: "inspectRecovery" } }, { action: "offline", request: { action: "resumeInitialization", expected } }]);
 });
 
 for (const wrongIdentity of [false, true]) test(`database recovery refusal or foreign identity cannot become a recovery success (${wrongIdentity})`, async ({ page }) => {
@@ -441,21 +425,18 @@ for (const wrongIdentity of [false, true]) test(`database recovery refusal or fo
   expect((await calls(page)).filter(c => c.command === "native_projection").map(c => c.args.request.action)).toEqual(["offline", "offline"]);
 });
 
-for (const [action, label, reason] of [
-  ["recoverDatabases", "Reprendre les bases de données locales", "worktreeRollback"],
-  ["resumeInitialization", "Reprendre l’initialisation du dossier", "initializing"],
-]) for (const field of ["checkoutIdentity", "databaseIdentity", "markerDigest", "familyMarkerDigest"]) test(`recovery reply with equal logical IDs but changed native binding cannot report success (${action}, ${field})`, async ({ page }) => {
-  await installDesktop(page, { projection: true, offline: { recovery: [reason], wrongRecoveryBinding: field, forbidOrdinaryStatus: true } });
+for (const field of ["checkoutIdentity", "databaseIdentity", "markerDigest", "familyMarkerDigest"]) test(`recovery reply with equal logical IDs but changed native binding cannot report success (${field})`, async ({ page }) => {
+  await installDesktop(page, { projection: true, offline: { recovery: ["worktreeRollback"], wrongRecoveryBinding: field, forbidOrdinaryStatus: true } });
   await page.goto(route(first, "health"));
-  const button = page.getByRole("button", { name: label, exact: true });
+  const button = page.getByRole("button", { name: "Reprendre les bases de données locales", exact: true });
   await expect(button).toBeEnabled();
   const expected = await inspectedBinding(page);
   await button.click();
   await expect(page.getByText(/La reprise ne correspond pas au dossier inspecté/).first()).toBeVisible();
-  await expect(page.getByText(/Reprise (des bases|de l’initialisation) exécutée\./)).toHaveCount(0);
+  await expect(page.getByText(/Reprise des bases exécutée\./)).toHaveCount(0);
   await expect(page.getByText("Aucun besoin de reprise signalé par l’inspection", { exact: true })).toHaveCount(0);
   await expect(button).toHaveCount(0);
-  expect(await localCalls(page)).toEqual([{ action: "inspectRecovery" }, { action, expected }]);
+  expect(await localCalls(page)).toEqual([{ action: "inspectRecovery" }, { action: "recoverDatabases", expected }]);
 });
 
 test("pending private conversion source is refused by typed eligibility without ordinary status", async ({ page }) => {
@@ -484,8 +465,8 @@ for (const destination of ["worktreeId", "storeId", "missing"]) test(`Remote Res
   expect(await networkCalls(page)).toEqual(networkBefore);
 });
 
-for (const invalid of ["legacy", "failed", "malformed", "binding"]) test(`refused inspection blocks actual clicks on all current-dossier recovery buttons (${invalid})`, async ({ page }) => {
-  const inspectionError = invalid === "legacy" ? "schema5 source cannot open without migration" : "inspection I/O failure";
+for (const invalid of ["schema", "failed", "malformed", "binding"]) test(`refused inspection blocks actual clicks on all current-dossier recovery buttons (${invalid})`, async ({ page }) => {
+  const inspectionError = invalid === "schema" ? refusal : "inspection I/O failure";
   await installDesktop(page, { projection: true, offline: { ...(invalid === "malformed" ? { invalidInspection: true } : invalid === "binding" ? { invalidBinding: true } : { inspectionError }), forbidOrdinaryStatus: true } });
   await page.goto(route(first, "health"));
   await expect(page.getByText(["malformed", "binding"].includes(invalid) ? "Inspection locale invalide. Le dossier reste fermé." : inspectionError, { exact: true })).toBeVisible();
@@ -519,7 +500,6 @@ test("mixed preparation history renders all 1024 active and 64 released entries 
 
 for (const [action, label, recovery, topLevel] of [
   ["recoverDatabases", "Reprendre les bases de données locales", ["familyRollback"], false],
-  ["resumeInitialization", "Reprendre l’initialisation du dossier", ["initializing"], false],
   ["cancelSharedReservation", "Annuler la réservation de capture", [], false],
   ["resumeInstallation", "Reprendre la récupération locale", [], true],
   ["resumeNamespace", "Reprendre une création ou un déplacement", [], true],
@@ -541,7 +521,7 @@ for (const [action, label, recovery, topLevel] of [
   expect(await page.evaluate(() => window.__recoveryMutationCount)).toBe(0);
   const sent = (await calls(page)).filter(c => c.command === "native_projection").map(c => c.args.request);
   expect(sent).toEqual([{ action: "offline", request: { action: "inspectRecovery" } }, topLevel ? { action, expected } : { action: "offline", request: { action, expected } }]);
-  if (["recoverDatabases", "resumeInitialization"].includes(action)) await expect(button).toHaveCount(0);
+  if (action === "recoverDatabases") await expect(button).toHaveCount(0);
   else await expect(button).toBeDisabled();
   await page.getByRole("button", { name: "Relire sans modifier le dossier", exact: true }).click();
   await expect(button).toBeEnabled();

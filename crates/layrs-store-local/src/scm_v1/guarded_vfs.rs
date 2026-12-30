@@ -1,4 +1,4 @@
-//! A SQLite VFS that opens nothing but a database file (council s13 Q7).
+//! A SQLite VFS that opens nothing but a database file.
 //!
 //! SQLite checks for sidecars (a hot rollback journal, a `-wal` and `-shm`)
 //! when it locks, after any check made before it opens: a process able to
@@ -14,22 +14,21 @@
 //!   `MAIN_ONLY`) absent, so no hot journal is ever seen, let alone
 //!   replayed;
 //! - `xDelete` deletes nothing but a `-wal` of `MAIN_AND_WAL`;
-//! - a writable open must name a file of its own. Before the default VFS
-//!   opens it, the name, not followed, must be absent or a regular file that
-//!   is not a link (on Unix, with one link): SQLite's Unix VFS changes the
-//!   mode of an empty `-wal` it opens, and Windows creates the missing target
-//!   of a linked `-wal` (council s15 r1). After, on Windows, the file SQLite
-//!   opened must be a regular file with a single link and no reparse point,
-//!   and its name, opened without following links, must be that same file
-//!   (its 128-bit file id where the file system has one, else its 64-bit
-//!   index): a name swapped for a link, or a hard link to a file outside the
-//!   Store, is refused. On Unix the name is checked again after the open. A
-//!   name swapped between the first check and the open stays possible on
-//!   both systems (on Windows, a symlink planted there for an absent `-wal`
-//!   makes its target, empty, before the open is refused; planting one needs
-//!   the symlink privilege); callers open with `SQLITE_OPEN_NOFOLLOW`,
-//!   so SQLite refuses a path whose resolution follows a link. A read-only
-//!   open never writes.
+//! - a writable open must name a file of its own. Before the default VFS opens
+//!   it, the name, not followed, must be absent or a regular file that is not a
+//!   link (on Unix, with one link): SQLite's Unix VFS changes the mode of an
+//!   empty `-wal` it opens, and Windows creates the missing target of a linked
+//!   `-wal`. After, on Windows, the file SQLite opened must be a regular file
+//!   with a single link and no reparse point, and its name, opened without
+//!   following links, must be that same file (its 128-bit file id where the
+//!   file system has one, else its 64-bit index): a name swapped for a link, or
+//!   a hard link to a file outside the Store, is refused. On Unix the name is
+//!   checked again after the open. A name swapped between the first check and
+//!   the open stays possible on both systems (on Windows, a symlink planted
+//!   there for an absent `-wal` makes its target, empty, before the open is
+//!   refused; planting one needs the symlink privilege); callers open with
+//!   `SQLITE_OPEN_NOFOLLOW`, so SQLite refuses a path whose resolution follows
+//!   a link. A read-only open never writes.
 //!
 //! Every other method is the default VFS's, called with its own `sqlite3_vfs`
 //! (the platform VFSes read their `pAppData`).
@@ -293,9 +292,9 @@ unsafe fn opened_as_named(file: *mut ffi::sqlite3_file, name: *const c_char) -> 
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx,
     };
-    // The 128-bit id when the file system answers it (ReFS ids do not fit
-    // 64 bits); some drivers (FAT, SMB, user-mode file systems) do not, and
-    // the 64-bit index is compared then (council s15 r2).
+    // The 128-bit id when the file system answers it (ReFS ids do not fit 64
+    // bits); some drivers (FAT, SMB, user-mode file systems) do not, and the
+    // 64-bit index is compared then.
     let info = |handle: *mut c_void| -> Option<(BY_HANDLE_FILE_INFORMATION, Option<FILE_ID_INFO>)> {
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
@@ -648,9 +647,9 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// Unix: a `-wal` hard-linked to a file outside is refused before
-    /// SQLite's Unix VFS opens it, which would give the outside file the
-    /// database's mode (council s15 r1, r2).
+    /// Unix: a `-wal` hard-linked to a file outside is refused before SQLite's
+    /// Unix VFS opens it, which would give the outside file the database's
+    /// mode.
     #[cfg(unix)]
     #[test]
     fn a_linked_wal_is_refused_before_it_is_opened() {

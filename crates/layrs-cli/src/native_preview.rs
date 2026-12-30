@@ -47,18 +47,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 if change["textOmitted"] == true {
                     output.push_str("Text diff exceeds preview limits.\n");
                 }
-                for line in change["textDiff"].as_array().into_iter().flatten() {
-                    output.push(match line["op"].as_str() {
-                        Some("insert") => '+',
-                        Some("delete") => '-',
-                        _ => ' ',
-                    });
-                    let text = line["text"].as_str().unwrap_or("");
-                    output.push_str(text);
-                    if !text.ends_with('\n') {
-                        output.push_str("\n[No final newline]\n");
-                    }
-                }
+                push_text_diff(&mut output, change);
             }
             let collisions: Vec<_> = preview["collisions"]
                 .as_array()
@@ -112,5 +101,21 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
             Some(output)
         }
         _ => None,
+    }
+}
+
+/// The lines of one change's text diff, if it has one.
+pub(super) fn push_text_diff(output: &mut String, change: &Value) {
+    for line in change["textDiff"].as_array().into_iter().flatten() {
+        output.push(match line["op"].as_str() {
+            Some("insert") => '+',
+            Some("delete") => '-',
+            _ => ' ',
+        });
+        let text = line["text"].as_str().unwrap_or("");
+        output.push_str(text);
+        if !text.ends_with('\n') {
+            output.push_str("\n[No final newline]\n");
+        }
     }
 }

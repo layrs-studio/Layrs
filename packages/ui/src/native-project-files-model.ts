@@ -1,4 +1,4 @@
-/** Native projection DTOs. These are not the legacy LayerAccessPolicy API. */
+/** What a partial checkout reports of its projection. */
 export type NativeProjectionAnchor = {
   origin: string; principalId: string; spaceId: string; stepId: string; rootTreeId: string;
   policySetId: string; authorizationEpoch: number; projectionId: string; generation: number;

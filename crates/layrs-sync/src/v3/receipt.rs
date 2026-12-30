@@ -109,6 +109,7 @@ pub enum RejectionCode {
     ViewGenerationConflict,
     AuthorizationEpochChanged,
     IncompatibleVersion,
+    LimitExceeded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,10 +198,6 @@ impl SyncTransactionReceipt {
         hasher.update(&canonical);
         Ok(ObjectId::parse(format!("blake3:{}", hasher.finalize()))
             .expect("BLAKE3 is a valid ObjectId"))
-    }
-
-    pub fn verify_storage_digest(&self, expected: &ObjectId) -> Result<bool, serde_json::Error> {
-        Ok(&self.computed_storage_digest()? == expected)
     }
 
     /// Replay authorization is independent from the current epoch/PolicySet:

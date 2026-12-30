@@ -19,6 +19,12 @@ mod destination_drill;
 mod durable_download_drill;
 #[path = "support/empty_project_clone_drill.rs"]
 mod empty_project_clone_drill;
+#[path = "support/endpoint.rs"]
+mod endpoint;
+#[path = "support/gate.rs"]
+mod gate;
+#[path = "support/installation.rs"]
+mod installation;
 #[path = "support/unchanged_drill.rs"]
 mod unchanged_drill;
 
@@ -31,6 +37,8 @@ fn durable_download_child() {
 mod content_acl_drill;
 #[path = "support/fetch_pagination_drill.rs"]
 mod fetch_pagination_drill;
+#[path = "support/long_history_drill.rs"]
+mod long_history_drill;
 #[path = "support/policy_client_drill.rs"]
 mod policy_client_drill;
 #[path = "support/product_drill.rs"]
@@ -71,23 +79,15 @@ async fn server_restart_child() {
 fn publication_restart_child() {
     publication_restart_drill::child();
 }
+use endpoint::{Endpoint, applied};
+use installation::Installation;
 use layrs_client_core::native_scm::{NativeDevicePoll, NativeRemote, NativeWorkspace};
 use layrs_core::scm::OperationKind;
-use layrs_server::{
-    config::ServerConfig,
-    identity::{BootstrapRequest, PgIdentity, random_secret},
-    installation,
-    v3::*,
-};
+use layrs_server::v3::*;
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, MaterializationPoint};
-use layrs_store_server::v3::{
-    CapabilityCodec, CasLimits, CatalogedFsCas, EventCursorCodec, FsServerCas, PgPolicyAuthorizer,
-    PgV3Repository,
-};
 use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
 use sqlx::ConnectOptions;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{collections::BTreeMap, str::FromStr, sync::Arc};
+use std::sync::Arc;
 struct FailAt(MaterializationPoint);
 impl MaterializationFaults for FailAt {
     fn check(&self, point: MaterializationPoint) -> std::io::Result<()> {
@@ -101,26 +101,38 @@ impl MaterializationFaults for FailAt {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
+async fn a_killed_server_process_loses_no_publication_and_resumes_a_download() {
+    // Each child server binds the same pinned TLS origin.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let origin = format!("https://{address}");
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let server = Installation::new("restart", &[("LAYRS_PUBLIC_URL", &origin)]).await;
+    let session = server.bootstrap().await;
+    let settings = server_restart_drill::Settings {
+        database_url: server.pool.connect_options().to_url_lossy().to_string(),
+        variables: server.variables.clone(),
+        origin,
+        address,
+        ca: cert.cert.pem(),
+        tls_key: cert.key_pair.serialize_pem(),
+        phase: 0,
+    };
+    let clients = server.root.with_extension("clients");
+    let root = clients.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        server_restart_drill::run(settings, session.access_token, &root)
+    })
+    .await;
+    server.close().await;
+    std::fs::remove_dir_all(clients).unwrap();
+    result.expect("server process restart fixture failed; child output withheld");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires LAYRS_TEST_DATABASE_URL disposable PostgreSQL administrator endpoint"]
 async fn two_native_clients_publish_clone_receive_divergence_and_local_operations() {
-    let options = PgConnectOptions::from_str(
-        &std::env::var("LAYRS_TEST_DATABASE_URL").expect("set disposable admin URL"),
-    )
-    .unwrap();
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let db = format!("layrs_clients_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {db}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let maintenance = PgPoolOptions::new()
-        .max_connections(12)
-        .connect_with(options.clone().database(&db))
-        .await
-        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let origin = format!("https://{address}");
@@ -132,138 +144,20 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     )
     .await
     .unwrap();
-    let secret = random_secret();
-    let root = std::env::temp_dir().join(&db);
-    let config = ServerConfig::parse(&BTreeMap::from([
-        ("LAYRS_PUBLIC_URL".into(), origin.clone()),
-        ("LAYRS_ALLOW_LOOPBACK_HTTP".into(), "true".into()),
-        ("LAYRS_SERVER_ADDR".into(), address.to_string()),
-        ("LAYRS_DATABASE_URL".into(), "postgres://unused".into()),
-        ("LAYRS_CAS_ROOT".into(), root.display().to_string()),
-        ("LAYRS_DEPLOYMENT_ID".into(), "deployment:sync-test".into()),
-        ("LAYRS_STORE_ID".into(), "store:sync-test".into()),
-        ("LAYRS_SIGNING_KEY".into(), random_secret()),
-        ("LAYRS_BOOTSTRAP_SECRET".into(), secret.clone()),
-    ]))
-    .unwrap();
-    installation::initialize(&maintenance, &config)
-        .await
-        .unwrap();
-    let runtime = format!("layrs_runtime_{}", uuid::Uuid::new_v4().simple());
-    let runtime_password = random_secret();
-    sqlx::query(&format!(
-        "CREATE ROLE {runtime} LOGIN PASSWORD '{runtime_password}'"
-    ))
-    .execute(&admin)
-    .await
-    .unwrap();
-    let writer: String =
-        sqlx::query_scalar("SELECT writer_role_name FROM schema_metadata WHERE singleton_id=1")
-            .fetch_one(&maintenance)
-            .await
-            .unwrap();
-    sqlx::query(&format!("GRANT {writer} TO {runtime}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(12)
-        .connect_with(
-            options
-                .database(&db)
-                .username(&runtime)
-                .password(&runtime_password),
-        )
-        .await
-        .unwrap();
-    let identity = Arc::new(
-        PgIdentity::new(
-            pool.clone(),
-            config.deployment_id.clone(),
-            config.public_url.as_str().into(),
-        )
-        .await
-        .unwrap(),
-    );
-    let session = identity
-        .bootstrap(BootstrapRequest {
-            secret,
-            login: "alice@example.com".into(),
-            password: "correct horse battery staple".into(),
-            display_name: "Alice".into(),
-        })
-        .await
-        .unwrap();
-    if std::env::var_os("LAYRS_TEST_SERVER_RESTART_ONLY").is_some() {
-        // Release the fixture listener; each child binds the same pinned TLS origin.
-        drop(listener);
-        let settings = server_restart_drill::Settings {
-            database_url: pool.connect_options().to_url_lossy().to_string(),
-            origin: origin.clone(),
-            address: address.to_string(),
-            cas_root: root.clone(),
-            deployment: config.deployment_id.clone(),
-            store: config.store_id.clone(),
-            signing_key: config.signing_key.clone(),
-            ca: ca.clone(),
-            tls_key: cert.key_pair.serialize_pem(),
-            phase: 0,
-        };
-        let clients = root.with_extension("clients");
-        let child_root = clients.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            server_restart_drill::run(settings, session.access_token, &child_root)
-        })
-        .await;
-        pool.close().await;
-        maintenance.close().await;
-        sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP ROLE {runtime}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
-        for path in [&root, &clients] {
-            assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
-            if path.exists() {
-                std::fs::remove_dir_all(path).unwrap();
-            }
-        }
-        result.expect("server process restart fixture failed; child output withheld");
-        return;
-    }
-    let cas = Arc::new(CatalogedFsCas::new(
-        config.store_id.clone(),
-        FsServerCas::open(&root, CasLimits::default())
-            .await
-            .unwrap(),
-    ));
-    let repository = PgV3Repository::new(
-        pool.clone(),
-        cas.clone(),
-        CapabilityCodec::new(&config.signing_key).unwrap(),
-        Arc::new(PgPolicyAuthorizer::new(pool.clone(), cas)),
-    );
-    let facade = ProductionV3Facade::new(
-        repository.clone(),
-        identity.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-        config.public_url.clone(),
-    );
+    let server = Installation::new(
+        "clients",
+        &[
+            ("LAYRS_PUBLIC_URL", &origin),
+            ("LAYRS_ALLOW_LOOPBACK_HTTP", "true"),
+            ("LAYRS_SERVER_ADDR", &address.to_string()),
+        ],
+    )
+    .await;
+    let session = server.bootstrap().await;
+    let clients = server.root.with_extension("clients");
+    let repository = server.repository().await;
     let short_plans = router(V3HttpState::new(
-        Arc::new(
-            ProductionV3Facade::new(
-                repository.clone(),
-                identity.clone(),
-                EventCursorCodec::new(&config.signing_key).unwrap(),
-                config.public_url.clone(),
-            )
-            .with_plan_lifetime_seconds(3)
-            .unwrap(),
-        ),
+        Arc::new(server.facade(&repository).with_plan_lifetime_seconds(3)),
         V3HttpLimits::default(),
     ));
     let lose_response = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -276,131 +170,113 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     let minimum = interrupt_min_bytes.clone();
     let lose = lose_response.clone();
     let corrupt = corrupt_download.clone();
-    let app = router(V3HttpState::new(Arc::new(facade), V3HttpLimits::default()))
-        .merge(identity.as_ref().clone().router())
-        .merge(layrs_server::collaboration::router(
-            layrs_server::collaboration::CollaborationHttpState::new(repository, identity.clone()),
-        ))
-        .layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let lose = lose.clone();
-                let corrupt = corrupt.clone();
-                let interrupted = interrupted.clone();
-                let resumed = resumed.clone();
-                let minimum = minimum.clone();
-                async move {
-                    let path = request.uri().path().to_owned();
-                    if path == "/v3/transfers/downloads"
-                        && request
-                            .headers()
-                            .get("range")
-                            .and_then(|v| v.to_str().ok())
-                            .is_some_and(|value| !value.starts_with("bytes=0-"))
-                    {
-                        resumed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    let response = next.run(request).await;
-                    if path == "/v3/transfers/downloads"
-                        && response
-                            .headers()
-                            .get("content-length")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(0)
-                            >= minimum.load(std::sync::atomic::Ordering::SeqCst)
-                        && interrupted
-                            .fetch_update(
-                                std::sync::atomic::Ordering::SeqCst,
-                                std::sync::atomic::Ordering::SeqCst,
-                                |value| value.checked_sub(1),
-                            )
-                            .is_ok()
-                    {
-                        let (parts, body) = response.into_parts();
-                        let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024).await.unwrap();
-                        let prefix = bytes.slice(..(bytes.len() / 2).max(1));
-                        let stream =
-                            futures_util::stream::unfold(Some(prefix), |value| async move {
-                                match value {
-                                    Some(bytes) => Some((Ok::<_, std::io::Error>(bytes), None)),
-                                    None => {
-                                        tokio::time::sleep(std::time::Duration::from_millis(20))
-                                            .await;
-                                        Some((
-                                            Err(std::io::Error::other("injected transport cut")),
-                                            None,
-                                        ))
-                                    }
-                                }
-                            });
-                        return axum::response::Response::from_parts(
-                            parts,
-                            axum::body::Body::from_stream(stream),
-                        );
-                    }
-                    if response.status().is_server_error() {
-                        eprintln!("Native test backend failure: {} {path}", response.status());
-                    }
-                    if (path.ends_with("/transactions")
-                        || path.ends_with("/path-patches")
-                        || (path.contains("/path-patches/scoped/") && path.ends_with("/finalize")))
-                        && lose.swap(false, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        return axum::response::Response::builder()
-                            .status(502)
-                            .body(axum::body::Body::empty())
-                            .unwrap();
-                    }
-                    if path == "/v3/transfers/downloads"
-                        && corrupt.swap(false, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        let (parts, body) = response.into_parts();
-                        let mut bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
-                            .await
-                            .unwrap()
-                            .to_vec();
-                        if !bytes.is_empty() {
-                            bytes[0] ^= 0x20;
-                        }
-                        return axum::response::Response::from_parts(
-                            parts,
-                            axum::body::Body::from(bytes),
-                        );
-                    }
-                    response
+    let app = server.router(&repository).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let lose = lose.clone();
+            let corrupt = corrupt.clone();
+            let interrupted = interrupted.clone();
+            let resumed = resumed.clone();
+            let minimum = minimum.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                if path == "/v3/transfers/downloads"
+                    && request
+                        .headers()
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|value| !value.starts_with("bytes=0-"))
+                {
+                    resumed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
-            },
-        ));
-    let (app, cancellation_probe) = cancellation_drill::wrap(app);
-    let (app, publication_probe) = publication_cancellation_drill::wrap(app);
+                let response = next.run(request).await;
+                if path == "/v3/transfers/downloads"
+                    && response
+                        .headers()
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0)
+                        >= minimum.load(std::sync::atomic::Ordering::SeqCst)
+                    && interrupted
+                        .fetch_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |value| value.checked_sub(1),
+                        )
+                        .is_ok()
+                {
+                    let (parts, body) = response.into_parts();
+                    let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024).await.unwrap();
+                    let prefix = bytes.slice(..(bytes.len() / 2).max(1));
+                    let stream = futures_util::stream::unfold(Some(prefix), |value| async move {
+                        match value {
+                            Some(bytes) => Some((Ok::<_, std::io::Error>(bytes), None)),
+                            None => {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                Some((Err(std::io::Error::other("injected transport cut")), None))
+                            }
+                        }
+                    });
+                    return axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from_stream(stream),
+                    );
+                }
+                if response.status().is_server_error() {
+                    eprintln!("Native test backend failure: {} {path}", response.status());
+                }
+                if (path.ends_with("/transactions")
+                    || (path.contains("/path-patches/scoped/") && path.ends_with("/finalize")))
+                    && lose.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return axum::response::Response::builder()
+                        .status(502)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+                if path.ends_with("/step-closures")
+                    && corrupt.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let (parts, body) = response.into_parts();
+                    let mut bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
+                        .await
+                        .unwrap()
+                        .to_vec();
+                    if !bytes.is_empty() {
+                        bytes[0] ^= 0x20;
+                    }
+                    return axum::response::Response::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    );
+                }
+                response
+            }
+        },
+    ));
+    let (app, gate) = gate::wrap(app);
     let (app, rewrite_probe) = rewrite_client_drill::wrap(app);
     let (app, unchanged_probe) = unchanged_drill::wrap(app);
     let (app, expiry_probe) = transfer_expiry_drill::wrap(app, short_plans);
     let (app, restart_probe) = publication_restart_drill::wrap(app);
-    let server = tokio::spawn(async move {
+    let serving = tokio::spawn(async move {
         axum_server::from_tcp_rustls(listener.into_std().unwrap(), tls)
             .serve(app.into_make_service())
             .await
             .unwrap()
     });
-    let clients = root.with_extension("clients");
     std::fs::create_dir_all(clients.join("alice")).unwrap();
     std::fs::create_dir_all(clients.join("bob")).unwrap();
     std::fs::create_dir_all(clients.join("corrupt")).unwrap();
     let client_root = clients.clone();
+    let database = server.pool.clone();
     let space = tokio::task::spawn_blocking(move || {
+        let alice = Endpoint::new(&origin, &session.access_token, &ca);
         // This Web-created project path is part of the ordinary native suite.
         // The environment switch only skips the unrelated long-running drills.
         lose_response.store(false, std::sync::atomic::Ordering::SeqCst);
-        let empty_space =
-            empty_project_clone_drill::run(&origin, &session.access_token, &ca, &client_root);
-        destination_drill::run(
-            &origin,
-            &session.access_token,
-            &ca,
-            &client_root,
-            &empty_space,
-        );
+        let empty_space = empty_project_clone_drill::run(&alice, &client_root);
+        destination_drill::run(&alice, &client_root, &empty_space);
         if std::env::var_os("LAYRS_TEST_EMPTY_PROJECT_CLONE_ONLY").is_some() {
             return empty_space;
         }
@@ -410,16 +286,8 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         std::fs::create_dir(aroot.join("docs")).unwrap();
         std::fs::write(aroot.join("docs/readme.txt"), b"initial contents").unwrap();
         let a = NativeWorkspace::initialize(&aroot, "Project").unwrap();
-        let logged = NativeRemote::login(
-            &origin,
-            "alice@example.com",
-            "correct horse battery staple",
-            Some(ca.as_bytes()),
-        )
-        .unwrap();
-        assert_eq!(logged.principal_id, session.principal_id);
-        let authenticated =
-            NativeRemote::with_trusted_ca(&origin, &logged.access_token, ca.as_bytes()).unwrap();
+        let authenticated = alice.login("alice@example.com", installation::PASSWORD);
+        let authenticated = authenticated.remote();
         assert_eq!(
             authenticated.whoami().unwrap()["principal_id"].as_str(),
             Some(session.principal_id.as_str())
@@ -441,16 +309,17 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             authenticated.whoami().unwrap_err().code(),
             "remote_unauthorized"
         );
-        let remote =
-            NativeRemote::with_trusted_ca(&origin, &session.access_token, ca.as_bytes()).unwrap();
-        let provision = remote.provision(&a, "native-team", "project").unwrap();
+        let remote = alice.remote();
+        let provision = remote
+            .provision(&a, "native-team", "project", None)
+            .unwrap();
         let feature = a.create_layer("feature").unwrap();
         let marker = a.create_marker("baseline", "initial publication").unwrap();
         let release = a.create_release("1.0.0", "first release").unwrap();
         assert_eq!(provision.space_id, *a.state().unwrap().space.id());
         assert_eq!(
             remote
-                .provision(&a, "native-team", "project")
+                .provision(&a, "native-team", "project", None)
                 .unwrap()
                 .space_id,
             provision.space_id
@@ -491,45 +360,27 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             return provision.space_id;
         }
         if std::env::var_os("LAYRS_TEST_DURABLE_DOWNLOAD_ONLY").is_some() {
+            let project = transfer_drill::one_large_file(&remote, &client_root, "durable");
+            interrupt_min_bytes.store(
+                transfer_drill::INTERRUPTED_BYTES,
+                std::sync::atomic::Ordering::SeqCst,
+            );
             durable_download_drill::run(
                 &client_root,
-                &origin,
-                &session.access_token,
-                &ca,
-                &provision.space_id,
+                &alice,
+                &project.0,
                 &interrupted_download,
                 &resumed_download,
             );
             return provision.space_id;
         }
         if std::env::var_os("LAYRS_TEST_CONTENT_ACL_ONLY").is_some() {
-            content_acl_drill::run(
-                &remote,
-                &client_root,
-                &origin,
-                &session.access_token,
-                &ca,
-                &lose_response,
-            );
+            content_acl_drill::run(&remote, &client_root, &alice, &lose_response);
             return provision.space_id;
         }
         if std::env::var_os("LAYRS_TEST_POLICY_ONLY").is_none() {
-            transfer_expiry_drill::run(
-                &remote,
-                &client_root,
-                &origin,
-                &session.access_token,
-                &ca,
-                &expiry_probe,
-            );
-            publication_restart_drill::run(
-                &remote,
-                &client_root,
-                &origin,
-                &session.access_token,
-                &ca,
-                &restart_probe,
-            );
+            transfer_expiry_drill::run(&remote, &client_root, &alice, &expiry_probe);
+            publication_restart_drill::run(&remote, &client_root, &alice, &restart_probe);
         }
         if std::env::var_os("LAYRS_TEST_TRANSFER_RESTART_ONLY").is_some() {
             return provision.space_id;
@@ -537,76 +388,43 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         unchanged_drill::run(
             &remote,
             &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
+            &alice,
             &unchanged_probe,
             &pending["pending"],
         );
         if std::env::var_os("LAYRS_TEST_UNCHANGED_ONLY").is_some() {
             return provision.space_id;
         }
-        policy_client_drill::run(
-            &remote,
-            &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
-            &lose_response,
-        );
+        policy_client_drill::run(&remote, &client_root, &alice, &lose_response);
         if std::env::var_os("LAYRS_TEST_POLICY_ONLY").is_some() {
             return provision.space_id;
         }
-        content_acl_drill::run(
+        let long_history = client_root.join("long-history");
+        let long_history = std::thread::spawn(|| long_history_drill::prepare(long_history));
+        content_acl_drill::run(&remote, &client_root, &alice, &lose_response);
+        fetch_pagination_drill::run(&remote, &client_root, &alice);
+        long_history_drill::run(
             &remote,
-            &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
-            &lose_response,
+            &database,
+            &long_history.join().unwrap(),
+            &client_root.join("long-history"),
+            &client_root.join("long-history-clone"),
         );
-        fetch_pagination_drill::run(&remote, &client_root, &origin, &session.access_token, &ca);
         if std::env::var_os("LAYRS_TEST_FETCH_PAGINATION_ONLY").is_some() {
             return provision.space_id;
         }
-        semantic_conflict_drill::run(
-            &remote,
-            &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
-            &lose_response,
-        );
+        semantic_conflict_drill::run(&remote, &client_root, &alice, &lose_response);
         choose_client_drill::run(&remote, &client_root);
-        rename_conflict_drill::run(
-            &remote,
-            &client_root,
-            &origin,
-            &session.access_token,
-            &ca,
-            &lose_response,
-        );
-        rewrite_client_drill::run(
-            &remote,
-            &client_root,
-            &rewrite_probe,
-            &origin,
-            &session.access_token,
-            &ca,
-        );
-        cancellation_drill::run(&remote, &client_root, &cancellation_probe);
-        publication_cancellation_drill::run(
-            &remote,
-            &client_root,
-            &publication_probe,
-            &lose_response,
-        );
+        rename_conflict_drill::run(&remote, &client_root, &alice, &lose_response);
+        rewrite_client_drill::run(&remote, &client_root, &rewrite_probe, &alice);
+        cancellation_drill::run(&remote, &client_root, &gate);
+        publication_cancellation_drill::run(&remote, &client_root, &gate, &lose_response);
         transfer_drill::run(
             &remote,
-            &provision.space_id,
-            &first.accepted_step_ids[0],
+            &client_root,
             &interrupted_download,
             &resumed_download,
+            &interrupt_min_bytes,
         );
         transfer_drill::large_file(
             &remote,
@@ -621,7 +439,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             &client_root,
         );
         concurrent_publications::run(&remote, &client_root, &lose_response);
-        product_drill::run(&origin, &session.access_token, &ca, &pending["pending"]);
+        product_drill::run(&alice, &pending["pending"]);
         corrupt_download.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             remote
@@ -672,13 +490,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                 .all(|op| !a_ops.contains(op.id()))
         );
         std::fs::write(aroot.join("docs/readme.txt"), b"alice update").unwrap();
-        assert_eq!(
-            remote
-                .publish(&a, LayerMutationMode::Advance)
-                .unwrap()
-                .status,
-            ReceiptStatus::Applied
-        );
+        applied(remote.publish(&a, LayerMutationMode::Advance));
         assert!(
             remote
                 .receive_with_faults(&b, &FailAt(MaterializationPoint::AfterPath))
@@ -698,20 +510,14 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             b"alice update"
         );
         std::fs::write(aroot.join("docs/readme.txt"), b"alice committed receive").unwrap();
-        assert_eq!(
-            remote
-                .publish(&a, LayerMutationMode::Advance)
-                .unwrap()
-                .status,
-            ReceiptStatus::Applied
-        );
+        applied(remote.publish(&a, LayerMutationMode::Advance));
         assert!(
             remote
                 .receive_with_faults(&b, &FailAt(MaterializationPoint::AfterMetadata))
                 .is_err()
         );
-        // The metadata and the completed journal commit together (council
-        // s2 r1, B2): stopping after that commit leaves nothing to repair.
+        // The metadata and the completed journal commit together: stopping
+        // after that commit leaves nothing to repair.
         assert!(!b.needs_repair().unwrap());
         let committed = b.state().unwrap().operation.id().clone();
         assert_eq!(b.recover().unwrap(), 0);
@@ -729,22 +535,10 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         std::fs::write(broot.join("bob.txt"), b"bob concurrent").unwrap();
         a.capture().unwrap();
         b.capture().unwrap();
-        assert_eq!(
-            remote
-                .publish(&a, LayerMutationMode::Advance)
-                .unwrap()
-                .status,
-            ReceiptStatus::Applied
-        );
+        applied(remote.publish(&a, LayerMutationMode::Advance));
         let rejected = remote.publish(&b, LayerMutationMode::Advance).unwrap();
         assert_eq!(rejected.status, ReceiptStatus::Rejected);
-        let integrated = remote.publish(&b, LayerMutationMode::Integrate).unwrap();
-        assert_eq!(
-            integrated.status,
-            ReceiptStatus::Applied,
-            "{:?}",
-            integrated.rejections
-        );
+        applied(remote.publish(&b, LayerMutationMode::Integrate));
         let received = remote.receive(&b).unwrap();
         assert!(received.divergent && !received.materialized);
         assert_eq!(
@@ -799,13 +593,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             .unwrap();
         let merged = a.accept_merge(&preview).unwrap();
         assert!(merged.materialized && merged.conflict_ids.is_empty());
-        let published = remote.publish(&a, LayerMutationMode::Advance).unwrap();
-        assert_eq!(
-            published.status,
-            ReceiptStatus::Applied,
-            "{:?}",
-            published.rejections
-        );
+        let published = applied(remote.publish(&a, LayerMutationMode::Advance));
         assert!(
             published
                 .accepted_products
@@ -826,11 +614,11 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         }
         std::fs::create_dir(client_root.join("other")).unwrap();
         let other = NativeWorkspace::initialize(client_root.join("other"), "Other").unwrap();
-        let other_provision = remote.provision(&other, "native-team", "other").unwrap();
+        let other_provision = remote
+            .provision(&other, "native-team", "other", None)
+            .unwrap();
         compare_drill::run(
-            &origin,
-            &session.access_token,
-            &ca,
+            &alice,
             &provision.space_id,
             &other_provision.space_id,
             &first.accepted_step_ids[0],
@@ -838,6 +626,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         );
         conflict_drill::run(&remote, &a, &b, &aroot, &broot, &provision.layer_id);
         conflict_drill::shared_revert(&remote, &a, &b, &aroot, &broot);
+        conflict_drill::conflicting_revert(&remote, &a, &b, &aroot, &broot);
         let old_heads = a.state().unwrap().view.layer_heads().to_vec();
         let later_marker = a
             .create_marker("after-merge", "reference-only publication")
@@ -845,13 +634,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         let later_release = a
             .create_release("2.0.0", "reference-only publication")
             .unwrap();
-        let references = remote.publish(&a, LayerMutationMode::Advance).unwrap();
-        assert_eq!(
-            references.status,
-            ReceiptStatus::Applied,
-            "{:?}",
-            references.rejections
-        );
+        let references = applied(remote.publish(&a, LayerMutationMode::Advance));
         assert_eq!(references.accepted_products.len(), 2);
         assert!(references.accepted_step_ids.is_empty());
         assert!(
@@ -868,9 +651,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         assert!(b.releases().unwrap().contains(&later_release));
         release_drill::run(
             &remote,
-            &origin,
-            &session.access_token,
-            &ca,
+            &alice,
             &provision.space_id,
             &other_provision.space_id,
             &later_release,
@@ -879,9 +660,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         assert!(!journal.contains(&session.access_token));
         if std::env::var_os("LAYRS_TEST_RUNNER_IMAGE").is_some() {
             runner_drill::run(
-                &origin,
-                &session.access_token,
-                &ca,
+                &alice,
                 &provision.space_id,
                 &provision.layer_id,
                 &first.accepted_step_ids[0],
@@ -904,17 +683,9 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                 "terminal epoch rejection must release pending publication"
             );
             remote.receive(&a).unwrap();
-            assert_eq!(
-                remote
-                    .publish(&a, LayerMutationMode::Advance)
-                    .unwrap()
-                    .status,
-                ReceiptStatus::Applied
-            );
+            applied(remote.publish(&a, LayerMutationMode::Advance));
             product_drill::protected_releases(
-                &origin,
-                &session.access_token,
-                &ca,
+                &alice,
                 &pending["pending"],
                 &first.accepted_step_ids[0],
                 &merged.step_id,
@@ -924,9 +695,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
                 &provision.space_id,
                 &later_release,
                 &release,
-                &origin,
-                &session.access_token,
-                &ca,
+                &alice,
                 &provision.layer_id,
             );
         }
@@ -938,26 +707,13 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         Err(failure) => {
             // Release only this UUID fixture, even when a volume/adversarial
             // scenario panics. Never leave its database writer role behind.
-            server.abort();
-            pool.close().await;
-            maintenance.close().await;
-            sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
-                .execute(&admin)
-                .await
-                .unwrap();
-            sqlx::query(&format!("DROP ROLE {runtime}"))
-                .execute(&admin)
-                .await
-                .unwrap();
-            admin.close().await;
-            assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-            assert_eq!(clients, root.with_extension("clients"));
-            std::fs::remove_dir_all(&root).unwrap();
+            serving.abort();
+            server.close().await;
             std::fs::remove_dir_all(&clients).unwrap();
             panic!("native client fixture failed: {failure}");
         }
     };
-    let op_count:i64=sqlx::query_scalar("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='operations'").fetch_one(&pool).await.unwrap();
+    let op_count:i64=sqlx::query_scalar("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='operations'").fetch_one(&server.pool).await.unwrap();
     assert_eq!(
         op_count, 0,
         "local Operations must not be synchronization records"
@@ -965,7 +721,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     let head_count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM current_layer_heads_projection WHERE space_id=$1")
             .bind(space.as_str())
-            .fetch_one(&pool)
+            .fetch_one(&server.pool)
             .await
             .unwrap();
     assert_eq!(
@@ -978,33 +734,20 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
     );
     assert!(
         sqlx::query("UPDATE layrs_collaboration.release_events SET sequence=sequence WHERE false")
-            .execute(&pool)
+            .execute(&server.pool)
             .await
             .is_err(),
         "runtime writer cannot rewrite release audit events"
     );
     assert!(
         sqlx::query("DELETE FROM layrs_collaboration.release_events WHERE false")
-            .execute(&pool)
+            .execute(&server.pool)
             .await
             .is_err(),
         "runtime writer cannot erase release audit events"
     );
-    if std::env::var_os("LAYRS_TEST_PG_CONTAINER").is_some() {
-        backup_drill::run(&maintenance, &admin, &config, &db).await;
-    }
-    server.abort();
-    pool.close().await;
-    maintenance.close().await;
-    sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP ROLE {runtime}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    backup_drill::run(&server).await;
+    serving.abort();
+    server.close().await;
     std::fs::remove_dir_all(clients).unwrap();
 }

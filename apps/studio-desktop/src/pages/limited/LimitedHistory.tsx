@@ -24,7 +24,7 @@ export function LimitedHistory() {
     void projection.loadHistory();
   }, [data, loaded, projection]);
 
-  const capture = history.find((item) => item.sequence === selected);
+  const capture = history?.find((item) => item.sequence === selected);
   const restoreReason = workspace.busy
     ? `Opération en cours : ${workspace.busy}`
     : !data || !ready
@@ -55,13 +55,13 @@ export function LimitedHistory() {
       <div className="limited-history">
         <Card className="limited-history__list">
           <h2 className="merge__list-title">Captures locales</h2>
-          {!loaded || (workspace.busy === "Lecture de l’historique…" && !history.length) ? (
+          {!loaded || (workspace.busy === "Lecture de l’historique…" && !history?.length) ? (
             <Loading label="Lecture de l’historique…" />
-          ) : history.length ? (
+          ) : history?.length ? (
             <ol aria-label="Captures locales">
               {history.map((item) => (
                 <li key={item.sequence}>
-                  <button type="button" className="merge__item" aria-current={item.sequence === selected ? "true" : undefined} onClick={() => select(item)}>
+                  <button type="button" className="merge__item layrs-row-mark" aria-current={item.sequence === selected ? "true" : undefined} onClick={() => select(item)}>
                     <span className="merge__item-text">
                       <span className="merge__item-path">Capture {item.sequence}</span>
                       <span className="merge__item-meta">
@@ -73,7 +73,7 @@ export function LimitedHistory() {
               ))}
             </ol>
           ) : (
-            <EmptyState compact title="Aucune capture locale">Capturez vos modifications autorisées depuis Changements.</EmptyState>
+            history && <EmptyState compact title="Aucune capture locale">Capturez vos modifications autorisées depuis Changements.</EmptyState>
           )}
           <Button size="sm" variant="ghost" disabledReason={workspace.busy ? "Opération en cours." : undefined} onClick={() => void projection.loadHistory()}>
             Actualiser (50 dernières)

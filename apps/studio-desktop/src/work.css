@@ -1,6 +1,6 @@
 /* Desktop work pages: merge, limited access, history, diagnostic, team. */
 
-/* ---------- Merge workspace (P10) ---------- */
+/* ---------- Merge workspace ---------- */
 .merge {
   display: flex;
   flex-direction: column;
@@ -64,17 +64,6 @@
 
 .merge__item[aria-current="true"] {
   background: var(--surface-3);
-}
-
-.merge__item[aria-current="true"]::before {
-  content: "";
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: 0;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--layrs-gradient);
 }
 
 .merge__item-text {
@@ -469,7 +458,7 @@
   font-weight: 600;
 }
 
-/* ---------- History (P07/P08) ---------- */
+/* ---------- History ---------- */
 .history {
   display: flex;
   flex-direction: column;
@@ -560,7 +549,7 @@
   font-size: var(--text-sm);
 }
 
-/* ---------- Diagnostic (P23) ---------- */
+/* ---------- Diagnostic ---------- */
 .health-summary {
   display: flex;
   flex-direction: column;

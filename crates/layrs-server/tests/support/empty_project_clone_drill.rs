@@ -1,27 +1,16 @@
 //! An HTTPS project created by the Web API has no published Step yet.
-use layrs_client_core::native_scm::{NativeRemote, NativeTransferControl};
+use crate::endpoint::{Endpoint, applied, ok};
+use layrs_client_core::native_scm::NativeTransferControl;
 use layrs_core::scm::{LayerKind, SpaceId};
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(super) fn run(origin: &str, token: &str, ca: &str, root: &Path) -> SpaceId {
-    let remote = NativeRemote::with_trusted_ca(origin, token, ca.as_bytes()).unwrap();
+pub(super) fn run(server: &Endpoint, root: &Path) -> SpaceId {
+    let remote = server.remote();
     let contexts = remote.list_contexts().unwrap();
     let context_id = contexts["defaultContextId"].as_str().unwrap();
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .build()
-        .unwrap();
-    let catalog: Value = http
-        .get(format!("{origin}/v3/lenses/catalog"))
-        .bearer_auth(token)
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+    let catalog: Value = ok(server.get("/v3/lenses/catalog"));
     let items = catalog
         .as_array()
         .or_else(|| catalog["items"].as_array())
@@ -137,13 +126,7 @@ pub(super) fn run(origin: &str, token: &str, ca: &str, root: &Path) -> SpaceId {
     std::fs::write(first_root.join("hello.txt"), b"created after Web clone").unwrap();
     first.capture().unwrap();
     let captured = first.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
-    let published = remote.publish(&first, LayerMutationMode::Advance).unwrap();
-    assert_eq!(
-        published.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        published.rejections
-    );
+    let published = applied(remote.publish(&first, LayerMutationMode::Advance));
     assert!(
         published
             .accepted_step_ids
@@ -198,15 +181,7 @@ pub(super) fn run(origin: &str, token: &str, ca: &str, root: &Path) -> SpaceId {
         .clone_into(&publish_root, &empty_space, "Empty publish only")
         .unwrap();
     let genesis = publish_checkout.state().unwrap().view.layer_heads()[0].step_ids()[0].clone();
-    let empty_publish = remote
-        .publish(&publish_checkout, LayerMutationMode::Advance)
-        .unwrap();
-    assert_eq!(
-        empty_publish.status,
-        ReceiptStatus::Applied,
-        "{:?}",
-        empty_publish.rejections
-    );
+    let empty_publish = applied(remote.publish(&publish_checkout, LayerMutationMode::Advance));
     assert!(empty_publish.accepted_step_ids.contains(&genesis));
     assert_eq!(
         remote.bootstrap(&empty_space).unwrap().layers[0].head_step_ids,

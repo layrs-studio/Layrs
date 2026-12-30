@@ -1,8 +1,5 @@
-import { useState, type ReactNode } from "react";
-import { Button } from "../components/Button";
-import { Banner } from "../components/Feedback";
-import { Dialog } from "../components/Dialog";
-import { describeError } from "./errors";
+import type { ReactNode } from "react";
+import { FormDialog } from "./FormDialog";
 
 export type Confirmation = {
   title: string;
@@ -22,59 +19,27 @@ export type Confirmation = {
  * the dialog stays open on failure so the reason is read in context.
  */
 export function ConfirmDialog({ value, onClose }: { value: Confirmation | null; onClose: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const close = () => {
-    if (busy) return;
-    setError("");
-    onClose();
-  };
   return (
-    <Dialog
+    <FormDialog
       open={value !== null}
-      onClose={close}
-      dismissible={!busy}
+      onClose={onClose}
       title={value?.title ?? ""}
-      footer={
-        value && (
-          <>
-            <Button onClick={close} disabled={busy}>
-              Annuler
-            </Button>
-            <Button
-              variant={value.danger ? "danger" : "primary"}
-              busy={busy}
-              busyLabel={value.busyLabel ?? "Envoi…"}
-              onClick={async () => {
-                setBusy(true);
-                setError("");
-                try {
-                  await value.run();
-                  setBusy(false);
-                  onClose();
-                } catch (cause) {
-                  setBusy(false);
-                  setError(describeError(cause, "Rien n’a été modifié."));
-                }
-              }}
-            >
-              {value.confirmLabel}
-            </Button>
-          </>
-        )
-      }
+      submitLabel={value?.confirmLabel ?? ""}
+      busyLabel={value?.busyLabel ?? "Envoi…"}
+      danger={value?.danger}
+      onSubmit={async () => {
+        await value?.run();
+        onClose();
+      }}
+      failure="Rien n’a été modifié."
+      className="team-confirm"
     >
-      {value && (
-        <div className="team-confirm">
-          <p className="team-confirm__subject">{value.subject}</p>
-          <ul className="team-confirm__effects">
-            {value.effects.map((effect, index) => (
-              <li key={index}>{effect}</li>
-            ))}
-          </ul>
-          {error && <Banner tone="danger">{error}</Banner>}
-        </div>
-      )}
-    </Dialog>
+      <p className="team-confirm__subject">{value?.subject}</p>
+      <ul className="team-confirm__effects">
+        {value?.effects.map((effect, index) => (
+          <li key={index}>{effect}</li>
+        ))}
+      </ul>
+    </FormDialog>
   );
 }

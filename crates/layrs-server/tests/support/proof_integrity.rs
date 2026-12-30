@@ -3,10 +3,9 @@ use std::path::Path;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    app: &Router,
     base: &str,
-    admin: &str,
-    runner: &str,
+    admin: &Api,
+    runner: &Api,
     repository: &PgV3Repository,
     facade: &ProductionV3Facade,
     principal: &AuthenticatedPrincipal,
@@ -43,14 +42,10 @@ pub async fn run(
                 damaged[0] ^= 1;
                 std::fs::write(&path, damaged).unwrap();
             }
-            let verdict = ok(
-                app,
-                "POST",
-                evaluation_path,
-                admin,
-                json!({"stepId":candidate.id()}),
-            )
-            .await;
+            let verdict = admin
+                .post(evaluation_path, json!({"stepId":candidate.id()}))
+                .await
+                .ok();
             assert_eq!(
                 verdict["outcome"], "failed",
                 "missing/corrupt {kind} must block Gate"
@@ -93,28 +88,23 @@ pub async fn run(
                 std::fs::write(&path, &original).unwrap();
             }
             assert_eq!(
-                ok(
-                    app,
-                    "POST",
-                    evaluation_path,
-                    admin,
-                    json!({"stepId":candidate.id()})
-                )
-                .await["outcome"],
+                admin
+                    .post(evaluation_path, json!({"stepId":candidate.id()}))
+                    .await
+                    .ok()["outcome"],
                 "passed"
             );
         }
     }
     // A real Proof for another immutable subject cannot replace the SQL projection.
-    let other = ok(app, "POST", &format!("{base}/runs"), runner, json!({"idempotencyKey":"proof-integrity-other-subject", "stepId":other_step.id(),"recipeObjectId":record.recipe_object_id})).await;
-    let other = ok(
-        app,
-        "POST",
-        &format!("{base}/runs/{}/complete", other["runId"].as_str().unwrap()),
-        runner,
-        json!({"outcome":"passed","log":"different exact subject"}),
-    )
-    .await;
+    let other = runner.post(&format!("{base}/runs"), json!({"idempotencyKey":"proof-integrity-other-subject", "stepId":other_step.id(),"recipeObjectId":record.recipe_object_id})).await.ok();
+    let other = runner
+        .post(
+            &format!("{base}/runs/{}/complete", other["runId"].as_str().unwrap()),
+            json!({"outcome":"passed","log":"different exact subject"}),
+        )
+        .await
+        .ok();
     sqlx::query("UPDATE layrs_collaboration.runs SET proof_object_id=$2 WHERE run_id=$1")
         .bind(run_detail["runId"].as_str().unwrap())
         .bind(other["proofObjectId"].as_str().unwrap())
@@ -122,14 +112,10 @@ pub async fn run(
         .await
         .unwrap();
     assert_eq!(
-        ok(
-            app,
-            "POST",
-            evaluation_path,
-            admin,
-            json!({"stepId":candidate.id()})
-        )
-        .await["outcome"],
+        admin
+            .post(evaluation_path, json!({"stepId":candidate.id()}))
+            .await
+            .ok()["outcome"],
         "failed"
     );
     sqlx::query("UPDATE layrs_collaboration.runs SET proof_object_id=$2 WHERE run_id=$1")

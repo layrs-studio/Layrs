@@ -68,30 +68,22 @@ impl NativeWorkspace {
             return Err(NativeClientError::Missing("active Layer conflict"));
         }
         let state = self.state()?;
-        let heads = state
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer)
-            .ok_or(NativeClientError::Missing("Layer heads"))?
-            .step_ids();
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let input = load_objects(
             &reader,
             state.space.id(),
-            heads.to_vec(),
+            layer_heads(&state, layer)?.to_vec(),
             TreeScope::Heads,
             GraphMergeLimits::default(),
         )?;
-        // Conflict payload Files are loaded eagerly (verified) by the loader.
         let objects = &input.objects;
         let conflict = objects
             .conflicts
             .get(conflict)
             .ok_or(NativeClientError::Missing("Conflict"))?;
         conflict
-            .validate_payload(&objects.files)
+            .validate_payload(&objects.files, Some(&input.files))
             .map_err(merge_error)?;
         let block_value = conflict.document()["blocks"]
             .as_array()
@@ -107,16 +99,13 @@ impl NativeWorkspace {
             .find(|v| v["termId"].as_str() == Some(term.as_str()))
             .ok_or(NativeClientError::Missing("Conflict block term"))?;
         let id = FileId::parse(value["value"]["objectId"].as_str().unwrap())?;
-        let bytes = objects
-            .files
-            .get(&id)
-            .ok_or(NativeClientError::Missing("Conflict fragment"))?;
+        let bytes = input.files.read(&id)?;
         if bytes.len() > 1024 * 1024 {
             return Err(NativeClientError::InvalidState(
                 "block display exceeds 1 MiB",
             ));
         }
-        let text = std::str::from_utf8(bytes)
+        let text = std::str::from_utf8(&bytes)
             .map_err(|_| NativeClientError::InvalidState("block is not UTF-8"))?;
         Ok(serde_json::json!({"text":text,"byteLength":bytes.len(),"blockId":block,"termId":term}))
     }

@@ -97,7 +97,7 @@ async fn filesystem_server_cas_refuses_enospc_without_installing_partial_bytes()
         error.to_string().contains("No space left on device"),
         "{error}"
     );
-    assert!(cas.head(&new_object).await.unwrap().is_none());
+    assert!(!cas.holds(&new_object).await.unwrap());
     assert_eq!(contents(&cas, &old_object).await, old);
     drop(pressure);
     fs::remove_file(&pressure_path).unwrap();

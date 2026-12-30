@@ -3,6 +3,7 @@
 mod binding;
 #[path = "projection_recovery_routing/recovery.rs"]
 mod recovery;
+mod temp_dir;
 
 use layrs_client_core::native_scm::{
     checkout_kind, execute_projection, execute_projection_offline, ProjectionAction,
@@ -25,27 +26,8 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("layrs-routing-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-    fn directory(&self, name: &str) -> PathBuf {
-        let path = self.0.join(name);
-        fs::create_dir(&path).unwrap();
-        path
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
 fn identity() -> ProjectionIdentity {
     ProjectionIdentity {
         store_id: StoreId::parse("store:routing").unwrap(),
@@ -111,38 +93,22 @@ impl InstallFaults for StopAfterJournal {
     }
 }
 
-/// Every complete Store format the native reader reads routes as a
-/// complete checkout, the newest included (council s16 r3: format 7 was
-/// refused as unsupported).
 #[test]
-fn every_readable_complete_store_format_routes_as_complete() {
-    let fixture = Fixture::new();
-    for version in [
-        layrs_store_local::scm_v1::FORMAT_VERSION,
-        layrs_store_local::scm_v1::PACKED_FORMAT_VERSION,
-        layrs_store_local::scm_v1::COMPACT_FORMAT_VERSION,
-        layrs_store_local::scm_v1::WHOLE_FILES_FORMAT_VERSION,
-    ] {
-        let root = fixture.directory(&format!("format-{version}"));
-        let opened = layrs_store_local::scm_v1::init_with_format(
+fn a_complete_store_routes_as_a_complete_checkout() {
+    let root = TempDir::new("routing").directory("complete");
+    drop(
+        layrs_store_local::scm_v1::init(
             root.join(".layrs"),
-            StoreId::parse(format!("store:routing-{version}")).unwrap(),
-            version,
+            StoreId::parse("store:routing").unwrap(),
         )
-        .unwrap();
-        assert_eq!(opened.format_version(), version);
-        drop(opened);
-        assert_eq!(
-            checkout_kind(&root).unwrap(),
-            "complete",
-            "format {version}"
-        );
-    }
+        .unwrap(),
+    );
+    assert_eq!(checkout_kind(&root).unwrap(), "complete");
 }
 
 #[test]
 fn interrupted_shared_checkout_is_classified_without_replay_then_explicitly_resumed() {
-    let f = Fixture::new();
+    let f = TempDir::new("routing");
     let root = f.directory("checkout");
     let family_root = f.directory("family");
     let id = identity();
@@ -207,43 +173,40 @@ fn interrupted_shared_checkout_is_classified_without_replay_then_explicitly_resu
 }
 
 #[test]
-fn conversion_inspection_refuses_legacy_schema_without_migrating_source_bytes() {
-    let f = Fixture::new();
-    let root = f.directory("legacy");
-    drop(ProjectionStore::create(&root, identity(), snapshot()).unwrap());
+fn every_route_refuses_an_earlier_schema_without_changing_a_byte() {
+    let f = TempDir::new("routing");
+    let root = f.directory("earlier");
+    drop(
+        ProjectionStore::create_selected(&root, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap(),
+    );
     let inspected =
         execute_projection_offline(&root, ProjectionOfflineAction::InspectRecovery {}).unwrap();
-    let db = root.join(".layrs/metadata/projection.sqlite3");
-    let connection = rusqlite::Connection::open(&db).unwrap();
-    connection
-        .execute_batch("DROP TABLE projection_selections; PRAGMA user_version=5;")
+    rusqlite::Connection::open(root.join(".layrs/metadata/projection.sqlite3"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version=6;")
         .unwrap();
-    drop(connection);
     let before = files(&root);
     assert_eq!(checkout_kind(&root).unwrap(), "projection");
-    assert!(
-        execute_projection_offline(&root, ProjectionOfflineAction::InspectConversionSource {})
-            .is_err()
-    );
-    assert!(execute_projection(&root, ProjectionAction::Fsck).is_err());
+    for refusal in [
+        execute_projection_offline(&root, ProjectionOfflineAction::InspectConversionSource {}),
+        execute_projection(&root, ProjectionAction::Status),
+        execute_projection(&root, ProjectionAction::Fsck),
+    ] {
+        let message = refusal.unwrap_err();
+        assert!(message.contains("earlier Layrs"), "{message}");
+    }
     binding::assert_all_recovery_refused(&root, &binding(&inspected), &f.0, "schema");
     assert_eq!(files(&root), before);
-    let connection =
-        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    assert_eq!(
-        connection
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
-            .unwrap(),
-        5
-    );
 }
 
 #[test]
-fn conversion_inspection_marks_pending_legacy_source_ineligible_without_writes() {
-    let f = Fixture::new();
+fn conversion_inspection_marks_a_pending_source_ineligible_without_writes() {
+    let f = TempDir::new("routing");
     let root = f.directory("pending-source");
-    let store = ProjectionStore::create(&root, identity(), snapshot()).unwrap();
+    let store =
+        ProjectionStore::create_selected(&root, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap();
     let mut target = snapshot();
     target.entries[0].state = EntryState::Materialized;
     assert!(store
@@ -280,9 +243,12 @@ fn conversion_inspection_marks_pending_legacy_source_ineligible_without_writes()
 
 #[test]
 fn conversion_inspection_validates_source_identity_and_refuses_copied_checkout() {
-    let f = Fixture::new();
+    let f = TempDir::new("routing");
     let root = f.directory("source");
-    drop(ProjectionStore::create(&root, identity(), snapshot()).unwrap());
+    drop(
+        ProjectionStore::create_selected(&root, identity(), snapshot(), ProjectionSelection::All)
+            .unwrap(),
+    );
     let before = files(&root);
     let info =
         execute_projection_offline(&root, ProjectionOfflineAction::InspectConversionSource {})
@@ -304,8 +270,8 @@ fn conversion_inspection_validates_source_identity_and_refuses_copied_checkout()
     );
 }
 
-fn installed_shared(writable: bool) -> (Fixture, ProjectionStore) {
-    let f = Fixture::new();
+fn installed_shared(writable: bool) -> (TempDir, ProjectionStore) {
+    let f = TempDir::new("routing");
     let root = f.directory("checkout");
     let id = identity();
     let family = PartialStoreFamily::create(

@@ -1,38 +1,18 @@
-use layrs_client_core::native_scm::NativeWorkspace;
+mod command;
+
+use command::*;
+use layrs_client_core::native_scm::{MAINTENANCE_COMMAND, NativeWorkspace};
 use layrs_store_local::scm_v1::compaction::*;
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::Path, process::Command};
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        // Tests run in parallel: the clock alone can repeat (100 ns on
-        // Windows), a counter cannot.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-cli-secondary-maintenance-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        Self(root)
-    }
-    fn directory(&self, name: &str) -> PathBuf {
-        let root = self.0.join(name);
-        fs::create_dir(&root).unwrap();
-        root
+        Self(TempDir::new("cli-secondary-maintenance"))
     }
     fn workspaces(&self) -> (NativeWorkspace, NativeWorkspace) {
-        let primary_root = self.directory("primary");
+        let primary_root = self.0.directory("primary");
         fs::write(primary_root.join("file"), b"base").unwrap();
         let primary = NativeWorkspace::initialize(&primary_root, "Maintenance").unwrap();
         let state = primary.state().unwrap();
@@ -44,38 +24,13 @@ impl Fixture {
             .unwrap();
         let secondary = primary
             .create_worktree(
-                self.directory("secondary"),
+                self.0.directory("secondary"),
                 own.active_layer_id().unwrap(),
                 own.base_step_id().unwrap(),
             )
             .unwrap();
         (primary, secondary)
     }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
-fn run(root: &Path, args: &[&str], success: bool) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(root)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        output.status.success(),
-        success,
-        "{args:?}: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["ok"], success);
-    value["data"].clone()
 }
 struct Interrupt;
 impl CompactionFaults for Interrupt {
@@ -119,7 +74,12 @@ fn secondary_compaction_and_resume_preserve_both_private_views_and_pending_edits
         CompactionFaultPoint::JournalDurable,
         CompactionFaultPoint::DatabasePublished,
     ] {
-        assert!(compact_metadata_with_faults(primary.store_root(), &InterruptAt(point)).is_err());
+        let audit = NativeWorkspace::audit_worktree_store(&primary_root).unwrap();
+        assert!(
+            audit
+                .compact_metadata_with_faults(&InterruptAt(point))
+                .is_err()
+        );
         run(&secondary_root, &["status"], false);
         let resumed = run(&nested, &["compact", "--resume"], true);
         assert_eq!(resumed["storeId"], before_primary["worktree"]["storeId"]);
@@ -150,8 +110,8 @@ fn secondary_maintenance_refuses_unknown_locators_without_touching_the_store() {
     let fixture = Fixture::new();
     let (primary, secondary) = fixture.workspaces();
     let secondary_root = secondary.checkout_root().unwrap();
-    let copied = fixture.directory("copied");
-    let unknown = fixture.directory("unknown");
+    let copied = fixture.0.directory("copied");
+    let unknown = fixture.0.directory("unknown");
     let original = fs::read(secondary_root.join(".layrs")).unwrap();
     fs::write(copied.join(".layrs"), &original).unwrap();
     fs::write(unknown.join(".layrs"), b"not a supported locator").unwrap();
@@ -178,15 +138,7 @@ fn secondary_maintenance_refuses_unknown_locators_without_touching_the_store() {
 
 #[test]
 fn cli_compacts_from_nested_checkout_and_resumes_a_fenced_store_without_losing_history() {
-    let fixture = Fixture(std::env::temp_dir().join(format!(
-            "layrs-cli-maintenance-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-    fs::create_dir(&fixture.0).unwrap();
+    let fixture = Fixture(TempDir::new("cli-maintenance"));
     let nested = fixture.0.join("nested");
     fs::create_dir(&nested).unwrap();
     fs::write(fixture.0.join("file"), b"initial").unwrap();
@@ -200,21 +152,16 @@ fn cli_compacts_from_nested_checkout_and_resumes_a_fenced_store_without_losing_h
     fs::write(fixture.0.join("file"), b"unrecorded").unwrap();
     let report = run(&nested, &["compact"], true);
     assert_eq!(report["historyDeleted"], false);
-    // Format 8 cursors are history sequences, which compaction keeps.
-    let format = layrs_store_local::scm_v1::open(workspace.store_root())
-        .unwrap()
-        .format_version();
-    assert_eq!(
-        report["restartHistoryTraversal"],
-        format != layrs_store_local::scm_v1::HISTORY_FORMAT_VERSION
-    );
+    // Cursors are history sequences, which compaction keeps.
+    assert_eq!(report["restartHistoryTraversal"], false);
     assert!(report["retainedRows"].as_u64().unwrap() > 0);
     assert!(
         Path::new(report["backupDirectory"].as_str().unwrap())
             .join("before.sqlite3")
             .is_file()
     );
-    assert!(compact_metadata_with_faults(workspace.store_root(), &Interrupt).is_err());
+    let audit = NativeWorkspace::audit_worktree_store(&fixture.0).unwrap();
+    assert!(audit.compact_metadata_with_faults(&Interrupt).is_err());
     run(&fixture.0, &["status"], false);
     run(&nested, &["compact", "--resume"], true);
     let reopened = NativeWorkspace::open(&fixture.0).unwrap();
@@ -233,11 +180,18 @@ fn cli_compacts_from_nested_checkout_and_resumes_a_fenced_store_without_losing_h
     assert_eq!(fs::read(fixture.0.join("file")).unwrap(), b"unrecorded");
     assert!(reopened.is_dirty().unwrap());
     run(&fixture.0, &["doctor"], true);
-    run(&fixture.0, &["compact", "--resume"], false);
+    let nothing = run(&fixture.0, &["compact", "--resume"], false);
+    assert!(
+        nothing["message"]
+            .as_str()
+            .unwrap()
+            .contains("no interrupted compaction"),
+        "{nothing}"
+    );
 }
 
-/// `layrs maintenance` runs one pack maintenance pass on the Store a
-/// checkout uses, from a secondary worktree too (council s17, B2b).
+/// `layrs maintenance` runs one pack maintenance pass on the Store a checkout
+/// uses, from a secondary worktree too.
 #[test]
 fn cli_maintenance_runs_a_pass_on_the_checkout_store() {
     let fixture = Fixture::new();
@@ -267,44 +221,28 @@ fn cli_maintenance_runs_a_pass_on_the_checkout_store() {
     );
 }
 
-/// Phase 3e (council s35): in Store format 8, `layrs maintenance` rewrites
-/// the metadata database once it has grown (and says so), a second run finds
-/// it not due, and the detached run rewrites it too; in other formats the
-/// output has no `metadata` field.
+/// `layrs maintenance` rewrites the metadata database once it has grown (and
+/// says so), a second run finds it not due, and the detached run rewrites it
+/// too.
 #[test]
-fn format_8_maintenance_rewrites_the_metadata() {
+fn maintenance_rewrites_the_metadata() {
     let fixture = Fixture::new();
-    let checkout = fixture.directory("format-8");
+    let checkout = fixture.0.directory("project");
     fs::write(checkout.join("file"), b"base").unwrap();
-    let layrs_in = |dir: &Path, args: &[&std::ffi::OsStr], format: &str| {
-        Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(dir)
-            .env("LAYRS_STORE_FORMAT", format)
-            .env("LAYRS_AUTO_MAINTENANCE", "0")
-            .args(args)
-            .output()
-            .unwrap()
+    let json = |args: &[&str]| -> Value {
+        let mut command = layrs(&checkout, args);
+        command.env("LAYRS_AUTO_MAINTENANCE", "0");
+        outcome(&mut command, true)
     };
-    let layrs = |args: &[&std::ffi::OsStr], format: &str| layrs_in(&checkout, args, format);
-    let json_in = |dir: &Path, args: &[&str], format: &str| -> Value {
-        let mut all: Vec<&std::ffi::OsStr> = vec![std::ffi::OsStr::new("--json")];
-        all.extend(args.iter().map(std::ffi::OsStr::new));
-        let output = layrs_in(dir, &all, format);
-        assert!(
-            output.status.success(),
-            "{args:?}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
-    };
-    let json = |args: &[&str]| json_in(&checkout, args, "8");
-    json(&["init", "Format 8"]);
-    for n in 0..3 {
-        fs::write(checkout.join(format!("f{n}")), format!("content {n}")).unwrap();
-        json(&["step"]);
-    }
+    json(&["init", "Project"]);
     let store = checkout.join(".layrs");
+    rusqlite::Connection::open(store.join("metadata/layrs.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<9999)
+             INSERT INTO history_identities SELECT 'actor', printf('actor:%05d', i) FROM n;",
+        )
+        .unwrap();
     let note = store.join("metadata").join("metadata-rewritten");
     let data = json(&["maintenance"]);
     assert_eq!(data["metadata"]["status"], "rewritten", "{data}");
@@ -312,74 +250,59 @@ fn format_8_maintenance_rewrites_the_metadata() {
     let data = json(&["maintenance"]);
     assert_eq!(data["metadata"]["status"], "notDue", "{data}");
     fs::remove_file(&note).unwrap();
-    let command = std::ffi::OsStr::new(layrs_cli::native::MAINTENANCE_COMMAND);
-    let detached = layrs(&[command, store.as_os_str()], "8");
+    let detached = Command::new(env!("CARGO_BIN_EXE_layrs"))
+        .current_dir(&checkout)
+        .env("LAYRS_AUTO_MAINTENANCE", "0")
+        .arg(MAINTENANCE_COMMAND)
+        .arg(&store)
+        .output()
+        .unwrap();
     assert_eq!(detached.status.code(), Some(0));
     assert!(note.exists(), "the detached run rewrote nothing");
     let data = json(&["status"]);
     assert!(data.is_object(), "{data}");
-    // Format 7: no rewrite, no field.
-    let other = fixture.directory("format-7");
-    fs::write(other.join("file"), b"base").unwrap();
-    json_in(&other, &["init", "Format 7"], "7");
-    let data = json_in(&other, &["maintenance"], "7");
-    assert!(data.get("metadata").is_none(), "{data}");
-    assert!(!other.join(".layrs/metadata/metadata-rewritten").exists());
 }
 
-/// Format 8 (council s36): an explicit `layrs maintenance` consolidates
+/// An explicit `layrs maintenance` consolidates
 /// every pack, inline or not, into one, as `git gc` repacks all into one, and
 /// removes the cached projections no Worktree or Room stands on; the next
 /// Steps in the project and in a Room on an older Step still find theirs.
-/// The detached run trims too; format 7 has neither.
+/// The detached run trims too.
 #[test]
-fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
+fn explicit_maintenance_packs_all_into_one_and_trims_projections() {
     let fixture = Fixture::new();
-    let checkout = fixture.directory("format-8");
+    let checkout = fixture.0.directory("project");
     fs::create_dir(checkout.join("src")).unwrap();
     for n in 0..5 {
         fs::write(checkout.join(format!("src/f{n}.txt")), format!("f{n}\n")).unwrap();
     }
-    let layrs_in = |dir: &Path, args: &[&str], format: &str, perf: Option<&Path>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
-        command
-            .current_dir(dir)
-            .env("LAYRS_STORE_FORMAT", format)
-            .env("LAYRS_AUTO_MAINTENANCE", "0")
-            .arg("--json")
-            .args(args);
+    let layrs_in = |dir: &Path, args: &[&str], perf: Option<&Path>| {
+        let mut command = layrs(dir, args);
+        command.env("LAYRS_AUTO_MAINTENANCE", "0");
         if let Some(perf) = perf {
             command.env("LAYRS_PERF", "1").env("LAYRS_PERF_OUT", perf);
         }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+        outcome(&mut command, true)
     };
-    let json = |args: &[&str]| layrs_in(&checkout, args, "8", None);
+    let json = |args: &[&str]| layrs_in(&checkout, args, None);
     let append = |dir: &Path, n: usize, text: &str| {
         let path = dir.join(format!("src/f{n}.txt"));
         let mut bytes = fs::read(&path).unwrap();
         bytes.extend_from_slice(text.as_bytes());
         fs::write(&path, bytes).unwrap();
     };
-    json(&["init", "Format 8"]);
+    json(&["init", "Project"]);
     for k in 0..12 {
         append(&checkout, k % 5, &format!("e{k}\n"));
         json(&["step"]);
     }
     let room = fixture.0.join("room");
     json(&["room", "new", "agent", "--dir", room.to_str().unwrap()]);
-    // The Room advances, then the project: the Space's current View keeps
-    // the Room's older state (each capture keeps the other Worktrees'
-    // states from its own View), and the trim reads the Room's own (council
-    // s37).
+    // The Room advances, then the project: the Space's current View keeps the
+    // Room's older state (each capture keeps the other Worktrees' states from
+    // its own View), and the trim reads the Room's own.
     append(&room, 2, "room before maintenance\n");
-    layrs_in(&room, &["room", "step"], "8", None);
+    layrs_in(&room, &["room", "step"], None);
     for k in 12..15 {
         append(&checkout, 1, &format!("e{k}\n"));
         json(&["step"]);
@@ -405,7 +328,7 @@ fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
     let packs: (i64, i64) = rusqlite::Connection::open(metadata.join("layrs.sqlite3"))
         .unwrap()
         .query_row(
-            "SELECT count(*), coalesce(sum(stored_inline), 0) FROM cas_packs",
+            "SELECT (SELECT count(*) FROM cas_packs), (SELECT count(*) FROM cas_pack_inline)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -418,7 +341,7 @@ fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
     ] {
         append(dir, 3, &format!("after maintenance, {label}\n"));
         let perf = fixture.0.join(format!("{label}.perf"));
-        layrs_in(dir, args, "8", Some(&perf));
+        layrs_in(dir, args, Some(&perf));
         let report = fs::read_to_string(&perf).unwrap();
         // A hit (debug builds check every hit against a walk).
         assert!(
@@ -436,24 +359,15 @@ fn format_8_explicit_maintenance_packs_all_into_one_and_trims_projections() {
     }
     let before = projections();
     let detached = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .args([
-            std::ffi::OsStr::new(layrs_cli::native::MAINTENANCE_COMMAND),
-            store.as_os_str(),
-        ])
+        .args([std::ffi::OsStr::new(MAINTENANCE_COMMAND), store.as_os_str()])
         .status()
         .unwrap();
     assert_eq!(detached.code(), Some(0));
     assert!(projections() < before);
-    // Format 7: no trim, no field.
-    let other = fixture.directory("format-7");
-    fs::write(other.join("file"), b"base").unwrap();
-    layrs_in(&other, &["init", "Format 7"], "7", None);
-    let data = layrs_in(&other, &["maintenance"], "7", None);
-    assert!(data.get("projections").is_none(), "{data}");
 }
 
-/// The detached maintenance run a batch starts takes the Store root as its
-/// only argument and exits 0 (council s17, B2c).
+/// The detached maintenance run a batch starts takes the Store root as its only
+/// argument and exits 0.
 #[test]
 fn detached_maintenance_runs_on_a_store_root() {
     let fixture = Fixture::new();
@@ -465,7 +379,7 @@ fn detached_maintenance_runs_on_a_store_root() {
             .unwrap()
             .code()
     };
-    let command = std::ffi::OsStr::new(layrs_cli::native::MAINTENANCE_COMMAND);
+    let command = std::ffi::OsStr::new(MAINTENANCE_COMMAND);
     assert_eq!(
         status(&[command, primary.store_root().as_os_str()]),
         Some(0)

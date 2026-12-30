@@ -1,52 +1,30 @@
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
+use layrs_core::scm::{SpaceId, StepId};
 
-use super::{CapabilityCodec, PolicyAuthorizer, ServerCas, V3StoreError, V3StoreResult, schema};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedCasObject {
-    pub descriptor: ObjectDescriptor,
-    pub store_id: String,
-    pub storage_key: String,
-    pub backend_etag: Option<String>,
-}
-
-/// Backend-specific CAS/catalog bridge. The CAS implementation must finish
-/// and verify durable installation before returning a catalog binding. A later
-/// PostgreSQL rollback may therefore leave a safe, unreachable CAS orphan.
-#[async_trait]
-pub trait CatalogedCas: ServerCas + Send + Sync {
-    async fn verify_existing(
-        &self,
-        descriptor: &ObjectDescriptor,
-    ) -> V3StoreResult<PreparedCasObject>;
-
-    async fn prepare_generated(
-        &self,
-        kind: ObjectKind,
-        canonical_bytes: Bytes,
-    ) -> V3StoreResult<PreparedCasObject>;
-}
+use super::{
+    AuthorizationCheck, CapabilityCodec, PolicyAuthorizer, ServerCas, SpaceAuthority, V3StoreError,
+    V3StoreResult, load_authority, require_allowed, schema,
+};
 
 #[derive(Clone)]
 pub struct PgV3Repository {
     pool: PgPool,
-    cas: Arc<dyn CatalogedCas>,
+    cas: Arc<dyn ServerCas>,
     capabilities: CapabilityCodec,
     authorizer: Arc<dyn PolicyAuthorizer>,
     quotas: super::CasQuotas,
     budget_writer: Arc<tokio::sync::Mutex<()>>,
+    uploads: super::catalog::UploadQueue,
+    answer_turns: super::step_closure::AnswerTurns,
 }
 
 impl PgV3Repository {
     pub fn new(
         pool: PgPool,
-        cas: Arc<dyn CatalogedCas>,
+        cas: Arc<dyn ServerCas>,
         capabilities: CapabilityCodec,
         authorizer: Arc<dyn PolicyAuthorizer>,
     ) -> Self {
@@ -57,11 +35,45 @@ impl PgV3Repository {
             authorizer,
             quotas: super::CasQuotas::default(),
             budget_writer: Arc::new(tokio::sync::Mutex::new(())),
+            uploads: Default::default(),
+            answer_turns: Default::default(),
         }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub async fn require(&self, check: &AuthorizationCheck) -> V3StoreResult<()> {
+        require_allowed(self.authorizer.authorize(check).await?)
+    }
+
+    /// Refuses a Step the Space does not have.
+    pub(crate) async fn require_step(&self, space: &SpaceId, step: &StepId) -> V3StoreResult<()> {
+        let admitted = "SELECT EXISTS(SELECT 1 FROM space_steps WHERE space_id=$1 AND step_id=$2)";
+        let admitted = sqlx::query_scalar(admitted)
+            .bind(space.as_str())
+            .bind(step.as_str());
+        if admitted.fetch_one(&self.pool).await? {
+            Ok(())
+        } else {
+            Err(V3StoreError::NotFound)
+        }
+    }
+
+    /// One state of a Space, still under the Policy that `authorized` a read,
+    /// and what the Space is in it. No writer waits for it, nor it for them.
+    pub(crate) async fn snapshot(
+        &self,
+        authorized: &SpaceAuthority,
+    ) -> V3StoreResult<(Transaction<'_, Postgres>, SpaceAuthority)> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let current = load_authority(&mut *tx, &authorized.space_id).await?;
+        current.require_same_policy(authorized)?;
+        Ok((tx, current))
     }
 
     pub fn with_quotas(mut self, quotas: super::CasQuotas) -> V3StoreResult<Self> {
@@ -73,11 +85,19 @@ impl PgV3Repository {
         self.quotas
     }
 
-    pub(crate) async fn cas_budget_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn cas_budget_writer(&self) -> super::quota::BudgetWriter {
         self.budget_writer.clone().lock_owned().await
     }
 
-    pub fn cas(&self) -> &Arc<dyn CatalogedCas> {
+    pub(super) fn uploads(&self) -> &super::catalog::UploadQueue {
+        &self.uploads
+    }
+
+    pub(super) fn answer_turns(&self) -> &super::step_closure::AnswerTurns {
+        &self.answer_turns
+    }
+
+    pub fn cas(&self) -> &Arc<dyn ServerCas> {
         &self.cas
     }
 

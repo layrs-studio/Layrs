@@ -1,18 +1,24 @@
-use super::{
-    BackendObjectBinding, ByteRange, CasByteStream, CasHead, CasLimits,
-    FailClosedTypedObjectVerifier, PutOutcome, ScrubOutcome, ServerCas, TypedObjectVerifier,
-    V3StoreError, V3StoreResult,
+use super::{ByteRange, CasByteStream, CasLimits, PutOutcome, V3StoreError, V3StoreResult};
+use crate::v3::cas::{
+    file_stream, spool_encoded, validate_descriptor, verify_and_hold, verify_file,
 };
-use crate::v3::cas::{file_stream, spool_encoded, validate_descriptor, verify_file};
-use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use layrs_sync::v3::{ObjectDescriptor, ObjectKind};
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::UNIX_EPOCH,
 };
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+/// In a container every server has the same process id, before and after a
+/// crash: this tells their temporary files apart.
+static STARTED: LazyLock<u128> =
+    LazyLock::new(|| UNIX_EPOCH.elapsed().map_or(0, |time| time.as_nanos()));
 mod maintenance;
 pub use maintenance::FsCasMaintenance;
 
@@ -20,26 +26,14 @@ pub use maintenance::FsCasMaintenance;
 pub struct FsServerCas {
     root: PathBuf,
     limits: CasLimits,
-    typed_verifier: std::sync::Arc<dyn TypedObjectVerifier>,
+    /// The object folders whose own names a crash cannot lose.
+    folders: Arc<Mutex<BTreeSet<PathBuf>>>,
     // Every clone keeps the shared process-lifetime maintenance fence alive.
-    _maintenance: std::sync::Arc<std::fs::File>,
+    _maintenance: Arc<std::fs::File>,
 }
 
 impl FsServerCas {
     pub async fn open(root: impl Into<PathBuf>, limits: CasLimits) -> V3StoreResult<Self> {
-        Self::open_with_typed_verifier(
-            root,
-            limits,
-            std::sync::Arc::new(FailClosedTypedObjectVerifier),
-        )
-        .await
-    }
-
-    pub async fn open_with_typed_verifier(
-        root: impl Into<PathBuf>,
-        limits: CasLimits,
-        typed_verifier: std::sync::Arc<dyn TypedObjectVerifier>,
-    ) -> V3StoreResult<Self> {
         let root = root.into();
         tokio::fs::create_dir_all(&root).await?;
         let maintenance = maintenance::shared(&root)?;
@@ -56,11 +50,12 @@ impl FsServerCas {
         tokio::fs::create_dir_all(root.join("staging")).await?;
         sync_directory(root.join("objects")).await?;
         sync_directory(root.join("staging")).await?;
+        sync_directory(root.clone()).await?;
         Ok(Self {
             root,
             limits,
-            typed_verifier,
-            _maintenance: std::sync::Arc::new(maintenance),
+            folders: Arc::default(),
+            _maintenance: Arc::new(maintenance),
         })
     }
 
@@ -77,47 +72,35 @@ impl FsServerCas {
     }
 
     fn object_path(&self, descriptor: &ObjectDescriptor) -> PathBuf {
-        self.root.join(self.storage_key(descriptor))
-    }
-
-    fn storage_key(&self, descriptor: &ObjectDescriptor) -> PathBuf {
-        let hex = &descriptor.object_id.as_str()[7..];
-        PathBuf::from("objects")
-            .join(kind_name(descriptor.kind))
-            .join(&hex[..2])
-            .join(hex)
-    }
-
-    pub(crate) async fn backend_binding(
-        &self,
-        descriptor: &ObjectDescriptor,
-    ) -> V3StoreResult<BackendObjectBinding> {
-        let path = self.object_path(descriptor);
-        if !tokio::fs::try_exists(&path).await? {
-            return Err(V3StoreError::NotFound);
-        }
-        let storage_key = self
-            .storage_key(descriptor)
-            .to_str()
-            .ok_or_else(|| V3StoreError::Backend("filesystem CAS key is not UTF-8".into()))?
-            .replace('\\', "/");
-        Ok(BackendObjectBinding {
-            storage_key,
-            backend_etag: None,
-        })
+        self.root.join(storage_key(descriptor))
     }
 
     fn temp_path(&self) -> PathBuf {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        self.root
-            .join("staging")
-            .join(format!("{}.{}.upload", std::process::id(), sequence))
+        self.root.join("staging").join(format!(
+            "{}.{}.{sequence}.upload",
+            std::process::id(),
+            *STARTED
+        ))
+    }
+
+    /// Makes `folder`, two levels below `objects`, and its name durable.
+    async fn create_folder(&self, folder: &Path) -> V3StoreResult<()> {
+        let durable = || self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        if durable().contains(folder) {
+            return Ok(());
+        }
+        tokio::fs::create_dir_all(folder).await?;
+        for parent in folder.ancestors().skip(1).take(2) {
+            sync_directory(parent.to_path_buf()).await?;
+        }
+        durable().insert(folder.to_path_buf());
+        Ok(())
     }
 }
 
-#[async_trait]
-impl ServerCas for FsServerCas {
-    async fn put_if_absent(
+impl FsServerCas {
+    pub async fn put_if_absent(
         &self,
         descriptor: &ObjectDescriptor,
         body: CasByteStream,
@@ -135,78 +118,47 @@ impl ServerCas for FsServerCas {
             self.limits.max_encoded_bytes,
         )
         .await?;
-        verify_file(
-            temp.clone(),
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
+        verify_file(temp.clone(), descriptor.clone(), self.limits).await?;
         let parent = destination
             .parent()
             .ok_or_else(|| V3StoreError::Backend("object path has no parent".into()))?;
-        tokio::fs::create_dir_all(parent).await?;
+        self.create_folder(parent).await?;
 
-        match tokio::fs::hard_link(&temp, &destination).await {
-            Ok(()) => {
-                sync_directory(parent.to_path_buf()).await?;
-                drop(cleanup);
-                Ok(PutOutcome::Installed)
-            }
+        let outcome = match tokio::fs::hard_link(&temp, &destination).await {
+            Ok(()) => PutOutcome::Installed,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                verify_file(
-                    destination,
-                    descriptor.clone(),
-                    self.limits,
-                    self.typed_verifier.clone(),
-                )
-                .await?;
-                drop(cleanup);
-                Ok(PutOutcome::AlreadyPresent)
+                verify_file(destination.clone(), descriptor.clone(), self.limits).await?;
+                PutOutcome::AlreadyPresent
             }
-            Err(error) => Err(error.into()),
-        }
+            Err(error) => return Err(error.into()),
+        };
+        // Also for an object already there: who linked it may not have come
+        // this far yet.
+        sync_directory(parent.to_path_buf()).await?;
+        drop(cleanup);
+        Ok(outcome)
     }
 
-    async fn head(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<Option<CasHead>> {
+    /// Whether the object is there. One that is there is verified whole.
+    pub async fn holds(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<bool> {
         validate_descriptor(descriptor, self.limits)?;
         let path = self.object_path(descriptor);
         if !tokio::fs::try_exists(&path).await? {
-            return Ok(None);
+            return Ok(false);
         }
-        verify_file(
-            path,
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
-        Ok(Some(CasHead {
-            descriptor: descriptor.clone(),
-        }))
+        verify_file(path, descriptor.clone(), self.limits).await?;
+        Ok(true)
     }
 
-    async fn verified_stream(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<CasByteStream> {
-        let path = self.object_path(descriptor);
-        if !tokio::fs::try_exists(&path).await? {
-            return Err(V3StoreError::NotFound);
-        }
-        verify_file(
-            path.clone(),
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
-        let range = if descriptor.encoded_byte_len == 0 {
-            return Ok(Box::pin(futures_util::stream::empty()));
-        } else {
-            ByteRange::full(descriptor.encoded_byte_len)?
-        };
-        Ok(self.retain_fence(file_stream(path, range).await?))
+    pub async fn verified_stream(
+        &self,
+        descriptor: &ObjectDescriptor,
+    ) -> V3StoreResult<CasByteStream> {
+        self.verified_range(descriptor, ByteRange::full(descriptor.encoded_byte_len)?)
+            .await
     }
 
-    async fn verified_range(
+    pub async fn verified_range(
         &self,
         descriptor: &ObjectDescriptor,
         range: ByteRange,
@@ -215,35 +167,22 @@ impl ServerCas for FsServerCas {
             return Err(V3StoreError::InvalidRange);
         }
         let path = self.object_path(descriptor);
-        if !tokio::fs::try_exists(&path).await? {
-            return Err(V3StoreError::NotFound);
-        }
-        verify_file(
-            path.clone(),
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await?;
-        Ok(self.retain_fence(file_stream(path, range).await?))
-    }
-
-    async fn scrub(&self, descriptor: &ObjectDescriptor) -> V3StoreResult<ScrubOutcome> {
-        let path = self.object_path(descriptor);
-        if !tokio::fs::try_exists(&path).await? {
-            return Err(V3StoreError::NotFound);
-        }
-        match verify_file(
-            path,
-            descriptor.clone(),
-            self.limits,
-            self.typed_verifier.clone(),
-        )
-        .await
-        {
-            Ok(()) => Ok(ScrubOutcome::Healthy),
-            Err(error) => Ok(ScrubOutcome::Corrupt(error.to_string())),
-        }
+        let held = verify_and_hold(path.clone(), descriptor.clone(), self.limits)
+            .await
+            .map_err(|error| match error {
+                V3StoreError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    V3StoreError::NotFound
+                }
+                error => error,
+            })?;
+        let stream = match held {
+            Some(bytes) => {
+                let bytes = bytes.slice(range.start as usize..range.end_exclusive as usize);
+                Box::pin(stream::iter((!bytes.is_empty()).then_some(Ok(bytes))))
+            }
+            None => file_stream(path, range).await?,
+        };
+        Ok(self.retain_fence(stream))
     }
 }
 
@@ -278,6 +217,13 @@ fn open_directory_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(not(windows))]
 fn open_directory_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
+}
+
+/// Where the CAS keeps an object, below its root.
+pub(crate) fn storage_key(descriptor: &ObjectDescriptor) -> String {
+    let hex = &descriptor.object_id.as_str()[7..];
+    let kind = kind_name(descriptor.kind);
+    format!("objects/{kind}/{}/{hex}", &hex[..2])
 }
 
 fn kind_name(kind: ObjectKind) -> &'static str {

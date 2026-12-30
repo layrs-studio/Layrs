@@ -1,15 +1,17 @@
 //! Bounded, explicit whole-Space authorization for native self-hosting.
 use super::{
-    AuthorizationCheck, AuthorizationDecision, AuthorizationTarget, CatalogedCas, PolicyAuthorizer,
-    V3Action, V3StoreError, V3StoreResult, load_space_descriptor, pg_error, read_canonical_object,
+    AuthorizationCheck, AuthorizationDecision, AuthorizationTarget, PolicyAuthorizer, ServerCas,
+    V3Action, V3StoreError, V3StoreResult, load_space_descriptor, read_canonical_object,
+    service_io::load_policy_descriptors,
 };
 use async_trait::async_trait;
+use layrs_core::scm::{ObjectId, SpaceId};
 use layrs_sync::v3::{NativePolicyRules, RuleEffect};
-use layrs_sync::v3::{ObjectKind, PolicySet, ProductEnvelope};
+use layrs_sync::v3::{ObjectDescriptor, ObjectKind, PolicySet, ProductEnvelope};
 #[cfg(test)]
 use layrs_sync::v3::{PrincipalId, SpacePolicyRule, SpacePolicyRules, SpacePolicyRulesVersion};
 use sqlx::{PgPool, Row};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 #[cfg(test)]
 #[path = "policy_authorizer_scoped_tests.rs"]
 mod scoped_tests;
@@ -17,23 +19,30 @@ mod scoped_tests;
 #[derive(Clone)]
 pub struct PgPolicyAuthorizer {
     pool: PgPool,
-    cas: Arc<dyn CatalogedCas>,
+    cas: Arc<dyn ServerCas>,
 }
 impl PgPolicyAuthorizer {
-    pub fn new(pool: PgPool, cas: Arc<dyn CatalogedCas>) -> Self {
+    pub fn new(pool: PgPool, cas: Arc<dyn ServerCas>) -> Self {
         Self { pool, cas }
     }
 
     async fn rules(
         &self,
-        space: &layrs_core::scm::SpaceId,
-        policy_set_id: &layrs_core::scm::ObjectId,
+        descriptors: &BTreeMap<String, ObjectDescriptor>,
+        space: &SpaceId,
+        policy_set_id: &ObjectId,
     ) -> V3StoreResult<Vec<NativePolicyRules>> {
-        let descriptor = load_space_descriptor(&self.pool, space, policy_set_id).await?;
-        if descriptor.kind != ObjectKind::PolicySet {
-            return Err(V3StoreError::IdentityMismatch);
-        }
-        let bytes = read_canonical_object(self.cas.as_ref(), &descriptor, 1024 * 1024).await?;
+        let read = |id: &ObjectId, kind| {
+            let descriptor = descriptors.get(id.as_str()).cloned();
+            async move {
+                let descriptor = descriptor.ok_or(V3StoreError::NotFound)?;
+                if descriptor.kind != kind {
+                    return Err(V3StoreError::IdentityMismatch);
+                }
+                read_canonical_object(self.cas.as_ref(), &descriptor, 1024 * 1024).await
+            }
+        };
+        let bytes = read(policy_set_id, ObjectKind::PolicySet).await?;
         let set: PolicySet =
             serde_json::from_slice(&bytes).map_err(|_| V3StoreError::InvalidCapability)?;
         if set.space_id != *space
@@ -48,12 +57,7 @@ impl PgPolicyAuthorizer {
         }
         let mut content_rules = Vec::new();
         for entry in set.policy_versions {
-            let descriptor =
-                load_space_descriptor(&self.pool, space, &entry.policy_product_object_id).await?;
-            if descriptor.kind != ObjectKind::Product {
-                return Err(V3StoreError::IdentityMismatch);
-            }
-            let bytes = read_canonical_object(self.cas.as_ref(), &descriptor, 1024 * 1024).await?;
+            let bytes = read(&entry.policy_product_object_id, ObjectKind::Product).await?;
             let product: ProductEnvelope =
                 serde_json::from_slice(&bytes).map_err(|_| V3StoreError::InvalidCapability)?;
             let ProductEnvelope::Policy { record, .. } = product else {
@@ -68,64 +72,19 @@ impl PgPolicyAuthorizer {
             {
                 return Err(V3StoreError::InvalidCapability);
             }
-            let descriptor =
-                load_space_descriptor(&self.pool, space, &record.rules_object_id).await?;
-            if descriptor.kind != ObjectKind::Evidence {
-                return Err(V3StoreError::IdentityMismatch);
-            }
-            let bytes = read_canonical_object(self.cas.as_ref(), &descriptor, 1024 * 1024).await?;
+            let bytes = read(&record.rules_object_id, ObjectKind::Evidence).await?;
             content_rules
                 .push(serde_json::from_slice(&bytes).map_err(|_| V3StoreError::InvalidCapability)?);
         }
         Ok(content_rules)
     }
-}
 
-#[async_trait]
-impl PolicyAuthorizer for PgPolicyAuthorizer {
-    async fn authorize(&self, check: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision> {
-        let row=sqlx::query("SELECT s.authorization_epoch,s.current_policy_set_id,p.status AS principal_status,wm.state AS membership_state,s.lifecycle_state,d.status AS deployment_status,c.kind AS context_kind,c.owner_principal_id AS context_owner,w.workspace_id,dc.multi_organisation_enabled,dc.personal_projects_enabled,dc.primary_workspace_id FROM principals p JOIN spaces s ON s.space_id=$2 JOIN workspaces w ON w.workspace_id=s.workspace_id AND w.deployment_id=p.deployment_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=p.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id JOIN workspace_memberships wm ON wm.workspace_id=w.workspace_id AND wm.principal_id=p.principal_id WHERE p.principal_id=$1 AND p.actor_id=$3 AND p.deployment_id=$4 AND p.subject_digest=$5")
-            .bind(check.principal.principal_id.as_str()).bind(check.target.space_id().as_str()).bind(check.principal.actor_id.as_str()).bind(&check.principal.deployment_id).bind(&check.principal.subject_digest).fetch_optional(&self.pool).await.map_err(pg_error)?;
-        let Some(row) = row else {
-            return Ok(AuthorizationDecision::deny("membership_not_active"));
-        };
-        if row.get::<i64, _>("authorization_epoch")
-            != i64::try_from(check.authorization_epoch)
-                .map_err(|_| V3StoreError::InvalidCapability)?
-            || row.get::<String, _>("current_policy_set_id") != check.policy_set_id.as_str()
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        if row.get::<String, _>("principal_status") != "active"
-            || row.get::<String, _>("membership_state") != "active"
-            || row.get::<String, _>("lifecycle_state") != "ready"
-            || row.get::<String, _>("deployment_status") != "ready"
-        {
-            return Ok(AuthorizationDecision::deny("identity_or_space_inactive"));
-        }
-        if row.get::<Option<String>, _>("context_kind").as_deref() == Some("personal")
-            && row.get::<Option<String>, _>("context_owner").as_deref()
-                != Some(check.principal.principal_id.as_str())
-        {
-            return Ok(AuthorizationDecision::deny("personal_owner_only"));
-        }
-        let kind: Option<String> = row.get("context_kind");
-        let workspace_id: String = row.get("workspace_id");
-        let visible = if kind.as_deref() == Some("personal") {
-            row.get::<bool, _>("personal_projects_enabled")
-        } else {
-            row.get::<bool, _>("multi_organisation_enabled")
-                || row
-                    .get::<Option<String>, _>("primary_workspace_id")
-                    .as_deref()
-                    == Some(workspace_id.as_str())
-        };
-        if !visible {
-            return Ok(AuthorizationDecision::deny("organisation_hidden"));
-        }
-        let space = check.target.space_id();
-        let content_rules = self.rules(space, &check.policy_set_id).await?;
-        let allowed = match action_grants(check, &content_rules)? {
+    async fn decide(
+        &self,
+        check: &AuthorizationCheck,
+        content_rules: &[NativePolicyRules],
+    ) -> V3StoreResult<AuthorizationDecision> {
+        let allowed = match action_grants(check, content_rules)? {
             Some(RuleEffect::Deny) => {
                 return Ok(AuthorizationDecision::deny("explicit_policy_deny"));
             }
@@ -137,7 +96,7 @@ impl PolicyAuthorizer for PgPolicyAuthorizer {
             .any(|r| r.restricted(&check.principal.principal_id));
         // New scoped entrypoints never inherit an unscoped transaction grant.
         // This shape/path check also applies to unrestricted principals.
-        if !scoped_target_allowed(check, &content_rules) {
+        if !scoped_target_allowed(check, content_rules) {
             let mut decision = AuthorizationDecision::deny("scoped_path_access_denied");
             decision.content_restricted = restricted;
             return Ok(decision);
@@ -155,9 +114,11 @@ impl PolicyAuthorizer for PgPolicyAuthorizer {
                     AuthorizationTarget::ContentPath { repo_path, .. } => content_rules
                         .iter()
                         .all(|r| r.content_allowed(&check.principal.principal_id, repo_path)),
+                    AuthorizationTarget::Object { .. } if !allowed => true,
                     AuthorizationTarget::Object { object_id, .. } => {
                         let descriptor =
-                            load_space_descriptor(&self.pool, space, object_id).await?;
+                            load_space_descriptor(&self.pool, check.target.space_id(), object_id)
+                                .await?;
                         matches!(
                             descriptor.kind,
                             ObjectKind::Step
@@ -184,6 +145,83 @@ impl PolicyAuthorizer for PgPolicyAuthorizer {
         decision.content_restricted = restricted;
         Ok(decision)
     }
+}
+
+#[async_trait]
+impl PolicyAuthorizer for PgPolicyAuthorizer {
+    async fn authorize(&self, check: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision> {
+        let checks = std::slice::from_ref(check);
+        Ok(self.authorize_all(checks).await?.remove(0))
+    }
+
+    async fn authorize_all(
+        &self,
+        checks: &[AuthorizationCheck],
+    ) -> V3StoreResult<Vec<AuthorizationDecision>> {
+        let Some(check) = checks.first() else {
+            return Ok(Vec::new());
+        };
+        let space = check.target.space_id();
+        if checks.iter().any(|other| {
+            other.target.space_id() != space
+                || other.principal != check.principal
+                || other.policy_set_id != check.policy_set_id
+                || other.authorization_epoch != check.authorization_epoch
+        }) {
+            return Err(V3StoreError::InvalidCapability);
+        }
+        let deny_all = |reason| vec![AuthorizationDecision::deny(reason); checks.len()];
+        let mut db = self.pool.acquire().await?;
+        let row=sqlx::query("SELECT s.authorization_epoch,s.current_policy_set_id,p.status AS principal_status,wm.state AS membership_state,s.lifecycle_state,d.status AS deployment_status,c.kind AS context_kind,c.owner_principal_id AS context_owner,w.workspace_id,dc.multi_organisation_enabled,dc.personal_projects_enabled,dc.primary_workspace_id FROM principals p JOIN spaces s ON s.space_id=$2 JOIN workspaces w ON w.workspace_id=s.workspace_id AND w.deployment_id=p.deployment_id LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN deployments d ON d.deployment_id=p.deployment_id JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=d.deployment_id JOIN workspace_memberships wm ON wm.workspace_id=w.workspace_id AND wm.principal_id=p.principal_id WHERE p.principal_id=$1 AND p.actor_id=$3 AND p.deployment_id=$4 AND p.subject_digest=$5")
+            .bind(check.principal.principal_id.as_str()).bind(space.as_str()).bind(check.principal.actor_id.as_str()).bind(&check.principal.deployment_id).bind(&check.principal.subject_digest).fetch_optional(&mut *db).await?;
+        let Some(row) = row else {
+            return Ok(deny_all("membership_not_active"));
+        };
+        if row.get::<i64, _>("authorization_epoch")
+            != i64::try_from(check.authorization_epoch)
+                .map_err(|_| V3StoreError::InvalidCapability)?
+            || row.get::<String, _>("current_policy_set_id") != check.policy_set_id.as_str()
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        if row.get::<String, _>("principal_status") != "active"
+            || row.get::<String, _>("membership_state") != "active"
+            || row.get::<String, _>("lifecycle_state") != "ready"
+            || row.get::<String, _>("deployment_status") != "ready"
+        {
+            return Ok(deny_all("identity_or_space_inactive"));
+        }
+        if row.get::<Option<String>, _>("context_kind").as_deref() == Some("personal")
+            && row.get::<Option<String>, _>("context_owner").as_deref()
+                != Some(check.principal.principal_id.as_str())
+        {
+            return Ok(deny_all("personal_owner_only"));
+        }
+        let kind: Option<String> = row.get("context_kind");
+        let workspace_id: String = row.get("workspace_id");
+        let visible = if kind.as_deref() == Some("personal") {
+            row.get::<bool, _>("personal_projects_enabled")
+        } else {
+            row.get::<bool, _>("multi_organisation_enabled")
+                || row
+                    .get::<Option<String>, _>("primary_workspace_id")
+                    .as_deref()
+                    == Some(workspace_id.as_str())
+        };
+        if !visible {
+            return Ok(deny_all("organisation_hidden"));
+        }
+        let descriptors = load_policy_descriptors(&mut *db, space, &check.policy_set_id).await?;
+        drop(db);
+        let content_rules = self
+            .rules(&descriptors, space, &check.policy_set_id)
+            .await?;
+        let mut decisions = Vec::with_capacity(checks.len());
+        for check in checks {
+            decisions.push(self.decide(check, &content_rules).await?);
+        }
+        Ok(decisions)
+    }
 
     async fn read_visibility_fingerprint(
         &self,
@@ -193,9 +231,9 @@ impl PolicyAuthorizer for PgPolicyAuthorizer {
         if !decision.allowed || !decision.content_restricted {
             return Ok(None);
         }
-        let rules = self
-            .rules(check.target.space_id(), &check.policy_set_id)
-            .await?;
+        let (space, policy_set_id) = (check.target.space_id(), &check.policy_set_id);
+        let descriptors = load_policy_descriptors(&self.pool, space, policy_set_id).await?;
+        let rules = self.rules(&descriptors, space, policy_set_id).await?;
         Ok(read_visibility_fingerprint(
             &rules,
             &check.principal.principal_id,

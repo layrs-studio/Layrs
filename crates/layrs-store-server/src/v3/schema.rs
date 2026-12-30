@@ -11,74 +11,10 @@ pub const PROTOCOL_VERSION: &str = "layrs.sync.v3";
 pub const BASELINE_MIGRATION: &str = "0001_sync_v3_baseline.sql";
 pub const BASELINE_SQL: &str = include_str!("../../migrations/0001_sync_v3_baseline.sql");
 
-/// Updated deliberately whenever the reviewed baseline SQL changes.
-pub const BASELINE_SQL_FNV1A64: &str = "fnv1a64:05888aa06ffcba5a";
-
 /// Hash of the stable schema/protocol/table/lock-order contract, independent
 /// from SQL whitespace. It is persisted in `schema_metadata` at installation.
 pub const SCHEMA_CONTRACT_FNV1A64: &str = "fnv1a64:03d739a95324da99";
 pub const EXPECTED_CATALOG_FINGERPRINT: &str = "md5:e4ff5dd9a9cad6f92f413fbee31102f1";
-
-pub const TABLES: &[&str] = &[
-    "schema_metadata",
-    "stores",
-    "deployments",
-    "principals",
-    "workspaces",
-    "workspace_memberships",
-    "spaces",
-    "canonical_objects",
-    "chunks",
-    "file_manifests",
-    "file_manifest_chunks",
-    "canonical_object_edges",
-    "space_object_availability",
-    "steps",
-    "step_parents",
-    "space_steps",
-    "step_observations",
-    "products",
-    "product_step_dependencies",
-    "product_dependencies",
-    "evidence_descriptors",
-    "policy_sets",
-    "policy_set_entries",
-    "repository_views",
-    "repository_view_layer_heads",
-    "repository_view_markers",
-    "repository_view_releases",
-    "current_layer_heads_projection",
-    "authorization_snapshots",
-    "sync_transactions",
-    "current_layer_definitions",
-    "layer_definition_history",
-    "repository_view_history",
-    "policy_root_history",
-    "space_events",
-    "object_plans",
-    "object_plan_items",
-    "upload_capabilities",
-    "fetch_plans",
-    "fetch_plan_claims",
-    "fetch_claim_objects",
-    "fetch_capabilities",
-    "object_leases",
-];
-
-/// Canonical row-lock order for final Sync V3 transactions.
-///
-/// Within each class, callers sort by the full primary key. Advisory locks or
-/// application convenience must never invert this order.
-pub const TRANSACTION_LOCK_ORDER: &[&str] = &[
-    "principals.identity_and_revocation",
-    "workspace_memberships",
-    "spaces.authorization_and_roots",
-    "policy_set_entries",
-    "repository_view_history",
-    "products.layer_definitions",
-    "sync_transactions.idempotency",
-    "space_object_availability",
-];
 
 pub const METADATA_PROBE_SQL: &str = r#"
 SELECT
@@ -186,33 +122,4 @@ pub fn verify_metadata(
         );
     }
     Ok(())
-}
-
-pub fn baseline_sql_checksum() -> String {
-    format!("fnv1a64:{:016x}", fnv1a64(BASELINE_SQL.as_bytes()))
-}
-
-pub fn schema_contract_checksum() -> String {
-    let mut material = String::new();
-    material.push_str(SCHEMA_VERSION);
-    material.push('\0');
-    material.push_str(PROTOCOL_VERSION);
-    for table in TABLES {
-        material.push('\0');
-        material.push_str(table);
-    }
-    for lock in TRANSACTION_LOCK_ORDER {
-        material.push('\0');
-        material.push_str(lock);
-    }
-    format!("fnv1a64:{:016x}", fnv1a64(material.as_bytes()))
-}
-
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }

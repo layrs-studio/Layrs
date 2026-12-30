@@ -25,7 +25,6 @@ const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const DELETE: u32 = 0x0001_0000;
-const READ_CONTROL: u32 = 0x0002_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 const FILE_RENAME_INFORMATION: u32 = 10;
@@ -384,16 +383,6 @@ pub(super) fn open_readonly_file_at(parent: &File, name: &OsStr) -> io::Result<F
     )
 }
 
-pub(super) fn open_file_for_sync_at(parent: &File, name: &OsStr) -> io::Result<File> {
-    open_at(
-        parent,
-        name,
-        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
-        FILE_OPEN,
-        FILE_NON_DIRECTORY_FILE,
-    )
-}
-
 pub(super) fn open_immutable_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
     open_at_with_security_and_share(
         parent,
@@ -438,17 +427,18 @@ pub(super) fn rename_at(source: &PinnedFile, destination: &File, name: &OsStr) -
             name.len(),
         );
     }
-    let status = set_information(
-        &source.file,
-        buffer.as_mut_ptr().cast(),
-        u32::try_from(total).map_err(|_| io::Error::other("rename buffer too large"))?,
-        FILE_RENAME_INFORMATION,
-    );
-    if status == STATUS_OBJECT_NAME_COLLISION {
-        Ok(true)
-    } else {
-        nt_result(status).map(|()| false)
-    }
+    let length = u32::try_from(total).map_err(|_| io::Error::other("rename buffer too large"))?;
+    crate::rename::retry_while_held(|| {
+        match set_information(
+            &source.file,
+            buffer.as_mut_ptr().cast(),
+            length,
+            FILE_RENAME_INFORMATION,
+        ) {
+            STATUS_OBJECT_NAME_COLLISION => Ok(true),
+            status => nt_result(status).map(|()| false),
+        }
+    })
 }
 
 pub(super) fn unlink_file(source: &PinnedFile) -> io::Result<()> {
@@ -576,46 +566,6 @@ pub(super) fn open_private_directory_at(
             | 0x0002_0000,
         FILE_OPEN_IF,
         FILE_DIRECTORY_FILE,
-        security_descriptor,
-    )
-}
-
-pub(super) fn create_new_private_directory_at(
-    parent: &File,
-    name: &OsStr,
-    security_descriptor: *mut c_void,
-) -> io::Result<File> {
-    open_at_with_security(
-        parent,
-        name,
-        FILE_TRAVERSE
-            | FILE_ADD_FILE
-            | FILE_ADD_SUBDIRECTORY
-            | FILE_READ_ATTRIBUTES
-            | READ_CONTROL
-            | SYNCHRONIZE,
-        FILE_CREATE,
-        FILE_DIRECTORY_FILE,
-        security_descriptor,
-    )
-}
-
-pub(super) fn create_new_private_file_at(
-    parent: &File,
-    name: &OsStr,
-    security_descriptor: *mut c_void,
-) -> io::Result<File> {
-    open_at_with_security(
-        parent,
-        name,
-        FILE_READ_DATA
-            | FILE_WRITE_DATA
-            | FILE_READ_ATTRIBUTES
-            | READ_CONTROL
-            | DELETE
-            | SYNCHRONIZE,
-        FILE_CREATE,
-        FILE_NON_DIRECTORY_FILE,
         security_descriptor,
     )
 }

@@ -17,11 +17,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 fs2 = "0.4"
 layrs-core = { path = "../layrs-core" }
-layrs-lens-code = { path = "../layrs-lens-code" }
-layrs-lens-image = { path = "../layrs-lens-image" }
-layrs-lens-raw = { path = "../layrs-lens-raw" }
 layrs-lens-sdk = { path = "../layrs-lens-sdk" }
-layrs-lens-text = { path = "../layrs-lens-text" }
 layrs-store-server = { path = "../layrs-store-server" }
 layrs-sync = { path = "../layrs-sync" }
 serde = { workspace = true }
@@ -31,20 +27,26 @@ reqwest = { version = "0.12.28", default-features = false, features = ["blocking
 hmac = "0.12"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 
+[features]
+# Test support: short-lived plans and stops at the durable points of the
+# garbage collection. Enabled only by test builds.
+test-support = []
+
 [dev-dependencies]
+layrs-server = { path = ".", features = ["test-support"] }
 layrs-store = { path = "../layrs-store" }
 layrs-weave = { path = "../layrs-weave" }
 layrs-runner = { path = "../layrs-runner" }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rcgen = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-layrs-client-core = { path = "../layrs-client-core" }
-layrs-store-local = { path = "../layrs-store-local" }
+layrs-client-core = { path = "../layrs-client-core", features = ["test-support"] }
+layrs-store-local = { path = "../layrs-store-local", features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }
+zstd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

@@ -1,7 +1,6 @@
 use async_trait::async_trait;
 use layrs_core::scm::{ActorId, ObjectId, RepoPath, SpaceId, StepId, TreeId};
 use layrs_sync::v3::{PrincipalId, ProductRoot};
-use sqlx::{PgPool, Row};
 
 use super::{V3StoreError, V3StoreResult};
 
@@ -153,6 +152,16 @@ pub struct AuthorizationCheck {
     pub authorization_epoch: u64,
 }
 
+impl AuthorizationCheck {
+    /// The same check for another target.
+    pub(crate) fn at(&self, target: AuthorizationTarget) -> Self {
+        Self {
+            target,
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationDecision {
     pub allowed: bool,
@@ -182,6 +191,18 @@ impl AuthorizationDecision {
 pub trait PolicyAuthorizer: Send + Sync {
     async fn authorize(&self, check: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision>;
 
+    /// Several checks of one principal, Space and policy epoch, in their order.
+    async fn authorize_all(
+        &self,
+        checks: &[AuthorizationCheck],
+    ) -> V3StoreResult<Vec<AuthorizationDecision>> {
+        let mut decisions = Vec::with_capacity(checks.len());
+        for check in checks {
+            decisions.push(self.authorize(check).await?);
+        }
+        Ok(decisions)
+    }
+
     /// Equality means two restricted principals have the same complete read
     /// permission footprint in this policy. None is deliberately non-shareable.
     async fn read_visibility_fingerprint(
@@ -192,115 +213,10 @@ pub trait PolicyAuthorizer: Send + Sync {
     }
 }
 
-/// Authentication/membership gate for a fresh self-hosted deployment. It is
-/// deliberately fail-closed: after validating identity, membership and the
-/// captured authority tuple, it still denies because it does not interpret
-/// Policy Products. Deployments must inject a real `PolicyAuthorizer`.
-#[derive(Clone, Debug)]
-pub struct PgMembershipAuthorizer {
-    pool: PgPool,
-}
-
-impl PgMembershipAuthorizer {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
-    }
-}
-
-#[async_trait]
-impl PolicyAuthorizer for PgMembershipAuthorizer {
-    async fn authorize(&self, check: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision> {
-        let epoch = i64::try_from(check.authorization_epoch)
-            .map_err(|_| V3StoreError::InvalidCapability)?;
-        let row = sqlx::query(
-            r#"
-            SELECT p.status AS principal_status,
-                   s.lifecycle_state,
-                   s.authorization_epoch,
-                   s.current_policy_set_id,
-                   p.actor_id,
-                   p.deployment_id,
-                   wm.state AS membership_state,
-                   c.kind AS context_kind,
-                   c.owner_principal_id AS context_owner,
-                   s.workspace_id,
-                   dc.multi_organisation_enabled,
-                   dc.personal_projects_enabled,
-                   dc.primary_workspace_id
-            FROM principals p
-            JOIN spaces s ON s.space_id = $2
-            JOIN workspace_memberships wm
-              ON wm.workspace_id = s.workspace_id
-             AND wm.principal_id = p.principal_id
-            LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=s.workspace_id
-            JOIN layrs_collaboration.deployment_project_contexts dc ON dc.deployment_id=p.deployment_id
-            WHERE p.principal_id = $1
-              AND p.subject_digest = $3
-              AND p.actor_id = $4
-              AND p.deployment_id = $5
-            "#,
-        )
-        .bind(check.principal.principal_id.as_str())
-        .bind(check.target.space_id().as_str())
-        .bind(&check.principal.subject_digest)
-        .bind(check.principal.actor_id.as_str())
-        .bind(&check.principal.deployment_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(pg_error)?;
-
-        let Some(row) = row else {
-            return Ok(AuthorizationDecision::deny("membership_not_active"));
-        };
-        let principal_status: String = row.get("principal_status");
-        let lifecycle_state: String = row.get("lifecycle_state");
-        let stored_epoch: i64 = row.get("authorization_epoch");
-        let policy_set_id: String = row.get("current_policy_set_id");
-        let membership_state: String = row.get("membership_state");
-        if stored_epoch != epoch || policy_set_id != check.policy_set_id.as_str() {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        if principal_status != "active"
-            || lifecycle_state != "ready"
-            || membership_state != "active"
-        {
-            return Ok(AuthorizationDecision::deny("principal_or_space_inactive"));
-        }
-        if row.get::<Option<String>, _>("context_kind").as_deref() == Some("personal")
-            && row.get::<Option<String>, _>("context_owner").as_deref()
-                != Some(check.principal.principal_id.as_str())
-        {
-            return Ok(AuthorizationDecision::deny("personal_owner_only"));
-        }
-        let kind: Option<String> = row.get("context_kind");
-        let workspace_id: String = row.get("workspace_id");
-        let visible = if kind.as_deref() == Some("personal") {
-            row.get::<bool, _>("personal_projects_enabled")
-        } else {
-            row.get::<bool, _>("multi_organisation_enabled")
-                || row
-                    .get::<Option<String>, _>("primary_workspace_id")
-                    .as_deref()
-                    == Some(workspace_id.as_str())
-        };
-        if !visible {
-            return Ok(AuthorizationDecision::deny("organisation_hidden"));
-        }
-
-        Ok(AuthorizationDecision::deny(
-            "policy_evaluator_not_configured",
-        ))
-    }
-}
-
 pub(crate) fn require_allowed(decision: AuthorizationDecision) -> V3StoreResult<()> {
     if decision.allowed {
         Ok(())
     } else {
         Err(V3StoreError::InvalidCapability)
     }
-}
-
-pub(crate) fn pg_error(error: sqlx::Error) -> V3StoreError {
-    V3StoreError::Backend(error.to_string())
 }

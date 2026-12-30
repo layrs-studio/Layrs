@@ -1,6 +1,6 @@
 use super::{Result, invalid};
 use layrs_client_core::native_scm::{NativeWorkspace, WorkspaceState};
-use layrs_core::scm::OperationId;
+use layrs_core::scm::{ChunkId, OperationId};
 use layrs_store::scm::{CurrentRepositoryView, ScmReader};
 use layrs_store_local::anchored_export::NativeBridgeFiles;
 use layrs_store_local::scm_v1::NativeScmReader;
@@ -89,12 +89,13 @@ impl ExpectedBridgeState {
         &self,
         workspace: &NativeWorkspace,
         batch: &layrs_store::scm::WriteBatch,
+        contents: &[(ChunkId, u64)],
+        read_content: impl FnMut(&ChunkId) -> layrs_store::scm::Result<Vec<u8>>,
     ) -> Result<layrs_store::scm::ApplyBatchOutcome> {
         layrs_store_local::scm_v1::NativeScmRepository::new(workspace.store_root())
-            .with_store_identity(&self.store_identity)
-            .with_metadata_identity(&self.metadata_identity)
+            .with_identities(&self.store_identity, &self.metadata_identity)
             .with_store_id(self.state.worktree.store_id().clone())
-            .apply_batch_guarded(batch, || self.accept_guard())
+            .apply_batch_with_chunks_guarded(batch, contents, read_content, || self.accept_guard())
             .map_err(invalid)
     }
     pub(crate) fn accept_guard(&self) -> layrs_store::scm::Result<()> {

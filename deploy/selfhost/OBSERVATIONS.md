@@ -44,5 +44,4 @@ antérieurs au nouveau format doivent être recommencés explicitement.
 
 L’admission vérifie les droits courants, le Space et la disponibilité de la
 capture dans celui-ci. Les quotas et les bornes de pagination évitent qu’un
-afflux de déclarations rende l’historique illisible. Les détails et les preuves
-de qualification sont consignés dans le journal T4 et l’ADR0021.
+afflux de déclarations rende l’historique illisible. Voir l’[ADR 0021](../../docs/decisions/0021-authenticated-client-observations.md).

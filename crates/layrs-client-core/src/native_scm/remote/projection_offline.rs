@@ -1,4 +1,5 @@
 //! Explicit exact-version acquisition. All HTTP precedes private Store acceptance.
+use super::projection::*;
 use super::*;
 use layrs_core::projection::{
     AvailabilityBlocker, AvailabilityRequest, EntryState, OfflineOperation, ProjectionAvailability,
@@ -11,10 +12,7 @@ use layrs_store_local::projection::{OfflinePreparation, ProjectionStore, Version
 #[path = "projection_offline_tests.rs"]
 mod tests;
 
-fn local(error: impl std::fmt::Display) -> NativeRemoteError {
-    NativeRemoteError::Io(std::io::Error::other(error.to_string()))
-}
-
+#[derive(Default)]
 struct Acquisition {
     graph: GraphObjects,
     files: BTreeMap<(Vec<u8>, RepoPath), FileId>,
@@ -69,50 +67,15 @@ fn current(
             "offline acquisition requires a shared partial Store",
         ));
     }
-    if remote.origin().trim_end_matches('/') != store.identity().origin {
-        return Err(NativeRemoteError::Invalid(
-            "offline acquisition origin mismatch",
-        ));
-    }
+    remote.require_origin(store)?;
     let state = store.state().map_err(local)?;
     if state.generation != generation {
         return Err(NativeRemoteError::Invalid(
             "offline acquisition generation changed",
         ));
     }
-    if store.pending_publication().map_err(local)?.is_some() {
-        return Err(NativeRemoteError::PublicationPending);
-    }
+    require_settled(store)?;
     Ok(state)
-}
-
-fn binding(remote: &NativeRemote, base: &SpaceBootstrap) -> RemoteResult<Binding> {
-    Ok(Binding {
-        origin: remote.origin().into(),
-        space_id: base.space_id.clone(),
-        client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4())).map_err(local)?,
-        clone_pending: false,
-        observed: Some(base.clone()),
-        pending: None,
-        last_receipt: None,
-    })
-}
-
-fn authority(
-    store: &ProjectionStore,
-    base: &SpaceBootstrap,
-    snapshot: &ProjectionSnapshot,
-) -> RemoteResult<()> {
-    if base.principal_id.as_str() != store.identity().principal_id
-        || base.space_id != store.identity().space_id
-        || base.current_policy_set_id != snapshot.observed_policy_set_id
-        || base.authorization_epoch != snapshot.observed_authorization_epoch
-    {
-        return Err(NativeRemoteError::Invalid(
-            "offline version authority changed; observe the exact version again",
-        ));
-    }
-    Ok(())
 }
 
 impl NativeRemote {
@@ -134,13 +97,8 @@ impl NativeRemote {
         let selection =
             ProjectionSelection::selected(paths.to_vec(), vec![], state.snapshot.path_semantics)
                 .map_err(local)?;
-        let base = self.bootstrap(&store.identity().space_id)?;
-        if base.principal_id.as_str() != store.identity().principal_id {
-            return Err(NativeRemoteError::Invalid(
-                "offline observation principal changed",
-            ));
-        }
-        let binding = binding(self, &base)?;
+        let base = self.projection_base(store)?;
+        let binding = Binding::new(self, &base.space_id, Some(base.clone()));
         let mut graph = GraphObjects::default();
         self.fetch_visit(
             &binding,
@@ -171,31 +129,29 @@ impl NativeRemote {
             path_semantics: state.snapshot.path_semantics,
             entries: Vec::new(),
         };
-        for batch in paths.chunks(200) {
-            let response = self.offline_access(&base, &snapshot, batch)?;
-            for entry in response.entries {
-                // The canonical snapshot cannot represent denied absence; never
-                // manufacture an absence grant from an unreadable observation.
-                if entry.target.is_none() && !entry.content_readable {
-                    return Err(NativeRemoteError::ContentRestricted);
-                }
-                snapshot.entries.push(ProjectionEntry {
-                    path: entry.path,
-                    state: if entry.target.is_none() {
-                        EntryState::Absent
-                    } else if entry.content_readable {
-                        EntryState::Unavailable
-                    } else {
-                        EntryState::Reserved
-                    },
-                    target: entry.target.0,
-                    executable: entry.executable,
-                    writable: entry.writable && entry.content_readable,
-                });
+        let principal = base.principal_id.as_str();
+        for entry in self.observed_access(&base.space_id, principal, &snapshot, paths)? {
+            // The canonical snapshot cannot represent denied absence; never
+            // manufacture an absence grant from an unreadable observation.
+            if entry.target.is_none() && !entry.content_readable {
+                return Err(NativeRemoteError::ContentRestricted);
             }
+            snapshot.entries.push(ProjectionEntry {
+                path: entry.path,
+                state: if entry.target.is_none() {
+                    EntryState::Absent
+                } else if entry.content_readable {
+                    EntryState::Unavailable
+                } else {
+                    EntryState::Reserved
+                },
+                target: entry.target.0,
+                executable: entry.executable,
+                writable: entry.writable && entry.content_readable,
+            });
         }
         selection.validate_snapshot(&snapshot).map_err(local)?;
-        authority(store, &self.bootstrap(&base.space_id)?, &snapshot)?;
+        self.with_same_rights(&base)?;
         store
             .record_version_observation_at_generation(expected_generation, &snapshot, &selection)
             .map_err(local)
@@ -305,10 +261,6 @@ impl NativeRemote {
     ) -> RemoteResult<Acquisition> {
         let operands = self.offline_operands(store, request)?;
         let coverage = store.availability(request).map_err(local)?;
-        let mut acquisition = Acquisition {
-            graph: GraphObjects::default(),
-            files: BTreeMap::new(),
-        };
         if request.operation == OfflineOperation::CompareMetadata
             || !coverage
                 .paths
@@ -316,77 +268,28 @@ impl NativeRemote {
                 .any(|p| needs_content(request, &coverage, p))
             || operands.iter().all(|operand| operand.paths.is_empty())
         {
-            return Ok(acquisition);
+            return Ok(Acquisition::default());
         }
-        let base = self.bootstrap(&store.identity().space_id)?;
-        let binding = binding(self, &base)?;
-        let mut total = 0u64;
+        let base = self.projection_base(store)?;
+        let mut downloads = Downloads::new(self, &base);
+        let mut files = BTreeMap::new();
         for (index, operand) in operands.iter().enumerate() {
-            if operand.paths.is_empty() {
-                continue;
-            }
-            let snapshot = &operand.snapshot;
-            authority(store, &base, snapshot)?;
-            for batch in operand.paths.chunks(200) {
-                let access = self.offline_access(&base, snapshot, batch)?;
-                for observed in access.entries {
-                    let entry = snapshot
-                        .entries
-                        .binary_search_by(|e| e.path.cmp(&observed.path))
-                        .ok()
-                        .map(|n| &snapshot.entries[n])
-                        .ok_or(NativeRemoteError::Invalid("offline path metadata missing"))?;
-                    if observed.target.0 != entry.target || observed.executable != entry.executable
-                    {
-                        return Err(NativeRemoteError::Invalid(
-                            "offline exact path target changed",
-                        ));
-                    }
-                    if !observed.content_readable {
-                        return Err(NativeRemoteError::ContentRestricted);
-                    }
-                    let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
-                        continue;
-                    };
-                    let row = coverage
-                        .paths
-                        .iter()
-                        .find(|p| p.operand as usize == index && p.path == entry.path)
-                        .ok_or(NativeRemoteError::Invalid(
-                            "offline availability path missing",
-                        ))?;
-                    if row.manifest_id.is_some() || !needs_content(request, &coverage, row) {
-                        continue;
-                    }
-                    let actual = self.fetch_authorized_file(
-                        &binding,
-                        &snapshot.base_step_id,
-                        &entry.path,
-                        &mut acquisition.graph,
-                    )?;
-                    if &actual != file_id
-                        || acquisition
-                            .graph
-                            .steps
-                            .get(&snapshot.base_step_id)
-                            .is_none_or(|s| s.root_tree_id() != &snapshot.base_root_tree_id)
-                    {
-                        return Err(NativeRemoteError::Invalid(
-                            "offline acquisition Step/root/file mismatch",
-                        ));
-                    }
-                    let manifest = acquisition.graph.manifest(file_id)?;
-                    acquisition.graph.verify_file(manifest)?;
-                    total = total
-                        .checked_add(manifest.byte_length())
-                        .filter(|n| *n <= MAX_STREAM_BYTES)
-                        .ok_or(NativeRemoteError::Invalid(
-                            "offline acquisition exceeds4GiB",
-                        ))?;
-                    acquisition.files.insert(
-                        (canonical_json(&operand.version)?, entry.path.clone()),
-                        file_id.clone(),
-                    );
+            let wanted = |path: &RepoPath| {
+                let mut rows = coverage.paths.iter();
+                let row = rows.find(|row| row.operand as usize == index && &row.path == path);
+                row.map(|row| row.manifest_id.is_none() && needs_content(request, &coverage, row))
+                    .ok_or(NativeRemoteError::Invalid(
+                        "offline availability path missing",
+                    ))
+            };
+            for entry in self.readable_files(&base, operand)? {
+                let Some(TreeEntryTarget::File { file_id }) = &entry.target else {
+                    continue;
+                };
+                if wanted(&entry.path)? {
+                    downloads.fetch_in(&operand.snapshot, &entry.path, file_id)?;
+                    let key = (canonical_json(&operand.version)?, entry.path.clone());
+                    files.insert(key, file_id.clone());
                 }
             }
         }
@@ -395,52 +298,50 @@ impl NativeRemote {
             request.operation,
             OfflineOperation::Edit | OfflineOperation::Capture | OfflineOperation::Restore
         ) {
-            authority(store, &base, &state.snapshot)?;
-            for batch in request.paths.chunks(200) {
-                let access = self.offline_access(&base, &state.snapshot, batch)?;
-                if access
-                    .entries
-                    .iter()
-                    .any(|e| !e.content_readable || !e.writable)
-                {
-                    return Err(NativeRemoteError::ContentRestricted);
-                }
+            require_observed(&base, &state.snapshot)?;
+            let principal = base.principal_id.as_str();
+            let paths = &request.paths;
+            let access = self.observed_access(&base.space_id, principal, &state.snapshot, paths)?;
+            if access.iter().any(|e| !e.content_readable || !e.writable) {
+                return Err(NativeRemoteError::ContentRestricted);
             }
         }
-        let after = self.bootstrap(&base.space_id)?;
-        if after.principal_id != base.principal_id
-            || after.current_policy_set_id != base.current_policy_set_id
-            || after.authorization_epoch != base.authorization_epoch
-        {
-            return Err(NativeRemoteError::Invalid(
-                "offline acquisition authority changed before acceptance",
-            ));
-        }
-        Ok(acquisition)
+        self.with_same_rights(&base)?;
+        Ok(Acquisition {
+            graph: downloads.graph,
+            files,
+        })
     }
 
-    fn offline_access(
+    /// The entries of the paths of `operand`, which the server still has as they
+    /// were observed and lets its account read.
+    fn readable_files<'o>(
         &self,
         base: &SpaceBootstrap,
-        snapshot: &ProjectionSnapshot,
-        paths: &[RepoPath],
-    ) -> RemoteResult<ProjectionAccess> {
-        let access = self.projection_access(
-            &base.space_id,
-            &ProjectionAccessRequest {
-                step_id: snapshot.base_step_id.clone(),
-                expected_policy_set_id: base.current_policy_set_id.clone(),
-                expected_authorization_epoch: base.authorization_epoch,
-                paths: paths.to_vec(),
-            },
-        )?;
-        if access.principal_id != base.principal_id
-            || access.root_tree_id != snapshot.base_root_tree_id
-        {
-            return Err(NativeRemoteError::Invalid(
-                "offline exact path authority or root mismatch",
-            ));
+        operand: &'o OfflineOperand,
+    ) -> RemoteResult<Vec<&'o ProjectionEntry>> {
+        let snapshot = &operand.snapshot;
+        if operand.paths.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(access)
+        require_observed(base, snapshot)?;
+        let principal = base.principal_id.as_str();
+        let access = self.observed_access(&base.space_id, principal, snapshot, &operand.paths)?;
+        access
+            .into_iter()
+            .map(|observed| {
+                let entry = entry_at(snapshot, &observed.path)
+                    .ok_or(NativeRemoteError::Invalid("offline path metadata missing"))?;
+                if observed.target.0 != entry.target || observed.executable != entry.executable {
+                    return Err(NativeRemoteError::Invalid(
+                        "offline exact path target changed",
+                    ));
+                }
+                if !observed.content_readable {
+                    return Err(NativeRemoteError::ContentRestricted);
+                }
+                Ok(entry)
+            })
+            .collect()
     }
 }

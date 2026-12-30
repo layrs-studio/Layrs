@@ -1,4 +1,7 @@
 //! Black-box local-only parity: exact history, bounded bytes and explicit copy conversion.
+mod command;
+
+use command::*;
 use layrs_core::{
     projection::{
         AvailabilityRequest, EntryState, OfflineOperation, PathSemantics, ProjectionEntry,
@@ -16,8 +19,6 @@ use serde_json::{Value, json};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const BASE: &[u8] = &[0, 255, 27, b'\n'];
@@ -28,24 +29,14 @@ mod recovery;
 #[path = "offline/restore.rs"]
 mod restore;
 struct Fixture {
-    outer: PathBuf,
+    outer: TempDir,
     root: PathBuf,
 }
 impl Fixture {
     fn new(shared: bool) -> (Self, ProjectionStore) {
-        // Parallel tests can read the same 100ns clock tick: add a counter.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let outer = std::env::temp_dir().join(format!(
-            "layrs-cli-offline-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let outer = TempDir::new("cli-offline");
         let root = outer.join("checkout");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&root).unwrap();
         let identity = ProjectionIdentity {
             store_id: StoreId::parse("store:offline").unwrap(),
             worktree_id: WorktreeId::parse("worktree:offline").unwrap(),
@@ -90,7 +81,8 @@ impl Fixture {
                 )
                 .unwrap()
         } else {
-            ProjectionStore::create(&root, identity, initial).unwrap()
+            ProjectionStore::create_selected(&root, identity, initial, ProjectionSelection::All)
+                .unwrap()
         };
         store
             .install_projection(0, &installed, &mut |path, out| {
@@ -104,36 +96,12 @@ impl Fixture {
         self.at(&self.root, args, success)
     }
     fn at(&self, root: &Path, args: &[&str], success: bool) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(root)
-            .arg("--json")
-            .args(args)
-            .env("LAYRS_SERVER_ENDPOINT", "http://127.0.0.1:9")
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.success(),
-            success,
-            "{args:?}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(document["ok"], success);
-        document
+        let mut command = layrs(root, args);
+        command.env("LAYRS_SERVER_ENDPOINT", "http://127.0.0.1:9");
+        envelope(&mut command, success).0
     }
     fn empty(&self, name: &str) -> PathBuf {
-        let p = self.outer.join(name);
-        fs::create_dir(&p).unwrap();
-        p
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.outer.parent() == Some(std::env::temp_dir().as_path())
-        {
-            fs::remove_dir_all(&self.outer).unwrap();
-        }
+        self.outer.directory(name)
     }
 }
 fn entry(path: &str, bytes: &[u8]) -> ProjectionEntry {
@@ -144,9 +112,6 @@ fn entry(path: &str, bytes: &[u8]) -> ProjectionEntry {
         writable: true,
         state: EntryState::Unavailable,
     }
-}
-fn text(path: &Path) -> &str {
-    path.to_str().unwrap()
 }
 
 #[test]
@@ -311,7 +276,7 @@ fn preparation_release_quota_and_eviction_preserve_required_content() {
         operation: OfflineOperation::Read,
     };
     let preparation = store
-        .prepare_offline(&request, &mut |_, _, _| panic!("already retained"))
+        .prepare_offline_at_generation(1, &request, &mut |_, _, _| panic!("already retained"))
         .unwrap();
     let listed = f.run(&["partial", "offline", "preparations"], true);
     assert_eq!(listed["data"]["preparations"][0]["id"], preparation.id);

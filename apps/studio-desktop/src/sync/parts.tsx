@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { CloudDownload, CloudUpload, Plug, RefreshCw } from "lucide-react";
-import { Badge, Banner, Button, Spinner, StatusDot, formatDateTime, formatRelativeTime, navigate, segment, type Tone } from "@layrs/ui";
+import { Badge, Banner, Button, Spinner, StatusDot, When, navigate, segment, type Tone } from "@layrs/ui";
 import { useProjection } from "../app/projection";
-import { useRemote, type Notice, type Session, type Transfer } from "../app/remote";
+import { useRemote, type Session } from "../app/remote";
 import { hostOf, type ActivityEntry, type ActivityOutcome } from "../app/serverMemory";
+import type { Notice, Transfer } from "../app/transfers";
 import { useWorkspace } from "../app/workspace";
 
 export function sessionSummary(session: Session): { tone: Tone | "accent"; label: string } {
@@ -153,9 +154,7 @@ export function ActivityList({ entries, limit }: { entries: ActivityEntry[]; lim
               {entry.message && <p className="sync-activity__message">{entry.message}</p>}
               {!limit && entry.steps.length > 1 && <p className="sync-activity__steps">Étapes observées : {entry.steps.join(" → ")}</p>}
             </div>
-            <time dateTime={entry.startedAt} title={formatDateTime(entry.startedAt)}>
-              {formatRelativeTime(entry.startedAt)}
-            </time>
+            <When value={entry.startedAt} />
           </li>
         );
       })}
@@ -220,11 +219,13 @@ function LimitedSyncActions() {
     ? "Connectez-vous d’abord au serveur de cet accès limité."
     : workspace.busy
       ? `Opération en cours : ${workspace.busy}`
-      : !data || !ready
-        ? "Actualisez l’accès limité avant de continuer."
-        : !target?.layerId
-          ? "Choisissez le Layer distant cible dans Synchronisation."
-          : undefined;
+      : remote.transfer
+        ? "Un transfert est déjà en cours."
+        : !data || !ready
+          ? "Actualisez l’accès limité avant de continuer."
+          : !target?.layerId
+            ? "Choisissez le Layer distant cible dans Synchronisation."
+            : undefined;
   const publishReason =
     common ??
     (data?.latestCaptureImported === true

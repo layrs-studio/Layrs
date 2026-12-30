@@ -1,39 +1,31 @@
 #![cfg(target_os = "linux")]
 #[path = "support/gc_fixture.rs"]
 mod gc_fixture;
+#[path = "support/installation.rs"]
+mod installation;
 use gc_fixture::*;
-use layrs_server::{
-    backup::{self, LocalPgBackupTools},
-    retention::gc::*,
-};
+use layrs_server::{backup, retention::gc::*};
 use layrs_store_server::v3::{CasLimits, FsServerCas};
 use serde_json::Value;
-use std::{fs, sync::Arc};
+use std::fs;
 
-struct StopAfter(usize);
-impl GcFaults for StopAfter {
-    fn after_mutation(&self, index: usize) -> GcResult<()> {
-        if index == self.0 {
-            Err("injected process-stop boundary".into())
-        } else {
-            Ok(())
-        }
-    }
-}
+const BOUNDARIES: [Boundary; 5] = [
+    Boundary::Started,
+    Boundary::Candidate(0),
+    Boundary::Candidate(1),
+    Boundary::Candidate(2),
+    Boundary::Completed,
+];
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL 17 and pg_dump/pg_restore; scripts/test-linux-gc.mjs"]
 async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() {
     let fixture = Fixture::new().await;
     let before = fixture.authorities().await;
     let backup = fixture.base.join("backup");
-    let manifest = backup::create_backup(
-        &fixture.pool,
-        &fixture.config,
-        &backup,
-        Arc::new(LocalPgBackupTools),
-    )
-    .await
-    .unwrap();
+    let manifest = backup::create_backup(&fixture.pool, &fixture.config, &backup)
+        .await
+        .unwrap();
     assert!(!manifest.objects.is_empty());
     let old = fixture.old_orphans();
     let old_bytes: Vec<_> = old.iter().map(|p| fs::read(p).unwrap()).collect();
@@ -60,7 +52,6 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
             &backup,
             "quarantine",
             &fixture.now,
-            &NoFaults,
         )
     };
     // Incorrect digest cannot select arbitrary paths or another plan.
@@ -91,12 +82,12 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
             &backup,
             "quarantine",
             &fixture.now,
-            &NoFaults
         )
         .await
         .is_err()
     );
-    for checkpoint in [usize::MAX, 0, 1, 2, usize::MAX - 1] {
+    for boundary in BOUNDARIES {
+        stop_after(boundary);
         assert!(
             execute(
                 &fixture.pool,
@@ -105,7 +96,6 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
                 &backup,
                 "quarantine",
                 &fixture.now,
-                &StopAfter(checkpoint)
             )
             .await
             .is_err()
@@ -132,12 +122,12 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
             &backup,
             "purge",
             &fixture.now,
-            &NoFaults
         )
         .await
         .is_err()
     );
-    for checkpoint in [usize::MAX, 0, 1, 2, usize::MAX - 1] {
+    for boundary in BOUNDARIES {
+        stop_after(boundary);
         assert!(
             execute(
                 &fixture.pool,
@@ -146,7 +136,6 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
                 &backup,
                 "restore",
                 &fixture.now,
-                &StopAfter(checkpoint)
             )
             .await
             .is_err()
@@ -164,7 +153,6 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
         &backup,
         "restore",
         &fixture.now,
-        &NoFaults,
     )
     .await
     .unwrap();
@@ -185,7 +173,6 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
         &backup,
         "quarantine",
         &later,
-        &NoFaults,
     )
     .await
     .unwrap();
@@ -204,15 +191,11 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
     sqlx::query("INSERT INTO object_leases(lease_id,space_id,object_id,lease_purpose,owner_client_id,fencing_generation,expires_at,heartbeat_at) SELECT 'lease:gc-new-authority',space_id,$1,'upload','client:gc',1,clock_timestamp()-interval '1 day',clock_timestamp()-interval '2 days' FROM spaces ORDER BY space_id LIMIT 1").bind(acquired).execute(&fixture.pool).await.unwrap();
     let after_new_reservation = fixture.authorities().await;
     let purge_backup = fixture.base.join("backup-purge");
-    backup::create_backup(
-        &fixture.pool,
-        &fixture.config,
-        &purge_backup,
-        Arc::new(LocalPgBackupTools),
-    )
-    .await
-    .unwrap();
-    for checkpoint in [usize::MAX, 0, 1, 2, usize::MAX - 1] {
+    backup::create_backup(&fixture.pool, &fixture.config, &purge_backup)
+        .await
+        .unwrap();
+    for boundary in BOUNDARIES {
+        stop_after(boundary);
         assert!(
             execute(
                 &fixture.pool,
@@ -221,12 +204,11 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
                 &purge_backup,
                 "purge",
                 &purge_time,
-                &StopAfter(checkpoint)
             )
             .await
             .is_err()
         );
-        if checkpoint == 0 {
+        if boundary == Boundary::Candidate(0) {
             // A resumed purge must not report success if protected bytes have
             // disappeared from both their original and quarantine locations.
             let held = fixture.base.join("held-protected-candidate");
@@ -242,7 +224,6 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
                 &purge_backup,
                 "purge",
                 &purge_time,
-                &NoFaults,
             )
             .await
             .unwrap_err();
@@ -263,7 +244,6 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
         &purge_backup,
         "purge",
         &purge_time,
-        &NoFaults,
     )
     .await
     .unwrap();
@@ -277,7 +257,6 @@ async fn offline_gc_preserves_all_roots_and_recovers_quarantine_restore_purge() 
             &purge_backup,
             "purge",
             &purge_time,
-            &NoFaults
         )
         .await
         .unwrap()["replayed"],

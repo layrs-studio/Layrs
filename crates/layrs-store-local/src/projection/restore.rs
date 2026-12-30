@@ -1,24 +1,15 @@
 //! Explicit local restoration of selected captured leaves. Remote bases and
 //! permissions never roll back; every overwritten byte remains recoverable.
 mod engine;
-pub(super) use engine::resume_with_access;
-#[cfg(windows)]
-pub(in crate::projection) use engine::{RestoreRecoveryData, recovery_preflight};
-mod files;
 use super::*;
-use crate::secure_fs::PinnedDirectory;
-pub(in crate::projection) use engine::LocalRestorePlan;
-#[cfg_attr(not(windows), allow(unused_imports))]
-pub(in crate::projection) use engine::imported_history_preview;
+pub(super) use engine::resume_with_access;
 pub(super) use engine::verify_history;
-#[cfg(windows)]
-pub(in crate::projection) use engine::{local_history_preview, local_pending_preview};
 use layrs_core::{
     projection::EntryState,
     scm::{RepoPath, canonical_json},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{collections::BTreeMap, io::Read};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -55,10 +46,7 @@ pub struct RestoreDestination {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RestorePreview {
     pub operation_id: String,
-    /// Absent only when reading historical, unbound receipts. Such previews
-    /// cannot authorize an apply or a pending-journal replay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<RestoreDestination>,
+    pub destination: RestoreDestination,
     pub source: RestoreSource,
     pub projection_generation: u64,
     pub projection_digest: String,
@@ -100,16 +88,13 @@ impl ProjectionStore {
         source: &RestoreSource,
     ) -> Result<RestorePreview> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            access.with_content(|c, scope| database::require_mutable_with_scope(c, self, scope))?;
-            let state = database::current(&access.connection)?;
+        access.run(|c, held| {
+            database::require_mutable(c)?;
+            let state = database::current(c)?;
             if state.generation != expected_generation {
                 return Err(invalid("restore projection changed"));
             }
-            let preview =
-                access.with_content(|c, scope| preview(self, c, &state, source, Some(scope)))?;
-            access.verify()?;
-            Ok(preview)
+            preview(c, held, &state, source)
         })
     }
     pub fn apply_restore(&self, preview: &RestorePreview) -> Result<RestoreReceipt> {
@@ -121,11 +106,6 @@ impl ProjectionStore {
         faults: &dyn RestoreFaults,
     ) -> Result<RestoreReceipt> {
         engine::apply(self, preview, faults)
-    }
-    pub fn resume_restore(root: impl AsRef<Path>) -> Result<RestoreReceipt> {
-        let root = std::path::absolute(root)?;
-        let marker = format::read_marker(&root)?;
-        engine::resume(&Self { root, marker })
     }
 }
 fn digest<T: Serialize>(domain: &[u8], value: &T) -> Result<String> {
@@ -155,8 +135,8 @@ fn destination(store: &ProjectionStore) -> RestoreDestination {
     }
 }
 fn validate_destination(store: &ProjectionStore, preview: &RestorePreview) -> Result<()> {
-    if preview.destination.as_ref() != Some(&destination(store)) {
-        return Err(invalid("restore preview destination differs or is unbound"));
+    if preview.destination != destination(store) {
+        return Err(invalid("restore preview destination differs"));
     }
     Ok(())
 }
@@ -208,25 +188,18 @@ fn validate_paths(
 }
 fn targets(
     c: &Connection,
-    store: &ProjectionStore,
+    held: &format::Held,
     source: &RestoreSource,
-    scope: Option<&format::ContentScope<'_>>,
 ) -> Result<BTreeMap<RepoPath, Option<CapturedFile>>> {
-    // C14: only the local post-Ready suffix may be sourced. The immutable Ready
-    // capture, imported captures/history and remote versions stay closed.
-    let denial = scope.and_then(|scope| scope.denial_ready());
-    if let Some(ready) = &denial {
-        require_local_source(c, store, source, ready, scope)?;
-    }
     match source {
         RestoreSource::Version { version, paths } => {
-            offline::restore_targets_with_scope(c, store, version, paths, scope)
+            offline::restore_targets(c, held, version, paths)
         }
         RestoreSource::Capture { sequence, paths } => {
             if paths.is_empty() || paths.len() > 1024 {
                 return Err(invalid("restore requires1..1024 paths"));
             }
-            let patch = capture::storage::load_with_scope(c, store, *sequence, scope)?;
+            let patch = capture::storage::load(c, held, *sequence)?;
             let mut result = BTreeMap::new();
             for path in paths {
                 let change = patch
@@ -244,113 +217,21 @@ fn targets(
             Ok(result)
         }
         RestoreSource::Inverse { operation_id } => {
-            let journal = engine::history_with_scope(c, store, operation_id, scope)?
+            let journal = engine::history(c, held, operation_id)?
                 .ok_or_else(|| invalid("restore operation unknown"))?;
             Ok(journal.0.preview.before)
         }
     }
 }
-fn require_local_source(
-    c: &Connection,
-    store: &ProjectionStore,
-    source: &RestoreSource,
-    ready: &format::DenialReady,
-    scope: Option<&format::ContentScope<'_>>,
-) -> Result<()> {
-    let sequence = match source {
-        // The fixed, fully retained Ready image (discarding local work) or a
-        // post-Ready local Capture addressed as a Version (product offline route,
-        // whose digest the version resolver verifies).
-        RestoreSource::Version { version, .. } => {
-            use layrs_core::projection::ProjectionVersion;
-            let own = &store.identity().worktree_id;
-            let local = match version {
-                ProjectionVersion::Generation {
-                    worktree_id,
-                    generation,
-                    digest,
-                } => {
-                    worktree_id == own && *generation == ready.generation && *digest == ready.digest
-                }
-                ProjectionVersion::Capture {
-                    worktree_id,
-                    sequence,
-                    ..
-                } => worktree_id == own && *sequence > ready.capture_sequence,
-                ProjectionVersion::Remote { .. } => false,
-            };
-            if !local {
-                return Err(invalid(
-                    "C14 local Restore accepts only the fixed Ready version, post-Ready Capture or local inverse sources",
-                ));
-            }
-            return Ok(());
-        }
-        RestoreSource::Capture { sequence, .. } => *sequence,
-        RestoreSource::Inverse { operation_id } => {
-            engine::history_with_scope(c, store, operation_id, scope)?
-                .ok_or_else(|| invalid("restore operation unknown"))?
-                .1
-                .sequence
-        }
-    };
-    if sequence <= ready.capture_sequence {
-        return Err(invalid(
-            "C14 local Restore source precedes fixed Ready capture frontier",
-        ));
-    }
-    Ok(())
-}
-
-/// Full-checkout diff a restore's forced capture appends: snapshot order, only
-/// scanned leaves, equal targets skipped (the scan.rs change derivation).
-fn resulting_changes(
-    snapshot: &ProjectionSnapshot,
-    resulting: &BTreeMap<String, Option<CapturedFile>>,
-) -> Vec<CapturedChange> {
-    let mut changes = Vec::new();
-    for entry in &snapshot.entries {
-        let Some(actual) = resulting.get(entry.path.as_str()) else {
-            continue;
-        };
-        let expected = entry.target.as_ref().and_then(|t| match t {
-            layrs_core::scm::TreeEntryTarget::File { file_id } => Some((file_id, entry.executable)),
-            _ => None,
-        });
-        if actual.as_ref().map(|f| (&f.file_id, f.executable)) != expected {
-            changes.push(CapturedChange {
-                path: entry.path.clone(),
-                expected: expected.map(|(id, executable)| capture::CapturedTarget {
-                    file_id: id.clone(),
-                    executable,
-                }),
-                replacement: actual.clone(),
-            });
-        }
-    }
-    changes
-}
-
 fn preview(
-    store: &ProjectionStore,
     c: &Connection,
+    held: &format::Held,
     state: &VersionedProjection,
     source: &RestoreSource,
-    scope: Option<&format::ContentScope<'_>>,
 ) -> Result<RestorePreview> {
-    preview_with_changes(store, c, state, source, scope).map(|(preview, _)| preview)
-}
-
-fn preview_with_changes(
-    store: &ProjectionStore,
-    c: &Connection,
-    state: &VersionedProjection,
-    source: &RestoreSource,
-    scope: Option<&format::ContentScope<'_>>,
-) -> Result<(RestorePreview, Vec<CapturedChange>)> {
-    let after = targets(c, store, source, scope)?;
+    let after = targets(c, held, source)?;
     validate_paths(&state.snapshot, &after)?;
-    let scan = capture::scan::scan_with_scope(store, c, &state.snapshot, false, scope)?;
+    let scan = capture::scan::scan(c, held, &state.snapshot)?;
     let mut resulting = scan.files.clone();
     let mut before = BTreeMap::new();
     for (path, target) in &after {
@@ -362,34 +243,17 @@ fn preview_with_changes(
         before.insert(path.clone(), old);
         resulting.insert(path.to_string(), target.clone());
         if let Some(file) = target {
-            capture::storage::file_manifest_with_scope(c, store, file, scope)?;
+            capture::storage::file_manifest(c, held, file)?;
         }
     }
     validate_paths(&state.snapshot, &before)?;
     if before == after {
         return Err(invalid("selected capture already matches checkout"));
     }
-    // Validate the eventual patch budget before any filesystem mutation.
-    let changes = resulting_changes(&state.snapshot, &resulting);
-    let mut total = 0u64;
-    for change in &changes {
-        total = total
-            .checked_add(change.replacement.as_ref().map_or(0, |f| f.bytes))
-            .ok_or_else(|| invalid("restore size overflow"))?;
-    }
-    if changes.len() > 1024 || total > MAX_CAPTURE_BYTES {
-        return Err(invalid("restore would exceed capture budget"));
-    }
+    capture::require_budget(&state.snapshot, &resulting)?;
     let mut value = RestorePreview {
-        destination: Some(destination(store)),
-        operation_id: format!(
-            "{}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(invalid)?
-                .as_nanos(),
-            std::process::id()
-        ),
+        destination: destination(&held.store),
+        operation_id: unique_id()?,
         source: source.clone(),
         projection_generation: state.generation,
         projection_digest: state.digest.clone(),
@@ -400,5 +264,5 @@ fn preview_with_changes(
         digest: String::new(),
     };
     value.digest = preview_digest(&value)?;
-    Ok((value, changes))
+    Ok(value)
 }

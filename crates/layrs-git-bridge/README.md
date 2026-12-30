@@ -19,8 +19,11 @@ l’export peuvent laisser une destination incomplète, dont la reprise explicit
 reste disponible via CLI. Voir le [parcours utilisateur](../../docs/native-workflows.md).
 
 ```rust,ignore
-let plan = scan_git(source, GitBridgeLimits::default())?;
-// Dry-run : rapport et objets en mémoire, source inchangée.
+let plan = scan_git_selected(
+    source, &ImportSelection::AllLocalReferences, GitBridgeLimits::default(),
+)?;
+// Dry-run : rapport et métadonnées en mémoire, contenus dans un fichier privé
+// temporaire, source inchangée.
 println!("{:?}", plan.report());
 let imported = plan.install(&native_workspace)?;
 let exported = export_workspace(
@@ -60,15 +63,15 @@ Les collisions de références Git, y compris préfixes, sont refusées.
 L'export exige une destination inexistante et crée un dépôt **bare**. Le marqueur
 `layrs-export.incomplete` reste présent jusqu'à réussite de `git fsck --strict
 --full` et écriture de `layrs-export-report.json`. Un échec laisse le dossier pour
-diagnostic. `resume_export_workspace` reprend explicitement ce dossier si son
-checkpoint correspond exactement au Space, à l'Operation, à la vue et au mode
+diagnostic. `resume` (dernier argument avant le callback) reprend explicitement ce
+dossier si son checkpoint correspond exactement au Space, à l'Operation, à la vue et au mode
 actuels. Les liens/reparse points, fichiers racine étrangers et références
 inattendues ou différentes sont refusés. Les objets sont recalculés et vérifiés ;
 les références sont publiées ensemble par transaction Git avec attentes CAS.
 Cette reprise ne protège pas contre un autre processus local hostile remplaçant
 des chemins après vérification. Les hashes Git identiques ne sont pas une garantie.
 
-`scan_git_with_progress` et `export_workspace_with_progress` prennent en dernier
+`scan_git_selected_with_progress` et `export_workspace` prennent en dernier
 argument `&mut FnMut(&BridgeProgress) -> bool`. Le callback reçoit phase, nombres
 traité/total, objets, octets, durée et processus Git lancés. Retourner `false`
 annule à la prochaine frontière de progression ; cela n'interrompt pas une
@@ -90,8 +93,8 @@ ou `scan_git_selected_with_progress` avec le callback habituel. Les noms doivent
 de révision ni sélection de sous-arbre ne tronque les parents. Une branche non
 sélectionnée peut contenir des objets incompatibles sans bloquer la sélection ;
 les limites globales et le contrôle de stabilité des références restent actifs.
-Les APIs `scan_git` existantes continuent de sélectionner toutes les branches
-locales et tous les tags de commits. Des sélections successives se chevauchant
+`ImportSelection::AllLocalReferences` prend toutes les branches locales et tous
+les tags de commits. Des sélections successives se chevauchant
 ne constituent pas une synchronisation incrémentale : une collision de nom de
 Layer/Marker est refusée explicitement.
 
@@ -164,22 +167,35 @@ une erreur, mais n'est jamais repris implicitement. Pas de garantie de durabilit
 à la coupure électrique ni de plafond OS global de mémoire ; les octets lus,
 objets et en-têtes sont bornés avant leurs allocations.
 
-Limites par défaut : 10 000 commits, 100 000 objets, 100 000 entrées d'arbres,
-profondeur 64, 16 Mio par objet et 64 Mio cumulés. La provenance encodée est elle
-aussi plafonnée. Les subprocessus Git ont une échéance commune de 60 secondes
-pour chaque scan/phase d'écriture d'export ; ce n'est pas une limite OS dure de
-mémoire ni un délai global de la transaction SQLite. Le scan précharge les objets
-via `cat-file --batch`, vérifie chaque taille/type/identité SHA-1 ou SHA-256 puis
-décode les Trees binaires. Les données restent en mémoire dans les plafonds
-déclarés. L'export construit un pack Git v2 sans deltas : SHA1 locaux,
-arbres binaires triés selon l'ordre Git, compression zlib, checksum global.
+Limites par défaut, les mêmes pour l'import et l'export :
+
+| Limite | Ce qu'elle protège |
+|---|---|
+| 16 Mio par objet Git | mémoire : un seul contenu est lu à la fois |
+| 256 Mio de commits, tags et Trees ; 4 000 000 d'entrées de Trees ; 100 000 objets natifs | mémoire : les métadonnées y restent |
+| 10 000 Steps, 10 000 Layers et Markers | une publication n'en porte pas plus |
+| 64 Mio par liste ou rapport, provenance comprise | l'Operation unique qui conserve les commits bruts |
+| 4 Gio de contenus | disque : fichier privé supprimé à la fin, ou cache de scan |
+| profondeur 64 | pile |
+
+Un import compte aussi le premier Step et la première Layer du Space, qui partent
+dans la même publication : il prend 9 999 commits et 9 999 références.
+
+Les objets lus passent un par un dans un seul `git cat-file --batch`, et Layrs
+vérifie taille, type et identité SHA-1 ou SHA-256. Un refus nomme la limite et ne
+change rien au Store. Les subprocessus Git ont une
+échéance commune de 60 secondes, conversion comprise, pour chaque scan/phase
+d'écriture d'export ; ce n'est pas une limite OS dure de mémoire ni un délai
+global de la transaction SQLite.
+
+L'export construit un pack Git v2 sans deltas : SHA1
+locaux, arbres binaires triés selon l'ordre Git, compression zlib, checksum global.
 Un seul `index-pack --stdin --strict` installe les objets ; son checksum est
 comparé au pack préparé avant la publication atomique des références et le
 fsck final. Le pont n'écrit jamais directement dans la base d'objets Git.
-Les buffers commit/tag/pack sont bornés avant croissance et le pack passe
-au thread stdin sans copie supplémentaire. Les plafonds de contenu brut et
-de pack encodé sont chacun `max_total_bytes` ; leur mémoire s'ajoute aux
-objets natifs chargés et au processus Git, sans garantie de mémoire OS globale.
+Le pack s'écrit dans un fichier privé, que Git lit directement comme son entrée.
+Un contenu n'est en mémoire que le temps d'écrire son blob ; les métadonnées
+natives y restent, sans garantie de mémoire OS globale.
 
 Validation : `cargo test -p layrs-git-bridge` utilise de vrais dépôts Git locaux
 et des bases natives SQLite, vérifie bytes/modes/parents/références/provenance,
@@ -189,9 +205,8 @@ temporaire, importe puis réexporte le dépôt. `LAYRS_GIT_PILOT_SOURCE` ajoute 
 lecture seule du dépôt choisi ; `LAYRS_BRIDGE_MEASURE_PATH` reçoit le rapport JSON.
 `LAYRS_BRIDGE_KEEP_FIXTURE=1` conserve explicitement la fixture de cette recette
 et affiche son chemin, pour répéter seulement l'export sans réimporter.
-Lancer explicitement avec `-- --ignored --nocapture`. Mesures et limites observées
-sont consignées dans `docs/plans/pme/journal/T7.md` ; aucun engagement de performance
-n'en découle. Le pic mémoire Windows mesure seulement le processus Rust de test,
+Lancer explicitement avec `-- --ignored --nocapture`. Ses mesures n'engagent pas
+de performance. Le pic mémoire Windows mesure seulement le processus Rust de test,
 pas les sous-processus Git ni une limite globale de mémoire.
 
 Références du prototype : [git-cat-file](https://git-scm.com/docs/git-cat-file),

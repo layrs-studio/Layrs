@@ -2,6 +2,7 @@
 /target/
 **/target/
 /apps/studio-desktop/src-tauri/resources/layrs-lens-worker.exe
+/apps/studio-desktop/src-tauri/gen/schemas/
 
 # JavaScript and TypeScript
 /node_modules/

@@ -202,7 +202,7 @@ impl PgCollaborationStore {
         .bind(context_id)
         .fetch_all(self.repository.pool())
         .await
-        .map_err(pg_error)
+        .map_err(V3StoreError::from)
     }
 
     /// The `space.bootstrap` decision for one candidate. `None` when the Space

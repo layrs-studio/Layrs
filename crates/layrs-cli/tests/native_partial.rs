@@ -1,5 +1,9 @@
-//! Black-box format3 CLI routing and recovery. Remote parsing deliberately uses
-//! an invalid HTTP origin: these cases make no network or credential-store calls.
+//! Black-box CLI routing and recovery in a partial checkout. Remote parsing
+//! deliberately uses an invalid HTTP origin: these cases make no network or
+//! credential-store calls.
+mod command;
+
+use command::*;
 use layrs_core::{
     projection::{
         EntryState, PathSemantics, ProjectionEntry, ProjectionSelection, ProjectionSnapshot,
@@ -15,15 +19,14 @@ use serde_json::{Value, json};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
-    time::{SystemTime, UNIX_EPOCH},
+    process::ExitStatus,
 };
 
 #[path = "partial/recovery_binding.rs"]
 mod recovery_binding;
 
 struct Fixture {
-    outer: PathBuf,
+    outer: TempDir,
     root: PathBuf,
 }
 impl Fixture {
@@ -31,18 +34,9 @@ impl Fixture {
         Self::with_selection(ProjectionSelection::All)
     }
     fn with_selection(selection: ProjectionSelection) -> (Self, ProjectionStore) {
-        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let outer = std::env::temp_dir().join(format!(
-            "layrs-cli-partial-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let outer = TempDir::new("cli-partial");
         let root = outer.join("project");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&root).unwrap();
         let identity = ProjectionIdentity {
             store_id: StoreId::parse("store:cli-partial").unwrap(),
             worktree_id: WorktreeId::parse("worktree:cli-partial").unwrap(),
@@ -90,40 +84,14 @@ impl Fixture {
         self.run_with_status(args, success).0
     }
     fn run_with_status(&self, args: &[&str], success: bool) -> (Value, ExitStatus) {
-        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(&self.root)
-            .arg("--json")
-            .args(args)
-            .env_remove("LAYRS_SERVER_ENDPOINT")
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.success(),
-            success,
-            "{args:?}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(result["ok"], success);
-        (result, output.status)
+        let mut command = layrs(&self.root, args);
+        envelope(command.env_remove("LAYRS_SERVER_ENDPOINT"), success)
     }
     fn document(&self, name: &str, value: &Value) -> PathBuf {
         let path = self.outer.join(name);
         fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
         path
     }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.outer.parent() == Some(std::env::temp_dir().as_path())
-        {
-            fs::remove_dir_all(&self.outer).unwrap();
-        }
-    }
-}
-fn text(path: &Path) -> &str {
-    path.to_str().unwrap()
 }
 
 #[test]
@@ -140,7 +108,7 @@ fn partial_status_reports_persisted_selection_without_materializing_unselected_c
         status["data"]["selection"],
         serde_json::to_value(&selection).unwrap()
     );
-    assert_eq!(store.selection().unwrap(), selection);
+    assert_eq!(store.state_with_selection().unwrap().1, selection);
     assert!(!f.root.join("private.txt").exists());
     assert_eq!(store.state().unwrap().generation, 1);
 }
@@ -274,8 +242,23 @@ fn partial_cli_status_capture_history_and_fsck_preserve_remote_base() {
     f.run(&["partial", "capture", "0"], false);
     f.run(&["partial", "capture", "invalid"], false);
     f.run(&["partial", "history", "invalid"], false);
-    f.run(&["status"], false); // Format3 never enters the complete Workspace.
+    f.run(&["status"], false); // Never opened as a complete Workspace.
     assert!(!f.root.join("private.txt").exists());
+}
+
+#[test]
+fn an_unknown_partial_command_names_every_form() {
+    let (f, _store) = Fixture::new();
+    let refused = f.run(&["partial", "resume"], false).to_string();
+    for form in [
+        "fsck",
+        "history",
+        "rebase-draft",
+        "offline",
+        "resume-rebase",
+    ] {
+        assert!(refused.contains(form), "{form}: {refused}");
+    }
 }
 
 #[test]

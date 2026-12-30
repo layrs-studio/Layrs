@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { ArrowLeft, Camera, GitMerge, History, Monitor } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState } from "../components/Feedback";
 import { SelectField, TextField } from "../components/Field";
+import { When } from "../components/RelativeTime";
+import { RowGroups } from "../components/RowGroups";
 import { formatDateTime } from "../foundation/format";
+import { useStableCallback } from "../foundation/useStableCallback";
 import { ComparePanel } from "./ComparePanel";
 import {
   captureNames,
@@ -16,19 +19,20 @@ import {
   personInSentence,
   type HistoryFilters,
 } from "./model";
-import { CollabError, DelayedRows, TechnicalDetails, When } from "./parts";
+import { CollabError, DelayedRows, TechnicalDetails } from "./parts";
 import type { CollabTransport, HistoryObservation, HistoryPageData, HistoryStep, PeopleDirectory, ProjectReferences } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 
 const PAGE_SIZE = 30;
 const OTHER = "__other";
+const none: HistoryObservation[] = [];
 
 function defaultAnchor(references: ProjectReferences) {
   return references.layers.find((layer) => layer.heads.length)?.heads[0] ?? "";
 }
 
 /**
- * P07 — published captures and their observations. Receipt by the server and
+ * Published captures and their observations. Receipt by the server and
  * dates declared by a client stay distinct; unknown authors stay unknown.
  * Filters live with the caller (e.g. in the URL) so they survive a detail visit.
  */
@@ -107,7 +111,10 @@ export function ProjectHistory({
         });
         if (!alive()) return;
         setPage(result);
-        setSteps((current) => [...current, ...result.steps.filter((step) => !current.some((known) => known.stepId === step.stepId))]);
+        setSteps((current) => {
+          const known = new Set(current.map((step) => step.stepId));
+          return [...current, ...result.steps.filter((step) => !known.has(step.stepId))];
+        });
         setObservations((current) => ({ ...current, ...(result.observations ?? {}) }));
       },
       setError,
@@ -121,6 +128,11 @@ export function ProjectHistory({
     setAttempt((value) => value + 1);
   }
 
+  const open = useStableCallback(onOpenCapture);
+  const row = useCallback(
+    (step: HistoryStep) => <HistoryRow key={step.stepId} step={step} references={references} people={people} observations={observations[step.stepId] ?? none} onOpen={open} />,
+    [observations, references, people, open],
+  );
   const loading = tasks.isBusy("history");
   const forbidden = error ? explainCollabError(error).forbidden : false;
 
@@ -218,9 +230,7 @@ export function ProjectHistory({
           </p>
           {steps.length ? (
             <ol className="collab-timeline" aria-label="Captures publiées">
-              {steps.map((step) => (
-                <HistoryRow key={step.stepId} step={step} references={references} people={people} observations={observations[step.stepId] ?? []} onOpen={() => onOpenCapture(step.stepId)} />
-              ))}
+              <RowGroups items={steps} row={row} />
             </ol>
           ) : (
             <EmptyState compact icon={<History size={20} />} title="Aucune capture ne correspond">
@@ -272,7 +282,7 @@ function Provenance({ observations, people }: { observations: HistoryObservation
   );
 }
 
-function HistoryRow({
+const HistoryRow = memo(function HistoryRow({
   step,
   references,
   people,
@@ -283,7 +293,7 @@ function HistoryRow({
   references: ProjectReferences;
   people?: PeopleDirectory;
   observations: HistoryObservation[];
-  onOpen: () => void;
+  onOpen: (stepId: string) => void;
 }) {
   const names = captureNames(step.stepId, references);
   const admission = observations.find((item) => item.provenance === "server_admission") ?? observations[0];
@@ -294,7 +304,7 @@ function HistoryRow({
       </span>
       <div className="collab-timeline__body">
         <div className="collab-timeline__head">
-          <button type="button" className="collab-link collab-timeline__title" onClick={onOpen}>
+          <button type="button" className="collab-link collab-timeline__title" onClick={() => onOpen(step.stepId)}>
             {names[0] ?? (admission ? `Capture reçue le ${formatDateTime(admission.receivedAt)}` : "Capture publiée")}
           </button>
           {names.slice(1).map((name) => (
@@ -315,10 +325,10 @@ function HistoryRow({
       </div>
     </li>
   );
-}
+});
 
 /**
- * P08 on the Web — read-only summary and comparison of one capture. Restoring
+ * On the Web: read-only summary and comparison of one capture. Restoring
  * or rewriting a local folder is a Desktop action and is not simulated here.
  */
 export function CaptureDetail({

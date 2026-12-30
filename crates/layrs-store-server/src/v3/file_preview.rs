@@ -41,28 +41,13 @@ impl PgV3Repository {
         let Some(TreeEntryTarget::File { file_id }) = &entry.target.0 else {
             return Err(V3StoreError::NotFound);
         };
-        let source = PgSource {
-            repo: self,
-            principal,
-            authority,
-        };
+        let source = PgSource::new(self, principal, authority);
         let mut reader = Reader::new(&source, &authority.space_id);
         let bytes = match reader.file_bounded(file_id, 1024 * 1024).await {
             Ok(bytes) => Some(bytes),
             Err(V3StoreError::LimitExceeded { .. }) => None,
             Err(error) => return Err(error),
         };
-        // Recheck account, membership and policy while holding the same locks as writes.
-        let mut tx = self.pool().begin().await.map_err(pg_error)?;
-        super::super::transaction_store::lock_identity(&mut tx, principal, &authority.space_id)
-            .await?;
-        let row = sqlx::query("SELECT current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR SHARE")
-            .bind(authority.space_id.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
         let final_access = self
             .projection_access(principal, authority, access_request)
             .await?;
@@ -73,7 +58,6 @@ impl PgV3Repository {
         {
             return Err(V3StoreError::InvalidCapability);
         }
-        tx.commit().await.map_err(pg_error)?;
         let text = bytes.and_then(|bytes| {
             if bytes.contains(&0) {
                 None

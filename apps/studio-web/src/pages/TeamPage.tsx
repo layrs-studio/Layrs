@@ -9,7 +9,7 @@ const tabs: { id: Tab; label: string }[] = [
   { id: "teams", label: "Équipes" },
 ];
 
-/** P15 · Équipe et accès : personnes. Sub-views are routes: /team, /team/invitations, /team/teams. */
+/** Équipe et accès : personnes. Sub-views are routes: /team, /team/invitations, /team/teams. */
 export function TeamPage({ section }: { section?: string }) {
   const context = useTeamContext();
   const tab: Tab = section === "invitations" || section === "teams" ? section : "members";

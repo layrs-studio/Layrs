@@ -93,27 +93,50 @@ impl PgCollaborationStore {
         }
         let access = SpaceAccess::from_open_decision(&open);
         let full = full_access(&open);
-        let granted = |action| async move {
-            self.decide(principal, authority, action)
-                .await
-                .map(|decision| decision.allowed)
+        let actions = [
+            V3Action::ApplyTransaction,
+            V3Action::AdministerPolicy,
+            V3Action::ReadProjection,
+            V3Action::ReadReviews,
+            V3Action::WriteReviews,
+            V3Action::ApproveReview,
+            V3Action::ScopedReviewRead,
+            V3Action::ScopedReviewWrite,
+            V3Action::ScopedReviewApprove,
+            V3Action::ReadReleases,
+            V3Action::PublishRelease,
+            V3Action::RevokeRelease,
+            V3Action::RunProof,
+        ];
+        let checks = actions.map(|action| authority.check(principal, action));
+        let decisions = self.repository.authorizer().authorize_all(&checks).await?;
+        let [
+            apply_changes,
+            administer,
+            browse_files,
+            read_reviews,
+            propose_reviews,
+            decide_reviews,
+            read_scoped_reviews,
+            propose_scoped_reviews,
+            decide_scoped_reviews,
+            read_releases,
+            publish_releases,
+            revoke_releases,
+            run_proofs,
+        ] = decisions.as_slice()
+        else {
+            return Err(V3StoreError::InvalidCapability);
         };
-        let whole = |action| async move {
-            self.decide(principal, authority, action)
-                .await
-                .map(|decision| full_access(&decision))
-        };
-        let apply_changes = whole(V3Action::ApplyTransaction).await?;
-        let administer = whole(V3Action::AdministerPolicy).await?;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let (apply_changes, administer) = (full_access(apply_changes), full_access(administer));
+        let mut tx = self.repository.pool().begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         let human = human_principal(&mut *tx, principal).await?;
         let service = service_principal(&mut *tx, principal).await?;
         let context = sqlx::query("SELECT w.workspace_id,COALESCE(c.kind,'organisation') AS kind FROM spaces s JOIN workspaces w USING(workspace_id) LEFT JOIN layrs_collaboration.workspace_contexts c USING(workspace_id) WHERE s.space_id=$1")
-            .bind(space.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).fetch_one(&mut *tx).await?;
         let context_id: String = context.get("workspace_id");
         let context_kind: String = context.get("kind");
         let administrator =
@@ -126,30 +149,30 @@ impl PgCollaborationStore {
                 &authority.policy_set_id,
             )
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         let capabilities = SpaceCapabilityFlags {
             open: true,
-            browse_files: granted(V3Action::ReadProjection).await?,
+            browse_files: browse_files.allowed,
             apply_changes,
-            read_reviews: whole(V3Action::ReadReviews).await?,
-            propose_reviews: whole(V3Action::WriteReviews).await?,
-            decide_reviews: human && whole(V3Action::ApproveReview).await?,
+            read_reviews: full_access(read_reviews),
+            propose_reviews: full_access(propose_reviews),
+            decide_reviews: human && full_access(decide_reviews),
             integrate_reviews: apply_changes,
-            read_scoped_reviews: granted(V3Action::ScopedReviewRead).await?,
-            propose_scoped_reviews: granted(V3Action::ScopedReviewWrite).await?,
-            decide_scoped_reviews: human && granted(V3Action::ScopedReviewApprove).await?,
-            integrate_scoped_reviews: granted(V3Action::ScopedReviewWrite).await?,
+            read_scoped_reviews: read_scoped_reviews.allowed,
+            propose_scoped_reviews: propose_scoped_reviews.allowed,
+            decide_scoped_reviews: human && decide_scoped_reviews.allowed,
+            integrate_scoped_reviews: propose_scoped_reviews.allowed,
             manage_members: managed && context_kind != "personal",
             manage_teams: managed && context_kind != "personal",
             manage_invitations: managed && context_kind != "personal",
             manage_policy: administrator,
             manage_webhooks: administer,
             configure_protection: administer,
-            read_releases: whole(V3Action::ReadReleases).await?,
-            publish_releases: whole(V3Action::PublishRelease).await?,
-            revoke_releases: whole(V3Action::RevokeRelease).await?,
+            read_releases: full_access(read_releases),
+            publish_releases: full_access(publish_releases),
+            revoke_releases: full_access(revoke_releases),
             read_runs: full,
-            run_proofs: service && whole(V3Action::RunProof).await?,
+            run_proofs: service && full_access(run_proofs),
         };
         Ok(SpaceCapabilities {
             schema_version: "layrs.space-capabilities.v1",

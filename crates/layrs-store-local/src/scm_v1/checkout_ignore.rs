@@ -1,6 +1,9 @@
 //! Bounded root .layrsignore: ordered globs, ** directories and ! exceptions.
 use crate::secure_fs::PinnedDirectory;
 use std::io::{self, Read};
+
+const MAX_BYTES: usize = 64 * 1024;
+
 #[derive(Default, Clone, Debug)]
 pub struct IgnoreRules {
     rules: Vec<Rule>,
@@ -21,15 +24,14 @@ impl IgnoreRules {
             Err(e) => return Err(e),
         };
         let mut bytes = vec![];
-        file.file().take(65537).read_to_end(&mut bytes)?;
-        if bytes.len() > 65536 {
-            return Err(invalid(".layrsignore exceeds 64 KiB"));
-        }
-        Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid(".layrsignore must be UTF-8"))?)
+        file.file()
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Self::parse_bytes(&bytes)
     }
     /// The same rules from a `.layrsignore` file's bytes (at most 64 KiB).
     pub fn parse_bytes(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() > 65536 {
+        if bytes.len() > MAX_BYTES {
             return Err(invalid(".layrsignore exceeds 64 KiB"));
         }
         Self::parse(std::str::from_utf8(bytes).map_err(|_| invalid(".layrsignore must be UTF-8"))?)
@@ -130,13 +132,14 @@ fn glob(pattern: &str, value: &str) -> bool {
     let v: Vec<_> = value.chars().collect();
     let (mut i, mut j, mut star, mut retry) = (0, 0, None, 0);
     while j < v.len() {
-        if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
-            i += 1;
-            j += 1;
-        } else if i < p.len() && p[i] == '*' {
+        // The star first: a name may hold one.
+        if i < p.len() && p[i] == '*' {
             star = Some(i);
             i += 1;
             retry = j;
+        } else if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
+            i += 1;
+            j += 1;
         } else if let Some(s) = star {
             retry += 1;
             j = retry;
@@ -162,6 +165,7 @@ mod tests {
         for p in [
             "a/node_modules/x",
             "x.tmp",
+            "*x.tmp",
             "root-only/a",
             "logs/cache1.bin",
             "logs/a/b/cache2.bin",

@@ -9,6 +9,7 @@ version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+sha2 = "0.10"
 serde.workspace = true
 
 [dev-dependencies]

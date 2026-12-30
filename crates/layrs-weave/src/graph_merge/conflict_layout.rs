@@ -5,6 +5,12 @@ impl PlannedConflict {
         self.0["placements"].as_array().unwrap().len() > 1
     }
 
+    /// Whether a server takes this Conflict only with the receipt of the Weave
+    /// that made it, or from a parent Step that holds it.
+    pub fn needs_receipt(&self) -> bool {
+        !self.0["lensPin"].is_null() || self.is_multi_placement()
+    }
+
     /// Tree occurrences occupy the outermost declared paths. Descendant
     /// placements are masked by an ancestor Conflict entry and remain explicit
     /// values in its canonical document, not independent resolvable entries.
@@ -28,23 +34,10 @@ impl PlannedConflict {
             .collect())
     }
 
-    /// Required after loading the complete origin Step/Tree closure. Replaying
-    /// the exact analysis binds every rename placement to its real source tree.
-    pub fn validate_rename_context(
-        &self,
-        objects: &MergeObjects,
-        limits: GraphMergeLimits,
-    ) -> MergeResult<()> {
-        if self.is_multi_placement() {
-            renames::parse_shape(&self.0)?.validate_trees(objects, limits)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn placed_entries(
         &self,
         role: &str,
-    ) -> MergeResult<Vec<(StepId, RepoPath, Option<TreeEntry>)>> {
+    ) -> MergeResult<Vec<(RepoPath, Option<TreeEntry>)>> {
         let placements: BTreeMap<_, _> = self.0["placements"]
             .as_array()
             .unwrap()
@@ -58,14 +51,11 @@ impl PlannedConflict {
             .collect();
         let mut output = vec![];
         for term in self.0[role].as_array().unwrap() {
-            let step =
-                StepId::parse(term["provenance"]["stepId"].as_str().unwrap()).map_err(invalid)?;
             for placed in term["values"].as_array().unwrap() {
                 let path = placements[placed["placementId"].as_str().unwrap()];
                 let name =
                     RepoPathComponent::parse(path.rsplit('/').next().unwrap()).map_err(invalid)?;
                 output.push((
-                    step.clone(),
                     RepoPath::parse(path).map_err(invalid)?,
                     structural::value_entry(&placed["value"], &name)?,
                 ));
@@ -146,15 +136,15 @@ fn validate_root(
             if *paths > limits.max_input_paths {
                 return Err(GraphMergeError::Limit("conflict occurrences"));
             }
-            let path = joined(&prefix, entry.name().as_str());
+            let path = || joined(&prefix, entry.name().as_str());
             if let Some(id) = entry.target().tree_id() {
-                pending.push((id.clone(), path.clone(), depth + 1));
+                pending.push((id.clone(), path(), depth + 1));
             }
             if let Some(id) = entry.target().conflict_id() {
                 found
                     .entry(id.clone())
                     .or_default()
-                    .insert(RepoPath::parse(path).map_err(invalid)?);
+                    .insert(RepoPath::parse(path()).map_err(invalid)?);
             }
         }
     }

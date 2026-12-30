@@ -1,14 +1,16 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, NativeScmReader, NativeScmRepository};
-use std::{fs, path::PathBuf};
+use std::fs;
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("layrs-rewrite-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
+        let root = TempDir::best_effort("rewrite");
         fs::write(root.join("code.ts"), b"a\nb\nc\n").unwrap();
         Self(root)
     }
@@ -17,13 +19,6 @@ impl Fixture {
     }
     fn text(&self, bytes: &[u8]) {
         fs::write(self.0.join("code.ts"), bytes).unwrap();
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 }
 fn head(workspace: &NativeWorkspace) -> StepId {
@@ -123,10 +118,8 @@ fn replay_changes_only_selected_delta_records_map_and_keeps_honest_parent() {
     assert_eq!(head(&workspace), rewritten);
 }
 
-/// A revert back to content the Space holds stores no second form of it
-/// (council s16 r2): one manifest per File in a compact Store (formats 6
-/// and 7). Format 5 proves no closure by admission bits and may keep the
-/// rebuilt manifest as before.
+/// A revert back to content the Space holds stores no second form of it: one
+/// manifest per File.
 #[test]
 fn a_revert_to_existing_content_stores_no_second_form() {
     let fixture = Fixture::new();
@@ -145,15 +138,10 @@ fn a_revert_to_existing_content_stores_no_second_form() {
     );
     let store = scm_v1::open(workspace.store_root()).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
-    let compact = store.format_version() >= scm_v1::COMPACT_FORMAT_VERSION;
     for content in [&b"first content\n"[..], b"second content\n"] {
         let file = FileId::from_bytes(content);
         let forms = reader.file_manifest_ids_metadata(&file).unwrap().len();
-        if compact {
-            assert_eq!(forms, 1, "{file}");
-        } else {
-            assert!((1..=2).contains(&forms), "{file}: {forms}");
-        }
+        assert_eq!(forms, 1, "{file}");
     }
 }
 
@@ -205,6 +193,23 @@ fn squash_preserves_named_points_old_history_and_can_be_undone_after_restart() {
     assert_eq!(head(&reopened), second);
     reopened.redo(None).unwrap();
     assert_eq!(head(&reopened), result);
+}
+
+#[test]
+fn a_squash_reads_no_folder_so_none_is_too_deep_for_it() {
+    let fixture = Fixture::new();
+    let deep = fixture.0.join(vec!["d"; 80].join("/"));
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("leaf.txt"), b"unchanged").unwrap();
+    let workspace = fixture.workspace();
+    fixture.text(b"first");
+    workspace.capture().unwrap();
+    let first = head(&workspace);
+    fixture.text(b"second");
+    workspace.capture().unwrap();
+    let plan = workspace.prepare_squash(&first).unwrap();
+    workspace.apply_rewrite(&plan).unwrap();
+    assert!(!workspace.is_dirty().unwrap());
 }
 
 #[test]

@@ -81,6 +81,8 @@ impl NativeRemote {
             if steps.contains_key(&anchor) {
                 continue;
             }
+            // The rest of its history is known once every parent is.
+            let mut missing = BTreeSet::from([anchor.clone()]);
             let mut cursor = None;
             let mut cursors = BTreeSet::new();
             loop {
@@ -102,6 +104,9 @@ impl NativeRemote {
                     if bytes > 64 * 1024 * 1024 {
                         return Err(invalid("choose graph byte limit exceeded"));
                     }
+                    missing.remove(step.id());
+                    let parents = step.parent_step_ids().iter();
+                    missing.extend(parents.filter(|id| !steps.contains_key(*id)).cloned());
                     if let Some(old) = steps.insert(step.id().clone(), step.clone()) {
                         if old != step {
                             return Err(invalid("inconsistent immutable Step"));
@@ -110,6 +115,9 @@ impl NativeRemote {
                     if steps.len() > 100_000 {
                         return Err(invalid("choose graph node limit exceeded"));
                     }
+                }
+                if missing.is_empty() {
+                    break;
                 }
                 match page.next {
                     None => break,
@@ -125,8 +133,7 @@ impl NativeRemote {
         let graph = StepDag::from_steps(steps.values())
             .map_err(|_| invalid("choose history closure incomplete"))?;
         let chosen = normalize_heads(&graph, &requested.into_iter().collect::<Vec<_>>())
-            .map_err(|_| invalid("invalid chosen heads"))?
-            .into_vec();
+            .map_err(|_| invalid("invalid chosen heads"))?;
         let discarded = previous
             .iter()
             .filter(|old| {
@@ -164,20 +171,7 @@ impl NativeRemote {
                 "choose preview belongs to another account or origin",
             ));
         }
-        let receipt: SyncTransactionReceipt = self.post(
-            &format!("v3/spaces/{}/transactions", preview.space_id),
-            &preview.request,
-        )?;
-        receipt
-            .validate_v3()
-            .map_err(|_| invalid("invalid choose receipt"))?;
-        if receipt.space_id != preview.space_id
-            || receipt.client_id != preview.request.client_id
-            || receipt.request_digest != preview.request.request_digest
-            || receipt.idempotency_key != preview.request.idempotency_key
-        {
-            return Err(invalid("choose receipt request binding mismatch"));
-        }
+        let receipt = self.transact(&preview.request)?;
         if receipt.status == ReceiptStatus::Applied {
             let result = receipt
                 .view_result
@@ -236,7 +230,7 @@ fn build(
             .map_err(|_| invalid("invalid clock"))?,
     )
     .map_err(|_| invalid("invalid timestamp"))?;
-    let mut product = ProductEnvelope::Decision {
+    let product = ProductEnvelope::Decision {
         product_id: decision.clone(),
         product_object_id: ObjectId::parse(format!("blake3:{}", "0".repeat(64))).unwrap(),
         depends_on_step_ids: chosen
@@ -258,16 +252,10 @@ fn build(
             decided_by: identity.actor_id.clone(),
             decided_at: timestamp,
         },
-    };
-    let object = product
-        .computed_object_id()
-        .map_err(|_| invalid("invalid Decision identity"))?;
-    if let ProductEnvelope::Decision {
-        product_object_id, ..
-    } = &mut product
-    {
-        *product_object_id = object.clone();
     }
+    .identified()
+    .map_err(|_| invalid("invalid Decision identity"))?;
+    let object = product.object_id().clone();
     let mut heads = bootstrap
         .current_repository_view
         .record

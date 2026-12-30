@@ -1,6 +1,7 @@
 //! Opt-in real TLS volume measurement; all paths belong to the disposable fixture.
+use crate::endpoint::applied;
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
-use layrs_sync::v3::{LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::LayerMutationMode;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -109,15 +110,9 @@ pub fn run(remote: &NativeRemote, root: &Path) {
             );
             let began = Instant::now();
             let project = remote
-                .provision(&workspace, &format!("volume-{count}"), "project")
+                .provision(&workspace, &format!("volume-{count}"), "project", None)
                 .unwrap();
-            assert_eq!(
-                remote
-                    .publish(&workspace, LayerMutationMode::Advance)
-                    .unwrap()
-                    .status,
-                ReceiptStatus::Applied
-            );
+            applied(remote.publish(&workspace, LayerMutationMode::Advance));
             stage(
                 &mut output,
                 &mut report,
@@ -167,13 +162,7 @@ pub fn run(remote: &NativeRemote, root: &Path) {
             .unwrap();
             let began = Instant::now();
             workspace.capture().unwrap();
-            assert_eq!(
-                remote
-                    .publish(&workspace, LayerMutationMode::Advance)
-                    .unwrap()
-                    .status,
-                ReceiptStatus::Applied
-            );
+            applied(remote.publish(&workspace, LayerMutationMode::Advance));
             stage(
                 &mut output,
                 &mut report,

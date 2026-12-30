@@ -117,15 +117,12 @@ fn restore_artifacts_are_bounded_typed_digest_pinned_and_never_overwritten() {
         if let Some(destination) = destination {
             unbound["destination"] = destination;
         }
-        // Legacy history remains deserializable, but cannot be exported or applied as approval.
-        let typed: layrs_store_local::projection::RestorePreview =
-            serde_json::from_value(unbound.clone()).unwrap();
-        assert!(typed.destination.is_none());
         fs::write(&artifact, unbound.to_string()).unwrap();
         assert!(
             restore::read_preview(&artifact, &digest)
                 .unwrap_err()
                 .message
+                .to_lowercase()
                 .contains("destination")
         );
         let rejected = f.0.join("unbound.json");

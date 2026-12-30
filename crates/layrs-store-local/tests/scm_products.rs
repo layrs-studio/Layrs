@@ -2,34 +2,15 @@ use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::*;
 use layrs_sync::v3::{Nullable, ProductEnvelope};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "layrs-products-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::SeqCst)
-        ));
-        fs::create_dir(&root).unwrap();
-        drop(init(&root, StoreId::parse("store:products").unwrap()).unwrap());
-        Self(root)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+use std::{fs, sync::Arc};
+
+mod common;
+use common::{FailAt, TestRoot};
+
+fn store() -> TestRoot {
+    let root = TestRoot::created("store");
+    drop(init(&root.0, StoreId::parse("store:products").unwrap()).unwrap());
+    root
 }
 fn timestamp() -> Timestamp {
     Timestamp::parse("2026-09-20T12:00:00Z").unwrap()
@@ -84,20 +65,10 @@ fn batch(product: CanonicalProduct) -> WriteBatch {
     )
     .unwrap()
 }
-struct Fault(RepositoryFaultPoint);
-impl RepositoryFaultInjector for Fault {
-    fn check(&self, point: RepositoryFaultPoint) -> std::result::Result<(), String> {
-        if point == self.0 {
-            Err("injected Product transaction fault".into())
-        } else {
-            Ok(())
-        }
-    }
-}
 
 #[test]
 fn product_is_canonical_cas_admitted_replayable_and_retained_by_fsck() {
-    let fixture = Fixture::new();
+    let fixture = store();
     let product = product();
     let batch = batch(product.clone());
     let mut repository = NativeScmRepository::new(&fixture.0);
@@ -114,7 +85,7 @@ fn product_is_canonical_cas_admitted_replayable_and_retained_by_fsck() {
     );
     let report = fsck_existing(&fixture.0, FsckOptions::default()).unwrap();
     assert!(report.is_clean(), "{report:?}");
-    assert_eq!(report.gc_reachability().reachable_objects, 1);
+    assert_eq!(report.gc_reachability.reachable_objects, 1);
 }
 
 #[test]
@@ -125,11 +96,11 @@ fn product_metadata_rolls_back_and_commit_response_loss_replays_exactly() {
         RepositoryFaultPoint::AfterReceiptBeforeCommit,
         RepositoryFaultPoint::AfterCommit,
     ] {
-        let fixture = Fixture::new();
+        let fixture = store();
         let product = product();
         let batch = batch(product.clone());
         let mut repository =
-            NativeScmRepository::with_fault_injector(&fixture.0, Arc::new(Fault(point)));
+            NativeScmRepository::with_fault_injector(&fixture.0, Arc::new(FailAt::always(point)));
         assert!(repository.apply_batch(&batch).is_err());
         let mut reopened = NativeScmRepository::new(&fixture.0);
         let committed = point == RepositoryFaultPoint::AfterCommit;
@@ -162,7 +133,7 @@ fn product_rejects_noncanonical_bytes_and_wrong_identity() {
 
 #[test]
 fn previous_native_version_is_refused_without_mutation() {
-    let fixture = Fixture::new();
+    let fixture = store();
     let marker = fixture.0.join(FORMAT_FILE_NAME);
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
     value["formatVersion"] = 1.into();
@@ -175,7 +146,7 @@ fn previous_native_version_is_refused_without_mutation() {
 
 #[test]
 fn product_admission_cannot_cross_spaces() {
-    let fixture = Fixture::new();
+    let fixture = store();
     let product = product();
     let other = Space::new(
         SpaceId::parse("space:other").unwrap(),

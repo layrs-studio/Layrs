@@ -4,7 +4,9 @@ use super::*;
 fn history_is_paginated_and_fsck_checks_old_snapshots_and_captured_bytes() {
     let fixture = Fixture::new();
     let (initial, target) = hydration();
-    let store = ProjectionStore::create(&fixture.0, identity(), initial).unwrap();
+    let store =
+        ProjectionStore::create_selected(&fixture.0, identity(), initial, ProjectionSelection::All)
+            .unwrap();
     let installed = store.install_projection(0, &target, &mut provide).unwrap();
     for value in [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
         fs::write(fixture.0.join("a.txt"), value).unwrap();
@@ -40,17 +42,25 @@ fn history_is_paginated_and_fsck_checks_old_snapshots_and_captured_bytes() {
 }
 
 #[test]
-fn fsck_detects_unreferenced_corrupt_capture_blobs() {
+fn fsck_detects_unreferenced_corrupt_capture_chunks() {
     let fixture = Fixture::new();
-    let store = ProjectionStore::create(&fixture.0, identity(), snapshot()).unwrap();
+    let store = ProjectionStore::create_selected(
+        &fixture.0,
+        identity(),
+        snapshot(),
+        ProjectionSelection::All,
+    )
+    .unwrap();
+    let chunk = layrs_core::scm::Chunk::new(b"different".to_vec()).unwrap();
     let access = format::access(&store, SessionMode::Exclusive).unwrap();
     access
         .connection
         .execute(
-            "INSERT INTO projection_capture_files VALUES(?1,?2)",
+            "INSERT INTO projection_capture_chunks VALUES(?1,0,?2,?3)",
             rusqlite::params![
                 FileId::from_bytes(b"expected").as_str(),
-                b"different".as_slice()
+                chunk.id().as_str(),
+                chunk.bytes()
             ],
         )
         .unwrap();

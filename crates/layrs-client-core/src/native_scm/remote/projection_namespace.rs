@@ -1,4 +1,5 @@
 //! Namespace preparations remain anchored to a complete remote Step and local generation.
+use super::projection::*;
 use super::*;
 use layrs_core::projection::EntryState;
 use layrs_store_local::projection::{
@@ -62,9 +63,6 @@ impl NativeProjectionNamespaceMutation {
 }
 fn invalid(message: &'static str) -> NativeRemoteError {
     NativeRemoteError::Invalid(message)
-}
-fn local(error: impl std::fmt::Display) -> NativeRemoteError {
-    NativeRemoteError::Io(std::io::Error::other(error.to_string()))
 }
 fn check_local(
     state: &VersionedProjection,
@@ -191,12 +189,11 @@ impl NativeRemote {
         {
             return Err(invalid("namespace preview identity or mutation mismatch"));
         }
-        let state = store.state().map_err(local)?;
-        if state.generation != preview.local.projection_generation
-            || state.digest != preview.local.projection_digest
-        {
-            return Err(invalid("namespace projection generation changed"));
-        }
+        let state = state_at(
+            store,
+            preview.local.projection_generation,
+            &preview.local.projection_digest,
+        )?;
         check_access(
             store.identity(),
             &state,
@@ -225,35 +222,17 @@ impl NativeRemote {
         expected_generation: u64,
         mutation: &NativeProjectionNamespaceMutation,
     ) -> RemoteResult<ProjectionAccess> {
-        if self.origin().trim_end_matches('/') != store.identity().origin.trim_end_matches('/') {
-            return Err(invalid("namespace origin mismatch"));
-        }
+        self.require_origin(store)?;
         let state = store.state().map_err(local)?;
         if state.generation != expected_generation {
             return Err(invalid("namespace projection generation changed"));
         }
         check_local(&state, mutation)?;
-        let request = ProjectionAccessRequest {
-            step_id: state.snapshot.base_step_id.clone(),
-            expected_policy_set_id: state.snapshot.observed_policy_set_id.clone(),
-            expected_authorization_epoch: state.snapshot.observed_authorization_epoch,
-            paths: mutation.paths()?,
-        };
+        let request = access_request(&state.snapshot, &mutation.paths()?);
         let access = self.projection_access(&store.identity().space_id, &request)?;
         check_access(store.identity(), &state, mutation, &access)?;
-        let current = self.bootstrap(&store.identity().space_id)?;
-        if current.principal_id.as_str() != store.identity().principal_id
-            || current.current_policy_set_id != access.policy_set_id
-            || current.authorization_epoch != access.authorization_epoch
-        {
-            return Err(invalid(
-                "namespace authorization changed during preparation",
-            ));
-        }
-        let after = store.state().map_err(local)?;
-        if after.generation != state.generation || after.digest != state.digest {
-            return Err(invalid("namespace projection changed during preparation"));
-        }
+        require_observed(&self.projection_base(store)?, &state.snapshot)?;
+        state_at(store, state.generation, &state.digest)?;
         Ok(access)
     }
 }

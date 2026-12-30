@@ -1,5 +1,6 @@
 //! Explicit administrative PolicyRoot intent; no capture or implicit receive.
 use super::*;
+use layrs_store_local::scm_v1::durable_file;
 #[path = "policy_rules.rs"]
 mod rules;
 pub use rules::{
@@ -8,6 +9,8 @@ pub use rules::{
 };
 
 const SCHEMA: &str = "layrs.policy-root-preview.v1";
+/// The change being sent, until its receipt is saved.
+const INTENT: &str = "native-policy-intent.json";
 const MAX_PREVIEW: u64 = 256 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -95,18 +98,9 @@ struct PolicyIntent {
     evidence_uploaded: bool,
 }
 fn load_intent_state(workspace: &NativeWorkspace) -> RemoteResult<PolicyIntent> {
-    let bytes = policy_journal::read(
-        &workspace.store_root().join("native-policy-intent.json"),
-        MAX_PREVIEW,
-    )?;
-    // Existing stored-root pending journals predate the upload-stage wrapper.
-    let intent = match serde_json::from_slice::<PolicyIntent>(&bytes) {
-        Ok(intent) => intent,
-        Err(_) => PolicyIntent {
-            preview: serde_json::from_slice(&bytes)?,
-            evidence_uploaded: false,
-        },
-    };
+    let bytes = durable_file::read(workspace.store_root(), INTENT, MAX_PREVIEW)?
+        .ok_or(NativeClientError::Missing("pending policy change"))?;
+    let intent: PolicyIntent = serde_json::from_slice(&bytes)?;
     validate(&intent.preview)?;
     Ok(intent)
 }
@@ -118,16 +112,19 @@ fn save_intent(
     preview: &NativePolicyPreview,
     evidence_uploaded: bool,
 ) -> RemoteResult<()> {
-    let path = workspace.store_root().join("native-policy-intent.json");
-    policy_journal::write(
-        &path,
-        &serde_json::to_vec(&PolicyIntent {
-            preview: preview.clone(),
-            evidence_uploaded,
-        })?,
-        MAX_PREVIEW,
-    )?;
-    Ok(())
+    let bytes = serde_json::to_vec(&PolicyIntent {
+        preview: preview.clone(),
+        evidence_uploaded,
+    })?;
+    // It could not be read back.
+    if bytes.len() as u64 > MAX_PREVIEW {
+        return Err(NativeRemoteError::Invalid("policy change exceeds limit"));
+    }
+    Ok(durable_file::replace(
+        workspace.store_root(),
+        INTENT,
+        &bytes,
+    )?)
 }
 impl NativeRemote {
     /// The account the current credential authenticates (`v3/auth/whoami`).
@@ -160,9 +157,7 @@ impl NativeRemote {
     ) -> RemoteResult<Option<NativePolicyPreview>> {
         let _lock = remote_lock(workspace)?;
         let binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(invalid());
-        }
+        binding.require_cloned()?;
         let Some(pending) = &binding.pending else {
             return Ok(None);
         };
@@ -186,9 +181,7 @@ impl NativeRemote {
     ) -> RemoteResult<NativePolicyPreview> {
         let _lock = remote_lock(workspace)?;
         let binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(invalid());
-        }
+        binding.require_cloned()?;
         let principal = self.current_principal()?;
         if let Some(pending) = &binding.pending {
             if pending.policy_root_mutation.is_none() {
@@ -256,9 +249,7 @@ impl NativeRemote {
         validate(preview)?;
         let _lock = remote_lock(workspace).map_err(|_| NativeRemoteError::LockUnavailable)?;
         let mut binding = self.binding(workspace)?;
-        if binding.clone_pending {
-            return Err(invalid());
-        }
+        binding.require_cloned()?;
         let principal = self.current_principal()?;
         self.check_policy_scope(workspace, preview, &principal)?;
         let evidence_uploaded = if let Some(pending) = &binding.pending {
@@ -274,11 +265,7 @@ impl NativeRemote {
             }
             intent.evidence_uploaded
         } else {
-            if workspace
-                .store_root()
-                .join("native-remote.json")
-                .try_exists()?
-                && binding.client_id != preview.request.client_id
+            if binding_bytes(workspace)?.is_some() && binding.client_id != preview.request.client_id
             {
                 return Err(invalid());
             }
@@ -302,17 +289,8 @@ impl NativeRemote {
             // cannot prevent recovery of a committed-but-unacknowledged request.
             save_intent(workspace, preview, true)?;
         }
-        let receipt: SyncTransactionReceipt = self.post(
-            &format!("v3/spaces/{}/transactions", preview.space_id),
-            &preview.request,
-        )?;
-        receipt.validate_v3().map_err(|_| invalid())?;
-        if receipt.principal_id != preview.principal_id
-            || receipt.space_id != preview.space_id
-            || receipt.client_id != preview.request.client_id
-            || receipt.idempotency_key != preview.request.idempotency_key
-            || receipt.request_digest != preview.request.request_digest
-        {
+        let receipt = self.transact(&preview.request)?;
+        if receipt.principal_id != preview.principal_id {
             return Err(invalid());
         }
         if receipt.status == ReceiptStatus::Applied {
@@ -353,7 +331,7 @@ impl NativeRemote {
         binding.last_receipt = Some(receipt.clone());
         // Keep the exact previously observed View. Receiving the new authority is explicit.
         save_binding(workspace, &binding)?;
-        policy_journal::remove(&workspace.store_root().join("native-policy-intent.json"))?;
+        durable_file::remove(workspace.store_root(), INTENT)?;
         Ok(receipt)
     }
 }

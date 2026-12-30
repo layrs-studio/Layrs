@@ -2,14 +2,15 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use layrs_store::scm::{RequestDigest, StoreError, TransactionId, WriteBatch};
+use super::cas::hex;
+use super::varint::{Reader, put_varint};
+use layrs_store::scm::{TransactionId, WriteBatch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepositoryFaultPoint {
     AfterEachCas,
     AfterAllCas,
-    AfterWriterOpen,
     AfterBeginImmediate,
     AfterReplayCheck,
     AfterValidation,
@@ -23,7 +24,7 @@ pub enum RepositoryFaultPoint {
     AfterReceiptBeforeCommit,
     AfterCommit,
     /// A pack consolidation after the batch registered its pack, before its
-    /// retired files are removed (ADR 0028, section 6).
+    /// retired files are removed.
     AfterConsolidationCommit,
 }
 
@@ -43,31 +44,16 @@ pub(crate) fn no_faults() -> Arc<dyn RepositoryFaultInjector> {
     Arc::new(NoRepositoryFaults)
 }
 
-/// The receipt schema; a compact receipt's version byte 1 stands for it.
-const RECEIPT_SCHEMA: &str = "layrs.apply-batch-receipt.v1";
-/// The one outcome a receipt records; the compact outcome byte 1.
-const RECEIPT_APPLIED: &str = "applied";
-/// Compact receipt version and outcome bytes (format 8).
-const COMPACT_RECEIPT_V1: u8 = 1;
-const COMPACT_APPLIED: u8 = 1;
-/// Bytes of the tag binding a compact receipt to its row (council s29 r2).
-const COMPACT_TAG_LEN: usize = 8;
-/// Format 8 receipt keys (phase 3e, council s30 item 5a): a tag byte, then
-/// the 16 bytes of the UUID of `transaction:` plus a canonical lowercase
-/// UUID, or else the id's text.
+/// What a stored receipt starts with: its version, and the one outcome a
+/// receipt records (applied).
+const RECEIPT_HEAD: [u8; 2] = [1, 1];
+/// Bytes of the tag binding a receipt to its row.
+const TAG_LEN: usize = 8;
+/// Receipt keys: a tag byte, then the 16 bytes of the UUID of `transaction:`
+/// plus a canonical lowercase UUID, or else the id's text.
 const RECEIPT_KEY_TEXT: u8 = 0;
 const RECEIPT_KEY_UUID: u8 = 1;
 const TRANSACTION_PREFIX: &str = "transaction:";
-/// The schema's check of a receipt key (tests/fixtures/scm-v4.sql), which
-/// fsck runs to find rows forged past it; `receipt_key_check_matches_the_schema`
-/// keeps the two equal.
-pub(crate) const RECEIPT_KEY_CHECK: &str = "(substr(transaction_key, 1, 1) = x'01' AND length(transaction_key) = 17) \
-    OR (substr(transaction_key, 1, 1) = x'00' \
-    AND length(transaction_key) BETWEEN 2 AND 256 \
-    AND instr(substr(transaction_key, 2), x'00') = 0 \
-    AND CAST(substr(transaction_key, 2) AS TEXT) NOT GLOB '*[^A-Za-z0-9._:-]*' \
-    AND CAST(substr(transaction_key, 2) AS TEXT) NOT GLOB 'transaction:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]')";
-
 /// The 16 bytes of a canonical lowercase hyphenated UUID, if `text` is one.
 fn canonical_uuid(text: &str) -> Option<[u8; 16]> {
     let bytes = text.as_bytes();
@@ -94,8 +80,8 @@ fn canonical_uuid(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// The key of a transaction's receipt row in format 8: one encoding per id
-/// (a text key never has the shape a UUID key encodes).
+/// The key of a transaction's receipt row: one encoding per id (a text key
+/// never has the shape a UUID key encodes).
 pub(crate) fn receipt_key(transaction_id: &str) -> Vec<u8> {
     match transaction_id
         .strip_prefix(TRANSACTION_PREFIX)
@@ -111,16 +97,14 @@ pub(crate) fn receipt_key(transaction_id: &str) -> Vec<u8> {
 pub(crate) fn receipt_transaction(key: &[u8]) -> Option<String> {
     match key.split_first()? {
         (&RECEIPT_KEY_UUID, uuid) if uuid.len() == 16 => {
-            let mut text = String::with_capacity(TRANSACTION_PREFIX.len() + 36);
-            text.push_str(TRANSACTION_PREFIX);
-            for (at, byte) in uuid.iter().enumerate() {
-                if matches!(at, 4 | 6 | 8 | 10) {
-                    text.push('-');
-                }
-                use std::fmt::Write as _;
-                let _ = write!(text, "{byte:02x}");
-            }
-            Some(text)
+            let groups = [
+                &uuid[..4],
+                &uuid[4..6],
+                &uuid[6..8],
+                &uuid[8..10],
+                &uuid[10..],
+            ];
+            Some(format!("{TRANSACTION_PREFIX}{}", groups.map(hex).join("-")))
         }
         (&RECEIPT_KEY_TEXT, text) => {
             let text = std::str::from_utf8(text).ok()?;
@@ -132,11 +116,15 @@ pub(crate) fn receipt_transaction(key: &[u8]) -> Option<String> {
     }
 }
 
+/// The request digest beside a receipt, as text. The schema keeps 32 bytes; any
+/// other length never equals a digest.
+pub(crate) fn request_digest_text(digest: &[u8]) -> String {
+    format!("blake3:{}", hex(digest))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ApplyBatchReceipt {
-    schema_version: String,
-    outcome: String,
     transaction_id: String,
     request_digest: String,
     object_count: usize,
@@ -148,8 +136,6 @@ pub(crate) struct ApplyBatchReceipt {
 impl ApplyBatchReceipt {
     pub(crate) fn new(batch: &WriteBatch) -> Self {
         Self {
-            schema_version: RECEIPT_SCHEMA.into(),
-            outcome: RECEIPT_APPLIED.into(),
             transaction_id: batch.transaction_id().to_string(),
             request_digest: batch.request_digest().to_string(),
             object_count: batch.canonical_objects().len(),
@@ -159,39 +145,29 @@ impl ApplyBatchReceipt {
         }
     }
 
-    /// Format 8's compact receipt (council s25, phase 2c): a version, the
-    /// outcome, the four counts as LEB128 and an 8-byte tag. The transaction
-    /// id and request digest are the row's key and digest columns; the tag
-    /// binds the receipt to both, so it decodes under no other id or digest
-    /// (council s29: a request digest does not cover the transaction id).
-    /// Replay compares the digest first, so it still reports a damaged
-    /// digest as a replay mismatch; a damaged key or receipt is corruption.
-    pub(crate) fn compact_bytes(&self) -> Vec<u8> {
-        let mut bytes = vec![COMPACT_RECEIPT_V1, COMPACT_APPLIED];
+    /// A receipt: a version, the outcome, the four counts as LEB128 and an
+    /// 8-byte tag. The transaction id and request digest are the row's key and
+    /// digest columns; the tag binds the receipt to both, so it decodes under
+    /// no other id or digest. Replay compares the digest first, so it still
+    /// reports a damaged digest as a replay mismatch; a damaged key or receipt
+    /// is corruption.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = RECEIPT_HEAD.to_vec();
         for count in [
             self.object_count,
             self.entity_count,
             self.admission_count,
             self.mutation_count,
         ] {
-            let mut value = count as u64;
-            loop {
-                let byte = (value & 0x7f) as u8;
-                value >>= 7;
-                if value == 0 {
-                    bytes.push(byte);
-                    break;
-                }
-                bytes.push(byte | 0x80);
-            }
+            put_varint(&mut bytes, count as u64);
         }
-        let tag = self.compact_tag(&bytes);
+        let tag = self.tag(&bytes);
         bytes.extend_from_slice(&tag);
         bytes
     }
 
-    /// The tag of a compact receipt whose other bytes are `head`.
-    fn compact_tag(&self, head: &[u8]) -> [u8; COMPACT_TAG_LEN] {
+    /// The tag of a receipt whose other bytes are `head`.
+    fn tag(&self, head: &[u8]) -> [u8; TAG_LEN] {
         let mut hasher = blake3::Hasher::new_derive_key("layrs compact receipt tag v1");
         for field in [
             self.transaction_id.as_bytes(),
@@ -201,52 +177,37 @@ impl ApplyBatchReceipt {
             hasher.update(field);
         }
         hasher.update(head);
-        let mut tag = [0; COMPACT_TAG_LEN];
-        tag.copy_from_slice(&hasher.finalize().as_bytes()[..COMPACT_TAG_LEN]);
+        let mut tag = [0; TAG_LEN];
+        tag.copy_from_slice(&hasher.finalize().as_bytes()[..TAG_LEN]);
         tag
     }
 
-    /// The receipt a compact row stores (`compact_bytes`), or why not.
-    pub(crate) fn from_compact(
+    /// The receipt a compact row stores (`to_bytes`), or why not.
+    pub(crate) fn from_bytes(
         transaction_id: &str,
         request_digest: &str,
         bytes: &[u8],
     ) -> Result<Self, String> {
         let head = bytes
             .len()
-            .checked_sub(COMPACT_TAG_LEN)
+            .checked_sub(TAG_LEN)
             .map(|at| &bytes[..at])
-            .ok_or("compact receipt is truncated")?;
-        let [COMPACT_RECEIPT_V1, COMPACT_APPLIED, rest @ ..] = head else {
-            return Err("unknown compact receipt version or outcome".into());
-        };
+            .ok_or("receipt is truncated")?;
+        let counted = head
+            .strip_prefix(&RECEIPT_HEAD)
+            .ok_or("unknown receipt version or outcome")?;
+        let mut reader = Reader::new(counted);
         let mut counts = [0_usize; 4];
-        let mut at = 0;
         for count in &mut counts {
-            let mut value = 0_u64;
-            let mut shift = 0;
-            loop {
-                let byte = *rest.get(at).ok_or("compact receipt is truncated")?;
-                at += 1;
-                let bits = u64::from(byte & 0x7f);
-                // The tenth byte holds only bit 63.
-                if shift > 63 || (shift == 63 && bits > 1) {
-                    return Err("compact receipt count overflows".into());
-                }
-                value |= bits << shift;
-                shift += 7;
-                if byte & 0x80 == 0 {
-                    break;
-                }
-            }
-            *count = usize::try_from(value).map_err(|error| error.to_string())?;
+            *count = reader
+                .varint()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or("receipt count does not read")?;
         }
-        if at != rest.len() {
-            return Err("compact receipt has trailing bytes".into());
+        if reader.remaining() != 0 {
+            return Err("receipt has trailing bytes".into());
         }
         let receipt = Self {
-            schema_version: RECEIPT_SCHEMA.into(),
-            outcome: RECEIPT_APPLIED.into(),
             transaction_id: transaction_id.to_owned(),
             request_digest: request_digest.to_owned(),
             object_count: counts[0],
@@ -256,60 +217,20 @@ impl ApplyBatchReceipt {
         };
         // Its encoding is the only one (no padded varints), and its tag is
         // that of this row's transaction id and request digest.
-        if receipt.compact_bytes() != bytes {
-            return Err("compact receipt is not canonical or not this row's".into());
+        if receipt.to_bytes() != bytes {
+            return Err("receipt is not canonical or not this row's".into());
         }
         Ok(receipt)
-    }
-
-    pub(crate) fn validate(
-        &self,
-        transaction_id: &TransactionId,
-        digest: RequestDigest,
-        batch: &WriteBatch,
-    ) -> Result<(), StoreError> {
-        if self.schema_version != RECEIPT_SCHEMA
-            || self.outcome != RECEIPT_APPLIED
-            || self.transaction_id != transaction_id.as_str()
-            || self.request_digest != digest.to_string()
-            || self.object_count != batch.canonical_objects().len()
-            || self.entity_count != batch.entity_records().len()
-            || self.admission_count != batch.admissions().len()
-            || self.mutation_count != batch.mutations().len()
-        {
-            return Err(StoreError::Corruption {
-                message: format!(
-                    "applied transaction receipt for {transaction_id} is inconsistent"
-                ),
-            });
-        }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ApplyBatchReceipt, RECEIPT_APPLIED, RECEIPT_SCHEMA, receipt_key, receipt_transaction,
-    };
+    use super::{ApplyBatchReceipt, receipt_key, receipt_transaction};
 
-    /// fsck's copy of the schema's key check is the schema's (whitespace
-    /// aside).
-    #[test]
-    fn receipt_key_check_matches_the_schema() {
-        let squash = |text: &str| text.split_whitespace().collect::<String>();
-        let schema = crate::scm_v1::schema::SCHEMA_V4_SQL;
-        let at = schema
-            .find("transaction_key BLOB PRIMARY KEY CHECK (")
-            .unwrap();
-        let body = &schema[at + "transaction_key BLOB PRIMARY KEY CHECK (".len()..];
-        let end = body.find("\n    ),").unwrap();
-        assert_eq!(squash(&body[..end]), squash(super::RECEIPT_KEY_CHECK));
-    }
-
-    /// Phase 3e: a receipt key is 17 bytes for `transaction:` plus a
-    /// canonical lowercase UUID, the tagged text otherwise; each id has one
-    /// key, and a key stands for one id.
+    /// A receipt key is 17 bytes for `transaction:` plus a canonical lowercase
+    /// UUID, the tagged text otherwise; each id has one key, and a key stands
+    /// for one id.
     #[test]
     fn receipt_keys_are_reversible_and_unique() {
         let uuid = "transaction:d9ca3a5f-9d45-4681-9fdc-6049560969ff";
@@ -358,8 +279,6 @@ mod tests {
 
     fn receipt(counts: [usize; 4]) -> ApplyBatchReceipt {
         ApplyBatchReceipt {
-            schema_version: RECEIPT_SCHEMA.into(),
-            outcome: RECEIPT_APPLIED.into(),
             transaction_id: "transaction:compact".into(),
             request_digest: format!("blake3:{}", "ab".repeat(32)),
             object_count: counts[0],
@@ -370,17 +289,17 @@ mod tests {
     }
 
     fn decode(bytes: &[u8]) -> Result<ApplyBatchReceipt, String> {
-        ApplyBatchReceipt::from_compact(
+        ApplyBatchReceipt::from_bytes(
             "transaction:compact",
             &format!("blake3:{}", "ab".repeat(32)),
             bytes,
         )
     }
 
-    /// Format 8's compact receipt decodes to the same receipt, and only its
-    /// one encoding decodes (phase 2c).
+    /// A receipt decodes to the same receipt, and only its one encoding
+    /// decodes.
     #[test]
-    fn compact_receipts_round_trip_and_refuse_other_encodings() {
+    fn receipts_round_trip_and_refuse_other_encodings() {
         for counts in [
             [0, 0, 0, 0],
             [1, 2, 3, 4],
@@ -388,11 +307,11 @@ mod tests {
             [usize::MAX, 0, usize::MAX, 1],
         ] {
             let expected = receipt(counts);
-            let bytes = expected.compact_bytes();
+            let bytes = expected.to_bytes();
             assert!((14..=50).contains(&bytes.len()), "{counts:?}");
             assert_eq!(decode(&bytes).unwrap(), expected, "{counts:?}");
         }
-        let bytes = receipt([1, 2, 3, 4]).compact_bytes();
+        let bytes = receipt([1, 2, 3, 4]).to_bytes();
         assert_eq!(bytes[..6], [1, 1, 1, 2, 3, 4]);
         assert_eq!(bytes.len(), 14);
         let tag = &bytes[6..];
@@ -415,8 +334,8 @@ mod tests {
         }
         // The tag binds the transaction id and the request digest.
         let digest = format!("blake3:{}", "ab".repeat(32));
-        assert!(ApplyBatchReceipt::from_compact("transaction:compacu", &digest, &bytes).is_err());
+        assert!(ApplyBatchReceipt::from_bytes("transaction:compacu", &digest, &bytes).is_err());
         let other = format!("blake3:{}", "ac".repeat(32));
-        assert!(ApplyBatchReceipt::from_compact("transaction:compact", &other, &bytes).is_err());
+        assert!(ApplyBatchReceipt::from_bytes("transaction:compact", &other, &bytes).is_err());
     }
 }

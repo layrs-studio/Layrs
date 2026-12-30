@@ -1,24 +1,13 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::{NativeClientError, NativeWorkspace};
 use std::{
     fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("layrs-restore-stream-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 fn digest(path: &Path) -> blake3::Hash {
     let mut input = fs::File::open(path).unwrap();
     let mut hash = blake3::Hasher::new();
@@ -36,7 +25,7 @@ fn digest(path: &Path) -> blake3::Hash {
 #[test]
 #[ignore = "physical100MiB restore/switch/undo qualification"]
 fn large_projection_restore_guards_history_and_switch_preserve_exact_bytes() {
-    let fixture = Fixture::new();
+    let fixture = TempDir::best_effort("restore-stream");
     let path = fixture.0.join("asset.bin");
     let mut file = fs::File::create(&path).unwrap();
     let block = (0..1024 * 1024)

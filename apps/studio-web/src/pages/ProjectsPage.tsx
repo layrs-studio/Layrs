@@ -9,19 +9,15 @@ import {
   Loading,
   PageHeader,
   TextField,
+  describeError,
   formatRelativeTime,
   navigate,
-  segment,
   type SpaceCatalogEntry,
   type SpaceCatalogPage,
 } from "@layrs/ui";
-import { rememberProject } from "../app/project";
+import { openProject, rememberProject } from "../app/project";
 import { useProjectContexts } from "../app/contexts";
-import { describeError, useSession } from "../app/session";
-
-export function openProject(spaceId: string) {
-  navigate(`/projects/${segment(spaceId)}/files`);
-}
+import { useSession } from "../app/session";
 
 const roleLabels: Record<string, string> = {
   owner: "Propriétaire",

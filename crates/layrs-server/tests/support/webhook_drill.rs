@@ -1,14 +1,20 @@
 use super::*;
+use async_trait::async_trait;
 use axum::{
     Router,
-    body::{Body, to_bytes},
     extract::State,
-    http::{HeaderMap, Request, StatusCode},
+    http::{HeaderMap, StatusCode},
     routing::post,
 };
-use layrs_server::identity::BearerVerifier;
-use layrs_server::webhooks::{WebhookPolicy, WebhookService, sign};
-use layrs_store_server::v3::{PgCollaborationStore, ReviewProposalRequest, load_principal_context};
+use layrs_server::{
+    collaboration::{self, CollaborationHttpState},
+    identity::BearerVerifier,
+    webhooks::{WebhookPolicy, WebhookService, sign},
+};
+use layrs_store_server::v3::{
+    AuthorizationCheck, AuthorizationDecision, PgCollaborationStore, PolicyAuthorizer,
+    ReviewProposalRequest, V3StoreError, V3StoreResult,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -17,7 +23,23 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tower::ServiceExt;
+/// A database that does not answer.
+struct Unreachable;
+#[async_trait]
+impl BearerVerifier for Unreachable {
+    async fn verify_bearer(
+        &self,
+        _token: &str,
+    ) -> std::result::Result<PrincipalId, V3ServiceError> {
+        Err(V3ServiceError::Unavailable)
+    }
+}
+#[async_trait]
+impl PolicyAuthorizer for Unreachable {
+    async fn authorize(&self, _: &AuthorizationCheck) -> V3StoreResult<AuthorizationDecision> {
+        Err(V3StoreError::Backend("unreachable".into()))
+    }
+}
 #[derive(Clone)]
 struct Receiver {
     secret: Arc<Mutex<Vec<u8>>>,
@@ -44,34 +66,10 @@ async fn receive(State(state): State<Receiver>, headers: HeaderMap, body: Bytes)
         StatusCode::NO_CONTENT
     }
 }
-async fn call(
-    app: &Router,
-    method: &str,
-    path: &str,
-    token: &str,
-    body: Value,
-) -> (StatusCode, Value) {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = to_bytes(response.into_body(), 8192).await.unwrap();
-    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
-}
 pub async fn run(
+    installation: &Installation,
     repository: PgV3Repository,
-    identity: Arc<PgIdentity>,
-    admin: &str,
+    alice: &Account,
     space: &SpaceId,
     layer: &LayerId,
     step: &Step,
@@ -110,40 +108,47 @@ pub async fn run(
     let key = vec![77; 32];
     let service = WebhookService::new(
         repository.clone(),
-        identity.clone(),
+        installation.identity.clone(),
         policy.clone(),
         key.clone(),
     )
     .unwrap();
-    let routes = service.clone().router();
+    let down = Arc::new(Unreachable);
+    let silent = WebhookService::new(
+        repository.clone(),
+        down.clone(),
+        policy.clone(),
+        key.clone(),
+    );
+    let collaboration = CollaborationHttpState::new(repository.clone(), down.clone());
+    for (router, route) in [
+        (silent.unwrap().router(), "webhooks"),
+        (collaboration::router(collaboration), "reviews"),
+    ] {
+        // Not a refused token: the client must not forget its session.
+        let route = format!("/v3/spaces/{space}/{route}");
+        let answer = alice.on(&router).get(&route).await;
+        answer.expect(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let admin = alice.on(&service.clone().router());
     let base = format!("/v3/spaces/{space}/webhooks");
-    assert_eq!(
-        call(
-            &routes,
-            "POST",
+    admin
+        .post(
             &base,
-            admin,
-            json!({"url":"https://forbidden.example/events","eventKinds":["review.proposed"]})
+            json!({"url":"https://forbidden.example/events","eventKinds":["review.proposed"]}),
         )
         .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    let (status, hook) = call(
-        &routes,
-        "POST",
-        &base,
-        admin,
-        json!({"url":format!("{origin}/events"),"eventKinds":["review.proposed"]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{hook}");
+        .expect(StatusCode::BAD_REQUEST);
+    let hook = admin
+        .post(
+            &base,
+            json!({"url":format!("{origin}/events"),"eventKinds":["review.proposed"]}),
+        )
+        .await
+        .expect(StatusCode::OK);
     *receiver.secret.lock().unwrap() = hex::decode(hook["secret"].as_str().unwrap()).unwrap();
     let hook_id = hook["webhookId"].as_str().unwrap();
-    let owner = identity.verify_bearer(admin).await.unwrap();
-    let principal = load_principal_context(repository.pool(), &owner)
-        .await
-        .unwrap();
+    let principal = installation.principal(&alice.principal_id).await;
     let store = PgCollaborationStore::new(repository.clone());
     let create = |key: &str| ReviewProposalRequest {
         idempotency_key: key.into(),
@@ -161,34 +166,24 @@ pub async fn run(
     drop(service);
     let service = WebhookService::new(
         repository.clone(),
-        identity.clone(),
+        installation.identity.clone(),
         policy.clone(),
         key.clone(),
     )
     .unwrap();
     assert!(service.dispatch_once().await.unwrap());
-    let pending = call(
-        &routes,
-        "GET",
-        &format!("{base}/{hook_id}/deliveries"),
-        admin,
-        Value::Null,
-    )
-    .await
-    .1;
+    let pending = admin
+        .get(&format!("{base}/{hook_id}/deliveries"))
+        .await
+        .body;
     assert_eq!(pending["deliveries"][0]["state"], "pending");
     assert_eq!(pending["deliveries"][0]["lastStatus"], 503);
     sqlx::query("UPDATE layrs_collaboration.webhook_deliveries SET next_attempt_at=clock_timestamp()-interval '1 second'").execute(repository.pool()).await.unwrap();
     assert!(service.dispatch_once().await.unwrap());
-    let delivered = call(
-        &routes,
-        "GET",
-        &format!("{base}/{hook_id}/deliveries"),
-        admin,
-        Value::Null,
-    )
-    .await
-    .1;
+    let delivered = admin
+        .get(&format!("{base}/{hook_id}/deliveries"))
+        .await
+        .body;
     assert_eq!(delivered["deliveries"][0]["state"], "delivered");
     assert_eq!(delivered["deliveries"][0]["attempts"], 2);
     let ids = receiver.deliveries.lock().unwrap().clone();
@@ -197,31 +192,37 @@ pub async fn run(
         ids[0], ids[1],
         "retries preserve recipient deduplication identity"
     );
-    let (status, rotated) = call(
-        &routes,
-        "POST",
-        &format!("{base}/{hook_id}/rotate"),
-        admin,
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let rotated = admin
+        .post(&format!("{base}/{hook_id}/rotate"), json!({}))
+        .await
+        .expect(StatusCode::OK);
     assert_ne!(rotated["secret"], hook["secret"]);
     *receiver.secret.lock().unwrap() = hex::decode(rotated["secret"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        call(
-            &routes,
-            "POST",
+    admin
+        .post(
             &format!("{base}/{hook_id}/replay"),
-            admin,
-            json!({"deliveryId":ids[0]})
+            json!({"deliveryId":ids[0]}),
         )
         .await
-        .0,
-        StatusCode::NO_CONTENT
+        .expect(StatusCode::NO_CONTENT);
+    // The creator's right that cannot be read is not a revoked one: the
+    // delivery comes back when its lease ends.
+    let unread = PgV3Repository::new(
+        repository.pool().clone(),
+        repository.cas().clone(),
+        repository.capabilities().clone(),
+        down,
     );
+    let unread = WebhookService::new(
+        unread,
+        installation.identity.clone(),
+        policy.clone(),
+        key.clone(),
+    );
+    assert!(unread.unwrap().dispatch_once().await.is_err());
+    sqlx::query("UPDATE layrs_collaboration.webhook_deliveries SET lease_until=clock_timestamp()-interval '1 second' WHERE state='sending'").execute(repository.pool()).await.unwrap();
     assert!(service.dispatch_once().await.unwrap());
-    let list = call(&routes, "GET", &base, admin, Value::Null).await.1;
+    let list = admin.get(&base).await.body;
     // Simulate a worker loss after its durable claim but before recording success.
     sqlx::query("UPDATE layrs_collaboration.webhook_deliveries SET state='sending',lease_until=clock_timestamp()-interval '1 second' WHERE webhook_id=$1").bind(hook_id).execute(repository.pool()).await.unwrap();
     assert!(service.dispatch_once().await.unwrap());
@@ -230,6 +231,14 @@ pub async fn run(
             .to_string()
             .contains(rotated["secret"].as_str().unwrap())
     );
+    // What was handed over is not looked at again. Autovacuum gives a server
+    // these statistics; a database this young has none yet.
+    let analyze = "ANALYZE layrs_collaboration.notifications";
+    let analyzed = sqlx::query(analyze).execute(&installation.maintenance);
+    analyzed.await.unwrap();
+    let read = rows_read(repository.pool(), &["notifications"]).await;
+    assert!(!service.dispatch_once().await.unwrap());
+    assert_eq!(rows_read(repository.pool(), &["notifications"]).await, read);
     // Private DNS/IP requires the separate explicit private-origin permission.
     store
         .propose_review(&principal, space, None, create("webhook-review-000002"))
@@ -239,52 +248,37 @@ pub async fn run(
     public_only.private_origins.clear();
     let denied = WebhookService::new(
         repository.clone(),
-        identity.clone(),
+        installation.identity.clone(),
         public_only,
         key.clone(),
     )
     .unwrap();
     assert!(denied.dispatch_once().await.unwrap());
     assert_eq!(receiver.deliveries.lock().unwrap().len(), 4);
-    assert_eq!(
-        call(
-            &routes,
-            "POST",
-            &format!("{base}/{hook_id}/disable"),
-            admin,
-            json!({})
+    admin
+        .post(&format!("{base}/{hook_id}/disable"), json!({}))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    assert!(!service.dispatch_once().await.unwrap());
+    let redirect = admin
+        .post(
+            &base,
+            json!({"url":format!("{origin}/redirect"),"eventKinds":["review.proposed"]}),
         )
         .await
-        .0,
-        StatusCode::NO_CONTENT
-    );
-    assert!(!service.dispatch_once().await.unwrap());
-    let (status, redirect) = call(
-        &routes,
-        "POST",
-        &base,
-        admin,
-        json!({"url":format!("{origin}/redirect"),"eventKinds":["review.proposed"]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+        .expect(StatusCode::OK);
     store
         .propose_review(&principal, space, None, create("webhook-review-000003"))
         .await
         .unwrap();
     assert!(service.dispatch_once().await.unwrap());
-    let delivery = call(
-        &routes,
-        "GET",
-        &format!(
+    let delivery = admin
+        .get(&format!(
             "{base}/{}/deliveries",
             redirect["webhookId"].as_str().unwrap()
-        ),
-        admin,
-        Value::Null,
-    )
-    .await
-    .1;
+        ))
+        .await
+        .body;
     assert_eq!(
         delivery["deliveries"][0]["lastStatus"], 307,
         "redirect must not be followed"

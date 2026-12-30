@@ -6,6 +6,11 @@ edition = "2021"
 
 [workspace]
 
+# That of the root workspace, whose profiles this one does not inherit.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+
 [build-dependencies]
 tauri-codegen = { version = "=2.0.0" }
 tauri-build = { version = "=2.0.0", features = [] }

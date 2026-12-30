@@ -3,7 +3,7 @@ use std::io::Write;
 
 pub(super) fn run(
     reader: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     layer: &LayerId,
     lose_response: &Arc<AtomicBool>,
     store: &ProjectionStore,
@@ -124,6 +124,6 @@ pub(super) fn run(
             .is_empty()
     );
     eprintln!(
-        "HTTPS Store3 streaming: {mib}MiB exact upload, lost finalize/reopen/replay, preserved later edits, candidate without View advance PASS"
+        "HTTPS partial checkout streaming: {mib}MiB exact upload, lost finalize/reopen/replay, preserved later edits, candidate without View advance PASS"
     );
 }

@@ -38,11 +38,12 @@ fn selected_export_preserves_complete_merge_history_and_exact_resume_scope() {
     let mode = selected(&["refs/tags/base", "refs/heads/main"]);
     let destination = temp.0.join("selected");
     assert!(matches!(
-        export_workspace_with_progress(
+        export_workspace(
             &native,
             &destination,
             mode.clone(),
             GitBridgeLimits::default(),
+            false,
             &mut |event| event.phase != BridgePhase::ExportCommits || event.completed < 1
         ),
         Err(BridgeError::Cancelled)
@@ -54,11 +55,12 @@ fn selected_export_preserves_complete_merge_history_and_exact_resume_scope() {
         selected(&["refs/heads/main", "refs/heads/omitted"]),
         ExportMode::History,
     ] {
-        let error = resume_export_workspace(
+        let error = export_workspace(
             &native,
             &destination,
             changed,
             GitBridgeLimits::default(),
+            true,
             &mut |_| true,
         )
         .unwrap_err();
@@ -66,11 +68,12 @@ fn selected_export_preserves_complete_merge_history_and_exact_resume_scope() {
         assert_eq!(std::fs::read(&checkpoint_path).unwrap(), checkpoint);
     }
     // Same set in another order is the same scope and resumes successfully.
-    let report = resume_export_workspace(
+    let report = export_workspace(
         &native,
         &destination,
         selected(&["refs/heads/main", "refs/tags/base"]),
         GitBridgeLimits::default(),
+        true,
         &mut |_| true,
     )
     .unwrap();
@@ -87,11 +90,7 @@ fn selected_export_preserves_complete_merge_history_and_exact_resume_scope() {
         "4"
     );
     let merge = git
-        .object(
-            "commit",
-            &report.references["refs/heads/main"],
-            GitBridgeLimits::default(),
-        )
+        .object("commit", &report.references["refs/heads/main"])
         .unwrap();
     assert_eq!(
         import::parse_headers(&merge)
@@ -120,12 +119,8 @@ fn selected_export_preserves_complete_merge_history_and_exact_resume_scope() {
         original_tag.split_once('\n').unwrap().1
     );
     assert_eq!(
-        git.object(
-            "tag",
-            &report.references["refs/tags/base"],
-            GitBridgeLimits::default()
-        )
-        .unwrap(),
+        git.object("tag", &report.references["refs/tags/base"])
+            .unwrap(),
         expected_tag.as_bytes()
     );
     let refs = git
@@ -136,11 +131,12 @@ fn selected_export_preserves_complete_merge_history_and_exact_resume_scope() {
         .unwrap();
     // Lost response after refs publication: same checkpoint replay is exact.
     std::fs::write(&checkpoint_path, &checkpoint).unwrap();
-    let replay = resume_export_workspace(
+    let replay = export_workspace(
         &native,
         &destination,
         mode,
         GitBridgeLimits::default(),
+        true,
         &mut |_| true,
     )
     .unwrap();
@@ -165,7 +161,7 @@ fn selected_export_rejects_missing_ambiguous_and_over_budget_scope_without_desti
         selected(&["refs/heads/main\ninvalid"]),
         selected(&[&format!("refs/heads/{}", "a".repeat(16385))]),
     ] {
-        assert!(export_workspace(&native, &destination, mode, GitBridgeLimits::default()).is_err());
+        assert!(export(&native, &destination, mode, GitBridgeLimits::default()).is_err());
         assert!(!destination.exists());
     }
     for limits in [
@@ -179,7 +175,7 @@ fn selected_export_rejects_missing_ambiguous_and_over_budget_scope_without_desti
         },
     ] {
         assert!(
-            export_workspace(
+            export(
                 &native,
                 &destination,
                 selected(&["refs/heads/main", "refs/tags/base"]),
@@ -208,9 +204,9 @@ fn selected_export_rejects_missing_ambiguous_and_over_budget_scope_without_desti
     };
     let left = step("refs/heads/left");
     let right = step("refs/heads/right");
-    publish_heads(&native, layer, vec![left.clone(), right], vec![]);
+    publish_heads(&native, layer, vec![left.clone(), right]);
     assert!(
-        export_workspace(
+        export(
             &native,
             &destination,
             selected(&["refs/heads/main"]),
@@ -220,7 +216,7 @@ fn selected_export_rejects_missing_ambiguous_and_over_budget_scope_without_desti
     );
     assert!(!destination.exists());
     let head = format!("refs/heads/main/head-{}", &left.as_str()[7..]);
-    let report = export_workspace(
+    let report = export(
         &native,
         &destination,
         selected(&[&head]),
@@ -254,7 +250,7 @@ fn selected_clean_history_omits_unselected_conflict_but_never_truncates_selected
         .clone();
     use layrs_weave::reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy};
     let preview = native
-        .preview_merge(
+        .preview_structural_merge(
             &[right],
             &layer,
             FileMergePolicy {
@@ -266,13 +262,8 @@ fn selected_clean_history_omits_unselected_conflict_but_never_truncates_selected
         )
         .unwrap();
     assert_eq!(preview.plan().conflicts().len(), 1);
-    publish_heads(
-        &native,
-        layer,
-        vec![preview.plan().step().id().clone()],
-        preview.canonical_objects().unwrap(),
-    );
-    let report = export_workspace(
+    native.accept_merge(&preview).unwrap();
+    let report = export(
         &native,
         temp.0.join("clean"),
         selected(&["refs/heads/main"]),
@@ -282,7 +273,7 @@ fn selected_clean_history_omits_unselected_conflict_but_never_truncates_selected
     assert_eq!(report.commits.len(), 4);
     let bad = temp.0.join("conflicted");
     assert!(
-        export_workspace(
+        export(
             &native,
             &bad,
             selected(&["refs/heads/left"]),

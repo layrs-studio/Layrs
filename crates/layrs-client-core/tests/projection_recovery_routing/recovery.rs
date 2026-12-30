@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn family(f: &Fixture) -> PartialStoreFamily {
+pub(super) fn family(f: &TempDir) -> PartialStoreFamily {
     let id = identity();
     PartialStoreFamily::create(
         f.directory("family"),
@@ -117,7 +117,7 @@ pub(super) fn kill_spilled_writer(path: &Path, mode: &str, ready: &Path) {
 #[test]
 fn hot_shared_databases_route_without_writes_and_refuse_explicit_recovery() {
     for mode in ["catalog", "owner"] {
-        let f = Fixture::new();
+        let f = TempDir::new("routing");
         let family = family(&f);
         let root = f.directory("checkout");
         let store = family
@@ -208,8 +208,8 @@ impl CreationFaults for StopAtMarker {
 }
 
 #[test]
-fn initializing_marker_routes_without_writes_and_resumes_only_its_recorded_bootstrap() {
-    let f = Fixture::new();
+fn an_unready_member_is_inspected_without_writes_and_never_opened() {
+    let f = TempDir::new("routing");
     let family = family(&f);
     let root = f.directory("checkout");
     assert!(family
@@ -228,29 +228,14 @@ fn initializing_marker_routes_without_writes_and_resumes_only_its_recorded_boots
     assert_eq!(inspected["recovery"], serde_json::json!(["initializing"]));
     assert_eq!(inspected["conversion"]["allowed"], false);
     assert_eq!(fingerprints(&f.0), before);
-    let ready = execute_projection_offline(
+    let error = execute_projection_offline(
         &root,
-        ProjectionOfflineAction::ResumeInitialization {
+        ProjectionOfflineAction::CancelSharedReservation {
             expected: binding(&inspected),
         },
     )
-    .unwrap();
-    assert_eq!(ready["identity"], inspected["identity"]);
-    assert_eq!(ready["recovery"], serde_json::json!([]));
-    let store = ProjectionStore::open(&root).unwrap();
-    assert_eq!(store.state().unwrap().snapshot, snapshot());
-    assert_eq!(store.state().unwrap().generation, 0);
-    let before = fingerprints(&f.0);
-    execute_projection_offline(
-        &root,
-        ProjectionOfflineAction::ResumeInitialization {
-            expected: binding(&ready),
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        fingerprints(&f.0),
-        before,
-        "ready retry should be read-only"
-    );
+    .unwrap_err();
+    assert!(error.contains("not ready"), "{error}");
+    assert!(ProjectionStore::open(&root).is_err());
+    assert_eq!(fingerprints(&f.0), before);
 }

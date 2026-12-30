@@ -27,8 +27,7 @@ jobs:
         run: rustup toolchain install 1.85.0 --profile minimal --no-self-update
       - name: Verify packages, upgrade lifecycle and benchmark comparisons
         run: node --test scripts/verify-native-package.test.mjs scripts/native-upgrade-input.test.mjs scripts/native-upgrade-lifecycle.test.mjs scripts/compare-native-benchmarks.test.mjs
-      - name: Build the supervised Windows Lens worker fixture
-        if: runner.os == 'Windows'
+      - name: Build the supervised Lens worker fixture
         run: cargo build --locked -p layrs-weave --bin layrs-lens-worker
       - name: Native storage and CLI safety
         run: cargo test --locked -p layrs-cli --test local_data_safety -p layrs-client-core --test native_materialize_types --test native_materialize_symlinks --test native_workspace --test native_merge_accept

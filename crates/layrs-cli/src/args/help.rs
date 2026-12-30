@@ -1,6 +1,6 @@
 pub fn usage() -> &'static str {
     "Usage:
-  layrs [--space PATH] [--json] [--no-color] COMMAND
+  layrs [--space PATH] [--json] COMMAND
 
 Commands:
   layrs init \"Space Name\" [--path PATH]
@@ -8,7 +8,18 @@ Commands:
     Capture the folder as a Step. Unchanged files are recognised from their
     size and dates, like git; --full reads every file (after a tool that
     rewrites files keeping their size and dates).
-  layrs room list
+  layrs room new NAME [--dir PATH] [--virtual | --physical]
+    Create a Room (a working folder with a Layer of its own) at this folder's
+    current Step, captured first. NAME below may be omitted inside a Room.
+  layrs room list | path NAME | status [NAME]
+  layrs room step [NAME]
+    Capture the Room's files as a Step of its Layer.
+  layrs room merge [NAME] [--into LAYER] [--preview] [--capture]
+    Merge the Room's last captured Step into the Layer it came from, or LAYER;
+    --capture captures its files first.
+  layrs room drop [NAME] [--force] [--full] [--discard-ignored]
+    Capture the Room, then delete its folder; its history stays. --force drops
+    a Room whose work is not merged, or whose folder is gone.
   layrs room location [set DIR | reset] [--global]
     Show or choose where new Rooms go: --dir wins, then this project's choice,
     then your choice for every project (--global, one subfolder per project),
@@ -44,18 +55,19 @@ Commands:
   layrs doctor
   layrs compact [--resume]
     Compact native metadata, retaining all history and objects plus a backup.
-    Resume an interrupted compaction with --resume; restart history pagination.
+    Resume an interrupted compaction with --resume. History cursors stay valid.
   layrs maintenance
-    Consolidate the pack files batches leave out (compact Store formats), as git maintenance repacks.
+    Consolidate the pack files batches leave out, as git maintenance repacks.
     Builds outside the Store lock; one pass at a time. Safe to run while other commands work.
-    Store format 8: an explicit run first consolidates every pack into one while they hold at most
-    16,384 records and 64 MiB decompressed, as git gc repacks all into one; larger packs are left to
-    the geometric groups (as git keeps packs past gc.bigPackThreshold). Every run also removes the
-    cached checkout projections no Worktree or Room stands on and reads the others again.
-    Store format 8: also rewrites the metadata database once it has grown by a quarter (as git gc
-    repacks refs). The rewrite holds the Store lock while it runs: automatic runs rewrite databases up
-    to 16 MiB; an explicit run rewrites any size, and other commands wait for it up to their own lock
-    wait, then report the Store busy.
+    An explicit run first consolidates every pack into one while they hold at most 64 MiB
+    decompressed, as git gc repacks all into one: the history a clone or an import brings shrinks
+    then. Larger packs are left to the geometric groups (as git keeps packs past
+    gc.bigPackThreshold), unless the versions of large folders fill them. Every run also removes
+    the cached checkout projections no Worktree or Room stands on and reads the others again.
+    Also rewrites the metadata database once it has grown by a quarter (as git gc repacks refs).
+    The rewrite holds the Store lock while it runs: automatic runs rewrite databases up to 16 MiB;
+    an explicit run rewrites any size, and other commands wait for it up to their own lock wait,
+    then report the Store busy.
     Started detached after a command whose batch leaves such packs; LAYRS_AUTO_MAINTENANCE=0 disables that
     (for example in CI, so no pass outlives a job's cleanup).
   layrs identity [--actor ACTOR_ID [--device DEVICE_ID] [--name NAME]]
@@ -75,7 +87,6 @@ Commands:
     Add paths to the current selection and hydrate them; partial-hydrate is an alias.
     Repeat either selection flag. Existing selected paths and local edits are retained.
   layrs partial status | capture EXPECTED_GENERATION | resume-installation
-  layrs partial provider status --ticket FILE
   layrs partial fsck | history [BEFORE_SEQUENCE]
   layrs partial resume-namespace | resume-refresh | resume-restore | resume-rebase
   layrs partial rebase-draft
@@ -178,32 +189,25 @@ Commands:
   layrs marker show MARKER_ID
   layrs releases
   layrs release create VERSION
-  layrs diff [STEP_ID] [--stat] [--name-only] [--window START:LIMIT] [--wrap|--no-wrap]
+  layrs diff [STEP_ID] [--stat] [--name-only] [--window START:LIMIT]
   layrs timeline [--limit N]
   layrs status [--full]
   layrs layers
   layrs layer use NAME_OR_ID
   layrs layer create NAME
   layrs weave SOURCE --target TARGET [--preview]
-  layrs weave status
-  layrs weave conflicts
+  layrs weave status | conflicts [--layer LAYER]
   layrs resolve-term CONFLICT_ID TERM_ID --layer LAYER [--preview]
   layrs resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --term TERM [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --file FILE --sources TERM,... [--preview]
     Apply a prior preview with --expected-operation OP --expected-step STEP.
-  layrs weave continue
-  layrs weave abort
-  layrs conflict list
-  layrs conflict status
-  layrs conflict continue
-  layrs conflict abort
+  layrs conflict list | status [--layer LAYER]
 
 Remote commands handle HTTPS collaboration.
 Use resolve-term/resolve-file/resolve-block and undo with immutable conflict history.
 
 Global flags:
   --space PATH     Use a local Layrs space at PATH instead of discovering from cwd.
-  --json           Emit stable JSON: {\"ok\":true,\"data\":...} or {\"ok\":false,\"error\":...}.
-  --no-color       Disable ANSI color in human output."
+  --json           Emit stable JSON: {\"ok\":true,\"data\":...} or {\"ok\":false,\"error\":...}."
 }

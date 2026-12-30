@@ -12,7 +12,6 @@ export type RecentProject = {
 };
 
 const STORAGE_KEY = "layrs.desktop.recents.v1";
-const LEGACY_CHECKOUT_KEY = "layrs.native.checkout";
 const LIMIT = 12;
 
 function folderName(root: string) {
@@ -22,13 +21,9 @@ function folderName(root: string) {
 export function readRecents(): RecentProject[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as RecentProject[];
-      return Array.isArray(parsed) ? parsed.filter((entry) => typeof entry?.root === "string" && entry.root) : [];
-    }
-    // The previous workbench remembered a single checkout.
-    const legacy = localStorage.getItem(LEGACY_CHECKOUT_KEY);
-    return legacy ? [{ root: legacy, name: folderName(legacy), kind: "complete", openedAt: new Date(0).toISOString() }] : [];
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as RecentProject[];
+    return Array.isArray(parsed) ? parsed.filter((entry) => typeof entry?.root === "string" && entry.root) : [];
   } catch {
     return [];
   }

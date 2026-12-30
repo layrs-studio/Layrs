@@ -10,7 +10,7 @@ use axum::{
     routing::get,
 };
 use layrs_core::scm::SpaceId;
-use layrs_store_server::v3::{CasBudgetUsage, CasQuotas, read_cas_budget_in};
+use layrs_store_server::v3::{CasBudgetUsage, CasQuotas, read_cas_budget};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::path::PathBuf;
@@ -137,12 +137,12 @@ impl StorageMonitor {
                 return Err(StorageMonitorError::InvalidSpace);
             }
         }
-        let global_usage = read_cas_budget_in(tx, None)
+        let global_usage = read_cas_budget(tx, None)
             .await
             .map_err(|_| StorageMonitorError::Unavailable)?;
         let space_usage = match space {
             Some(space) => Some(
-                read_cas_budget_in(tx, Some(space))
+                read_cas_budget(tx, Some(space))
                     .await
                     .map_err(|_| StorageMonitorError::Unavailable)?,
             ),

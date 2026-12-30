@@ -1,4 +1,4 @@
-// Compatibility command name; there is no V1/V2-to-V3 migration path.
+// The server migrations, from an empty database: older schemas are refused, not converted.
 import { spawnSync } from "node:child_process";
 if (!process.env.LAYRS_TEST_DATABASE_URL || process.env.LAYRS_TEST_DATABASE_ISOLATED !== "1") {
   throw new Error("Set LAYRS_TEST_DATABASE_URL to a disposable PostgreSQL administrator endpoint and LAYRS_TEST_DATABASE_ISOLATED=1");

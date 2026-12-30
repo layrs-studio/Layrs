@@ -119,10 +119,10 @@ fn operation_reachability_caches_bounded_closure_for_thousands_of_observations()
     cleanup(&root);
 }
 
-/// Bounded admission walks the new Steps below each descendant once, and
-/// the new Steps a View reaches once (council s23 review r3): a long new
-/// chain under many sibling heads, and many observations of its first Step,
-/// stay within the ancestry budgets the complete resolver stays within.
+/// Bounded admission walks the new Steps below each descendant once, and the
+/// new Steps a View reaches once: a long new chain under many sibling heads,
+/// and many observations of its first Step, stay within the ancestry budgets
+/// the complete resolver stays within.
 #[test]
 fn bounded_ancestry_walks_a_long_new_chain_once_for_many_questions() {
     use layrs_core::scm::AdmissionResolver;
@@ -720,6 +720,44 @@ fn every_mutation_target_must_exist_in_and_be_admitted_to_its_space() {
             .code(),
         "admission_rejected"
     );
+    drop(reader);
+    drop(store);
+    cleanup(&root);
+}
+
+/// Each File a Conflict names is closed with it, whichever term, placement or
+/// block names it. Its origins are not: a clone brings the Steps that its heads
+/// reach only.
+#[test]
+fn a_conflict_is_admitted_with_every_file_it_names() {
+    let root = unique_root("conflict-closure");
+    let fixture = fixture();
+    seed(&root, &fixture);
+    let store = open(&root).unwrap();
+    let reader = NativeScmReader::new(&store).unwrap();
+    let merged = Conflicted::new();
+    let validate_without = |left_out: Option<&layrs_core::scm::FileId>| {
+        let mut objects = merged.origins.clone();
+        objects.retain(|object| match object {
+            CanonicalObject::ChunkRaw(_) => true,
+            CanonicalObject::FileManifest(manifest) => Some(manifest.file_id()) != left_out,
+            _ => false,
+        });
+        objects.push(merged.object());
+        let admissions = objects
+            .iter()
+            .map(|object| SpaceObjectAdmission::new(fixture.space.id().clone(), object.object_id()))
+            .collect();
+        let batch =
+            WriteBatch::new(transaction("conflict"), objects, vec![], admissions, vec![]).unwrap();
+        CompositeAdmissionResolver::new(&reader, &batch)?.validate_batch()
+    };
+    validate_without(None).unwrap();
+    let files = merged.conflict.references().unwrap().files;
+    assert_eq!(files.len(), 2);
+    for file in &files {
+        assert!(validate_without(Some(file)).is_err(), "{file}");
+    }
     drop(reader);
     drop(store);
     cleanup(&root);

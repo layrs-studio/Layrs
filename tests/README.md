@@ -6,10 +6,8 @@ This folder holds cross-surface tests and fixtures.
 
 - Accepted local work is never lost silently.
 - A Layer switch preserves current work before materializing another Layer.
-- Steps are per Layer.
-- `layrs diff` shows working-tree changes, or clearly shows the latest pending
-  Step when the working tree is clean.
-- Publish queues must include every pending Step in order.
+- `layrs diff` shows the changes of the folder since its last Step.
+- A publication carries every Step that the server does not have.
 - Compaction must not make file objects unreadable.
 
 ## Strategy

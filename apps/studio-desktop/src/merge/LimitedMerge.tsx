@@ -165,7 +165,7 @@ export function LimitedMerge() {
     <div className="layrs-page">
       <PageHeader
         title="Fusion"
-        description="Rejouer votre capture sur la dernière version publiée des fichiers autorisés. Les modifications de texte compatibles sont réunies automatiquement."
+        description="Rejouer votre capture sur la dernière version publiée des fichiers autorisés. Un fichier modifié des deux côtés demande un choix."
         aside={preview && conflicts.length > 0 && <p className="merge__progress" role="status">{`${conflicts.length - unresolved} sur ${conflicts.length} résolu${conflicts.length - unresolved > 1 ? "s" : ""}`}</p>}
       />
       <Banner tone="info" title="Accès limité : fusion restreinte aux cas pris en charge">

@@ -1,6 +1,7 @@
 import { Banner, Button, Dialog, diffStats } from "@layrs/ui";
 import { RewriteImpact } from "./RewriteImpact";
 import { useWorkspace } from "./workspace";
+import { WorkspaceError } from "./WorkspaceError";
 
 const statusLabel: Record<string, string> = { added: "Créé", deleted: "Supprimé", modified: "Remplacé" };
 
@@ -36,6 +37,7 @@ export function PreviewDialog() {
     >
       {preview && (
         <div className="preview" role="region" aria-label="Prévisualisation de restauration">
+          <WorkspaceError />
           <h3>{rewrite ? "Effet de la transformation" : "Effet de la restauration"}</h3>
           {blocked && (
             <Banner tone="danger" title="Opération bloquée par des collisions">

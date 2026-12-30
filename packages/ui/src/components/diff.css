@@ -1,5 +1,7 @@
 /* ---------- Diff ---------- */
 .layrs-diff {
+  /* Clipped, it would shrink to the height of a flex panel, which would then have nothing to scroll. */
+  flex: none;
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -53,10 +55,26 @@
   overflow-x: auto;
 }
 
+/* Blocks and grids rather than a table box, which cannot skip its hidden rows. */
 .layrs-diff__table {
-  width: 100%;
-  border-collapse: collapse;
-  table-layout: fixed;
+  display: block;
+}
+
+.layrs-diff__table tbody {
+  display: block;
+}
+
+/*
+ * The browser skips the inline groups that are off screen. Split lines wrap:
+ * their height is unknown before layout, and a jump to a distant one would miss.
+ */
+.layrs-diff--inline tbody:not(:has(:focus-visible)) {
+  content-visibility: auto;
+}
+
+.layrs-diff__row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 52px minmax(0, 1fr);
 }
 
 .layrs-diff--inline .layrs-diff__table {
@@ -64,12 +82,16 @@
   min-width: 100%;
 }
 
-.layrs-diff__col-number {
-  width: 52px;
+.layrs-diff--inline .layrs-diff__row {
+  grid-template-columns: 52px 52px minmax(max-content, 1fr);
+}
+
+.layrs-diff__fold,
+.layrs-diff__fold td {
+  display: block;
 }
 
 .layrs-diff__number {
-  width: 52px;
   padding: 0 var(--space-2);
   color: var(--diff-gutter);
   text-align: right;
@@ -89,12 +111,13 @@
   white-space: pre;
 }
 
-.layrs-diff__code:nth-child(2) {
-  border-right: 1px solid var(--border);
+.layrs-diff--split .layrs-diff__number:nth-child(3) {
+  border-left: 1px solid var(--border);
 }
 
-.layrs-diff--inline .layrs-diff__code:nth-child(2) {
-  border-right: 0;
+/* Half of the rule between the two sides is taken from the left one. */
+.layrs-diff--split .layrs-diff__code:nth-child(2) {
+  padding-right: calc(var(--space-3) + 0.5px);
 }
 
 .layrs-diff__marker {

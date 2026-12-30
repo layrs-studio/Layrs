@@ -5,7 +5,7 @@ impl PlannedConflict {
     /// text-block subset, plus coupled exact-identity rename placements.
     /// Identity and exact JCS are checked here; call validate_payload after
     /// loading all referenced Files to validate semantic reconstruction, and
-    /// validate_rename_context for the complete original Step/Tree closure.
+    /// [`RenameMerge::validate`] for the complete original Step/Tree closure.
     pub fn from_canonical_bytes(bytes: &[u8]) -> MergeResult<Self> {
         let value: Value = serde_json::from_slice(bytes).map_err(invalid)?;
         if canonical_json(&value).map_err(invalid)? != bytes {
@@ -13,7 +13,8 @@ impl PlannedConflict {
         }
         if value["kind"] == "rename" && value["placements"].as_array().is_some_and(|p| p.len() > 1)
         {
-            return Ok(Self(renames::parse_shape(&value)?.document().clone()));
+            renames::check_shape(&value)?;
+            return Ok(Self(value));
         }
         let p = value["placements"]
             .as_array()
@@ -196,6 +197,7 @@ impl Planner<'_> {
             for (step, entry) in terms {
                 if let Some(id) = entry.as_ref().and_then(|e| e.target().conflict_id()) {
                     let stored = &self.objects.conflicts[id];
+                    self.require_vouched(stored)?;
                     if !stored.0["blocks"].as_array().unwrap().is_empty() {
                         return Err(GraphMergeError::Unsupported(
                             "resolve semantic blocks before reconciling this conflict again".into(),
@@ -228,6 +230,17 @@ impl Planner<'_> {
         )))
     }
 
+    /// Refuses a Conflict of the input that the result could not publish, or
+    /// could not take apart to undo its Weave.
+    fn require_vouched(&self, conflict: &PlannedConflict) -> MergeResult<()> {
+        if self.receipt || !conflict.needs_receipt() {
+            return Ok(());
+        }
+        Err(GraphMergeError::Unsupported(
+            "a conflict on the way can only be recorded by its Weave: edit the files, or go back with `layrs undo`".into(),
+        ))
+    }
+
     pub(super) fn retain_conflicts(&mut self, id: &TreeId, depth: usize) -> MergeResult<()> {
         if depth > self.plan.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
@@ -254,11 +267,12 @@ impl Planner<'_> {
                         .get(id)
                         .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?
                         .clone();
+                    self.require_vouched(&conflict)?;
                     self.charge(conflict.canonical_bytes()?.len())?;
                     self.plan.conflicts.insert(id.clone(), conflict.clone());
                 }
                 let conflict = self.plan.conflicts[id].clone();
-                for (_, _, retained) in conflict
+                for (_, retained) in conflict
                     .placed_entries("bases")?
                     .into_iter()
                     .chain(conflict.placed_entries("sides")?)

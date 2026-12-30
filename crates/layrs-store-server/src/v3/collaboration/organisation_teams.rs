@@ -120,7 +120,7 @@ impl PgCollaborationStore {
         super::super::contexts::require_visible_space(tx, principal, space).await?;
         let row = sqlx::query("SELECT s.workspace_id,s.created_by_principal_id,COALESCE(c.kind,'organisation') AS kind,m.role,m.state,p.principal_kind FROM spaces s JOIN workspaces w USING(workspace_id) LEFT JOIN layrs_collaboration.workspace_contexts c ON c.workspace_id=w.workspace_id JOIN workspace_memberships m ON m.workspace_id=w.workspace_id AND m.principal_id=$2 JOIN principals p ON p.principal_id=m.principal_id WHERE s.space_id=$1 AND s.lifecycle_state='ready' AND w.deployment_id=$3 FOR SHARE OF m,p")
             .bind(space.as_str()).bind(principal.principal_id.as_str()).bind(&principal.deployment_id)
-            .fetch_optional(&mut **tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+            .fetch_optional(&mut **tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         if row.get::<String, _>("kind") == "personal"
             || !matches!(
                 row.get::<String, _>("principal_kind").as_str(),
@@ -145,7 +145,7 @@ impl PgCollaborationStore {
     ) -> V3StoreResult<()> {
         let ids: Vec<&str> = members.iter().map(|id| id.as_str()).collect();
         let rows = sqlx::query("SELECT p.principal_id,p.status,p.principal_kind,m.state FROM workspace_memberships m JOIN principals p USING(principal_id) WHERE m.workspace_id=$1 AND p.principal_id=ANY($2) ORDER BY p.principal_id FOR SHARE OF p,m")
-            .bind(workspace).bind(ids).fetch_all(&mut **tx).await.map_err(pg_error)?;
+            .bind(workspace).bind(ids).fetch_all(&mut **tx).await?;
         if rows.len() != members.len()
             || rows.iter().any(|row| {
                 row.get::<String, _>("status") != "active"
@@ -169,8 +169,7 @@ impl PgCollaborationStore {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("layrs-org-teams:{workspace}"))
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         Ok(())
     }
 
@@ -185,16 +184,12 @@ impl PgCollaborationStore {
     ) -> V3StoreResult<(SpaceAuthority, ObjectId)> {
         let (role, members) = grant;
         let authority = self.current_authority(space).await?;
-        let row = sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR UPDATE")
-            .bind(space.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?.ok_or(V3StoreError::InvalidCapability)?;
+        let row = sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 AND lifecycle_state='ready' FOR NO KEY UPDATE")
+            .bind(space.as_str()).fetch_optional(&mut **tx).await?.ok_or(V3StoreError::InvalidCapability)?;
         if row.get::<String, _>("workspace_id") != workspace {
             return Err(V3StoreError::InvalidCapability);
         }
-        if row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
+        authority.recheck(&row)?;
         let (policy_set_id, _) = self
             .install_team_policy(tx, &authority, team, role, members)
             .await?;
@@ -237,10 +232,9 @@ impl PgCollaborationStore {
         principal: &PrincipalContext,
         space: &SpaceId,
     ) -> V3StoreResult<serde_json::Value> {
-        let authority = self
-            .authority(principal, space, V3Action::AdministerPolicy)
+        self.authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let mut tx = self.repository.pool().begin().await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, false)
             .await?;
@@ -250,25 +244,24 @@ impl PgCollaborationStore {
         .bind(&workspace)
         .bind(principal.principal_id.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let can_manage_directory = super::super::space_access::administers_workspace(&role);
         let rows = sqlx::query("SELECT v.canonical_document_jcs,a.current_version AS assignment_version,a.role AS assignment_role FROM layrs_collaboration.organisation_teams t JOIN layrs_collaboration.organisation_team_versions v ON v.team_id=t.team_id AND v.version=t.current_version LEFT JOIN layrs_collaboration.organisation_team_assignments a ON a.team_id=t.team_id AND a.space_id=$2 WHERE t.workspace_id=$1 ORDER BY t.name,t.team_id LIMIT 65")
-            .bind(&workspace).bind(space.as_str()).fetch_all(&mut *tx).await.map_err(pg_error)?;
+            .bind(&workspace).bind(space.as_str()).fetch_all(&mut *tx).await?;
         if rows.len() > 64 {
             return Err(invalid("organisation_team_limit"));
         }
         let teams = rows.iter().map(|row| {
             let mut value = serde_json::to_value(parse_record(row)?).map_err(bad)?;
-            value["assignment"] = match row.try_get::<Option<String>, _>("assignment_role").map_err(pg_error)? {
+            value["assignment"] = match row.try_get::<Option<String>, _>("assignment_role")? {
                 Some(role) => serde_json::json!({"role":role,"version":row.get::<i32,_>("assignment_version")}),
                 None => serde_json::Value::Null,
             };
-            value["assignmentVersion"] = serde_json::json!(row.try_get::<Option<i32>, _>("assignment_version").map_err(pg_error)?.unwrap_or(0));
+            value["assignmentVersion"] = serde_json::json!(row.try_get::<Option<i32>, _>("assignment_version")?.unwrap_or(0));
             Ok(value)
         }).collect::<V3StoreResult<Vec<_>>>()?;
         let members=sqlx::query("SELECT p.principal_id,p.display_name FROM workspace_memberships m JOIN principals p USING(principal_id) WHERE m.workspace_id=$1 AND m.state='active' AND p.status='active' AND p.principal_kind IN ('account','bootstrap_admin') ORDER BY p.principal_id LIMIT 257")
-            .bind(&workspace).fetch_all(&mut *tx).await.map_err(pg_error)?;
+            .bind(&workspace).fetch_all(&mut *tx).await?;
         if members.len() > 256 {
             return Err(invalid("organisation_member_limit"));
         }
@@ -288,9 +281,7 @@ impl PgCollaborationStore {
         if existing.is_none() != (request.expected_version == 0) {
             return Err(invalid("organisation_team_version_conflict"));
         }
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, true)
@@ -313,7 +304,7 @@ impl PgCollaborationStore {
         let mutation = mutation_id(principal, &workspace, &request.idempotency_key);
         let request_digest = digest(&(existing, &request))?;
         if let Some(row)=sqlx::query("SELECT request_digest,canonical_document_jcs FROM layrs_collaboration.organisation_team_versions WHERE mutation_id=$1")
-            .bind(&mutation).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+            .bind(&mutation).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("request_digest")!=request_digest {return Err(invalid("idempotency_digest_mismatch"));}
             let record=parse_record(&row)?;
             if record.workspace_id!=workspace {return Err(V3StoreError::InvalidCapability);}
@@ -331,8 +322,7 @@ impl PgCollaborationStore {
             )
             .bind(&workspace)
             .fetch_one(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
             if count >= 64 {
                 return Err(invalid("organisation_team_limit"));
             }
@@ -362,7 +352,7 @@ impl PgCollaborationStore {
         };
         self.persist_directory_team(&mut tx, &record, old.is_none(), &mutation, &request_digest)
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(serde_json::json!({"team":record}))
     }
 
@@ -381,9 +371,7 @@ impl PgCollaborationStore {
         {
             return Err(invalid("invalid_organisation_team_archive"));
         }
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, true)
@@ -392,7 +380,7 @@ impl PgCollaborationStore {
         let mutation = mutation_id(principal, &workspace, &request.idempotency_key);
         let request_digest = digest(&(id, &request))?;
         if let Some(row)=sqlx::query("SELECT request_digest,canonical_document_jcs FROM layrs_collaboration.organisation_team_versions WHERE mutation_id=$1")
-            .bind(&mutation).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+            .bind(&mutation).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("request_digest")!=request_digest{return Err(invalid("idempotency_digest_mismatch"));}
             let record=parse_record(&row)?;
             if record.workspace_id!=workspace{return Err(V3StoreError::InvalidCapability);}
@@ -418,7 +406,7 @@ impl PgCollaborationStore {
         };
         self.persist_directory_team(&mut tx, &record, false, &mutation, &request_digest)
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(serde_json::json!({"team":record}))
     }
 
@@ -439,9 +427,7 @@ impl PgCollaborationStore {
         let authority = self
             .authority(principal, space, V3Action::AdministerPolicy)
             .await?;
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         super::super::transaction_store::lock_identity(&mut tx, principal, space).await?;
         let workspace = self
             .organisation_scope(&mut tx, principal, space, false)
@@ -450,7 +436,7 @@ impl PgCollaborationStore {
         let mutation = assignment_mutation_id(principal, space, &request.idempotency_key);
         let request_digest = digest(&(id, &request))?;
         if let Some(row)=sqlx::query("SELECT request_digest,canonical_document_jcs FROM layrs_collaboration.organisation_team_assignment_versions WHERE mutation_id=$1")
-            .bind(&mutation).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+            .bind(&mutation).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("request_digest")!=request_digest{return Err(invalid("idempotency_digest_mismatch"));}
             return serde_json::from_str(&row.get::<String,_>("canonical_document_jcs")).map_err(bad);
         }
@@ -462,7 +448,7 @@ impl PgCollaborationStore {
             return Err(invalid("organisation_team_archived"));
         }
         let previous=sqlx::query("SELECT current_version,role FROM layrs_collaboration.organisation_team_assignments WHERE team_id=$1 AND space_id=$2 FOR UPDATE")
-            .bind(id).bind(space.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+            .bind(id).bind(space.as_str()).fetch_optional(&mut *tx).await?;
         if previous
             .as_ref()
             .map_or(0, |row| row.get::<i32, _>("current_version") as u32)
@@ -477,13 +463,11 @@ impl PgCollaborationStore {
             self.validate_directory_members(&mut tx, &workspace, &team.member_principal_ids)
                 .await?;
         }
-        let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await.map_err(pg_error)?;
-        if row.get::<String, _>("workspace_id") != workspace
-            || row.get::<String, _>("current_policy_set_id") != authority.policy_set_id.as_str()
-            || row.get::<i64, _>("authorization_epoch") != authority.authorization_epoch as i64
-        {
+        let row=sqlx::query("SELECT workspace_id,current_policy_set_id,authorization_epoch FROM spaces WHERE space_id=$1 FOR NO KEY UPDATE").bind(space.as_str()).fetch_one(&mut *tx).await?;
+        if row.get::<String, _>("workspace_id") != workspace {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
+        authority.recheck(&row)?;
         let role = request.role.unwrap_or(TeamRole::Member);
         let (policy_set_id, _) = self
             .install_team_policy(
@@ -510,11 +494,11 @@ impl PgCollaborationStore {
         let version = request.expected_version + 1;
         let role_text = request.role.map(team_role);
         sqlx::query("INSERT INTO layrs_collaboration.organisation_team_assignments(team_id,workspace_id,space_id,current_version,role) VALUES($1,$2,$3,$4,$5) ON CONFLICT(team_id,space_id) DO UPDATE SET current_version=EXCLUDED.current_version,role=EXCLUDED.role")
-            .bind(id).bind(&workspace).bind(space.as_str()).bind(version as i32).bind(role_text).execute(&mut *tx).await.map_err(pg_error)?;
+            .bind(id).bind(&workspace).bind(space.as_str()).bind(version as i32).bind(role_text).execute(&mut *tx).await?;
         let response = serde_json::json!({"teamId":id,"spaceId":space,"version":version,"role":role_text,"teamVersion":team.version,"policySetId":policy_set_id,"authorizationEpoch":authority.authorization_epoch+1});
         sqlx::query("INSERT INTO layrs_collaboration.organisation_team_assignment_versions(team_id,space_id,version,mutation_id,request_digest,actor_principal_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6,$7)")
-            .bind(id).bind(space.as_str()).bind(version as i32).bind(mutation).bind(request_digest).bind(principal.principal_id.as_str()).bind(jcs(&response)?).execute(&mut *tx).await.map_err(pg_error)?;
-        tx.commit().await.map_err(pg_error)?;
+            .bind(id).bind(space.as_str()).bind(version as i32).bind(mutation).bind(request_digest).bind(principal.principal_id.as_str()).bind(jcs(&response)?).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(response)
     }
 
@@ -525,7 +509,7 @@ impl PgCollaborationStore {
         id: &str,
     ) -> V3StoreResult<Option<DirectoryRecord>> {
         let row=sqlx::query("SELECT v.canonical_document_jcs FROM layrs_collaboration.organisation_teams t JOIN layrs_collaboration.organisation_team_versions v ON v.team_id=t.team_id AND v.version=t.current_version WHERE t.team_id=$1 AND t.workspace_id=$2 FOR UPDATE OF t")
-            .bind(id).bind(workspace).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+            .bind(id).bind(workspace).fetch_optional(&mut **tx).await?;
         row.as_ref().map(parse_record).transpose()
     }
 
@@ -539,21 +523,20 @@ impl PgCollaborationStore {
     ) -> V3StoreResult<()> {
         if new {
             sqlx::query("INSERT INTO layrs_collaboration.organisation_teams(team_id,workspace_id,current_version,name,state) VALUES($1,$2,$3,$4,$5)")
-                .bind(&record.team_id).bind(&record.workspace_id).bind(record.version as i32).bind(&record.name).bind(&record.state).execute(&mut **tx).await.map_err(pg_error)?;
+                .bind(&record.team_id).bind(&record.workspace_id).bind(record.version as i32).bind(&record.name).bind(&record.state).execute(&mut **tx).await?;
         } else {
             sqlx::query("UPDATE layrs_collaboration.organisation_teams SET current_version=$2,name=$3,state=$4 WHERE team_id=$1 AND workspace_id=$5")
-                .bind(&record.team_id).bind(record.version as i32).bind(&record.name).bind(&record.state).bind(&record.workspace_id).execute(&mut **tx).await.map_err(pg_error)?;
+                .bind(&record.team_id).bind(record.version as i32).bind(&record.name).bind(&record.state).bind(&record.workspace_id).execute(&mut **tx).await?;
         }
         sqlx::query("INSERT INTO layrs_collaboration.organisation_team_versions(team_id,version,mutation_id,request_digest,actor_principal_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6)")
-            .bind(&record.team_id).bind(record.version as i32).bind(mutation).bind(request_digest).bind(record.changed_by.as_str()).bind(jcs(record)?).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(&record.team_id).bind(record.version as i32).bind(mutation).bind(request_digest).bind(record.changed_by.as_str()).bind(jcs(record)?).execute(&mut **tx).await?;
         sqlx::query("DELETE FROM layrs_collaboration.organisation_team_members WHERE team_id=$1")
             .bind(&record.team_id)
             .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         for member in &record.member_principal_ids {
             sqlx::query("INSERT INTO layrs_collaboration.organisation_team_members(team_id,workspace_id,principal_id) VALUES($1,$2,$3)")
-                .bind(&record.team_id).bind(&record.workspace_id).bind(member.as_str()).execute(&mut **tx).await.map_err(pg_error)?;
+                .bind(&record.team_id).bind(&record.workspace_id).bind(member.as_str()).execute(&mut **tx).await?;
         }
         Ok(())
     }
@@ -567,7 +550,7 @@ impl PgCollaborationStore {
         members: &[PrincipalId],
     ) -> V3StoreResult<()> {
         let rows=sqlx::query("SELECT space_id,role FROM layrs_collaboration.organisation_team_assignments WHERE team_id=$1 AND workspace_id=$2 AND role IS NOT NULL ORDER BY space_id")
-            .bind(id).bind(workspace).fetch_all(&mut **tx).await.map_err(pg_error)?;
+            .bind(id).bind(workspace).fetch_all(&mut **tx).await?;
         for row in rows {
             let space: SpaceId = parse(row.get("space_id"))?;
             let role = parse_role(&row.get::<String, _>("role"))?;
@@ -586,7 +569,7 @@ impl PgCollaborationStore {
         mutation: &str,
     ) -> V3StoreResult<()> {
         let rows=sqlx::query("SELECT space_id,role,current_version FROM layrs_collaboration.organisation_team_assignments WHERE team_id=$1 AND workspace_id=$2 AND role IS NOT NULL ORDER BY space_id")
-            .bind(id).bind(workspace).fetch_all(&mut **tx).await.map_err(pg_error)?;
+            .bind(id).bind(workspace).fetch_all(&mut **tx).await?;
         for row in rows {
             let space: SpaceId = parse(row.get("space_id"))?;
             let role = parse_role(&row.get::<String, _>("role"))?;
@@ -598,14 +581,14 @@ impl PgCollaborationStore {
                 .apply_directory_policy(tx, principal, workspace, &space, id, (role, &[]))
                 .await?;
             sqlx::query("UPDATE layrs_collaboration.organisation_team_assignments SET role=NULL,current_version=$3 WHERE team_id=$1 AND space_id=$2")
-                .bind(id).bind(space.as_str()).bind(version).execute(&mut **tx).await.map_err(pg_error)?;
+                .bind(id).bind(space.as_str()).bind(version).execute(&mut **tx).await?;
             let event = serde_json::json!({"teamId":id,"spaceId":space,"version":version,"role":null,"teamVersion":null,"policySetId":policy_set_id,"authorizationEpoch":authority.authorization_epoch+1,"reason":"team_archived"});
             let assignment_mutation = format!(
                 "org-team-assignment:{}",
                 blake3::hash(format!("{mutation}\0{space}").as_bytes()).to_hex()
             );
             sqlx::query("INSERT INTO layrs_collaboration.organisation_team_assignment_versions(team_id,space_id,version,mutation_id,request_digest,actor_principal_id,canonical_document_jcs) VALUES($1,$2,$3,$4,$5,$6,$7)")
-                .bind(id).bind(space.as_str()).bind(version).bind(assignment_mutation).bind(digest(&event)?).bind(principal.principal_id.as_str()).bind(jcs(&event)?).execute(&mut **tx).await.map_err(pg_error)?;
+                .bind(id).bind(space.as_str()).bind(version).bind(assignment_mutation).bind(digest(&event)?).bind(principal.principal_id.as_str()).bind(jcs(&event)?).execute(&mut **tx).await?;
         }
         Ok(())
     }

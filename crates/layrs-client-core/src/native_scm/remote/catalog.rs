@@ -9,15 +9,6 @@ const CATALOG_MAX_LIMIT: u16 = 100;
 const CATALOG_CURSOR_MAX_CHARS: usize = 2048;
 
 impl NativeRemote {
-    /// One page of the Spaces the signed-in principal may open.
-    pub fn list_spaces(
-        &self,
-        limit: Option<u16>,
-        cursor: Option<&str>,
-    ) -> RemoteResult<serde_json::Value> {
-        self.list_spaces_in_context(limit, cursor, None)
-    }
-
     pub fn list_contexts(&self) -> RemoteResult<serde_json::Value> {
         self.get("v3/contexts")
     }
@@ -44,7 +35,7 @@ impl NativeRemote {
         self.post(path, request)
     }
 
-    pub fn list_spaces_in_context(
+    pub fn list_spaces(
         &self,
         limit: Option<u16>,
         cursor: Option<&str>,
@@ -62,12 +53,7 @@ impl NativeRemote {
             query.push(format!("limit={limit}"));
         }
         if let Some(cursor) = cursor {
-            if cursor.is_empty()
-                || cursor.len() > CATALOG_CURSOR_MAX_CHARS
-                || !cursor
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            {
+            if !is_plain(cursor, 1..=CATALOG_CURSOR_MAX_CHARS, b"_-") {
                 return Err(NativeRemoteError::Invalid("invalid catalog cursor"));
             }
             query.push(format!("cursor={cursor}"));
@@ -87,13 +73,7 @@ impl NativeRemote {
 }
 
 pub(super) fn validate_context_id(context: &str) -> RemoteResult<()> {
-    if !context.starts_with("workspace:")
-        || context.len() <= "workspace:".len()
-        || context.len() > 128
-        || !context
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_:-.".contains(&b))
-    {
+    if !context.starts_with("workspace:") || !is_plain(context, 11..=128, b"_:-.") {
         return Err(NativeRemoteError::Invalid("invalid context ID"));
     }
     Ok(())

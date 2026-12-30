@@ -28,7 +28,7 @@ pub(crate) async fn administrator(
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspace_memberships m JOIN spaces s USING(workspace_id) WHERE s.space_id=$1 AND m.principal_id=$2 AND m.state='active' AND m.role=ANY($3))")
         .bind(space.as_str()).bind(principal.principal_id.as_str())
         .bind(super::space_access::WORKSPACE_ADMINISTRATOR_ROLES.as_slice())
-        .fetch_one(&mut **tx).await.map_err(pg_error)
+        .fetch_one(&mut **tx).await.map_err(V3StoreError::from)
 }
 
 pub(crate) async fn authorize(
@@ -39,15 +39,9 @@ pub(crate) async fn authorize(
 ) -> V3StoreResult<super::AuthorizationDecision> {
     let mut decision = repository
         .authorizer()
-        .authorize(&AuthorizationCheck {
-            principal: principal.clone(),
-            action: V3Action::AdministerPolicy,
-            target: AuthorizationTarget::Space(authority.space_id.clone()),
-            policy_set_id: authority.policy_set_id.clone(),
-            authorization_epoch: authority.authorization_epoch,
-        })
+        .authorize(&authority.check(principal, V3Action::AdministerPolicy))
         .await?;
-    let mut tx = repository.pool().begin().await.map_err(pg_error)?;
+    let mut tx = repository.pool().begin().await?;
     let role_allowed = if choosing_heads {
         administrator(&mut tx, principal, &authority.space_id).await?
     } else {

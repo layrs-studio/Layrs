@@ -46,16 +46,14 @@ impl PublicationFaults for NoPublicationFaults {
 impl ProjectionStore {
     pub fn completed_publication(&self, sequence: u64) -> Result<Option<CompletedPublication>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            if conversion::imported(&access.connection, self, sequence)? {
+        access.run(|c, held| {
+            if conversion::imported(c, held, sequence)? {
                 return Err(invalid(
                     "imported publication is historical; use imported_publication",
                 ));
             }
-            database::require_idle(&access.connection)?;
-            let result = storage::completed_record(&access.connection, self, sequence)?
-                .map(|(record, _)| record);
-            access.verify()?;
+            database::require_idle(c)?;
+            let result = storage::completed_record(c, held, sequence)?.map(|(record, _)| record);
             Ok(result)
         })
     }
@@ -81,15 +79,15 @@ impl ProjectionStore {
     ) -> Result<PendingPublication> {
         let request_digest = storage::json_digest(b"layrs-projection-request-v1\0", request_bytes)?;
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            if conversion::imported(&access.connection, self, sequence)? {
+        access.run(|c, held| {
+            if conversion::imported(c, held, sequence)? {
                 return Err(invalid(
                     "imported_capture_not_publishable: create a destination capture first",
                 ));
             }
-            database::require_idle(&access.connection)?;
-            let current = database::current(&access.connection)?;
-            let patch = super::capture::storage::load(&access.connection, self, sequence)?;
+            database::require_idle(c)?;
+            let current = database::current(c)?;
+            let patch = super::capture::storage::load(c, held, sequence)?;
             let pending = PendingPublication {
                 sequence,
                 projection_generation: expected_generation,
@@ -99,7 +97,7 @@ impl ProjectionStore {
                 request_bytes: request_bytes.to_vec(),
                 receipt_bytes: None,
             };
-            if let Some(existing) = storage::pending(&access.connection, self)? {
+            if let Some(existing) = storage::pending(c, held)? {
                 let mut comparable = existing.clone();
                 comparable.receipt_bytes = None;
                 if comparable == pending {
@@ -116,7 +114,7 @@ impl ProjectionStore {
             if patch.changes.is_empty() {
                 return Err(invalid("cannot publish an empty capture"));
             }
-            let completed: bool = access.connection.query_row(
+            let completed: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM projection_publications WHERE sequence=?1)",
                 [sequence],
                 |r| r.get(0),
@@ -124,10 +122,8 @@ impl ProjectionStore {
             if completed {
                 return Err(invalid("capture already has a completed publication"));
             }
-            access.verify()?;
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            held.validate(c)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT INTO projection_publication_pending VALUES(1,?1,?2,?3,?4,?5,?6,NULL,NULL)",
                 params![
@@ -141,18 +137,16 @@ impl ProjectionStore {
             )?;
             tx.commit()?;
             faults.check(PublicationPoint::RequestDurable)?;
-            access.verify()?;
             Ok(pending)
         })
     }
     pub fn pending_publication(&self) -> Result<Option<PendingPublication>> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
+        access.run(|c, held| {
             // Scoped like captured_patch: an admitted C14 image has no ordinary
             // outgoing reader, its authenticated admission owns that check.
-            access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-            let result = storage::pending(&access.connection, self)?;
-            access.verify()?;
+            database::require_idle(c)?;
+            let result = storage::pending(c, held)?;
             Ok(result)
         })
     }
@@ -164,24 +158,23 @@ impl ProjectionStore {
     ) -> Result<PendingPublication> {
         let digest = storage::json_digest(b"layrs-projection-receipt-v1\0", receipt_bytes)?;
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-        database::require_idle(&access.connection)?;
-        let mut pending = storage::pending(&access.connection, self)?
-            .filter(|p| p.sequence == sequence)
-            .ok_or_else(|| invalid("matching publication is not pending"))?;
-        if let Some(existing) = &pending.receipt_bytes {
-            if existing != receipt_bytes {
-                return Err(invalid("publication already has a different receipt"));
-            }
-            return Ok(pending);
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let mut pending = storage::pending(c, held)?
+                .filter(|p| p.sequence == sequence)
+                .ok_or_else(|| invalid("matching publication is not pending"))?;
+            if let Some(existing) = &pending.receipt_bytes {
+                if existing != receipt_bytes {
+                    return Err(invalid("publication already has a different receipt"));
+                }
+                return Ok(pending);
         }
-        access.verify()?;
-        let tx = access
-            .connection
+        held.validate(c)?;
+        let tx = c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("UPDATE projection_publication_pending SET receipt_digest=?1,receipt_bytes=?2 WHERE sequence=?3",params![digest,receipt_bytes,sequence])?;
         tx.commit()?;
-        access.verify()?;
+        held.validate(c)?;
         pending.receipt_bytes = Some(receipt_bytes.to_vec());
         Ok(pending)
         })
@@ -206,19 +199,15 @@ impl ProjectionStore {
         let receipt_digest = storage::json_digest(b"layrs-projection-receipt-v1\0", receipt_bytes)?;
         let next_bytes = next.map(ProjectionSnapshot::canonical_bytes).transpose()?;
         let access = format::access(self, SessionMode::Exclusive)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-            database::require_idle(&access.connection)?;
-            if let Some(previous) = storage::completed(
-                &access.connection,
-                self,
-                sequence,
-                receipt_bytes,
-                next_bytes.as_deref(),
-            )? {
-                access.verify()?;
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            if let Some(previous) =
+                storage::completed(c, held, sequence, receipt_bytes, next_bytes.as_deref())?
+            {
+                held.validate(c)?;
                 return Ok(previous);
             }
-            let pending = storage::pending(&access.connection, self)?
+            let pending = storage::pending(c, held)?
                 .filter(|p| p.sequence == sequence)
                 .ok_or_else(|| invalid("matching publication is not pending"))?;
             if pending
@@ -228,49 +217,23 @@ impl ProjectionStore {
             {
                 return Err(invalid("publication finish differs from recorded receipt"));
             }
-            let current = database::current(&access.connection)?;
+            let current = database::current(c)?;
             if current.generation != pending.projection_generation
                 || current.digest != pending.projection_digest
             {
                 return Err(invalid("pending publication projection changed"));
             }
-            let patch = super::capture::storage::load(&access.connection, self, sequence)?;
+            let patch = super::capture::storage::load(c, held, sequence)?;
             if let Some(next) = next {
-                selection::verify_target(&access.connection, next)?;
+                selection::verify_target(c, next)?;
                 validate_applied(&current.snapshot, next, &patch)?;
             }
-            let after = if let Some(next) = next {
-                let generation = current
-                    .generation
-                    .checked_add(1)
-                    .filter(|n| *n <= i64::MAX as u64)
-                    .ok_or_else(|| invalid("projection generation exhausted"))?;
-                VersionedProjection {
-                    generation,
-                    digest: database::digest(
-                        generation,
-                        Some(&current.digest),
-                        next_bytes.as_ref().expect("next bytes present"),
-                    ),
-                    snapshot: next.clone(),
-                }
-            } else {
-                current.clone()
+            held.validate(c)?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let after = match next {
+                Some(next) => database::advance(&tx, &current, next)?,
+                None => current,
             };
-            access.verify()?;
-            let tx = access
-                .connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Some(bytes) = &next_bytes {
-                tx.execute(
-                    "INSERT INTO projection_snapshots VALUES(?1,?2,?3,?4)",
-                    params![after.generation, after.digest, current.digest, bytes],
-                )?;
-                tx.execute(
-                    "UPDATE projection_head SET generation=?1 WHERE singleton=1",
-                    [after.generation],
-                )?;
-            }
             tx.execute(
                 "INSERT INTO projection_publications VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
@@ -291,7 +254,6 @@ impl ProjectionStore {
             faults.check(PublicationPoint::BeforeReceiptCommit)?;
             tx.commit()?;
             faults.check(PublicationPoint::ReceiptDurable)?;
-            access.verify()?;
             Ok(after)
         })
     }

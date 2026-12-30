@@ -1,31 +1,20 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::{CanonicalObject, ScmReader, StoreObjectId, TransactionId};
 use layrs_store_local::scm_v1::{self, FsckOptions, NativeScmRepository};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::fs;
+use temp_dir::TempDir;
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 struct Fixture {
-    root: PathBuf,
+    root: TempDir,
     client: NativeClient,
     worktree: WorktreeId,
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "layrs-native-client-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = TempDir::new("native-client");
         fs::create_dir_all(root.join("checkout")).unwrap();
         fs::create_dir_all(root.join("checkout/src")).unwrap();
         fs::write(root.join("checkout/src/main.rs"), b"first").unwrap();
@@ -96,15 +85,6 @@ impl Fixture {
         }
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("preserved native capture fixture: {}", self.root.display());
-        } else {
-            fs::remove_dir_all(&self.root).unwrap();
-        }
-    }
-}
 fn time() -> Timestamp {
     Timestamp::parse("2026-09-19T10:00:00Z").unwrap()
 }
@@ -134,7 +114,13 @@ fn disk_capture_preserves_binary_empty_and_deletion_and_excludes_metadata() {
     fs::write(f.root.join("checkout/.layrs/secret"), b"ignored").unwrap();
     assert!(matches!(
         f.client
-            .prepare_disk_capture(&f.worktree, SnapshotLimits::default(), stamp("disk-noop"))
+            .prepare_disk_capture(
+                &f.worktree,
+                SnapshotLimits::default(),
+                stamp("disk-noop"),
+                CaptureReason::ManualSnapshot,
+                false
+            )
             .unwrap(),
         CapturePlan::Unchanged { .. }
     ));
@@ -142,7 +128,13 @@ fn disk_capture_preserves_binary_empty_and_deletion_and_excludes_metadata() {
     fs::remove_file(f.root.join("checkout/empty")).unwrap();
     let CapturePlan::Change(change) = f
         .client
-        .prepare_disk_capture(&f.worktree, SnapshotLimits::default(), stamp("disk-change"))
+        .prepare_disk_capture(
+            &f.worktree,
+            SnapshotLimits::default(),
+            stamp("disk-change"),
+            CaptureReason::ManualSnapshot,
+            false,
+        )
         .unwrap()
     else {
         panic!("expected changed disk")
@@ -150,7 +142,13 @@ fn disk_capture_preserves_binary_empty_and_deletion_and_excludes_metadata() {
     f.client.accept(&change).unwrap();
     assert!(matches!(
         f.client
-            .prepare_disk_capture(&f.worktree, SnapshotLimits::default(), stamp("disk-reopen"))
+            .prepare_disk_capture(
+                &f.worktree,
+                SnapshotLimits::default(),
+                stamp("disk-reopen"),
+                CaptureReason::ManualSnapshot,
+                false
+            )
             .unwrap(),
         CapturePlan::Unchanged { .. }
     ));
@@ -170,14 +168,26 @@ fn disk_capture_rejects_replaced_checkout_and_limits_without_metadata_mutation()
     };
     assert!(f
         .client
-        .prepare_disk_capture(&f.worktree, limits, stamp("too-large"))
+        .prepare_disk_capture(
+            &f.worktree,
+            limits,
+            stamp("too-large"),
+            CaptureReason::ManualSnapshot,
+            false
+        )
         .is_err());
     fs::rename(f.root.join("checkout"), f.root.join("original-checkout")).unwrap();
     fs::create_dir(f.root.join("checkout")).unwrap();
     fs::write(f.root.join("checkout/new"), b"unrelated").unwrap();
     assert!(f
         .client
-        .prepare_disk_capture(&f.worktree, SnapshotLimits::default(), stamp("identity"))
+        .prepare_disk_capture(
+            &f.worktree,
+            SnapshotLimits::default(),
+            stamp("identity"),
+            CaptureReason::ManualSnapshot,
+            false
+        )
         .is_err());
     assert_eq!(f.client.capture_base(&f.worktree).unwrap(), before);
     assert_eq!(
@@ -472,7 +482,6 @@ fn snapshot_limits_reserved_paths_and_symlinks_are_explicit() {
         max_depth: 2,
         max_file_bytes: 4,
         max_total_bytes: 5,
-        whole_files: false,
     };
     let mut b = SnapshotBuilder::new(limits);
     assert!(b
@@ -502,39 +511,30 @@ fn snapshot_limits_reserved_paths_and_symlinks_are_explicit() {
 }
 
 #[test]
-fn native_selectors_read_admitted_history_from_the_worktree_operation() {
-    let f = Fixture::new();
-    let selector = StepSelector::Layer {
-        reference: ReferenceSelector::Name("Main".into()),
-        head: None,
-    };
-    let before = f.client.resolve_step(&f.worktree, &selector, 20).unwrap();
-    let change = f.capture("selected", b"changed");
-    f.client.accept(&change).unwrap();
-    let after = f.client.resolve_step(&f.worktree, &selector, 20).unwrap();
+fn step_names_read_admitted_history_from_the_worktree_operation() {
+    let root = TempDir::new("selectors");
+    fs::write(root.join("file"), b"first").unwrap();
+    let workspace = NativeWorkspace::initialize(&root, "Selectors").unwrap();
+    let before = workspace.resolve_step_name("@layer:main").unwrap();
+    fs::write(root.join("file"), b"changed").unwrap();
+    workspace.capture().unwrap();
+    let after = workspace.resolve_step_name("@layer:main").unwrap();
     assert_ne!(before.step_id, after.step_id);
-    assert_eq!(&after.step_id, change.step_id());
-    assert_eq!(after.source_operation_id, stamp("selected").operation_id);
-    let old = f
-        .client
-        .resolve_step(&f.worktree, &StepSelector::Step(before.step_id.clone()), 20)
+    assert_eq!(
+        &after.source_operation_id,
+        workspace.state().unwrap().operation.id()
+    );
+    let old = workspace
+        .resolve_step_name(before.step_id.as_str())
         .unwrap();
     assert_eq!(old.step_id, before.step_id);
     assert_eq!(old.repository_view_id, after.repository_view_id);
-    assert!(f.client.resolve_step(&f.worktree, &selector, 1).is_err());
-}
-
-#[test]
-fn native_selector_rejects_objects_not_admitted_to_the_space() {
-    let f = Fixture::new();
     let foreign = Step::new(vec![], Tree::new(vec![]).unwrap().id().clone()).unwrap();
-    let error = f
-        .client
-        .resolve_step(&f.worktree, &StepSelector::Step(foreign.id().clone()), 20)
-        .unwrap_err();
     assert!(matches!(
-        error,
-        NativeClientError::Selector(layrs_graph::scm::SelectorError::OutsideSpace { .. })
+        workspace.resolve_step_name(foreign.id().as_str()),
+        Err(NativeClientError::Selector(
+            layrs_graph::scm::SelectorError::OutsideSpace { .. }
+        ))
     ));
 }
 

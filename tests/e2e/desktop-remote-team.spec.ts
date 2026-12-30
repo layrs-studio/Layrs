@@ -1,14 +1,18 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { hash, installWorkStub, projectPath, remoteActions } from "./fixtures/desktopRendererStub";
 
 const policyModule = `/@fs/${resolve("packages/ui/src/team/PolicyChangeDialog.tsx").replaceAll("\\", "/")}`;
 const policyHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/desktopPolicyReplayHarness.tsx").replaceAll("\\", "/")}`;
+const teamPanelsHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/teamPanelsHarness.tsx").replaceAll("\\", "/")}`;
 const scopedReviewsHarnessModule = `/@fs/${resolve("tests/e2e/fixtures/scopedReviewsHarness.tsx").replaceAll("\\", "/")}`;
 
 declare global {
   interface Window {
     __layrsPolicyReplay?: { remount: () => void; state: () => { committed: boolean; applied: string[]; previews: number }; dispose: () => void; targetPolicy: string };
+    __layrsTeamPanels?: { answer: (layer: string) => void };
+    __layrsFailedReads?: string[];
     __layrsAccessReplay?: { remount: () => void; state: () => { committed: boolean; acknowledged: boolean; actions: string[]; applied: string[] }; dispose: () => void };
   }
 }
@@ -94,6 +98,32 @@ test("policy failures distinguish refusal, pre-dispatch rejection and earlier un
   expect(preDispatch).toEqual([false, false, undefined]);
 });
 
+test("reading the organisation teams does not wait for a publication in progress", async ({ page }) => {
+  await installWorkStub(page, { origin: "https://layrs.example.test", signedIn: true, publish: "hold", bootstrap: true });
+  await page.goto(projectPath("sync"));
+  await page.getByRole("main").getByRole("button", { name: "Publier", exact: true }).click();
+  await expect(page.getByRole("region", { name: "Transfert en cours" })).toBeVisible();
+  await page.evaluate((hash) => { window.location.hash = hash; }, projectPath("team/teams").slice(2));
+  await expect.poll(() => page.evaluate(() => window.__layrsDispatched)).toContain("administration:listOrganisationTeams");
+});
+
+test("a local failure met by a server operation keeps its explanation", async ({ page }) => {
+  const failures = [
+    ["mod.rs", "stale_capture_base", "Le dossier a changé pendant la capture."],
+    ["mod.rs", "worktree_needs_repair", "Une écriture a été interrompue."],
+    ["mod.rs", "operation_integration_required", "Des opérations concurrentes doivent d’abord être réunies."],
+    ["remote/source.rs", "checkout has edits; capture, resolve or preserve them first", "Des modifications locales empêchent cette opération."],
+  ];
+  for (const [file, text] of failures)
+    expect(readFileSync(`crates/layrs-client-core/src/native_scm/${file}`, "utf8")).toContain(`"${text}"`);
+  await page.goto(projectPath("sync"));
+  const titles = await page.evaluate(async (texts) => {
+    const { explainError } = await import("/src/app/errors.ts");
+    return texts.map((text) => explainError(text, "publish").title);
+  }, failures.map(([, text]) => text));
+  expect(titles).toEqual(failures.map(([, , title]) => title));
+});
+
 test("a lost policy response stays uncertain for the exact native intent after reopening", async ({ page }) => {
   await page.goto(projectPath("team"));
   const intent = {
@@ -154,24 +184,29 @@ test("a committed policy with a lost answer reopens the exact pending preview ag
   await page.evaluate(() => window.__layrsPolicyReplay?.dispose());
 });
 
-test("a lost file-policy addition recovers its native intent after the current rules become a replacement", async ({ page }) => {
+/** Loses the answer of a file-policy change, remounts, then reopens the pending change. */
+async function reopenLostAccessChange(page: Page, outcome?: "rejected") {
   await page.goto(projectPath("team"));
-  await page.evaluate(async (moduleUrl) => {
+  await page.evaluate(async ({ moduleUrl, outcome }) => {
     const { mountAccessReplayHarness } = await import(/* @vite-ignore */ moduleUrl);
     const host = document.createElement("div");
     host.id = "access-replay-harness";
     document.body.append(host);
-    window.__layrsAccessReplay = mountAccessReplayHarness(host);
-  }, policyHarnessModule);
+    window.__layrsAccessReplay = mountAccessReplayHarness(host, outcome);
+  }, { moduleUrl: policyHarnessModule, outcome });
   const host = page.locator("#access-replay-harness");
   await host.getByRole("button", { name: "readme.txt" }).click();
   await host.getByRole("button", { name: "Prévisualiser le changement" }).click();
-  let dialog = host.getByRole("dialog", { name: "Confirmer le changement d’accès" });
-  await dialog.getByRole("button", { name: "Appliquer ce changement" }).click();
-  await expect(dialog.getByText(/La réponse du serveur n’est pas arrivée/)).toBeVisible();
+  const lost = host.getByRole("dialog", { name: "Confirmer le changement d’accès" });
+  await lost.getByRole("button", { name: "Appliquer ce changement" }).click();
+  await expect(lost.getByText(/La réponse du serveur n’est pas arrivée/)).toBeVisible();
   await page.evaluate(() => window.__layrsAccessReplay?.remount());
   await host.getByRole("button", { name: "Reprendre la modification en attente" }).click();
-  dialog = host.getByRole("dialog", { name: "Reprendre la modification en attente" });
+  return { host, dialog: host.getByRole("dialog", { name: "Reprendre la modification en attente" }) };
+}
+
+test("a lost file-policy addition recovers its native intent after the current rules become a replacement", async ({ page }) => {
+  const { host, dialog } = await reopenLostAccessChange(page);
   await expect(dialog.getByText(/aucune nouvelle règle n’est préparée/)).toBeVisible();
   await dialog.getByRole("button", { name: "Réessayer ce même aperçu" }).click();
   await expect(host.getByText("Politique appliquée")).toBeVisible();
@@ -187,23 +222,7 @@ test("a lost file-policy addition recovers its native intent after the current r
 });
 
 test("a rejected recovery releases the pending file policy and permits a fresh edit without remount", async ({ page }) => {
-  await page.goto(projectPath("team"));
-  await page.evaluate(async (moduleUrl) => {
-    const { mountAccessReplayHarness } = await import(/* @vite-ignore */ moduleUrl);
-    const host = document.createElement("div");
-    host.id = "access-replay-harness";
-    document.body.append(host);
-    window.__layrsAccessReplay = mountAccessReplayHarness(host, "rejected");
-  }, policyHarnessModule);
-  const host = page.locator("#access-replay-harness");
-  await host.getByRole("button", { name: "readme.txt" }).click();
-  await host.getByRole("button", { name: "Prévisualiser le changement" }).click();
-  let dialog = host.getByRole("dialog", { name: "Confirmer le changement d’accès" });
-  await dialog.getByRole("button", { name: "Appliquer ce changement" }).click();
-  await expect(dialog.getByText(/La réponse du serveur n’est pas arrivée/)).toBeVisible();
-  await page.evaluate(() => window.__layrsAccessReplay?.remount());
-  await host.getByRole("button", { name: "Reprendre la modification en attente" }).click();
-  dialog = host.getByRole("dialog", { name: "Reprendre la modification en attente" });
+  const { host, dialog } = await reopenLostAccessChange(page, "rejected");
   await dialog.getByRole("button", { name: "Réessayer ce même aperçu" }).click();
   await expect(dialog.getByText(/Le serveur a refusé la modification/)).toBeVisible();
   await dialog.getByRole("button", { name: "Annuler" }).click();
@@ -263,4 +282,61 @@ test("a confirmed scoped review comment is not offered again when rereading the 
   await expect(reviews.getByLabel("Commentaire")).toHaveValue("");
   await expect(reviews.getByRole("button", { name: "Commenter" })).toBeDisabled();
   expect((await reviewActs(page)).map((command) => command.request?.body)).toEqual(["Relu"]);
+});
+
+test("a panel whose read failed says so and asks again, without loading for ever or claiming to be empty", async ({ page }) => {
+  await page.goto(projectPath("team"));
+  await page.evaluate(async (moduleUrl) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    host.id = "team-panels";
+    window.__layrsFailedReads = (await import(/* @vite-ignore */ moduleUrl)).mountFailingPanels(host);
+  }, teamPanelsHarnessModule);
+  const host = page.locator("#team-panels");
+  const failures = host.getByRole("alert").filter({ hasText: /n’ont pas pu être lue?s|n’a pas pu être lue/ });
+  await expect(failures).toHaveCount(12);
+  await expect(host.getByText(/^(Lecture|Chargement) de|^Aucun chemin|^Aucune (équipe|protection)/)).toHaveCount(0);
+  const reads = () => page.evaluate(() => window.__layrsFailedReads!.splice(0).sort());
+  const first = await reads();
+  const retries = host.getByRole("button", { name: "Réessayer" });
+  await expect(retries).toHaveCount(12);
+  for (let index = 0; index < 12; index++) await retries.nth(index).click();
+  await expect(failures).toHaveCount(12);
+  expect(await reads()).toEqual([...first, "directory"].sort());
+});
+
+test("a Layer chosen while another is read shows its own protection and paths", async ({ page }) => {
+  await page.goto(projectPath("team"));
+  await page.evaluate(async (moduleUrl) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    host.id = "team-panels";
+    window.__layrsTeamPanels = (await import(/* @vite-ignore */ moduleUrl)).mountLayerPanels(host);
+  }, teamPanelsHarnessModule);
+  const host = page.locator("#team-panels");
+  for (const layer of await host.getByRole("combobox", { name: "Layer" }).all()) await layer.selectOption({ label: "draft" });
+  await page.evaluate(() => window.__layrsTeamPanels?.answer("layer:main"));
+  await page.evaluate(() => window.__layrsTeamPanels?.answer("layer:draft"));
+  await expect(host.getByLabel("Approbations humaines requises")).toHaveValue("1");
+  await expect(host.getByRole("button", { name: "draft.txt" })).toBeVisible();
+});
+
+test("the reason of an unavailable button at the right edge does not widen the page", async ({ page }) => {
+  await page.goto(projectPath("team"));
+  await page.evaluate(async (moduleUrl) => {
+    const host = document.querySelector("#layrs-main")!.appendChild(document.createElement("div"));
+    host.className = "layrs-page";
+    (await import(/* @vite-ignore */ moduleUrl)).mountOwnMembership(host);
+  }, teamPanelsHarnessModule);
+  await expect(page.getByRole("button", { name: "Changer le rôle" })).toHaveAttribute("aria-disabled", "true");
+  expect(await page.locator("#layrs-main").evaluate((main) => main.scrollWidth - main.clientWidth)).toBe(0);
+});
+
+test("a review that could not be read appears once it is read again", async ({ page }) => {
+  await page.goto(projectPath("team"));
+  await page.evaluate(async (moduleUrl) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    (await import(/* @vite-ignore */ moduleUrl)).mountReview(host);
+  }, teamPanelsHarnessModule);
+  await expect(page.getByText("Revue non chargée")).toBeVisible();
+  await page.getByRole("button", { name: "Réessayer" }).click();
+  await expect(page.getByRole("heading", { name: "Revue relue" })).toBeVisible();
 });

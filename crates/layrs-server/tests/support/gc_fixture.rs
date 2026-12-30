@@ -1,26 +1,22 @@
+use crate::installation::{Database, PASSWORD, facade, identity, new_space, repository, variables};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use layrs_core::scm::*;
 use layrs_server::{
-    backup::{self, LocalPgBackupTools},
+    backup,
     config::ServerConfig,
-    identity::{BootstrapRequest, PgIdentity, random_secret},
+    identity::{BootstrapRequest, random_secret},
     installation,
     retention::gc::*,
     v3::*,
 };
 use layrs_store_server::v3::*;
 use layrs_sync::v3::*;
-use sqlx::{
-    PgPool, Row,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{PgPool, Row};
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    str::FromStr,
-    sync::Arc,
 };
 
 pub struct Clock(pub u64);
@@ -34,10 +30,7 @@ pub struct Fixture {
     pub config: ServerConfig,
     pub base: PathBuf,
     pub now: Clock,
-    admin: PgPool,
-    options: PgConnectOptions,
-    database: String,
-    writer: String,
+    database: Database,
     retained: Vec<(PathBuf, Vec<u8>)>,
     old: Vec<PathBuf>,
 }
@@ -47,60 +40,24 @@ impl Fixture {
             std::env::var("LAYRS_TEST_DATABASE_ISOLATED").as_deref(),
             Ok("1")
         );
-        let options =
-            PgConnectOptions::from_str(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
-        let admin = PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.clone())
-            .await
-            .unwrap();
-        let database = format!("layrs_gc_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {database}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(options.clone().database(&database))
-            .await
-            .unwrap();
-        let base = std::env::temp_dir().join(&database);
+        let mut database = Database::create("gc").await;
+        let pool = database.connect(8).await;
+        let base = std::env::temp_dir().join(&database.name);
         fs::create_dir(&base).unwrap();
         let root = base.join("cas");
         fs::create_dir(&root).unwrap();
         let mut url = url::Url::parse(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
-        url.set_path(&database);
-        let secret = random_secret();
-        let config = ServerConfig::parse(&BTreeMap::from([
-            ("LAYRS_PUBLIC_URL".into(), "https://gc.example".into()),
-            ("LAYRS_DATABASE_URL".into(), url.to_string()),
-            ("LAYRS_CAS_ROOT".into(), root.display().to_string()),
-            ("LAYRS_DEPLOYMENT_ID".into(), "deployment:gc-test".into()),
-            ("LAYRS_STORE_ID".into(), "store:gc-test".into()),
-            ("LAYRS_SIGNING_KEY".into(), random_secret()),
-            ("LAYRS_BOOTSTRAP_SECRET".into(), secret.clone()),
-        ]))
-        .unwrap();
+        url.set_path(&database.name);
+        let variables = variables("gc", &root, &[("LAYRS_DATABASE_URL", url.as_str())]);
+        let config = ServerConfig::parse(&variables).unwrap();
         installation::initialize(&pool, &config).await.unwrap();
-        let writer: String =
-            sqlx::query_scalar("SELECT writer_role_name FROM schema_metadata WHERE singleton_id=1")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        let identity = Arc::new(
-            PgIdentity::new(
-                pool.clone(),
-                config.deployment_id.clone(),
-                config.public_url.as_str().into(),
-            )
-            .await
-            .unwrap(),
-        );
+        database.writer(&pool).await;
+        let identity = identity(&pool, &config).await;
         let session = identity
             .bootstrap(BootstrapRequest {
-                secret,
+                secret: config.bootstrap_secret.clone().unwrap(),
                 login: "gc@example.com".into(),
-                password: "correct horse battery staple".into(),
+                password: PASSWORD.into(),
                 display_name: "GC fixture".into(),
             })
             .await
@@ -108,34 +65,14 @@ impl Fixture {
         let fs_cas = FsServerCas::open(&root, CasLimits::default())
             .await
             .unwrap();
-        let cas = Arc::new(CatalogedFsCas::new(config.store_id.clone(), fs_cas.clone()));
-        let repository = PgV3Repository::new(
-            pool.clone(),
-            cas.clone(),
-            CapabilityCodec::new(&config.signing_key).unwrap(),
-            Arc::new(PgPolicyAuthorizer::new(pool.clone(), cas)),
-        );
-        let facade = ProductionV3Facade::new(
-            repository.clone(),
-            identity,
-            EventCursorCodec::new(&config.signing_key).unwrap(),
-            config.public_url.clone(),
-        );
+        let repository = repository(&pool, &config).await;
+        let facade = facade(&repository, &identity, &config);
         let principal = facade
             .authenticate_bearer(&session.access_token)
             .await
             .unwrap();
         let provision = facade
-            .provision_space(
-                &principal,
-                ProvisionSpaceRequest {
-                    context_id: None,
-                    workspace_slug: "gc".into(),
-                    space_slug: "project".into(),
-                    name: "GC roots".into(),
-                    initial_layer: None,
-                },
-            )
+            .provision_space(&principal, new_space("gc", "project", "GC roots"))
             .await
             .unwrap();
         let initial = facade
@@ -253,10 +190,7 @@ impl Fixture {
             config,
             base,
             now: Clock(now),
-            admin,
-            options,
             database,
-            writer,
             retained,
             old,
         }
@@ -310,16 +244,8 @@ impl Fixture {
             .unwrap()
     }
     pub async fn restore_and_compare(&self, backup: &Path, expected: &BTreeMap<String, String>) {
-        let db = format!("{}_restore", self.database);
-        sqlx::query(&format!("CREATE DATABASE {db}"))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        let pool = PgPoolOptions::new()
-            .max_connections(3)
-            .connect_with(self.options.clone().database(&db))
-            .await
-            .unwrap();
+        let database = Database::create("gcrestore").await;
+        let pool = database.connect(3).await;
         let mut config = ServerConfig {
             addr: self.config.addr,
             public_url: self.config.public_url.clone(),
@@ -335,29 +261,18 @@ impl Fixture {
         };
         config.cas_root = self.base.join("restored");
         let mut url = url::Url::parse(&config.database_url).unwrap();
-        url.set_path(&db);
+        url.set_path(&database.name);
         config.database_url = url.to_string();
-        backup::restore_backup(&pool, &config, backup, Arc::new(LocalPgBackupTools))
+        backup::restore_backup(&pool, &config, backup)
             .await
             .unwrap();
         assert_eq!(&authorities(&pool).await, expected);
         pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {db}"))
-            .execute(&self.admin)
-            .await
-            .unwrap();
+        database.drop().await;
     }
     pub async fn cleanup(self) {
         self.pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {}", self.database))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP ROLE {}", self.writer))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        self.admin.close().await;
+        self.database.drop().await;
         assert_eq!(self.base.parent(), Some(std::env::temp_dir().as_path()));
         fs::remove_dir_all(self.base).unwrap();
     }

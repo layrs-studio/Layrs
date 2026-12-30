@@ -10,6 +10,7 @@ import {
   ProjectActivity,
   SelectField,
   Tabs,
+  describeError,
   navigate,
   segment,
   useLocation,
@@ -18,14 +19,13 @@ import {
 } from "@layrs/ui";
 import { administrationTransport } from "../app/transports";
 import { useProjectContexts } from "../app/contexts";
-import { rememberProject } from "../app/project";
-import { describeError, useSession } from "../app/session";
-import { openProject } from "./ProjectsPage";
+import { openProject, rememberProject } from "../app/project";
+import { useSession } from "../app/session";
 
 type Tab = "invitations" | "activity";
 
 /**
- * P18 · Boîte de réception: invitations received by this account, and the
+ * Boîte de réception: invitations received by this account, and the
  * activity of one selected project of the organisation selected in Studio.
  * No cross-project badge: an aggregate would need a dedicated server contract.
  */

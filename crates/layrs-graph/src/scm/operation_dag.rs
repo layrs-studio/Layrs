@@ -1,111 +1,47 @@
+use super::dag::{Dag, DagId, distinct_parents};
 use super::error::{GraphObjectKind, ScmGraphError};
 use layrs_core::scm::{Operation, OperationId, OperationKind, SpaceId};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
+/// What the graph knows about one Operation besides its edges.
 #[derive(Debug, Clone)]
-struct OperationNode {
+pub struct OperationData {
     space_id: SpaceId,
     kind: OperationKind,
-    parents: BTreeSet<OperationId>,
-    children: BTreeSet<OperationId>,
-}
-
-#[derive(Debug, Clone)]
-struct OperationSpec {
-    space_id: SpaceId,
-    kind: OperationKind,
-    parents: BTreeSet<OperationId>,
 }
 
 /// A deterministic index of local Operations, partitioned by Space.
-#[derive(Debug, Clone, Default)]
-pub struct OperationDag {
-    nodes: BTreeMap<OperationId, OperationNode>,
+pub type OperationDag = Dag<OperationId, OperationData>;
+
+type Incoming = BTreeMap<OperationId, (OperationData, BTreeSet<OperationId>)>;
+
+impl DagId for OperationId {
+    const KIND: GraphObjectKind = GraphObjectKind::Operation;
+
+    fn missing(owner: &Self, referenced: &Self) -> ScmGraphError {
+        ScmGraphError::MissingOperation {
+            operation_id: owner.clone(),
+            referenced_id: referenced.clone(),
+        }
+    }
 }
 
 impl OperationDag {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Builds an index from non-integration Operations. Historical
-    /// integrations must be replayed in admission order with
-    /// [`Self::insert_integration`].
-    pub fn from_operations<'a>(
-        operations: impl IntoIterator<Item = &'a Operation>,
-    ) -> Result<Self, ScmGraphError> {
-        let mut graph = Self::new();
-        graph.insert_batch(operations)?;
-        Ok(graph)
-    }
-
     /// Builds a complete, closed historical Operation DAG in deterministic
     /// topological order. Unlike repeated insertion, this constructor validates
     /// integration frontiers without cloning the growing graph for every node.
     pub fn from_history<'a>(
         operations: impl IntoIterator<Item = &'a Operation>,
     ) -> Result<Self, ScmGraphError> {
-        let empty = Self::new();
-        let specifications = empty.collect_specifications(operations)?;
-
-        for (id, specification) in &specifications {
-            validate_parent_count(id, specification)?;
-            for parent in &specification.parents {
-                if parent == id {
-                    return Err(ScmGraphError::SelfParent {
-                        kind: GraphObjectKind::Operation,
-                        id: id.to_string(),
-                    });
-                }
-                let Some(parent_specification) = specifications.get(parent) else {
-                    return Err(ScmGraphError::MissingOperation {
-                        operation_id: id.clone(),
-                        referenced_id: parent.clone(),
-                    });
-                };
-                if parent_specification.space_id != specification.space_id {
-                    return Err(ScmGraphError::OperationSpaceMismatch {
-                        operation_id: id.clone(),
-                        parent_id: parent.clone(),
-                        operation_space: specification.space_id.clone(),
-                        parent_space: parent_specification.space_id.clone(),
-                    });
-                }
-            }
-        }
-        validate_single_initialization(&empty.nodes, &specifications)?;
-
         let mut graph = Self::new();
-        for (id, specification) in &specifications {
-            graph.nodes.insert(
-                id.clone(),
-                OperationNode {
-                    space_id: specification.space_id.clone(),
-                    kind: specification.kind,
-                    parents: specification.parents.clone(),
-                    children: BTreeSet::new(),
-                },
-            );
-        }
-        for (id, specification) in &specifications {
-            for parent in &specification.parents {
-                graph
-                    .nodes
-                    .get_mut(parent)
-                    .ok_or(ScmGraphError::InternalInvariant(
-                        "validated historical parent disappeared",
-                    ))?
-                    .children
-                    .insert(id.clone());
-            }
-        }
-
-        let order = graph.topological()?;
+        let incoming = graph.collect(operations)?;
+        let mut order = graph.insert(incoming)?;
+        graph.sort_by_integration(&mut order)?;
         let mut heads = BTreeMap::<SpaceId, BTreeSet<OperationId>>::new();
         for id in order {
             let node = graph.node(&id)?;
-            let current = heads.entry(node.space_id.clone()).or_default();
-            if node.kind == OperationKind::IntegrateOperations && node.parents != *current {
+            let current = heads.entry(node.data.space_id.clone()).or_default();
+            if node.data.kind == OperationKind::IntegrateOperations && node.parents != *current {
                 return Err(ScmGraphError::IntegrationParentsMismatch {
                     operation_id: id,
                     expected: current.iter().cloned().collect(),
@@ -120,6 +56,27 @@ impl OperationDag {
         Ok(graph)
     }
 
+    /// Reorders a topological order as the Spaces recorded it: an integration
+    /// takes every head of its time, so whatever it does not descend from came
+    /// after it.
+    fn sort_by_integration(&self, order: &mut [OperationId]) -> Result<(), ScmGraphError> {
+        let mut ranks = BTreeMap::<OperationId, usize>::new();
+        for (rank, id) in order.iter().enumerate() {
+            if self.node(id)?.data.kind != OperationKind::IntegrateOperations {
+                continue;
+            }
+            let mut pending = vec![id.clone()];
+            while let Some(id) = pending.pop() {
+                if let Entry::Vacant(unranked) = ranks.entry(id) {
+                    pending.extend(self.node(unranked.key())?.parents.iter().cloned());
+                    unranked.insert(rank);
+                }
+            }
+        }
+        order.sort_by_key(|id| ranks.get(id).copied().unwrap_or(usize::MAX));
+        Ok(())
+    }
+
     /// Atomically inserts non-integration Operations. References may point
     /// forward within the batch. `IntegrateOperations` is always rejected and
     /// must use [`Self::insert_integration`].
@@ -127,8 +84,16 @@ impl OperationDag {
         &mut self,
         operations: impl IntoIterator<Item = &'a Operation>,
     ) -> Result<(), ScmGraphError> {
-        let specifications = self.collect_specifications(operations)?;
-        self.insert_specifications(specifications, false)
+        let incoming = self.collect(operations)?;
+        if let Some((id, _)) = incoming
+            .iter()
+            .find(|(_, (data, _))| data.kind == OperationKind::IntegrateOperations)
+        {
+            return Err(ScmGraphError::IntegrationRequiresDedicatedAdmission(
+                id.clone(),
+            ));
+        }
+        self.insert(incoming).map(drop)
     }
 
     /// Atomically admits one integration against the caller's complete
@@ -140,261 +105,75 @@ impl OperationDag {
         operation: &Operation,
         expected_heads: &[OperationId],
     ) -> Result<(), ScmGraphError> {
-        if self.nodes.contains_key(operation.id()) {
+        if self.contains(operation.id()) {
             return Err(ScmGraphError::DuplicateOperation(operation.id().clone()));
         }
         self.validate_integration_parents(operation, expected_heads)?;
-        let specifications = self.collect_specifications([operation])?;
-        self.insert_specifications(specifications, true)
+        let incoming = self.collect([operation])?;
+        self.insert(incoming).map(drop)
     }
 
-    fn collect_specifications<'a>(
+    fn collect<'a>(
         &self,
         operations: impl IntoIterator<Item = &'a Operation>,
-    ) -> Result<BTreeMap<OperationId, OperationSpec>, ScmGraphError> {
-        let mut specifications = BTreeMap::new();
+    ) -> Result<Incoming, ScmGraphError> {
+        let mut incoming = Incoming::new();
         for operation in operations {
             let id = operation.id().clone();
-            if self.nodes.contains_key(&id) || specifications.contains_key(&id) {
+            if self.contains(&id) || incoming.contains_key(&id) {
                 return Err(ScmGraphError::DuplicateOperation(id));
             }
-            let parents: BTreeSet<_> = operation.parent_operation_ids().iter().cloned().collect();
-            if parents.len() != operation.parent_operation_ids().len() {
-                let duplicate = first_duplicate(operation.parent_operation_ids()).ok_or(
-                    ScmGraphError::InternalInvariant("duplicate Operation parent has no witness"),
-                )?;
-                return Err(ScmGraphError::DuplicateOperationParent {
-                    operation_id: id,
-                    parent_id: duplicate,
-                });
-            }
-            specifications.insert(
-                id,
-                OperationSpec {
-                    space_id: operation.space_id().clone(),
-                    kind: operation.kind(),
-                    parents,
-                },
-            );
+            let data = OperationData {
+                space_id: operation.space_id().clone(),
+                kind: operation.kind(),
+            };
+            match distinct_parents(operation.parent_operation_ids()) {
+                Ok(parents) => incoming.insert(id, (data, parents)),
+                Err(parent_id) => {
+                    return Err(ScmGraphError::DuplicateOperationParent {
+                        operation_id: id,
+                        parent_id,
+                    });
+                }
+            };
         }
-        Ok(specifications)
+        Ok(incoming)
     }
 
-    fn insert_specifications(
-        &mut self,
-        specifications: BTreeMap<OperationId, OperationSpec>,
-        allow_integration: bool,
-    ) -> Result<(), ScmGraphError> {
-        if !allow_integration {
-            if let Some((id, _)) = specifications
-                .iter()
-                .find(|(_, specification)| specification.kind == OperationKind::IntegrateOperations)
-            {
-                return Err(ScmGraphError::IntegrationRequiresDedicatedAdmission(
-                    id.clone(),
-                ));
-            }
-        }
-
-        for (id, specification) in &specifications {
-            validate_parent_count(id, specification)?;
-            for parent in &specification.parents {
+    fn insert(&mut self, incoming: Incoming) -> Result<Vec<OperationId>, ScmGraphError> {
+        for (id, (data, parents)) in &incoming {
+            validate_parent_count(id, data, parents)?;
+            for parent in parents {
                 if parent == id {
                     return Err(ScmGraphError::SelfParent {
                         kind: GraphObjectKind::Operation,
                         id: id.to_string(),
                     });
                 }
-                let parent_space = if let Some(node) = self.nodes.get(parent) {
-                    Some(&node.space_id)
-                } else {
-                    specifications.get(parent).map(|node| &node.space_id)
-                };
-                let Some(parent_space) = parent_space else {
-                    return Err(ScmGraphError::MissingOperation {
-                        operation_id: id.clone(),
-                        referenced_id: parent.clone(),
-                    });
-                };
-                if parent_space != &specification.space_id {
+                let known = self.nodes.get(parent).map(|node| &node.data);
+                let parent_space = known
+                    .or_else(|| incoming.get(parent).map(|(data, _)| data))
+                    .map(|data| &data.space_id)
+                    .ok_or_else(|| OperationId::missing(id, parent))?;
+                if parent_space != &data.space_id {
                     return Err(ScmGraphError::OperationSpaceMismatch {
                         operation_id: id.clone(),
                         parent_id: parent.clone(),
-                        operation_space: specification.space_id.clone(),
+                        operation_space: data.space_id.clone(),
                         parent_space: parent_space.clone(),
                     });
                 }
             }
         }
-        validate_single_initialization(&self.nodes, &specifications)?;
-
-        let mut candidate = self.clone();
-        for (id, specification) in &specifications {
-            candidate.nodes.insert(
-                id.clone(),
-                OperationNode {
-                    space_id: specification.space_id.clone(),
-                    kind: specification.kind,
-                    parents: BTreeSet::new(),
-                    children: BTreeSet::new(),
-                },
-            );
-        }
-        for (id, specification) in specifications {
-            candidate
-                .nodes
-                .get_mut(&id)
-                .ok_or(ScmGraphError::InternalInvariant(
-                    "inserted Operation disappeared",
-                ))?
-                .parents = specification.parents.clone();
-            for parent in specification.parents {
-                candidate
-                    .nodes
-                    .get_mut(&parent)
-                    .ok_or(ScmGraphError::InternalInvariant(
-                        "validated Operation parent disappeared",
-                    ))?
-                    .children
-                    .insert(id.clone());
-            }
-        }
-        candidate.topological()?;
-        *self = candidate;
-        Ok(())
-    }
-
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
-    pub fn contains(&self, id: &OperationId) -> bool {
-        self.nodes.contains_key(id)
-    }
-
-    pub fn space_id(&self, id: &OperationId) -> Result<&SpaceId, ScmGraphError> {
-        Ok(&self.node(id)?.space_id)
-    }
-
-    pub fn kind(&self, id: &OperationId) -> Result<OperationKind, ScmGraphError> {
-        Ok(self.node(id)?.kind)
-    }
-
-    pub fn parents(&self, id: &OperationId) -> Result<Vec<OperationId>, ScmGraphError> {
-        self.node(id)
-            .map(|node| node.parents.iter().cloned().collect())
-    }
-
-    pub fn children(&self, id: &OperationId) -> Result<Vec<OperationId>, ScmGraphError> {
-        self.node(id)
-            .map(|node| node.children.iter().cloned().collect())
-    }
-
-    pub fn is_ancestor(
-        &self,
-        ancestor: &OperationId,
-        descendant: &OperationId,
-    ) -> Result<bool, ScmGraphError> {
-        self.node(ancestor)?;
-        self.node(descendant)?;
-        if ancestor == descendant {
-            return Ok(false);
-        }
-        let mut visited = BTreeSet::new();
-        let mut pending = VecDeque::from([descendant.clone()]);
-        while let Some(current) = pending.pop_front() {
-            for parent in &self.node(&current)?.parents {
-                if parent == ancestor {
-                    return Ok(true);
-                }
-                if visited.insert(parent.clone()) {
-                    pending.push_back(parent.clone());
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    pub fn is_ancestor_or_equal(
-        &self,
-        ancestor: &OperationId,
-        descendant: &OperationId,
-    ) -> Result<bool, ScmGraphError> {
-        self.node(ancestor)?;
-        self.node(descendant)?;
-        Ok(ancestor == descendant || self.is_ancestor(ancestor, descendant)?)
-    }
-
-    pub fn ancestors(&self, id: &OperationId) -> Result<Vec<OperationId>, ScmGraphError> {
-        self.walk(id, Direction::Parents)
-    }
-
-    pub fn descendants(&self, id: &OperationId) -> Result<Vec<OperationId>, ScmGraphError> {
-        self.walk(id, Direction::Children)
-    }
-
-    pub fn topological(&self) -> Result<Vec<OperationId>, ScmGraphError> {
-        let mut indegrees: BTreeMap<_, _> = self
-            .nodes
-            .iter()
-            .map(|(id, node)| (id.clone(), node.parents.len()))
-            .collect();
-        let mut ready: BTreeSet<_> = indegrees
-            .iter()
-            .filter_map(|(id, degree)| (*degree == 0).then_some(id.clone()))
-            .collect();
-        let mut result = Vec::with_capacity(self.nodes.len());
-        while let Some(id) = ready.pop_first() {
-            result.push(id.clone());
-            for child in &self.node(&id)?.children {
-                let degree = indegrees
-                    .get_mut(child)
-                    .ok_or(ScmGraphError::InternalInvariant(
-                        "Operation child has no indegree",
-                    ))?;
-                *degree = degree
-                    .checked_sub(1)
-                    .ok_or(ScmGraphError::InternalInvariant(
-                        "Operation indegree underflow",
-                    ))?;
-                if *degree == 0 {
-                    ready.insert(child.clone());
-                }
-            }
-        }
-        if result.len() != self.nodes.len() {
-            let remaining: BTreeSet<_> = indegrees
-                .into_iter()
-                .filter_map(|(id, degree)| (degree != 0).then_some(id))
-                .collect();
-            let witness = remaining
-                .iter()
-                .find_map(|id| self.reaches_itself(&remaining, id).then_some(id.clone()))
-                .ok_or(ScmGraphError::InternalInvariant("cycle has no witness"))?;
-            return Err(ScmGraphError::Cycle {
-                kind: GraphObjectKind::Operation,
-                id: witness.to_string(),
-            });
-        }
-        Ok(result)
-    }
-
-    pub fn heads(&self) -> Vec<OperationId> {
-        self.nodes
-            .iter()
-            .filter_map(|(id, node)| node.children.is_empty().then_some(id.clone()))
-            .collect()
+        self.validate_single_initialization(&incoming)?;
+        self.attach(incoming)
     }
 
     pub fn heads_in_space(&self, space_id: &SpaceId) -> Vec<OperationId> {
         self.nodes
             .iter()
             .filter_map(|(id, node)| {
-                (node.space_id == *space_id && node.children.is_empty()).then_some(id.clone())
+                (node.data.space_id == *space_id && node.children.is_empty()).then_some(id.clone())
             })
             .collect()
     }
@@ -417,8 +196,11 @@ impl OperationDag {
             if !expected.insert(id.clone()) {
                 return Err(ScmGraphError::DuplicateIntegrationParent(id.clone()));
             }
-            let node = self.node_for(operation.id(), id)?;
-            if node.space_id != *operation.space_id() {
+            let node = self
+                .nodes
+                .get(id)
+                .ok_or_else(|| OperationId::missing(operation.id(), id))?;
+            if node.data.space_id != *operation.space_id() {
                 return Err(ScmGraphError::IntegrationParentSpaceMismatch {
                     operation_id: operation.id().clone(),
                     parent_id: id.clone(),
@@ -450,122 +232,44 @@ impl OperationDag {
         Ok(())
     }
 
-    fn node(&self, id: &OperationId) -> Result<&OperationNode, ScmGraphError> {
-        self.node_for(id, id)
-    }
-
-    fn node_for(
-        &self,
-        operation_id: &OperationId,
-        referenced_id: &OperationId,
-    ) -> Result<&OperationNode, ScmGraphError> {
-        self.nodes
-            .get(referenced_id)
-            .ok_or_else(|| ScmGraphError::MissingOperation {
-                operation_id: operation_id.clone(),
-                referenced_id: referenced_id.clone(),
-            })
-    }
-
-    fn walk(
-        &self,
-        id: &OperationId,
-        direction: Direction,
-    ) -> Result<Vec<OperationId>, ScmGraphError> {
-        self.node(id)?;
-        let mut visited = BTreeSet::new();
-        let mut pending = VecDeque::from([id.clone()]);
-        while let Some(current) = pending.pop_front() {
-            let node = self.node(&current)?;
-            let neighbors = match direction {
-                Direction::Parents => &node.parents,
-                Direction::Children => &node.children,
-            };
-            for neighbor in neighbors {
-                if visited.insert(neighbor.clone()) {
-                    pending.push_back(neighbor.clone());
+    fn validate_single_initialization(&self, incoming: &Incoming) -> Result<(), ScmGraphError> {
+        let mut initializers = BTreeMap::<&SpaceId, &OperationId>::new();
+        for (id, node) in &self.nodes {
+            if node.data.kind == OperationKind::Initialize {
+                initializers.insert(&node.data.space_id, id);
+            }
+        }
+        for (id, (data, _)) in incoming {
+            if data.kind == OperationKind::Initialize {
+                if let Some(first) = initializers.insert(&data.space_id, id) {
+                    return Err(ScmGraphError::DuplicateSpaceInitialization {
+                        space_id: data.space_id.clone(),
+                        first: first.clone(),
+                        duplicate: id.clone(),
+                    });
                 }
             }
         }
-        Ok(visited.into_iter().collect())
+        Ok(())
     }
-
-    fn reaches_itself(&self, remaining: &BTreeSet<OperationId>, start: &OperationId) -> bool {
-        let mut visited = BTreeSet::new();
-        let mut pending = VecDeque::from([start.clone()]);
-        while let Some(current) = pending.pop_front() {
-            let Some(node) = self.nodes.get(&current) else {
-                return false;
-            };
-            for child in &node.children {
-                if child == start {
-                    return true;
-                }
-                if remaining.contains(child) && visited.insert(child.clone()) {
-                    pending.push_back(child.clone());
-                }
-            }
-        }
-        false
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Direction {
-    Parents,
-    Children,
 }
 
 fn validate_parent_count(
     id: &OperationId,
-    specification: &OperationSpec,
+    data: &OperationData,
+    parents: &BTreeSet<OperationId>,
 ) -> Result<(), ScmGraphError> {
-    if specification.kind == OperationKind::Initialize {
-        if !specification.parents.is_empty() {
+    if data.kind == OperationKind::Initialize {
+        if !parents.is_empty() {
             return Err(ScmGraphError::InvalidInitializeParents(id.clone()));
         }
-    } else if specification.parents.is_empty() {
+    } else if parents.is_empty() {
         return Err(ScmGraphError::OperationRequiresParent(id.clone()));
     }
-    if specification.kind == OperationKind::IntegrateOperations && specification.parents.len() < 2 {
+    if data.kind == OperationKind::IntegrateOperations && parents.len() < 2 {
         return Err(ScmGraphError::IntegrationRequiresMultipleParents(
             id.clone(),
         ));
-    }
-    Ok(())
-}
-
-fn first_duplicate(ids: &[OperationId]) -> Option<OperationId> {
-    let mut seen = BTreeSet::new();
-    ids.iter().find_map(|id| {
-        if seen.insert(id.clone()) {
-            None
-        } else {
-            Some(id.clone())
-        }
-    })
-}
-
-fn validate_single_initialization(
-    existing: &BTreeMap<OperationId, OperationNode>,
-    incoming: &BTreeMap<OperationId, OperationSpec>,
-) -> Result<(), ScmGraphError> {
-    let mut initializers = BTreeMap::<SpaceId, OperationId>::new();
-    for (id, node) in existing {
-        if node.kind == OperationKind::Initialize {
-            initializers.insert(node.space_id.clone(), id.clone());
-        }
-    }
-    for (id, node) in incoming {
-        if node.kind == OperationKind::Initialize {
-            if let Some(first) = initializers.insert(node.space_id.clone(), id.clone()) {
-                return Err(ScmGraphError::DuplicateSpaceInitialization {
-                    space_id: node.space_id.clone(),
-                    first,
-                    duplicate: id.clone(),
-                });
-            }
-        }
     }
     Ok(())
 }
@@ -606,6 +310,14 @@ mod tests {
         .unwrap()
     }
 
+    fn inserted<'a>(
+        operations: impl IntoIterator<Item = &'a Operation>,
+    ) -> Result<OperationDag, ScmGraphError> {
+        let mut graph = OperationDag::new();
+        graph.insert_batch(operations)?;
+        Ok(graph)
+    }
+
     fn fork() -> (SpaceId, Operation, Operation, Operation) {
         let target_space = space("test");
         let root = operation("init", &target_space, &[], OperationKind::Initialize, 1);
@@ -637,7 +349,7 @@ mod tests {
             5,
         );
         assert!(matches!(
-            OperationDag::from_operations([&root, &malformed_init]),
+            inserted([&root, &malformed_init]),
             Err(ScmGraphError::InvalidInitializeParents(_))
         ));
         let malformed_integration = operation(
@@ -647,7 +359,7 @@ mod tests {
             OperationKind::IntegrateOperations,
             6,
         );
-        let mut graph = OperationDag::from_operations([&root, &left]).unwrap();
+        let mut graph = inserted([&root, &left]).unwrap();
         assert!(matches!(
             graph.insert_integration(&malformed_integration, &[left.id().clone()]),
             Err(ScmGraphError::IntegrationRequiresMultipleParents(_))
@@ -679,7 +391,7 @@ mod tests {
         let first = make(first_id.clone(), second_id.clone(), 20);
         let second = make(second_id, first_id.clone(), 21);
         assert_eq!(
-            OperationDag::from_operations([&second, &first]).unwrap_err(),
+            inserted([&second, &first]).unwrap_err(),
             ScmGraphError::Cycle {
                 kind: GraphObjectKind::Operation,
                 id: first_id.to_string(),
@@ -716,7 +428,7 @@ mod tests {
             operations.push(value);
         }
         let graph = OperationDag::from_history(operations.iter().rev()).unwrap();
-        assert_eq!(graph.len(), operations.len());
+        assert_eq!(graph.topological().unwrap().len(), operations.len());
         assert_eq!(
             graph.heads_in_space(&target_space),
             parent.into_iter().collect::<Vec<_>>()

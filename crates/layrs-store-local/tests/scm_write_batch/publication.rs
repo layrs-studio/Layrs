@@ -196,7 +196,7 @@ fn complete_bootstrap_then_release_publication_preserves_pointers_and_is_atomic(
     .unwrap();
     let mut faulted = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(OneFault::new(
+        Arc::new(FailAt::once(
             RepositoryFaultPoint::AfterEntitiesAndProjections,
         )),
     );
@@ -210,7 +210,7 @@ fn complete_bootstrap_then_release_publication_preserves_pointers_and_is_atomic(
             .is_none()
     );
     drop(repository);
-    assert_clean_db(&root);
+    assert_clean(&root);
     cleanup(&root);
 }
 

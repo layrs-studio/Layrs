@@ -2,23 +2,17 @@
 resolver = "2"
 members = [
   "crates/layrs-lens-sdk",
-  "crates/layrs-lens-raw",
   "crates/layrs-lens-text",
   "crates/layrs-lens-code",
-  "crates/layrs-lens-image",
   "crates/layrs-core",
   "crates/layrs-store",
   "crates/layrs-store-local",
   "crates/layrs-graph",
-  "crates/layrs-gates",
-  "crates/layrs-proof",
-  "crates/layrs-steps",
   "crates/layrs-weave",
   "crates/layrs-lens-wasm",
   "crates/layrs-client-core",
   "crates/layrs-git-bridge",
   "crates/layrs-cli",
-  "crates/layrs-daemon",
   "crates/layrs-vfs",
   "crates/layrs-sync",
   "crates/layrs-store-server",
@@ -34,6 +28,11 @@ version = "0.0.0"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
+
+# Every command is a new process: a smaller binary loads and relocates sooner.
+[profile.release]
+codegen-units = 1
+lto = "fat"
 
 # Tests build with the dev profile. Optimizing third-party crates (hashing,
 # compression, TLS, the WASM runtime) shortens test runs; workspace crates keep

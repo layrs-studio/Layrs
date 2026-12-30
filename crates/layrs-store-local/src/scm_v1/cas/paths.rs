@@ -1,11 +1,17 @@
 //! Typed CAS object paths and kind decoding.
 use super::*;
-pub(super) fn object_relative_path(object_id: &StoreObjectId) -> CasResult<PathBuf> {
+
+/// The directories under `objects` that lead to the loose file of `object_id`,
+/// and its name.
+pub(super) fn object_shard(object_id: &StoreObjectId) -> CasResult<([&str; 3], &str)> {
     let digest = digest(object_id)?;
-    Ok(PathBuf::from(kind_name(object_id.kind()))
-        .join(&digest[0..2])
-        .join(&digest[2..4])
-        .join(digest))
+    let shard = [kind_name(object_id.kind()), &digest[0..2], &digest[2..4]];
+    Ok((shard, digest))
+}
+
+pub(super) fn object_relative_path(object_id: &StoreObjectId) -> CasResult<PathBuf> {
+    let (shard, name) = object_shard(object_id)?;
+    Ok(shard.iter().collect::<PathBuf>().join(name))
 }
 
 pub(super) fn digest(object_id: &StoreObjectId) -> CasResult<&str> {
@@ -29,54 +35,18 @@ pub(super) fn digest(object_id: &StoreObjectId) -> CasResult<&str> {
     Ok(digest)
 }
 
-pub(super) fn object_id_from_path(root: &Path, path: &Path) -> CasResult<StoreObjectId> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| CasError::InvalidStagingPath(path.to_path_buf()))?;
-    let components: Vec<_> = relative.components().collect();
-    if components.len() != 4
-        || !components
-            .iter()
-            .all(|component| matches!(component, Component::Normal(_)))
-    {
-        return Err(CasError::InvalidStagingPath(path.to_path_buf()));
-    }
-    let kind_text = components[0].as_os_str().to_string_lossy();
-    let kind = parse_kind(&kind_text).ok_or_else(|| CasError::KindMismatch {
-        expected: StoreObjectKind::ChunkRaw,
-        actual: kind_text.into_owned(),
-    })?;
-    let first = components[1].as_os_str().to_string_lossy();
-    let second = components[2].as_os_str().to_string_lossy();
-    let digest = components[3].as_os_str().to_string_lossy();
-    let valid_digest = digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'));
-    if !valid_digest {
-        return Err(CasError::InvalidObjectId {
-            kind,
-            id: digest.into_owned(),
-        });
-    }
-    if first != digest[0..2] || second != digest[2..4] {
-        return Err(CasError::InvalidObjectId {
-            kind,
-            id: digest.into_owned(),
-        });
-    }
-    parse_object_id(kind, &format!("blake3:{digest}"))
+pub(super) fn parse_object_id(kind: StoreObjectKind, value: &str) -> CasResult<StoreObjectId> {
+    valid_object_id(kind, value).ok_or_else(|| CasError::InvalidObjectId {
+        kind,
+        id: value.into(),
+    })
 }
 
-pub(super) fn parse_object_id(kind: StoreObjectKind, value: &str) -> CasResult<StoreObjectId> {
+/// The object id `value` spells for `kind`, if it is a valid one.
+pub(crate) fn valid_object_id(kind: StoreObjectKind, value: &str) -> Option<StoreObjectId> {
     macro_rules! parse {
         ($type:ty, $variant:path) => {
-            <$type>::parse(value.to_owned())
-                .map($variant)
-                .map_err(|_| CasError::InvalidObjectId {
-                    kind,
-                    id: value.into(),
-                })
+            <$type>::parse(value.to_owned()).ok().map($variant)
         };
     }
     match kind {
@@ -94,7 +64,8 @@ pub(super) fn parse_object_id(kind: StoreObjectKind, value: &str) -> CasResult<S
     }
 }
 
-pub(super) fn kind_name(kind: StoreObjectKind) -> &'static str {
+#[inline]
+pub(crate) fn kind_name(kind: StoreObjectKind) -> &'static str {
     match kind {
         StoreObjectKind::ChunkRaw => "chunk_raw",
         StoreObjectKind::FileManifest => "file_manifest",
@@ -108,7 +79,8 @@ pub(super) fn kind_name(kind: StoreObjectKind) -> &'static str {
     }
 }
 
-pub(super) fn parse_kind(value: &str) -> Option<StoreObjectKind> {
+#[inline]
+pub(crate) fn parse_kind(value: &str) -> Option<StoreObjectKind> {
     match value {
         "chunk_raw" => Some(StoreObjectKind::ChunkRaw),
         "file_manifest" => Some(StoreObjectKind::FileManifest),

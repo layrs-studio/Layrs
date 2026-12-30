@@ -29,7 +29,7 @@ fn selection(paths: &[&str]) -> ProjectionSelection {
     )
     .unwrap()
 }
-pub(super) fn clone_and_expand(read: &Http<'_>, remote: &NativeRemote, step: &StepId) {
+pub(super) fn clone_and_expand(read: &Http, remote: &NativeRemote, step: &StepId) {
     let selected = selection(&["public/allowed.txt"]);
     let root = Directory::new();
     let store = remote
@@ -41,7 +41,7 @@ pub(super) fn clone_and_expand(read: &Http<'_>, remote: &NativeRemote, step: &St
     );
     assert!(!root.0.join("private.txt").exists());
     assert!(!root.0.join("public/blocked.txt").exists());
-    assert_eq!(store.selection().unwrap(), selected);
+    assert_eq!(store.state_with_selection().unwrap().1, selected);
     assert_eq!(
         store
             .state()
@@ -70,7 +70,7 @@ pub(super) fn clone_and_expand(read: &Http<'_>, remote: &NativeRemote, step: &St
             .is_err()
     );
     assert_eq!(store.state().unwrap(), before);
-    assert_eq!(store.selection().unwrap(), empty);
+    assert_eq!(store.state_with_selection().unwrap().1, empty);
     assert_eq!(
         fs::read(empty_root.0.join("public/allowed.txt")).unwrap(),
         b"do not overwrite"
@@ -119,11 +119,7 @@ pub(super) fn clone_and_expand(read: &Http<'_>, remote: &NativeRemote, step: &St
         .unwrap();
 }
 
-pub(super) fn publication(
-    remote: &NativeRemote,
-    read: &Http<'_>,
-    layer: &layrs_core::scm::LayerId,
-) {
+pub(super) fn publication(remote: &NativeRemote, read: &Http, layer: &layrs_core::scm::LayerId) {
     let base = remote.bootstrap(&read.space).unwrap();
     let step = &base
         .layers
@@ -189,7 +185,7 @@ pub(super) fn publication(
         );
     }
     assert_eq!(store.captured_patch(capture.sequence).unwrap(), capture);
-    assert_eq!(store.selection().unwrap(), selected);
+    assert_eq!(store.state_with_selection().unwrap().1, selected);
     let actual = read.file_id(
         &published.projection.snapshot.base_step_id,
         "public/allowed.txt",

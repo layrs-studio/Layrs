@@ -3,8 +3,9 @@
 mod execution;
 pub use execution::{Execution, execute_recipe};
 use layrs_client_core::native_scm::NativeRemote;
-use layrs_core::scm::{LayerId, RepoPath, SpaceId, StepId};
+use layrs_core::scm::{LayerId, ObjectId, RepoPath, SpaceId, StepId};
 use layrs_store_local::scm_v1::checkout::{CheckoutContent, CheckoutEntry};
+use layrs_sync::v3::evidence_object_id;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -51,15 +52,12 @@ impl Recipe {
         }
         Ok(())
     }
-    pub fn object_id(&self) -> Result<String> {
+    pub fn object_id(&self) -> Result<ObjectId> {
         self.validate()?;
         let bytes = serde_jcs::to_vec(
             &serde_json::json!({"schemaVersion":"layrs.recipe.v1","recipe":self}),
         )?;
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"layrs-evidence-v1\0");
-        hash.update(&bytes);
-        Ok(format!("blake3:{}", hash.finalize().to_hex()))
+        Ok(evidence_object_id(&bytes))
     }
 }
 pub struct Job {
@@ -103,7 +101,7 @@ pub fn run(job: Job, token: &str) -> Result<Completion> {
             .get(format!("{base}/layers/{}/protection", job.layer))
             .bearer_auth(token),
     )?;
-    if protection["recipeObjectId"].as_str() != Some(&job.recipe.object_id()?) {
+    if protection["recipeObjectId"].as_str() != Some(job.recipe.object_id()?.as_str()) {
         return Err("local recipe does not match the configured immutable recipe".into());
     }
     create_private(&job.directory)?;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   emptyReferences,
+  nativeAdminRoute,
   projectReferences,
   useCapabilities,
   type CollabCapabilities,
@@ -24,13 +25,7 @@ type Bootstrap = {
 type Command = { action: string; [key: string]: unknown };
 const collaborationReads = new Set([
   "projectionContext", "projectionPage", "stepHistory", "listReleases", "releasePublications",
-  "compare", "runDetail", "listReviews", "listReviewsPage", "review", "listRuns", "listRunsPage", "protection",
-]);
-const administrationReads = new Set([
-  "listLenses", "lensCatalog", "projectLenses", "lensPacket", "filePreview",
-  "listTeams", "policyManagement", "eligibleTeamMembers", "teamHistory", "metrics", "invitationInbox",
-  "listInvitations", "storageBudget", "listAccounts", "listTokens", "protection", "listWebhooks",
-  "webhookDeliveries", "notifications", "organisationSettings",
+  "compare", "runDetail", "listReviewsPage", "review", "listRunsPage",
 ]);
 const policyReads = new Set(["readPolicyRules", "readPendingPolicy"]);
 
@@ -83,11 +78,12 @@ export function useRemoteTeam() {
     [send, locked],
   );
   const administration = useCallback(
-    <T,>(command: Command) => {
+    async <T,>(command: Command) => {
       const work = () => send<T>({ action: "administration", command });
-      return administrationReads.has(command.action) ? work() : locked("Administration…", work);
+      const reads = command.action === "filePreview" || nativeAdminRoute(command, spaceId).method === "GET";
+      return reads ? work() : locked("Administration…", work);
     },
-    [send, locked],
+    [send, locked, spaceId],
   );
   const policy = useCallback<PolicyTransport>(
     <T,>(command: Command) => {

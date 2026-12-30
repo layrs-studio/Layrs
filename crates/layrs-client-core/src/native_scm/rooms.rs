@@ -3,7 +3,12 @@
 //! A Room is a Worktree with its own Layer, recorded in the Store's room
 //! registry (`.layrs/rooms/<name>.json`). Its folder lives outside the project
 //! tree by default so tools scanning the project never see Room copies.
-use super::{NativeClientError, NativeWorkspace, Result};
+use super::{NativeClient, NativeClientError, NativeWorkspace, Result, WorkspaceState};
+use layrs_core::projection::{PathSemantics, ReservedPaths};
+use layrs_core::scm::{StepId, WorktreeId, WorktreeStatus, WorktreeViewState};
+use layrs_store_local::scm_v1::{
+    durable_file, materialize, worktrees::read_locator, NativeStoreOpen,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -37,23 +42,62 @@ pub struct RoomRecord {
     pub merged_step_id: Option<String>,
 }
 
+impl RoomRecord {
+    /// Whether the Room is no longer in its folder, deleted or moved by hand.
+    /// Something else may stand there: another project or Room, or a copy of
+    /// this one, which is not the folder that the Store knows.
+    pub fn is_gone(&self) -> bool {
+        use std::io::ErrorKind::{InvalidData, NotADirectory, NotFound};
+        let root = Path::new(&self.path);
+        match std::fs::symlink_metadata(root.join(".layrs")) {
+            Ok(store) if store.is_dir() => true,
+            Ok(_) if self.kind == RoomKind::Virtual => false,
+            Ok(_) => match read_locator(root) {
+                Ok(found) => self.worktree_id.as_deref() != Some(found.worktree_id.as_str()),
+                Err(e) => matches!(e.kind(), InvalidData | NotFound | NotADirectory),
+            },
+            Err(e) => matches!(e.kind(), NotFound | NotADirectory),
+        }
+    }
+}
+
+/// Paths that a Room's folder holds and its last Step does not.
+#[derive(Debug, Default)]
+pub struct LostWithFolder {
+    /// Edited or made since the capture. A path gone since loses nothing.
+    pub changed: Vec<String>,
+    /// What the capture leaves out (`.layrsignore`, `.git`), each non-empty
+    /// folder named once.
+    pub left_out: Vec<String>,
+}
+
+fn base_step_of(worktree: &WorktreeViewState) -> Result<StepId> {
+    let step = worktree.base_step_id().cloned();
+    step.ok_or(NativeClientError::Missing("base Step"))
+}
+
+fn is_empty_folder(path: &Path) -> std::io::Result<bool> {
+    // Never the folder a link leads to.
+    Ok(std::fs::symlink_metadata(path)?.is_dir() && std::fs::read_dir(path)?.next().is_none())
+}
+
 /// 1-64 characters of `[A-Za-z0-9._-]`, not starting with `.` or `-`: safe as
 /// a file name on every platform and inside a Layer name.
-pub fn validate_room_name(name: &str) -> Result<()> {
+fn validate_room_name(name: &str) -> Result<()> {
+    let portable = ReservedPaths::new([], PathSemantics::PortableWindows)
+        .and_then(|reserved| reserved.check_path(name))
+        .is_ok();
     let valid = (1..=64).contains(&name.len())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && !name.starts_with(['.', '-'])
-        && !name.eq_ignore_ascii_case("con")
-        && !name.eq_ignore_ascii_case("nul")
-        && !name.eq_ignore_ascii_case("aux")
-        && !name.eq_ignore_ascii_case("prn");
+        && portable;
     if valid {
         Ok(())
     } else {
         Err(NativeClientError::InvalidState(
-            "Room names use 1-64 letters, digits, '.', '_' or '-' and do not start with '.' or '-'",
+            "Room names use 1-64 letters, digits, '.', '_' or '-', do not start with '.' or '-' nor end with '.', and are no name Windows reserves (con, nul, com1...)",
         ))
     }
 }
@@ -67,10 +111,9 @@ pub fn room_layer_name(name: &str) -> String {
 /// (`NativeWorkspace::rooms_location` applies the project's or the user's
 /// choice first):
 /// Windows `%LOCALAPPDATA%\Layrs\rooms\<space>`, Linux
-/// `$XDG_DATA_HOME/layrs/rooms/<space>`, macOS
-/// `~/Library/Application Support/Layrs/rooms/<space>`. A Room must share
-/// its Store's volume (journaled materialization renames), so when that user
-/// directory is on another volume the Rooms go next to the project instead:
+/// `$XDG_DATA_HOME/layrs/rooms/<space>`. A Room must share its Store's volume
+/// (journaled materialization renames), so when that user directory is on
+/// another volume the Rooms go next to the project instead:
 /// `<project parent>/<project>.rooms/`.
 pub fn default_rooms_parent(
     project_root: &Path,
@@ -148,19 +191,7 @@ fn default_rooms_base() -> Result<PathBuf> {
             .map(|base| PathBuf::from(base).join("Layrs").join("rooms"))
             .ok_or_else(missing)
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .map(|home| {
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Layrs")
-                    .join("rooms")
-            })
-            .ok_or_else(missing)
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(unix)]
     {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
@@ -192,7 +223,12 @@ impl NativeWorkspace {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            rooms.push(read_record(&path)?);
+            match read_record(&path) {
+                Ok(room) => rooms.push(room),
+                // Dropped by another command since the folder was read.
+                Err(NativeClientError::Missing(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         rooms.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rooms)
@@ -200,14 +236,22 @@ impl NativeWorkspace {
 
     /// Opens a physical Room's folder for a command that reads, captures or
     /// deletes it: exactly its recorded path (no search upwards), holding the
-    /// Room's own Worktree of this Store. Returns it with the folder's
-    /// filesystem identity, which binds any later step (a rename, a purge)
-    /// to this very folder. Anything else found there refuses: a Room moved
+    /// Room's own Worktree of this Store. Returns it with the session that
+    /// opened it (`NativeWorkspace::open_session`) and its state, whose
+    /// folder identity binds any later step (a rename, a purge) to this very
+    /// folder. Anything else found there refuses: a Room moved
     /// away and another project created at its path may share its Steps,
     /// never its Store and Worktree.
-    pub fn open_room(&self, room: &RoomRecord) -> Result<(NativeWorkspace, String)> {
+    pub fn open_room(
+        &self,
+        room: &RoomRecord,
+    ) -> Result<(NativeWorkspace, NativeStoreOpen, WorkspaceState)> {
+        if room.is_gone() {
+            return Err(NativeClientError::Missing(
+                "Room at its path: its folder was moved, replaced or deleted (`room drop` with `--force` lets the Room go)",
+            ));
+        }
         let (workspace, session, state) = NativeWorkspace::open_session(&room.path)?;
-        drop(session);
         if room.worktree_id.as_deref() != Some(workspace.worktree_id().as_str())
             || workspace.store_identity() != self.store_identity()
             || workspace.metadata_identity() != self.metadata_identity()
@@ -216,49 +260,23 @@ impl NativeWorkspace {
                 "the Room's folder holds another Worktree or project (moved or replaced?): nothing was changed",
             ));
         }
-        let identity = state.worktree.filesystem_identity().to_owned();
-        Ok((workspace, identity))
+        Ok((workspace, session, state))
     }
 
     pub fn room(&self, name: &str) -> Result<RoomRecord> {
         validate_room_name(name)?;
-        let path = self.rooms_registry().join(format!("{name}.json"));
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => read_record(&path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(NativeClientError::Missing("Room"))
-            }
-            Err(error) => Err(error.into()),
-        }
+        read_record(&self.rooms_registry().join(record_name(name)))
     }
 
     /// Records a Room; refuses to replace an existing record of that name.
     pub fn record_room(&self, record: &RoomRecord) -> Result<()> {
         validate_room_name(&record.name)?;
-        let directory = self.rooms_registry();
-        std::fs::create_dir_all(&directory)?;
-        let target = directory.join(format!("{}.json", record.name));
-        let staged = directory.join(format!(".{}.{}.tmp", record.name, uuid::Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(record)
-            .map_err(|_| NativeClientError::InvalidState("Room record encoding failed"))?;
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        // Hard link then unlink: never replaces an existing record.
-        let linked = std::fs::hard_link(&staged, &target);
-        let _ = std::fs::remove_file(&staged);
-        match linked {
-            Ok(()) => Ok(()),
+        self.create_rooms_registry()?;
+        match self.stage_record(record)?.create() {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
                 NativeClientError::InvalidState("a Room with this name already exists"),
             ),
-            Err(error) => Err(error.into()),
+            created => Ok(created?),
         }
     }
 
@@ -273,34 +291,35 @@ impl NativeWorkspace {
     /// and replaces it only on `commit`; dropped uncommitted, it is removed.
     pub fn stage_room_update(&self, record: &RoomRecord) -> Result<StagedRoomUpdate> {
         self.room(&record.name)?;
+        Ok(StagedRoomUpdate {
+            staged: self.stage_record(record)?,
+            directory: self.rooms_registry(),
+            room: record.clone(),
+        })
+    }
+
+    /// The folder of the Room records, durable before anything is put there.
+    pub(super) fn create_rooms_registry(&self) -> Result<PathBuf> {
         let directory = self.rooms_registry();
-        let target = directory.join(format!("{}.json", record.name));
-        let staged = directory.join(format!(".{}.{}.tmp", record.name, uuid::Uuid::new_v4()));
+        layrs_store_local::create_dir_all_durable(&directory)?;
+        Ok(directory)
+    }
+
+    fn stage_record(&self, record: &RoomRecord) -> Result<durable_file::Staged> {
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|_| NativeClientError::InvalidState("Room record encoding failed"))?;
-        let update = StagedRoomUpdate {
-            staged,
-            target,
-            directory,
-            room: record.clone(),
-            committed: false,
-        };
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&update.staged)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        Ok(update)
+        let name = record_name(&record.name);
+        Ok(durable_file::Staged::write(
+            &self.rooms_registry(),
+            &name,
+            &bytes,
+        )?)
     }
 
     /// Retires a Room's Worktree: its history stays, but it is no longer
     /// listed, discovered or protected as a registered folder.
     pub fn retire_worktree(&self, id: &str) -> Result<()> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         if &id == self.worktree_id() {
             return Err(NativeClientError::InvalidState(
                 "cannot retire the current folder",
@@ -315,26 +334,81 @@ impl NativeWorkspace {
         Ok(())
     }
 
-    /// Entries of the folder at `root`, of filesystem `identity`, that
-    /// `step` does not keep: what deleting that folder would lose although
-    /// its capture is kept (what `.layrsignore` or `.git` keeps out of the
-    /// capture). At most `report` of them.
-    pub fn entries_outside_step(
+    /// What deleting `room`'s folder, set aside at `root` since its capture as
+    /// `step`, would lose. Read as before any deletion: a file whose stamp the
+    /// capture recorded is not opened.
+    pub fn lost_with_folder(
         &self,
+        room: &RoomRecord,
         root: &Path,
         identity: &str,
         step: &layrs_core::scm::StepId,
-        report: usize,
-    ) -> Result<Vec<String>> {
-        use layrs_store_local::scm_v1::checkout::{CheckoutLimits, CheckoutReader};
+    ) -> Result<LostWithFolder> {
+        use layrs_store_local::scm_v1::{change_index::ChangeIndex, checkout};
         let kept = self.read_step_projection(step)?;
-        let limits = CheckoutLimits {
-            max_entries: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
-            max_depth: 128,
-            max_file_bytes: usize::MAX,
-            max_total_bytes: usize::MAX,
-        };
-        Ok(CheckoutReader::open(root, Some(identity))?.entries_outside(&kept, limits, report)?)
+        let worktree = room.worktree_id.clone();
+        let worktree = worktree.map(WorktreeId::parse).transpose()?;
+        let mut index = worktree.and_then(|id| ChangeIndex::load(self.store_root(), &id));
+        if let Some(index) = &mut index {
+            index.resolve(&kept);
+        }
+        let tracked = checkout::SortedPaths::new(&kept)
+            .ok_or(NativeClientError::InvalidState("unsorted Step projection"))?;
+        let found = checkout::CheckoutReader::open(root, Some(identity))?
+            .with_expected_stored(true)
+            .capture_streaming_trusting(
+                super::SnapshotLimits::streaming().into(),
+                &tracked,
+                Some(&kept),
+                &|path, listed| super::filesystem::trusted_file(index.as_ref()?, path, listed),
+                &mut |_| Ok(()),
+                &mut || Ok(()),
+            )?;
+        let mut lost = LostWithFolder::default();
+        if found.entries != kept {
+            let kept: std::collections::HashMap<_, _> = kept
+                .iter()
+                .map(|entry| (entry.path.as_str(), &entry.content))
+                .collect();
+            let changed = found.entries.into_iter();
+            lost.changed = changed
+                .filter(|entry| kept.get(entry.path.as_str()) != Some(&&entry.content))
+                .map(|entry| entry.path)
+                .collect();
+        }
+        for path in found.left_out {
+            // Only the exact marker of this folder: on a case-sensitive
+            // volume, a `.LAYRS` beside it is an ordinary entry.
+            if path != ".layrs" && !is_empty_folder(&root.join(&path))? {
+                lost.left_out.push(path);
+            }
+        }
+        lost.left_out.sort();
+        Ok(lost)
+    }
+
+    /// The last Step of the Worktree `id`, which may be retired, not ready, or
+    /// without its folder.
+    pub fn last_step(&self, id: &WorktreeId) -> Result<StepId> {
+        let store = self.session_store()?;
+        base_step_of(&NativeClient::worktree_state_with(&store, id)?)
+    }
+
+    /// The last Step of the Worktree `id`, captured or materialized: `room
+    /// merge` merges it without capturing the Room, as git merges a branch's
+    /// last commit. A pending recovery, or a Worktree that is not ready, refuses.
+    pub fn worktree_base_step(&self, id: &WorktreeId) -> Result<StepId> {
+        let store = self.session_store()?;
+        if materialize::recovery_pending(&store, id)? {
+            return Err(NativeClientError::NeedsRepair);
+        }
+        let state = NativeClient::worktree_state_with(&store, id)?;
+        if state.status() != WorktreeStatus::Ready {
+            return Err(NativeClientError::InvalidState(
+                "the Room is not ready: finish or resolve it first",
+            ));
+        }
+        base_step_of(&state)
     }
 
     /// Whether the Worktree `id` was retired (its Room dropped).
@@ -350,39 +424,50 @@ impl NativeWorkspace {
     /// not.
     pub fn worktree_identity(&self, id: &str) -> Result<Option<String>> {
         use layrs_store::scm::ScmReader;
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         let store = self.open_store()?;
         Ok(layrs_store_local::scm_v1::NativeScmReader::new(&store)?
             .get_worktree(&id)?
             .map(|worktree| worktree.filesystem_identity().to_owned()))
     }
 
-    /// Held by a whole `room drop` (and its recovery) of the Room `name`:
-    /// two drops of one Room never interleave. The caller reads the record
-    /// again once it holds the lock.
+    /// Held by a whole `room new` or `room drop` (and its recovery) of the
+    /// Room `name`: two of them never interleave. The caller reads the record
+    /// once it holds the lock.
     pub fn lock_room(&self, name: &str) -> Result<std::fs::File> {
         validate_room_name(name)?;
-        let directory = self.rooms_registry();
-        std::fs::create_dir_all(&directory)?;
+        let directory = self.create_rooms_registry()?;
         lock_file(&directory.join(format!(".{name}.lock")))
+    }
+
+    /// Held by a whole Room merge: two of them never write the project folder
+    /// at once. The held session is released before a wait, or the other merge
+    /// could not write.
+    pub fn lock_merges(&self) -> Result<std::fs::File> {
+        let file = open_lock(&self.rooms_registry().join("merge.lock"))?;
+        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+            self.release_session();
+            fs2::FileExt::lock_exclusive(&file)?;
+        }
+        Ok(file)
     }
 
     /// Deletes a retired Room Worktree's change index (a cache).
     pub fn forget_change_index(&self, id: &str) -> Result<()> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
-        layrs_store_local::scm_v1::change_index::ChangeIndex::remove(self.store_root(), &id)?;
+        let id = WorktreeId::parse(id.to_owned())?;
+        layrs_store_local::scm_v1::change_index::ChangeIndex::remove(self.store_root(), &id);
         Ok(())
     }
 
     /// Removes a retired Room Worktree's staged attempt folders that no
     /// journal names (a materialization stopped while staging). Best effort.
     pub fn forget_staged_attempts(&self, id: &str) -> Result<()> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         let _ = layrs_store_local::scm_v1::materialize::sweep_retired_attempts(
-            self.store_root(),
-            self.store_identity(),
-            self.metadata_identity(),
-            &id,
+            &layrs_store_local::scm_v1::materialize::CheckoutTarget {
+                worktree_id: &id,
+                ..self.checkout_target()
+            },
         );
         Ok(())
     }
@@ -392,7 +477,7 @@ impl NativeWorkspace {
     /// the pinned Store directories. Best effort: a leftover journal only
     /// takes space.
     pub fn forget_vfs_journal(&self, id: &str) -> Result<()> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         let _ = layrs_store_local::scm_v1::vfs_recovery::remove_journal(
             self.store_root(),
             self.store_identity(),
@@ -407,12 +492,15 @@ impl NativeWorkspace {
     pub fn forget_room(&self, room: &RoomRecord) -> Result<()> {
         validate_room_name(&room.name)?;
         let directory = self.rooms_registry();
-        let target = directory.join(format!("{}.json", room.name));
+        let record = record_name(&room.name);
         let _lock = lock_registry(&directory)?;
-        check_same_room(&target, room)?;
-        std::fs::remove_file(&target)?;
-        Ok(())
+        check_same_room(&directory.join(&record), room)?;
+        Ok(durable_file::remove(&directory, &record)?)
     }
+}
+
+fn record_name(room: &str) -> String {
+    format!("{room}.json")
 }
 
 /// Held by every replacement or removal of a Room record, so that checking
@@ -424,26 +512,23 @@ fn lock_registry(directory: &Path) -> Result<std::fs::File> {
 }
 
 fn lock_file(path: &Path) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
+    let file = open_lock(path)?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)?;
-    fs2::FileExt::lock_exclusive(&file)?;
-    Ok(file)
+        .open(path)
 }
 
 /// Refuses unless the record at `path` is `room` itself: the same name,
 /// Worktree, Layer and creation time (its other fields may have changed).
 fn check_same_room(path: &Path, room: &RoomRecord) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(NativeClientError::Missing("Room"));
-        }
-        Err(error) => return Err(error.into()),
-    }
     let current = read_record(path)?;
     if current.name != room.name
         || current.worktree_id != room.worktree_id
@@ -457,8 +542,6 @@ fn check_same_room(path: &Path, room: &RoomRecord) -> Result<()> {
     Ok(())
 }
 
-/// Unregisters a virtual Room's disconnected VFS root so its folder can be
-/// deleted (its work is already captured in the Store).
 /// Whether `root` still holds a virtual Room's control file.
 pub fn is_virtual_room_root(root: &Path) -> bool {
     #[cfg(windows)]
@@ -472,6 +555,8 @@ pub fn is_virtual_room_root(root: &Path) -> bool {
     }
 }
 
+/// Unregisters a virtual Room's disconnected VFS root so its folder can be
+/// deleted (its work is already captured in the Store).
 pub fn unregister_virtual_room(root: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -529,7 +614,10 @@ pub fn virtual_room_origin(start: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
 }
 
 fn read_record(path: &Path) -> Result<RoomRecord> {
-    let bytes = std::fs::read(path)?;
+    let bytes = std::fs::read(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => NativeClientError::Missing("Room"),
+        _ => error.into(),
+    })?;
     if bytes.len() > 256 * 1024 {
         return Err(NativeClientError::InvalidState("Room record is too large"));
     }
@@ -537,55 +625,25 @@ fn read_record(path: &Path) -> Result<RoomRecord> {
         .map_err(|_| NativeClientError::InvalidState("Room record is invalid"))
 }
 
-/// Renames `from` over `to`, retrying for a short while when Windows refuses
-/// access: an antivirus or indexer briefly holding the old record open makes
-/// the replacement fail with "access denied", as git for Windows retries its
-/// own renames. Any other error, or a refusal that lasts, is returned.
 /// A Room record written and synced beside the one it replaces
 /// (`NativeWorkspace::stage_room_update`).
 pub struct StagedRoomUpdate {
-    staged: PathBuf,
-    target: PathBuf,
+    staged: durable_file::Staged,
     directory: PathBuf,
     room: RoomRecord,
-    committed: bool,
 }
 
 impl StagedRoomUpdate {
     /// Replaces the Room's record with the staged one, only while it is
     /// still that Room: a Room dropped meanwhile stays dropped, and one
     /// created again under its name keeps its own record.
-    pub fn commit(mut self) -> Result<()> {
+    pub fn commit(self) -> Result<()> {
         let _lock = lock_registry(&self.directory)?;
-        check_same_room(&self.target, &self.room)?;
-        rename_retrying(&self.staged, &self.target)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for StagedRoomUpdate {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.staged);
-        }
-    }
-}
-
-fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut delay = std::time::Duration::from_millis(2);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        match std::fs::rename(from, to) {
-            Err(error)
-                if error.kind() == std::io::ErrorKind::PermissionDenied
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(std::time::Duration::from_millis(100));
-            }
-            result => return result,
-        }
+        check_same_room(
+            &self.directory.join(record_name(&self.room.name)),
+            &self.room,
+        )?;
+        Ok(self.staged.replace()?)
     }
 }
 
@@ -598,7 +656,10 @@ mod tests {
         for good in ["agent-a", "fix_42", "Feature.1", "a"] {
             validate_room_name(good).unwrap();
         }
-        for bad in ["", ".hidden", "-x", "a/b", "a b", "con", &"x".repeat(65)] {
+        let long = "x".repeat(65);
+        for bad in [
+            "", ".hidden", "-x", "a/b", "a b", "con", "nul.x", "com1", "a.", &long,
+        ] {
             assert!(validate_room_name(bad).is_err(), "{bad:?}");
         }
         assert_eq!(room_layer_name("agent-a"), "room/agent-a");
@@ -652,6 +713,22 @@ mod tests {
 
         workspace.update_room(&merged(&second, "d")).unwrap();
         assert_eq!(workspace.room("agent").unwrap(), merged(&second, "d"));
+        drop(workspace);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A Room dropped while the registry is read leaves the others listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_gone_since_the_folder_was_read_is_not_a_room() {
+        let root = std::env::temp_dir().join(format!("layrs-room-gone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let workspace = NativeWorkspace::initialize(&root, "Room gone").unwrap();
+        std::fs::create_dir_all(workspace.rooms_registry()).unwrap();
+        // Its name is listed, its content is not there any more.
+        std::os::unix::fs::symlink("dropped", workspace.rooms_registry().join("agent.json"))
+            .unwrap();
+        assert_eq!(workspace.rooms().unwrap(), vec![]);
         drop(workspace);
         let _ = std::fs::remove_dir_all(&root);
     }

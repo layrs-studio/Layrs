@@ -4,43 +4,13 @@ use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use std::{fs, path::Path, time::Duration};
 
 pub fn require_idle(db: &Connection) -> CompactionResult<()> {
-    for (table, query) in [
-        (
-            "recovery_operations",
-            "SELECT EXISTS(SELECT 1 FROM recovery_operations WHERE state!='completed')",
-        ),
-        (
-            "materialization_leases",
-            "SELECT EXISTS(SELECT 1 FROM materialization_leases WHERE released_at_ms IS NULL)",
-        ),
-        (
-            "pending_objects",
-            "SELECT EXISTS(SELECT 1 FROM pending_objects WHERE state NOT IN ('installed','abandoned'))",
-        ),
-        (
-            "pending_admissions",
-            "SELECT EXISTS(SELECT 1 FROM pending_admissions WHERE state IN ('pending','validated'))",
-        ),
-        (
-            "pending_steps",
-            "SELECT EXISTS(SELECT 1 FROM pending_steps WHERE state IN ('pending','validated'))",
-        ),
-        (
-            "pending_ref_updates",
-            "SELECT EXISTS(SELECT 1 FROM pending_ref_updates WHERE state IN ('pending','validated'))",
-        ),
-    ] {
-        // Format 8 has no `pending_*` tables (schema v4); every other table
-        // must be there.
-        if table.starts_with("pending_") && sqlite::schema_version(db)? == 4 {
-            continue;
-        }
-        if db.query_row(query, [], |row| row.get::<_, bool>(0))? {
-            return Err(
-                "metadata compaction refused: recovery, lease or pending mutation in a Worktree"
-                    .into(),
-            );
-        }
+    let unfinished: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovery_journals WHERE state<>'completed')",
+        [],
+        |row| row.get(0),
+    )?;
+    if unfinished {
+        return Err("metadata compaction refused: a Worktree has an unfinished recovery".into());
     }
     Ok(())
 }

@@ -9,10 +9,12 @@ mod directory_move;
 mod leaf;
 mod privacy;
 pub(crate) use leaf::PinnedLeaf;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::exists_without_links;
 pub use privacy::private_spool_file;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     volume: u64,
     file: u64,
 }
@@ -25,6 +27,20 @@ impl FileIdentity {
             volume: metadata.dev(),
             file: metadata.ino(),
         })
+    }
+}
+
+/// The identity of what `path` names (a link: its own), without opening it.
+/// `None` where only an open handle tells it.
+pub(crate) fn path_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        FileIdentity::from_metadata(&std::fs::symlink_metadata(path).ok()?).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -68,6 +84,10 @@ impl PinnedDirectory {
         } else {
             std::env::current_dir()?.join(path)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(file) = platform::open_directory_without_links(&absolute) {
+            return Self::from_opened(file, absolute);
+        }
         let mut components = absolute.components();
         let mut anchor = PathBuf::new();
         if let Some(Component::Prefix(prefix)) = components.clone().next() {
@@ -88,14 +108,7 @@ impl PinnedDirectory {
             ));
         }
 
-        let file = open_directory_path(&anchor)?;
-        let metadata = file.metadata()?;
-        validate_directory_metadata(&anchor, &metadata)?;
-        let mut pinned = Self {
-            identity: file_identity(&file)?,
-            file,
-            display_path: anchor,
-        };
+        let mut pinned = Self::from_opened(open_directory_path(&anchor)?, anchor)?;
         for component in components {
             match component {
                 Component::CurDir => {}
@@ -129,9 +142,16 @@ impl PinnedDirectory {
                     format!("open pinned directory {}: {error}", display_path.display()),
                 )
             })?;
+        Self::from_opened(file, display_path)
+    }
+
+    fn from_opened(file: File, display_path: PathBuf) -> io::Result<Self> {
         let metadata = file.metadata()?;
         validate_directory_metadata(&display_path, &metadata)?;
         Ok(Self {
+            #[cfg(unix)]
+            identity: FileIdentity::from_metadata(&metadata)?,
+            #[cfg(not(unix))]
             identity: file_identity(&file)?,
             file,
             display_path,
@@ -248,16 +268,19 @@ impl PinnedDirectory {
         self.wrap_file(name, file)
     }
 
-    /// Reopen an existing file with the access required by FlushFileBuffers.
-    /// No creation or truncation is allowed. The caller must bind the returned
-    /// inode to its durable intent and verify complete bytes before syncing;
-    /// this opener alone grants no authority to resume or rewrite a stage.
-    #[cfg(windows)]
-    pub(crate) fn open_file_for_sync(&self, name: &OsStr) -> io::Result<PinnedFile> {
+    /// Opens an existing regular file only to read it: its handle, identity
+    /// and metadata, without the parent handle a `PinnedFile` keeps to move
+    /// or remove the file.
+    pub(crate) fn open_to_read(&self, name: &OsStr) -> io::Result<(File, FileIdentity, Metadata)> {
         validate_name(name)?;
-        self.verify_path_identity()?;
-        let file = platform::open_file_for_sync_at(&self.file, name)?;
-        self.wrap_file(name, file)
+        let file = platform::open_file_at(&self.file, name)?;
+        let metadata = file.metadata()?;
+        validate_file_metadata(&self.display_path.join(name), &metadata)?;
+        #[cfg(unix)]
+        let identity = FileIdentity::from_metadata(&metadata)?;
+        #[cfg(not(unix))]
+        let identity = file_identity(&file)?;
+        Ok((file, identity, metadata))
     }
 
     /// Read-only input does not need the DELETE right used by CAS mutations.
@@ -306,6 +329,29 @@ impl PinnedDirectory {
         platform::remove_empty_directory_at(&self.file, name)
     }
 
+    /// Deletes everything inside this folder, through it, never following a
+    /// link: a folder that took its path since only lends names to look for.
+    #[cfg(unix)]
+    fn empty(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.display_path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let removed = if entry.file_type()?.is_dir() {
+                self.open_child(&name).and_then(|child| {
+                    child.empty()?;
+                    platform::remove_empty_directory_at(&self.file, &name)
+                })
+            } else {
+                self.unlink_file(&name)
+            };
+            match removed {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn existing_parent(
         &self,
         relative: &Path,
@@ -329,6 +375,16 @@ impl PinnedDirectory {
             io::ErrorKind::InvalidInput,
             "path has no leaf",
         ))
+    }
+
+    /// `open_relative_file` for a caller that only reads the bytes.
+    pub(crate) fn open_relative_for_read(&self, relative: &Path) -> io::Result<File> {
+        #[cfg(target_os = "linux")]
+        if let Some(file) = platform::open_file_below(&self.file, relative) {
+            validate_file_metadata(&self.display_path.join(relative), &file.metadata()?)?;
+            return Ok(file);
+        }
+        self.open_relative_file(relative).map(|pinned| pinned.file)
     }
 
     pub(crate) fn open_relative_file(&self, relative: &Path) -> io::Result<PinnedFile> {
@@ -375,6 +431,10 @@ impl PinnedDirectory {
             "fs:v1:{:016x}:{:016x}",
             self.identity.volume, self.identity.file
         )
+    }
+
+    pub(crate) fn identity(&self) -> FileIdentity {
+        self.identity
     }
 
     pub(crate) fn verify_path_identity(&self) -> io::Result<()> {
@@ -578,6 +638,18 @@ pub(crate) fn basic_times(file: &File) -> io::Result<(i64, i64, u32)> {
     platform::basic_times(file)
 }
 
+/// Deletes everything inside the folder of `identity` at `path`, which stays.
+/// `false`, with nothing deleted, if another folder is there.
+#[cfg(unix)]
+pub fn empty_folder(path: &Path, identity: &str) -> io::Result<bool> {
+    let folder = PinnedDirectory::open(path)?;
+    if folder.identity_token() != identity {
+        return Ok(false);
+    }
+    folder.empty()?;
+    Ok(true)
+}
+
 fn validate_name(name: &OsStr) -> io::Result<()> {
     let mut components = Path::new(name).components();
     if matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none() {
@@ -709,8 +781,8 @@ fn sync_directory_handle(file: &File) -> io::Result<()> {
 mod platform;
 
 /// Raises this process's soft limit on open files to its hard limit, once
-/// (Unix; as many tools do): a transition keeps each staged file open until
-/// its commit (council s21 r2). Best effort; Windows has no such low limit.
+/// (Unix; as many tools do): a transition keeps each staged file open until its
+/// commit. Best effort; Windows has no such low limit.
 pub(crate) fn raise_open_file_limit() {
     #[cfg(unix)]
     {
@@ -724,13 +796,9 @@ pub(crate) fn raise_open_file_limit() {
             if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
                 return;
             }
-            #[cfg(target_os = "macos")]
-            let wanted = limit.rlim_max.min(libc::OPEN_MAX as libc::rlim_t);
-            #[cfg(not(target_os = "macos"))]
-            let wanted = limit.rlim_max;
-            if wanted > limit.rlim_cur {
+            if limit.rlim_max > limit.rlim_cur {
                 let raised = libc::rlimit {
-                    rlim_cur: wanted,
+                    rlim_cur: limit.rlim_max,
                     rlim_max: limit.rlim_max,
                 };
                 // SAFETY: setrlimit reads one rlimit through a valid pointer.
@@ -740,9 +808,130 @@ pub(crate) fn raise_open_file_limit() {
     }
 }
 
+/// Sizes the descriptor table of this process for 256 descriptors. In a
+/// process with threads, Linux waits for an RCU grace period, 10 to 20 ms,
+/// each time the table grows (past 64, 128, then 256): call this before the
+/// first thread. Best effort.
+pub fn reserve_descriptors() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: neither call takes a pointer, and the descriptor closed is the
+    // duplicate just made.
+    unsafe {
+        let duplicate = libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 255);
+        if duplicate >= 0 {
+            libc::close(duplicate);
+        }
+    }
+}
+
+/// Windows hands every inheritable handle of this process to a child it
+/// spawns, including this process's own stdout/stderr pipes. A long-lived
+/// child (a VFS host, a detached purge or maintenance) would then hold its
+/// caller's pipes open, and a caller waiting for end of output (a script, an
+/// agent's shell tool) would wait as long as that child lives. Our own
+/// standard handles are made non-inheritable before such a spawn; the child
+/// gets its own.
+pub fn keep_standard_handles_private() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        for handle in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            if !handle.is_null() {
+                // SAFETY: a standard handle of this process, not null.
+                unsafe { SetHandleInformation(handle as _, HANDLE_FLAG_INHERIT, 0) };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod directory_capability_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_call_opening_refuses_a_link_at_every_component() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("layrs-links-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("real/child")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        assert!(exists_without_links(&root.join("real/child")));
+        assert!(platform::open_directory_without_links(&root.join("real/child")).is_some());
+        for refused in [
+            "link",
+            "link/",
+            "link/child",
+            "real/../real/child",
+            "absent",
+        ] {
+            let path = root.join(refused);
+            assert!(!exists_without_links(&path), "{refused}");
+            assert!(
+                platform::open_directory_without_links(&path).is_none(),
+                "{refused}"
+            );
+            assert!(PinnedDirectory::open(&path).is_err(), "{refused}");
+        }
+        std::fs::write(root.join("real/child/file"), b"bytes").unwrap();
+        std::os::unix::fs::symlink("file", root.join("real/child/alias")).unwrap();
+        let pinned = PinnedDirectory::open(&root).unwrap();
+        let below = |path: &str| platform::open_file_below(&pinned.file, Path::new(path));
+        assert!(below("real/child/file").is_some());
+        for refused in [
+            "link/child/file",
+            "real/child/alias",
+            "real/../real/child/file",
+            "/etc/passwd",
+            "real/child/absent",
+        ] {
+            assert!(below(refused).is_none(), "{refused}");
+            assert!(
+                pinned.open_relative_for_read(Path::new(refused)).is_err(),
+                "{refused}"
+            );
+        }
+        // A directory opens for reading, and is refused as it is by the walk.
+        assert!(
+            pinned
+                .open_relative_for_read(Path::new("real/child"))
+                .is_err()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emptying_a_folder_never_touches_the_one_that_took_its_path() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("layrs-empty-{}", std::process::id()));
+        let (path, moved) = (root.join("folder"), root.join("moved"));
+        let fill = || {
+            fs::create_dir_all(path.join("sub")).unwrap();
+            fs::write(path.join("sub/file"), b"bytes").unwrap();
+            std::os::unix::fs::symlink(&root, path.join("link")).unwrap();
+        };
+        fill();
+        let folder = PinnedDirectory::open(&path).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        fill();
+        folder.empty().unwrap();
+        assert_eq!(fs::read(path.join("sub/file")).unwrap(), b"bytes");
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+
+        assert!(!empty_folder(&path, &folder.identity_token()).unwrap());
+        assert!(path.join("sub/file").exists());
+        let identity = PinnedDirectory::open(&path).unwrap().identity_token();
+        assert!(empty_folder(&path, &identity).unwrap());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn exclusive_child_creation_preserves_collisions_and_readonly_open_does_not_create() {

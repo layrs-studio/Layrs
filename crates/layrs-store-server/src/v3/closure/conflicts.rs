@@ -76,7 +76,7 @@ pub(super) async fn verify_origins(
     repo: &PgV3Repository,
     space: &SpaceId,
     conflict: &PlannedConflict,
-    steps: &BTreeMap<StepId, Step>,
+    steps: &mut SpaceSteps,
 ) -> V3StoreResult<()> {
     let document = conflict.document();
     supported_pin(repo, space, document).await?;
@@ -96,7 +96,7 @@ pub(super) async fn verify_origins(
                     .expect("validated origin"),
             )
             .map_err(|_| V3StoreError::IdentityMismatch)?;
-            let step = steps.get(&step).ok_or(V3StoreError::NotFound)?;
+            let step = steps.get(&step).await?;
             let entry = entry_at(repo, space, step, path).await?;
             let value = match entry {
                 None => serde_json::json!({"kind":"absent"}),
@@ -119,30 +119,6 @@ pub(super) async fn verify_origins(
         }
     }
     Ok(())
-}
-
-pub(super) fn required_files(conflict: &PlannedConflict) -> V3StoreResult<BTreeSet<FileId>> {
-    let mut ids = conflict
-        .payload_file_ids()
-        .map_err(|e| V3StoreError::CorruptObject(e.to_string()))?;
-    if !ids.is_empty() {
-        for role in ["bases", "sides"] {
-            for term in conflict.document()[role]
-                .as_array()
-                .expect("validated terms")
-            {
-                ids.insert(
-                    FileId::parse(
-                        term["values"][0]["value"]["objectId"]
-                            .as_str()
-                            .expect("block File"),
-                    )
-                    .map_err(|_| V3StoreError::IdentityMismatch)?,
-                );
-            }
-        }
-    }
-    Ok(ids)
 }
 
 pub(super) async fn read_payload_file(

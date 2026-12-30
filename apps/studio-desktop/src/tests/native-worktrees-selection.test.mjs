@@ -58,9 +58,8 @@ test("opening uses the target Worktree's own View and sends unfinished creation 
 test("selection form emits literal exact paths and segment-bounded subtrees", () => {
   const selected = selectionFromRules([{ id: 1, kind: "path", path: "README.md" }, { id: 2, kind: "subtree", path: "src" }], "portable_windows");
   assert.deepEqual(plain(cloneSelectedRequest("space:a", hash("a"), selected)), { action: "cloneProjectionSelected", space: "space:a", step: hash("a"), selection: { kind: "selected", paths: ["README.md"], subtrees: ["src"] } });
-  assert.equal(selection.projectionSelectionIncludes(selected, "src/main.ts"), true);
-  assert.equal(selection.projectionSelectionIncludes(selected, "src-other/main.ts"), false);
-  assert.equal(selection.projectionSelectionIncludes(selected, "README.md/child"), false);
+  const included = selection.projectionSelectionMatcher(selected);
+  assert.deepEqual(["src/main.ts", "src-other/main.ts", "README.md/child"].map(included), [true, false, false]);
 });
 
 test("malformed, glob, traversal and colliding path payloads are refused", () => {

@@ -6,7 +6,7 @@ pub(super) fn run(
     admin: &NativeRemote,
     workspace: &NativeWorkspace,
     reader: &NativeRemote,
-    read: &Http<'_>,
+    read: &Http,
     layer: &LayerId,
     principal: &PrincipalId,
 ) {
@@ -28,7 +28,8 @@ pub(super) fn run(
     let store = reader
         .clone_projection_into(&root, &read.space, &step)
         .unwrap();
-    let patch = submission(
+    let patch = Patch::new(
+        read,
         &base,
         &step,
         "public/allowed.txt",
@@ -37,7 +38,7 @@ pub(super) fn run(
         "partial-receive-first",
     );
     assert_eq!(
-        reader.submit_path_patch(&patch).unwrap().receipt.status,
+        patch.publish(read).unwrap().receipt.status,
         ReceiptStatus::Applied
     );
     let refreshed = reader.receive_projection(&store, layer).unwrap();
@@ -47,7 +48,8 @@ pub(super) fn run(
     );
     assert!(!root.join("private.txt").exists());
     let current = reader.bootstrap(&read.space).unwrap();
-    let patch = submission(
+    let patch = Patch::new(
+        read,
         &current,
         &refreshed.snapshot.base_step_id,
         "public/allowed.txt",
@@ -56,7 +58,7 @@ pub(super) fn run(
         "partial-receive-second",
     );
     assert_eq!(
-        reader.submit_path_patch(&patch).unwrap().receipt.status,
+        patch.publish(read).unwrap().receipt.status,
         ReceiptStatus::Applied
     );
     std::fs::write(root.join("public/allowed.txt"), b"local edit to preserve").unwrap();
@@ -135,13 +137,7 @@ pub(super) fn run(
     let preview = admin
         .preview_policy_rules(workspace, &serde_json::to_vec(&rules).unwrap())
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &preview)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &preview));
     assert!(
         reader
             .apply_projection_restore(&store, &stale_restore)
@@ -166,13 +162,7 @@ pub(super) fn run(
     let restore = admin
         .preview_stored_policy(workspace, &before_revoke.current_policy_set_id)
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &restore)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &restore));
     let restored = reader.receive_projection(&store, layer).unwrap();
     assert_eq!(
         restored

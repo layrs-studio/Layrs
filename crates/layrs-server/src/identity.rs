@@ -64,6 +64,15 @@ impl IntoResponse for IdentityError {
             .into_response()
     }
 }
+/// A token is refused only by a database that answers.
+impl From<V3ServiceError> for IdentityError {
+    fn from(error: V3ServiceError) -> Self {
+        match error {
+            V3ServiceError::Unauthorized => Self::Unauthorized,
+            _ => Self::Unavailable,
+        }
+    }
+}
 type Result<T> = std::result::Result<T, IdentityError>;
 impl std::fmt::Display for IdentityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -313,10 +322,7 @@ async fn whoami(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
     identity.check_origin(&headers)?;
-    let principal = identity
-        .verify_bearer(bearer(&headers)?)
-        .await
-        .map_err(|_| IdentityError::Unauthorized)?;
+    let principal = identity.verify_bearer(bearer(&headers)?).await?;
     let row = sqlx::query("SELECT principal_id,actor_id,display_name,principal_kind FROM principals WHERE principal_id=$1 AND status='active'")
         .bind(principal.as_str()).fetch_optional(&identity.pool).await.map_err(|_| IdentityError::Unavailable)?.ok_or(IdentityError::Unauthorized)?;
     let kind: String = row.get("principal_kind");
@@ -406,10 +412,7 @@ async fn change_password(
     Json(request): Json<ChangePassword>,
 ) -> Result<StatusCode> {
     identity.check_origin(&headers)?;
-    let principal = identity
-        .verify_bearer(bearer(&headers)?)
-        .await
-        .map_err(|_| IdentityError::Unauthorized)?;
+    let principal = identity.verify_bearer(bearer(&headers)?).await?;
     let row = sqlx::query(
         "SELECT login,password_hash FROM layrs_identity.accounts WHERE principal_id=$1",
     )
@@ -515,6 +518,19 @@ mod tests {
                 .verify_password(b"wrong", &PasswordHash::new(&a).unwrap())
                 .is_err()
         );
+    }
+    /// The web client forgets its session on a 401.
+    #[tokio::test]
+    async fn a_database_that_does_not_answer_refuses_no_token() {
+        let pool = PgPool::connect_lazy("postgres://localhost/none").unwrap();
+        pool.close().await;
+        let identity = PgIdentity::new(pool, "deployment:test".into(), "https://test".into());
+        let identity = identity.await.unwrap();
+        let mut headers = HeaderMap::new();
+        let token = format!("Bearer {}", random_secret());
+        headers.insert(header::AUTHORIZATION, token.parse().unwrap());
+        let answer = whoami(State(identity), headers).await;
+        assert!(matches!(answer, Err(IdentityError::Unavailable)));
     }
     #[test]
     fn tokens_are_random_and_only_digests_are_stored() {

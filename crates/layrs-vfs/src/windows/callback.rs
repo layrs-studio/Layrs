@@ -55,9 +55,6 @@ pub(super) struct Context {
     pub api: Arc<Api>,
     pub source: Arc<dyn SnapshotSource>,
     catalog: Arc<Catalog>,
-    // Retained until successful disconnect AND callback drain; on uncertain
-    // teardown Session leaks this actual proof alongside source and DLL.
-    _proof: Option<super::provider_root::ProviderRootGuard>,
     root_blob: Vec<u8>,
     stopping: AtomicBool,
     pending: Mutex<Pending>,
@@ -69,13 +66,11 @@ impl Context {
         source: Arc<dyn SnapshotSource>,
         catalog: Arc<Catalog>,
         registration: &Registration,
-        proof: Option<super::provider_root::ProviderRootGuard>,
     ) -> Self {
         Self {
             api,
             source,
             catalog,
-            _proof: proof,
             root_blob: registration.root_blob(true),
             stopping: AtomicBool::new(false),
             pending: Mutex::new(Pending::default()),

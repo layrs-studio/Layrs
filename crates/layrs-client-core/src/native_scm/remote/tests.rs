@@ -27,7 +27,7 @@ fn remote_dirty_check_streams_files_above_legacy_limit_without_mutation() {
     }
     let workspace = NativeWorkspace::initialize(&directory.0, "Streaming dirty check").unwrap();
     let state = workspace.state().unwrap();
-    assert!(!projection_dirty(&workspace, &state).unwrap());
+    assert!(!is_edited(&workspace, &state).unwrap());
     let change = |byte| {
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(SeekFrom::Start(64 * 1024 * 1024 + 5)).unwrap();
@@ -35,9 +35,9 @@ fn remote_dirty_check_streams_files_above_legacy_limit_without_mutation() {
         file.sync_all().unwrap();
     };
     change(255);
-    assert!(projection_dirty(&workspace, &state).unwrap());
+    assert!(is_edited(&workspace, &state).unwrap());
     change(64);
-    assert!(!projection_dirty(&workspace, &state).unwrap());
+    assert!(!is_edited(&workspace, &state).unwrap());
     let current = workspace.state().unwrap();
     assert_eq!(current.operation, state.operation);
     assert_eq!(current.view, state.view);
@@ -139,9 +139,16 @@ fn closure_and_materialization_limits_fail_before_unbounded_allocation() {
         .unwrap();
     assert_eq!(graph.file_bytes(manifest.file_id()).unwrap(), b"content");
     graph.metadata_bytes = MAX_TOTAL;
-    assert!(graph
+    let full = graph
         .insert(CanonicalObject::Tree(Tree::new(vec![]).unwrap()))
-        .is_err());
+        .unwrap_err();
+    assert!(full.to_string().contains("clone-partial"), "{full}");
+    graph.published = true;
+    let full = graph
+        .insert(CanonicalObject::Tree(Tree::new(vec![]).unwrap()))
+        .unwrap_err();
+    assert!(full.to_string().contains("layrs squash"), "{full}");
+    assert!(!full.to_string().contains("clone-partial"), "{full}");
     let mut graph = GraphObjects::default();
     let mut tree = Tree::new(vec![]).unwrap();
     graph.insert(CanonicalObject::Tree(tree.clone())).unwrap();
@@ -177,17 +184,74 @@ fn manifest_lookup_is_order_independent_and_does_not_hide_missing_chunks() {
         [fixed.clone(), single.clone()],
     ] {
         let mut graph = GraphObjects::default();
-        assert!(!graph.has_manifest(single.file_id()));
+        assert!(graph.manifest(single.file_id()).is_err());
         for manifest in manifests {
             graph
                 .insert(CanonicalObject::FileManifest(manifest))
                 .unwrap();
         }
-        assert!(graph.has_manifest(single.file_id()));
+        assert!(graph.manifest(single.file_id()).is_ok());
         assert!(graph.file_bytes(single.file_id()).is_err());
         graph
             .insert(CanonicalObject::ChunkRaw(chunk.clone()))
             .unwrap();
         assert_eq!(graph.file_bytes(single.file_id()).unwrap(), chunk.bytes());
     }
+}
+
+#[test]
+fn a_choose_reads_the_shared_history_of_two_heads_once() {
+    use super::test_server::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let tree = Tree::new(vec![]).unwrap();
+    let step = |parents| Step::new(parents, tree.id().clone()).unwrap();
+    let mut trunk = vec![step(vec![])];
+    for _ in 0..4 {
+        trunk.insert(0, step(vec![trunk[0].id().clone()]));
+    }
+    let entry = TreeEntry::new(
+        RepoPathComponent::parse("other").unwrap(),
+        TreeEntryTarget::tree(tree.id().clone()),
+        false,
+    );
+    let other = Tree::new(vec![entry]).unwrap();
+    let old = step(vec![trunk[0].id().clone()]);
+    let new = Step::new(vec![trunk[0].id().clone()], other.id().clone()).unwrap();
+    let (space, layer) = (
+        SpaceId::parse("space:demo").unwrap(),
+        LayerId::parse("layer:test").unwrap(),
+    );
+    let base = bootstrap(&view(&space, &layer, old.id()), old.id());
+    let pages = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let (pages, heads) = (pages.clone(), [old.clone(), new.clone()]);
+        TestServer::start(false, move |request| {
+            let answer = if request.path.ends_with("/whoami") {
+                serde_json::json!({"principal_id": base["principalId"], "actor_id": "actor:alice"})
+            } else if request.path.ends_with("/bootstrap") {
+                base.clone()
+            } else {
+                pages.fetch_add(1, Ordering::Relaxed);
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let head = heads
+                    .iter()
+                    .find(|step| body["anchor"] == step.id().as_str());
+                let at: usize = body["cursor"].as_str().map_or(0, |at| at.parse().unwrap());
+                let page = head.into_iter().chain(&trunk).nth(at).unwrap();
+                let next = (at < trunk.len()).then(|| (at + 1).to_string());
+                serde_json::json!({"anchor": body["anchor"], "steps": [page], "next": next})
+            };
+            ok(answer.to_string().into_bytes())
+        })
+    };
+    let remote =
+        NativeRemote::with_trusted_ca(&server.origin, "token", server.ca.as_bytes()).unwrap();
+    let chosen = [new.id().clone()];
+    let preview = remote
+        .preview_choose(&space, &layer, &chosen, "newer")
+        .unwrap();
+    assert_eq!(preview.discarded_heads, [old.id().clone()]);
+    // A page has one Step: the seven Steps, each read once.
+    assert_eq!(pages.load(Ordering::Relaxed), 7);
 }

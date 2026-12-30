@@ -38,7 +38,6 @@ fn import_faults_preserve_source_checkout_and_atomic_owned_receipt() {
     for point in [
         AfterEachCas,
         AfterAllCas,
-        AfterWriterOpen,
         AfterBeginImmediate,
         AfterReplayCheck,
         AfterValidation,
@@ -57,14 +56,15 @@ fn import_faults_preserve_source_checkout_and_atomic_owned_receipt() {
         std::fs::write(checkout.join("dirty"), [0, 251, 10]).unwrap();
         let before = workspace.state().unwrap();
         let mut batch = None;
-        let result = plan.install_with(&workspace, |prepared| {
-            batch = Some(prepared.clone());
+        let read = |id: &ChunkId| plan.contents.read(id);
+        let result = plan.install_with(&workspace, |prepared, contents| {
+            batch = Some((prepared.clone(), contents.to_vec()));
             NativeScmRepository::with_fault_injector(workspace.store_root(), Arc::new(Fault(point)))
-                .apply_batch(prepared)
+                .apply_batch_with_chunks(prepared, contents, read)
                 .map_err(invalid)
         });
         assert!(result.is_err(), "{point:?}");
-        let batch = batch.unwrap();
+        let (batch, contents) = batch.unwrap();
         let reopened = NativeWorkspace::open(&checkout).unwrap();
         let state = reopened.state().unwrap();
         let committed = point == AfterCommit;
@@ -78,10 +78,13 @@ fn import_faults_preserve_source_checkout_and_atomic_owned_receipt() {
         // The sole durable transaction journal belongs to the native writer.
         // Replay the exact production batch, not a freshly stamped lookalike.
         let mut writer = NativeScmRepository::new(reopened.store_root());
-        let applied = writer.apply_batch(&batch).unwrap();
+        let applied = writer
+            .apply_batch_with_chunks(&batch, &contents, read)
+            .unwrap();
         assert_eq!(applied.was_replay(), committed, "{point:?}");
         assert_eq!(applied.request_digest(), batch.request_digest());
-        assert!(writer.apply_batch(&batch).unwrap().was_replay());
+        let again = writer.apply_batch_with_chunks(&batch, &contents, read);
+        assert!(again.unwrap().was_replay());
         let retry = plan.install(&reopened).unwrap();
         assert!(retry.already_imported);
         assert_eq!(retry.layer_ids.len(), 1);
@@ -110,12 +113,12 @@ fn public_import_restart_rescans_and_preserves_later_operations() {
         let checkout = temp.directory("native");
         let workspace = NativeWorkspace::initialize(&checkout, "Restart").unwrap();
         assert!(
-            plan.install_with(&workspace, |batch| {
+            plan.install_with(&workspace, |batch, contents| {
                 NativeScmRepository::with_fault_injector(
                     workspace.store_root(),
                     Arc::new(Fault(point)),
                 )
-                .apply_batch(batch)
+                .apply_batch_with_chunks(batch, contents, |id| plan.contents.read(id))
                 .map_err(invalid)
             })
             .is_err()
@@ -150,10 +153,10 @@ fn import_rejects_inconsistent_provenance_and_transaction_identity_reuse() {
     let (_, plan) = fixture(&temp);
     let workspace = NativeWorkspace::initialize(temp.directory("native"), "Mismatch").unwrap();
     let mut exact = None;
-    plan.install_with(&workspace, |batch| {
+    plan.install_with(&workspace, |batch, contents| {
         exact = Some(batch.clone());
         NativeScmRepository::new(workspace.store_root())
-            .apply_batch(batch)
+            .apply_batch_with_chunks(batch, contents, |id| plan.contents.read(id))
             .map_err(invalid)
     })
     .unwrap();
@@ -195,6 +198,7 @@ fn import_rejects_inconsistent_provenance_and_transaction_identity_reuse() {
     let mut forged = ImportPlan {
         report: plan.report.clone(),
         objects: plan.objects.clone(),
+        contents: SnapshotChunkSpool::new().unwrap(),
     };
     forged.report.commits[0].raw_commit_base64 = "different provenance".into();
     assert!(forged.install(&workspace).is_err());
@@ -203,7 +207,7 @@ fn import_rejects_inconsistent_provenance_and_transaction_identity_reuse() {
     // A structurally admissible Operation with the right ID but incomplete
     // provenance must not be mistaken for this bridge's completed import.
     let other = NativeWorkspace::initialize(temp.directory("inconsistent"), "Incomplete").unwrap();
-    plan.install_with(&other, |batch| {
+    plan.install_with(&other, |batch, contents| {
         let mut records = batch.entity_records().to_vec();
         for record in &mut records {
             if let EntityRecord::Operation(op) = record {
@@ -235,7 +239,7 @@ fn import_rejects_inconsistent_provenance_and_transaction_identity_reuse() {
         )
         .unwrap();
         NativeScmRepository::new(other.store_root())
-            .apply_batch(&incomplete)
+            .apply_batch_with_chunks(&incomplete, contents, |id| plan.contents.read(id))
             .map_err(invalid)
     })
     .unwrap();
@@ -340,4 +344,27 @@ fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut result = BTreeMap::new();
     visit(root, root, &mut result);
     result
+}
+
+#[test]
+fn an_import_refuses_a_name_that_a_layer_or_a_marker_has() {
+    let temp = Temp::new();
+    let source = temp.directory("source");
+    let git = bare(&source);
+    let content = tree(&git, &[(b"file", b"content", "100644")]);
+    let first = commit(&git, &content, &[], "first");
+    let second = commit(&git, &content, &[&first], "second");
+    let native = NativeWorkspace::initialize(temp.directory("native"), "Names").unwrap();
+    for (name, kind) in [("refs/heads/main", "Layer"), ("refs/tags/main", "Marker")] {
+        let import = |id: &str| {
+            reference(&git, name, id);
+            let one = ImportSelection::References(vec![name.into()]);
+            let plan = scan_git_selected(&source, &one, GitBridgeLimits::default()).unwrap();
+            plan.install(&native)
+        };
+        import(&first).unwrap();
+        let refused = import(&second).unwrap_err().to_string();
+        let expected = format!("native {kind} name collision: git/main");
+        assert_eq!(refused, expected);
+    }
 }

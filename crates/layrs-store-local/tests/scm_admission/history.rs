@@ -26,10 +26,6 @@ fn passive_operation_imports_are_separate_from_exact_durable_frontier_publicatio
             .unwrap()
         })
         .collect();
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    connection
-        .execute("DELETE FROM operation_heads", [])
-        .unwrap();
     let durable_outside_frontier = Operation::new(
         OperationId::parse("operation:durable-outside-frontier").unwrap(),
         fixture.space.id().clone(),
@@ -44,46 +40,23 @@ fn passive_operation_imports_are_separate_from_exact_durable_frontier_publicatio
         Metadata::empty(),
     )
     .unwrap();
+    plant(
+        &root,
+        "durable-operations",
+        vec![],
+        durable_heads
+            .iter()
+            .chain([&durable_outside_frontier])
+            .cloned()
+            .map(EntityRecord::Operation)
+            .collect(),
+        vec![],
+    );
+    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
     connection
-        .execute(
-            "INSERT INTO operations VALUES (?1, ?2, ?3, 'capture_worktree', NULL, NULL, ?4, ?5)",
-            params![
-                durable_outside_frontier.id().as_str(),
-                fixture.space.id().as_str(),
-                result_view_id.as_str(),
-                durable_outside_frontier.created_at().as_str(),
-                json(&durable_outside_frontier)
-            ],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO operation_parents VALUES (?1, ?2, 0)",
-            params![
-                durable_outside_frontier.id().as_str(),
-                fixture.operation.id().as_str()
-            ],
-        )
+        .execute("DELETE FROM operation_heads", [])
         .unwrap();
     for (ordinal, operation) in durable_heads.iter().enumerate() {
-        connection
-            .execute(
-                "INSERT INTO operations VALUES (?1, ?2, ?3, 'capture_worktree', NULL, NULL, ?4, ?5)",
-                params![
-                    operation.id().as_str(),
-                    fixture.space.id().as_str(),
-                    result_view_id.as_str(),
-                    operation.created_at().as_str(),
-                    json(operation)
-                ],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO operation_parents VALUES (?1, ?2, 0)",
-                params![operation.id().as_str(), fixture.operation.id().as_str()],
-            )
-            .unwrap();
         connection
             .execute(
                 "INSERT INTO operation_heads VALUES (?1, ?2, ?3, 'frontier-seed')",
@@ -124,14 +97,11 @@ fn passive_operation_imports_are_separate_from_exact_durable_frontier_publicatio
     .unwrap();
     let passive_resolver = CompositeAdmissionResolver::new(&reader, &passive_only).unwrap();
     passive_resolver.validate_batch().unwrap();
-    assert!(
-        !passive_resolver
-            .operation_dag()
-            .contains(durable_outside_frontier.id())
-    );
-    assert!(!passive_resolver.operation_dag().contains(passive.id()));
+    let published = |id| passive_resolver.is_published(id).unwrap();
+    assert!(!published(durable_outside_frontier.id()));
+    assert!(!published(passive.id()));
     for durable_head in &durable_heads {
-        assert!(passive_resolver.operation_dag().contains(durable_head.id()));
+        assert!(published(durable_head.id()));
     }
     assert_eq!(
         reader.operation_heads(fixture.space.id()).unwrap(),
@@ -440,96 +410,19 @@ fn passive_initialize_is_unique_across_sequential_batches_even_outside_heads() {
     )
     .unwrap();
 
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    connection
-        .execute(
-            "INSERT INTO spaces VALUES (?1, ?2, CAST(unixepoch(?3, 'subsec') * 1000 AS INTEGER))",
-            params![
-                target_space.id().as_str(),
-                json(&target_space),
-                target_space.created_at().as_str()
-            ],
-        )
-        .unwrap();
-    checkpoint(&connection);
-    drop(connection);
-
-    let first_batch = WriteBatch::new(
-        transaction("sequential-passive-init-first"),
+    plant(
+        &root,
+        "first-passive-initialize",
         vec![CanonicalObject::RepositoryView(target_view.clone())],
-        vec![EntityRecord::Operation(first.clone())],
+        vec![
+            EntityRecord::Space(target_space.clone()),
+            EntityRecord::Operation(first.clone()),
+        ],
         vec![SpaceObjectAdmission::new(
             target_space.id().clone(),
             StoreObjectId::RepositoryView(target_view.id().clone()),
         )],
-        vec![],
-    )
-    .unwrap();
-    let store = open(&root).unwrap();
-    let reader = NativeScmReader::new(&store).unwrap();
-    assert!(
-        reader
-            .initializer_in_space(target_space.id())
-            .unwrap()
-            .is_none()
     );
-    CompositeAdmissionResolver::new(&reader, &first_batch)
-        .unwrap()
-        .validate_batch()
-        .unwrap();
-    drop(reader);
-    drop(store);
-
-    let exclusive = open_exclusive(&root).unwrap();
-    let cas = NativeCas::open_exclusive(&exclusive).unwrap();
-    let outcome = cas
-        .put(&CanonicalObject::RepositoryView(target_view.clone()))
-        .unwrap();
-    drop(cas);
-    drop(exclusive);
-    let relative = outcome
-        .path
-        .strip_prefix(&root)
-        .unwrap()
-        .to_string_lossy()
-        .replace('\\', "/");
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    connection
-        .execute(
-            "INSERT INTO objects VALUES (?1, 'repository_view', ?2, ?3, 1, 0)",
-            params![
-                target_view.id().as_str(),
-                relative,
-                i64::try_from(outcome.bytes_len).unwrap()
-            ],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO repository_views VALUES (?1, ?2)",
-            params![target_view.id().as_str(), target_space.id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO space_object_admissions VALUES (?1, ?2, NULL, 0)",
-            params![target_space.id().as_str(), target_view.id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO operations VALUES (?1, ?2, ?3, 'initialize', NULL, NULL, ?4, ?5)",
-            params![
-                first.id().as_str(),
-                target_space.id().as_str(),
-                target_view.id().as_str(),
-                first.created_at().as_str(),
-                json(&first)
-            ],
-        )
-        .unwrap();
-    checkpoint(&connection);
-    drop(connection);
 
     let second = Operation::new(
         OperationId::parse("operation:sequential-passive-init-2").unwrap(),
@@ -570,150 +463,92 @@ fn passive_initialize_is_unique_across_sequential_batches_even_outside_heads() {
 }
 
 #[test]
-fn initializer_lookup_reports_multiple_rows_as_corruption_before_selecting_one() {
-    let root = unique_root("initializer-corruption");
-    let fixture = fixture();
-    seed(&root, &fixture);
-    let second = Operation::new(
-        OperationId::parse("operation:corrupt-second-initializer").unwrap(),
-        fixture.space.id().clone(),
-        vec![],
-        fixture.operation.resulting_view_id().clone(),
-        OperationKind::Initialize,
-        "corrupt second initializer",
-        vec![],
-        None,
-        None,
-        Timestamp::parse("2026-07-19T12:03:45Z").unwrap(),
-        Metadata::empty(),
-    )
-    .unwrap();
-    let exclusive = open_exclusive(&root).unwrap();
-    let cas = NativeCas::open_exclusive(&exclusive).unwrap();
-    let connection = Mutex::new(Connection::open(exclusive.layout().sqlite_path()).unwrap());
-    connection
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; \
-             DROP INDEX operations_single_initialize_per_space_idx; \
-             DROP INDEX operations_single_initialize_payload_space_idx;",
-        )
-        .unwrap();
-    connection
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO operations VALUES (?1, ?2, ?3, 'initialize', NULL, NULL, ?4, ?5)",
-            params![
-                second.id().as_str(),
-                fixture.space.id().as_str(),
-                second.resulting_view_id().as_str(),
-                second.created_at().as_str(),
-                json(&second)
-            ],
-        )
-        .unwrap();
-    let reader = NativeTransactionalScmReader::new(&connection, &cas).unwrap();
-    let error = reader.initializer_in_space(fixture.space.id()).unwrap_err();
-    assert_eq!(error.code(), "corruption");
-    assert!(error.to_string().contains("multiple durable Initialize"));
-    drop(reader);
-    connection
-        .lock()
-        .unwrap()
-        .execute_batch("ROLLBACK;")
-        .unwrap();
-    drop(connection);
-    drop(cas);
-    drop(exclusive);
-    cleanup(&root);
-}
-
-#[test]
-fn initializer_lookup_never_misses_a_kind_or_space_projection_divergence() {
-    for sabotage in ["kind", "space"] {
-        let root = unique_root(&format!("initializer-{sabotage}-projection"));
+fn an_initializer_row_its_operation_disagrees_with_is_corruption() {
+    for named in ["another kind", "another Space", "nothing"] {
+        let root = unique_root("initializer-row");
         let fixture = fixture();
         seed(&root, &fixture);
-        let exclusive = open_exclusive(&root).unwrap();
-        let cas = NativeCas::open_exclusive(&exclusive).unwrap();
-        let connection = Mutex::new(Connection::open(exclusive.layout().sqlite_path()).unwrap());
-        connection
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "PRAGMA ignore_check_constraints=ON; \
-                 PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;",
+        let timestamp = Timestamp::parse("2026-07-19T12:03:50Z").unwrap();
+        let view_id = fixture.operation.resulting_view_id();
+        let operation = |id: &str, space: &SpaceId, parents, kind| {
+            Operation::new(
+                OperationId::parse(id).unwrap(),
+                space.clone(),
+                parents,
+                view_id.clone(),
+                kind,
+                "named by the initializer row",
+                vec![],
+                None,
+                None,
+                timestamp.clone(),
+                Metadata::empty(),
             )
-            .unwrap();
-        match sabotage {
-            "kind" => {
-                connection
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "UPDATE operations SET operation_kind='capture_worktree' \
-                         WHERE operation_id=?1",
-                        [fixture.operation.id().as_str()],
-                    )
-                    .unwrap();
-            }
-            "space" => {
-                let projected_space = Space::new(
-                    SpaceId::parse("space:initializer-projection-sabotage").unwrap(),
-                    "Projection sabotage",
-                    Timestamp::parse("2026-07-19T12:03:50Z").unwrap(),
-                    Metadata::empty(),
-                )
-                .unwrap();
-                connection
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "INSERT INTO spaces VALUES (?1, ?2, CAST(unixepoch(?3, 'subsec') * 1000 AS INTEGER))",
-                        params![
-                            projected_space.id().as_str(),
-                            json(&projected_space),
-                            projected_space.created_at().as_str()
-                        ],
-                    )
-                    .unwrap();
-                connection
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "UPDATE operations SET space_id=?2 WHERE operation_id=?1",
-                        params![
-                            fixture.operation.id().as_str(),
-                            projected_space.id().as_str()
-                        ],
-                    )
-                    .unwrap();
-            }
-            _ => unreachable!(),
-        }
-
-        let reader = NativeTransactionalScmReader::new(&connection, &cas).unwrap();
-        let lookup_error = reader.initializer_in_space(fixture.space.id()).unwrap_err();
-        assert_eq!(lookup_error.code(), "corruption", "sabotage={sabotage}");
-
-        let second = Operation::new(
-            OperationId::parse(format!("operation:initializer-after-{sabotage}-sabotage")).unwrap(),
-            fixture.space.id().clone(),
-            vec![],
-            fixture.operation.resulting_view_id().clone(),
-            OperationKind::Initialize,
-            "initializer after projection sabotage",
-            vec![],
-            None,
-            None,
-            Timestamp::parse("2026-07-19T12:03:55Z").unwrap(),
+            .unwrap()
+        };
+        let other_space = Space::new(
+            SpaceId::parse("space:initializer-other").unwrap(),
+            "Other",
+            timestamp.clone(),
             Metadata::empty(),
         )
         .unwrap();
+        let capture = operation(
+            "operation:initializer-capture",
+            fixture.space.id(),
+            vec![fixture.operation.id().clone()],
+            OperationKind::CaptureWorktree,
+        );
+        let foreign = operation(
+            "operation:initializer-foreign",
+            other_space.id(),
+            vec![],
+            OperationKind::Initialize,
+        );
+        let id = match named {
+            "another kind" => capture.id().clone(),
+            "another Space" => foreign.id().clone(),
+            _ => OperationId::parse("operation:initializer-missing").unwrap(),
+        };
+        plant(
+            &root,
+            "other-operations",
+            vec![],
+            vec![
+                EntityRecord::Space(other_space.clone()),
+                EntityRecord::Operation(capture),
+                EntityRecord::Operation(foreign),
+            ],
+            vec![],
+        );
+        let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
+        connection
+            .execute(
+                "DELETE FROM space_initializers WHERE space_id=?1",
+                [other_space.id().as_str()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE space_initializers SET operation_id=?2 WHERE space_id=?1",
+                params![fixture.space.id().as_str(), id.as_str()],
+            )
+            .unwrap();
+        checkpoint(&connection);
+        drop(connection);
+
+        let store = open(&root).unwrap();
+        let reader = NativeScmReader::new(&store).unwrap();
+        let lookup_error = reader.initializer_in_space(fixture.space.id()).unwrap_err();
+        assert_eq!(lookup_error.code(), "corruption", "{named}");
+        let second = operation(
+            "operation:initializer-second",
+            fixture.space.id(),
+            vec![],
+            OperationKind::Initialize,
+        );
         let batch = WriteBatch::new(
-            transaction(&format!("initializer-after-{sabotage}-sabotage")),
+            transaction("initializer-second"),
             vec![],
             vec![EntityRecord::Operation(second)],
             vec![],
@@ -723,16 +558,9 @@ fn initializer_lookup_never_misses_a_kind_or_space_projection_divergence() {
         let admission_error = CompositeAdmissionResolver::new(&reader, &batch)
             .err()
             .unwrap();
-        assert_eq!(admission_error.code(), "corruption", "sabotage={sabotage}");
+        assert_eq!(admission_error.code(), "corruption", "{named}");
         drop(reader);
-        connection
-            .lock()
-            .unwrap()
-            .execute_batch("ROLLBACK;")
-            .unwrap();
-        drop(connection);
-        drop(cas);
-        drop(exclusive);
+        drop(store);
         cleanup(&root);
     }
 }

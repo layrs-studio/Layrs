@@ -44,7 +44,11 @@ fn explicit_generation_preparation_uses_exact_excluded_path_and_offline_read_has
         .unwrap();
     assert_eq!(prepared.status, "ready");
     assert!(store.availability(&req).unwrap().prepared);
-    assert!(!store.selection().unwrap().includes(&path("excluded.txt")));
+    assert!(!store
+        .state_with_selection()
+        .unwrap()
+        .1
+        .includes(&path("excluded.txt")));
     assert!(!store.checkout_root().join("excluded.txt").exists());
     let mut bytes = Vec::new();
     let network = f.server.lock().unwrap().events.len();
@@ -98,7 +102,11 @@ fn remote_observation_binds_step_root_absence_and_fresh_rights_without_hydrating
     );
     assert_eq!(snapshot.entries[1].state, EntryState::Absent);
     assert!(selection.includes(&path("missing.txt")));
-    assert!(!store.selection().unwrap().includes(&path("missing.txt")));
+    assert!(!store
+        .state_with_selection()
+        .unwrap()
+        .1
+        .includes(&path("missing.txt")));
     assert_eq!(f.file_gets(), 0);
     let req = AvailabilityRequest {
         version,
@@ -195,61 +203,29 @@ fn final_authority_and_generation_checks_leave_resumable_intent_without_private_
 }
 
 #[test]
-fn resume_uses_exact_stored_request_outside_bounded_history_and_reauthorizes() {
+fn resume_uses_the_exact_stored_request_and_reauthorizes() {
     let f = Fixture::with_excluded_bytes(b"cold exact resume bytes\n");
     let store = f.store();
     let req = request(&store, "excluded.txt");
     let wanted = store.begin_preparation_at_generation(0, &req).unwrap();
     let state = store.state().unwrap();
-    store.compare_and_swap(0, &state.snapshot).unwrap();
+    store.advance_generation(&state.snapshot).unwrap();
     let unrelated = request(&store, "allowed.txt");
     assert_ne!(unrelated.version, req.version);
 
-    // A draft writer could exceed today's active bound. Seed only this private
-    // fixture's unrelated history; the requested preparation and reservation
-    // were created through the real Store API above.
-    {
-        let marker: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(store.checkout_root().join(".layrs/FORMAT")).unwrap(),
-        )
+    let kept = store
+        .begin_preparation_at_generation(1, &unrelated)
         .unwrap();
-        let database = std::path::PathBuf::from(marker["shared"]["metadataPath"].as_str().unwrap())
-            .join("projection.sqlite3");
-        assert!(database.starts_with(&f.root));
-        let mut connection = rusqlite::Connection::open_with_flags(
-            database,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
+    let released = store
+        .begin_preparation_at_generation(1, &unrelated)
         .unwrap();
-        let tx = connection.transaction().unwrap();
-        for (status, count) in [("acquiring", 1024), ("released", 65)] {
-            for n in 0..count {
-                let p = OfflinePreparation {
-                    id: format!("legacy-{status}-{n:04}"),
-                    request: unrelated.clone(),
-                    status: status.into(),
-                };
-                tx.execute(
-                    "INSERT INTO projection_preparations(id,payload,status,root_id,reservation) VALUES(?1,?2,?3,NULL,?4)",
-                    rusqlite::params![p.id, canonical_json(&p).unwrap(), status, format!("legacy-reservation-{}", p.id)],
-                ).unwrap();
-            }
-        }
-        tx.commit().unwrap();
-    }
-    let listed = store.preparations().unwrap();
-    assert_eq!(
-        listed.iter().filter(|p| p.status != "released").count(),
-        1024
-    );
-    assert_eq!(listed.iter().filter(|p| p.status == "released").count(), 64);
-    assert!(!listed.iter().any(|p| p.id == wanted.id));
+    store.release_preparation(&released.id).unwrap();
     assert_eq!(store.preparation(&wanted.id).unwrap(), Some(wanted.clone()));
     assert!(f
         .remote
         .resume_projection_offline(&store, 0, &wanted.id)
         .is_err());
-    for id in ["unknown-preparation", "legacy-released-0064"] {
+    for id in ["unknown-preparation", released.id.as_str()] {
         assert!(f.remote.resume_projection_offline(&store, 1, id).is_err());
     }
     assert!(f.server.lock().unwrap().events.is_empty());
@@ -274,22 +250,7 @@ fn resume_uses_exact_stored_request_outside_bounded_history_and_reauthorizes() {
     assert_eq!(ready.request, req);
     assert_eq!(ready.status, "ready");
     assert_eq!(store.state().unwrap().generation, 1);
-    assert_eq!(
-        store
-            .preparation("legacy-acquiring-0000")
-            .unwrap()
-            .unwrap()
-            .request,
-        unrelated
-    );
-    assert_eq!(
-        store
-            .preparation("legacy-acquiring-0000")
-            .unwrap()
-            .unwrap()
-            .status,
-        "acquiring"
-    );
+    assert_eq!(store.preparation(&kept.id).unwrap(), Some(kept));
     assert!(f.file_gets() > 0);
     let events = {
         let server = f.server.lock().unwrap();
@@ -400,7 +361,7 @@ fn corrupt_download_and_missing_captured_chunk_never_become_ready_or_remote_repa
 #[test]
 fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() {
     use layrs_store_local::projection::ProjectionIdentity;
-    for protocol in [0, 1, 2] {
+    for published in [false, true] {
         let f = Fixture::new();
         let family = f.family();
         let source_root = f.root.join("source");
@@ -414,12 +375,18 @@ fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() 
             principal_id: s.base.principal_id.to_string(),
         };
         drop(s);
-        let source = ProjectionStore::create(&source_root, identity.clone(), f.snapshot()).unwrap();
+        let source = ProjectionStore::create_selected(
+            &source_root,
+            identity.clone(),
+            f.snapshot(),
+            ProjectionSelection::All,
+        )
+        .unwrap();
         hydrate(&source);
         std::fs::write(source_root.join("allowed.txt"), b"original capture").unwrap();
         let capture = source.capture_patch(1).unwrap();
         let layer = LayerId::parse("layer:test").unwrap();
-        if protocol != 0 {
+        if published {
             let request_digest = ObjectId::parse(format!("blake3:{}", "d".repeat(64))).unwrap();
             let mut receipt: serde_json::Value = serde_json::from_str(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -427,44 +394,23 @@ fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() 
             )))
             .unwrap();
             receipt["clientId"] = serde_json::json!("client:source");
-            let key = if protocol == 1 {
-                format!(
-                    "projection-{}",
-                    blake3::hash(format!("{}\0{layer}", capture.digest).as_bytes())
-                )
-            } else {
-                format!(
-                    "projection-v2-{}",
-                    blake3::hash(format!("{}\0{layer}\0advance", capture.digest).as_bytes())
-                )
-            };
-            receipt["idempotencyKey"] = serde_json::json!(if protocol == 1 {
-                key.clone()
-            } else {
-                format!("scoped-v2-{}", &request_digest.as_str()[7..])
-            });
+            let key = blake3::hash(format!("{}\0{layer}\0advance", capture.digest).as_bytes());
+            receipt["idempotencyKey"] =
+                serde_json::json!(format!("scoped-v2-{}", &request_digest.as_str()[7..]));
             let inner: SyncTransactionReceipt = serde_json::from_value(receipt).unwrap();
             inner.validate_v3().unwrap();
-            let bytes = if protocol == 1 {
-                canonical_json(&PathPatchReceipt {
-                    request_digest: request_digest.clone(),
-                    receipt: inner,
-                })
-                .unwrap()
-            } else {
-                canonical_json(&ScopedPathPatchReceipt {
-                    request_digest,
-                    client_id: ClientId::parse("client:source").unwrap(),
-                    idempotency_key: IdempotencyKey::parse(key).unwrap(),
-                    capture_digest: ObjectId::parse(capture.digest.clone()).unwrap(),
-                    layer_id: layer.clone(),
-                    base_step_id: source.state().unwrap().snapshot.base_step_id,
-                    intent: ScopedPathPatchIntent::Advance,
-                    candidate_id: None,
-                    receipt: inner,
-                })
-                .unwrap()
-            };
+            let bytes = canonical_json(&ScopedPathPatchReceipt {
+                request_digest,
+                client_id: ClientId::parse("client:source").unwrap(),
+                idempotency_key: IdempotencyKey::parse(format!("projection-v2-{key}")).unwrap(),
+                capture_digest: ObjectId::parse(capture.digest.clone()).unwrap(),
+                layer_id: layer.clone(),
+                base_step_id: source.state().unwrap().snapshot.base_step_id,
+                intent: ScopedPathPatchIntent::Advance,
+                candidate_id: None,
+                receipt: inner,
+            })
+            .unwrap();
             source
                 .begin_publication(capture.sequence, 1, b"{\"fixture\":true}")
                 .unwrap();
@@ -487,7 +433,7 @@ fn imported_capture_refuses_network_and_receipt_replay_uses_original_identity() 
         let result = f
             .remote
             .publish_projection(&store, capture.sequence, &layer);
-        if protocol == 0 {
+        if !published {
             assert!(result
                 .unwrap_err()
                 .to_string()

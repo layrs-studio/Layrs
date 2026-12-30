@@ -15,13 +15,11 @@ export function Menu({
   label,
   trigger,
   items,
-  align = "end",
 }: {
   /** Accessible name of the trigger. */
   label: string;
   trigger: ReactNode;
   items: MenuItem[];
-  align?: "start" | "end";
 }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -67,7 +65,7 @@ export function Menu({
   }
 
   return (
-    <div className={`layrs-menu layrs-menu--${align}`}>
+    <div className="layrs-menu">
       <button
         ref={triggerRef}
         type="button"

@@ -83,28 +83,6 @@ importers:
         specifier: ^5.4.0
         version: 5.4.21
 
-  packages/lens-sdk:
-    devDependencies:
-      typescript:
-        specifier: ^5.5.4
-        version: 5.9.3
-
-  packages/lenses:
-    dependencies:
-      '@layrs/lens-sdk':
-        specifier: workspace:*
-        version: link:../lens-sdk
-      react:
-        specifier: ^18.3.1 || ^19.0.0
-        version: 18.3.1
-    devDependencies:
-      '@types/react':
-        specifier: ^18.3.3
-        version: 18.3.31
-      typescript:
-        specifier: ^5.5.4
-        version: 5.9.3
-
   packages/ui:
     dependencies:
       '@fontsource-variable/inter':

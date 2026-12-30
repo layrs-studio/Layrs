@@ -1,17 +1,14 @@
 //! Conservative single-filesystem-CAS backup. All catalog objects are retained.
 //! A completed manifest is written last. Incomplete uploads fail closed.
 use crate::{config::ServerConfig, installation};
-use layrs_core::scm::{
-    FileManifest, ObjectId, RepositoryView, Step, StoreId, Tombstone, Tree, TreeEntryTarget,
-};
+use layrs_core::scm::{FileIdHasher, FileManifest, ObjectId, StoreId};
 use layrs_store_server::v3::{
-    CasLimits, CatalogedFsCas, FsServerCas, ServerCas, conflict_object_references,
-    read_canonical_object, schema,
+    CasLimits, CatalogedFsCas, FsServerCas, read_canonical_object, schema,
 };
-use layrs_sync::v3::{ObjectDescriptor, ObjectKind, PolicySet};
+use layrs_sync::v3::{ObjectDescriptor, ObjectKind, ProductEnvelope};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
@@ -19,15 +16,16 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     str::FromStr,
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub type BackupResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 mod references;
+use references::{References, object_references, product_references};
 const MANIFEST: &str = "manifest.json";
 pub const RESTORE_MARKER: &str = ".layrs-restore-in-progress";
 const MAX_OBJECTS: usize = 1_000_000;
+const MAX_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound on `manifest.json`. Offline GC reads the same file with this bound.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 
@@ -47,45 +45,41 @@ pub struct BackupManifest {
     pub objects: Vec<ObjectDescriptor>,
 }
 
-/// Tests may invoke real PostgreSQL tools in an isolated container. Production uses local binaries.
-pub trait PgBackupTools: Send + Sync {
-    fn dump(&self, database_url: &str, snapshot: &str, destination: &Path) -> BackupResult<()>;
-    fn restore(&self, database_url: &str, source: &Path) -> BackupResult<()>;
+fn dump(url: &str, snapshot: &str, destination: &Path) -> BackupResult<()> {
+    let output = private_file(destination)?;
+    let status = pg_command("pg_dump", url)?
+        .args(["--format=custom", "--no-owner", "--snapshot", snapshot])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(
+            "pg_dump failed; verify maintenance credentials and matching PostgreSQL client version"
+                .into(),
+        );
+    }
+    Ok(())
 }
-pub struct LocalPgBackupTools;
-impl PgBackupTools for LocalPgBackupTools {
-    fn dump(&self, url: &str, snapshot: &str, destination: &Path) -> BackupResult<()> {
-        let output = private_file(destination)?;
-        let status = pg_command("pg_dump", url)?
-            .args(["--format=custom", "--no-owner", "--snapshot", snapshot])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(output))
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err("pg_dump failed; verify maintenance credentials and matching PostgreSQL client version".into());
-        }
-        Ok(())
+
+fn restore(url: &str, source: &Path) -> BackupResult<()> {
+    let input = File::open(source)?;
+    let status = pg_command("pg_restore", url)?
+        .args([
+            "--no-owner",
+            "--exit-on-error",
+            "--single-transaction",
+            "--dbname",
+            "",
+        ])
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err("pg_restore failed; target remains non-serving".into());
     }
-    fn restore(&self, url: &str, source: &Path) -> BackupResult<()> {
-        let input = File::open(source)?;
-        let status = pg_command("pg_restore", url)?
-            .args([
-                "--no-owner",
-                "--exit-on-error",
-                "--single-transaction",
-                "--dbname",
-                "",
-            ])
-            .stdin(Stdio::from(input))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err("pg_restore failed; target remains non-serving".into());
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 fn pg_command(program: &str, value: &str) -> BackupResult<Command> {
@@ -162,7 +156,6 @@ pub async fn create_backup(
     pool: &PgPool,
     config: &ServerConfig,
     destination: &Path,
-    tools: Arc<dyn PgBackupTools>,
 ) -> BackupResult<BackupManifest> {
     installation::verify_identity_schema(pool).await?;
     // Acquire CAS participation before SQL snapshot locks and keep it through
@@ -173,33 +166,9 @@ pub async fn create_backup(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
         .await?;
-    // Freeze mutable roots and catalog removals for the snapshot/CAS copy. The current
-    // server performs no CAS GC; future GC must acquire these fences before unlinking.
-    sqlx::query("LOCK TABLE spaces,canonical_objects,object_leases IN SHARE MODE")
-        .execute(&mut *tx)
-        .await?;
-    let stores: i64 = sqlx::query_scalar("SELECT count(*) FROM stores")
-        .fetch_one(&mut *tx)
-        .await?;
-    if stores != 1 {
-        return Err("backup currently requires exactly one filesystem CAS store".into());
-    }
-    let dangling:i64=sqlx::query_scalar("SELECT count(*) FROM object_leases l LEFT JOIN canonical_objects o ON o.object_id=l.object_id WHERE l.released_at IS NULL AND l.expires_at>clock_timestamp() AND (o.object_id IS NULL OR o.verification_state<>'verified')").fetch_one(&mut *tx).await?;
-    if dangling != 0 {
-        return Err(
-            "backup refused: unfinished leased uploads; finish or expire transfers first".into(),
-        );
-    }
-    let unverified: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM canonical_objects WHERE verification_state<>'verified'",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if unverified != 0 {
-        return Err(
-            "backup refused: unverified or quarantined catalog objects require diagnosis".into(),
-        );
-    }
+    // Publications go on: the snapshot names only objects that are durable, and
+    // only offline maintenance, which `source` keeps out, removes one.
+    check_complete(&mut tx).await?;
     let snapshot: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
         .fetch_one(&mut *tx)
         .await?;
@@ -236,18 +205,14 @@ pub async fn create_backup(
     {
         event_watermarks.insert(row.get("space_id"), row.get("watermark"));
     }
-    let dump = destination.join("database.dump");
-    let dump_path = dump.clone();
+    let dumped = destination.join("database.dump");
+    let dump_path = dumped.clone();
     let url = config.database_url.clone();
     let snapshot_arg = snapshot.clone();
-    tokio::task::spawn_blocking(move || tools.dump(&url, &snapshot_arg, &dump_path)).await??;
-    OpenOptions::new().write(true).open(&dump)?.sync_all()?;
+    tokio::task::spawn_blocking(move || dump(&url, &snapshot_arg, &dump_path)).await??;
+    OpenOptions::new().write(true).open(&dumped)?.sync_all()?;
     let target = FsServerCas::open(destination.join("cas"), CasLimits::default()).await?;
-    for object in &objects {
-        target
-            .put_if_absent(object, source.verified_stream(object).await?)
-            .await?;
-    }
+    copy_objects(&source, &target, &objects).await?;
     let manifest = BackupManifest {
         format: "layrs.backup.v1".into(),
         baseline: schema::SCHEMA_VERSION.into(),
@@ -257,7 +222,7 @@ pub async fn create_backup(
         snapshot,
         database_watermark_unix: watermark,
         cas_completed_unix: now()?,
-        database_dump_sha256: hash_file(&dump)?,
+        database_dump_sha256: hash_file(&dumped)?,
         event_watermarks,
         objects,
     };
@@ -269,6 +234,33 @@ pub async fn create_backup(
     file.sync_all()?;
     sync_dir(destination)?;
     Ok(manifest)
+}
+
+/// Every catalogued object is verified and in the only Store.
+async fn check_complete(tx: &mut Transaction<'_, Postgres>) -> BackupResult<()> {
+    let stores: i64 = sqlx::query_scalar("SELECT count(*) FROM stores")
+        .fetch_one(&mut **tx)
+        .await?;
+    if stores != 1 {
+        return Err("backup currently requires exactly one filesystem CAS store".into());
+    }
+    let dangling:i64=sqlx::query_scalar("SELECT count(*) FROM object_leases l LEFT JOIN canonical_objects o ON o.object_id=l.object_id WHERE l.released_at IS NULL AND l.expires_at>clock_timestamp() AND (o.object_id IS NULL OR o.verification_state<>'verified')").fetch_one(&mut **tx).await?;
+    if dangling != 0 {
+        return Err(
+            "backup refused: unfinished leased uploads; finish or expire transfers first".into(),
+        );
+    }
+    let unverified: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM canonical_objects WHERE verification_state<>'verified'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if unverified != 0 {
+        return Err(
+            "backup refused: unverified or quarantined catalog objects require diagnosis".into(),
+        );
+    }
+    Ok(())
 }
 
 pub async fn verify_backup(directory: &Path) -> BackupResult<BackupManifest> {
@@ -319,129 +311,74 @@ async fn verify_inventory(directory: &Path, manifest: &BackupManifest) -> Backup
     let mut files = BTreeSet::new();
     let mut products = BTreeSet::new();
     let mut product_dependencies = BTreeSet::new();
-    let mut references = Vec::<(String, Option<ObjectKind>)>::new();
+    // A File has no object of its own: its FileManifest may come later.
+    let mut named_files = BTreeSet::new();
+    let mut check = |named: References| -> BackupResult<()> {
+        for (id, kind) in named {
+            match objects.get(id.as_str()) {
+                Some(value) if kind.is_none_or(|expected| expected == value.kind) => {}
+                None if kind.is_none() => {
+                    named_files.insert(id);
+                }
+                _ => return Err("backup canonical object closure is incomplete".into()),
+            }
+        }
+        Ok(())
+    };
     for object in &manifest.objects {
-        let bytes = read_canonical_object(&cas, object, 64 * 1024 * 1024).await?;
+        let bytes = read_canonical_object(&cas, object, MAX_OBJECT_BYTES).await?;
         match object.kind {
             ObjectKind::FileManifest => {
-                let file: FileManifest = serde_json::from_slice(&bytes)?;
-                let mut hash = blake3::Hasher::new();
-                hash.update(b"layrs-file-v1\0");
-                for chunk in file.chunks() {
-                    let descriptor = objects
-                        .get(chunk.chunk_id().as_str())
-                        .ok_or("backup file closure misses a chunk")?;
-                    if descriptor.kind != ObjectKind::Chunk
-                        || descriptor.canonical_byte_len != chunk.byte_length()
-                    {
-                        return Err("backup chunk kind or size mismatch".into());
-                    }
-                    hash.update(&read_canonical_object(&cas, descriptor, 64 * 1024 * 1024).await?);
-                }
-                if format!("blake3:{}", hash.finalize()) != file.file_id().as_str() {
-                    return Err("backup FileManifest reconstructs the wrong FileId".into());
-                }
-                files.insert(file.file_id().as_str().to_owned());
-            }
-            ObjectKind::Tree => {
-                let tree: Tree = serde_json::from_slice(&bytes)?;
-                for entry in tree.entries() {
-                    match entry.target() {
-                        TreeEntryTarget::File { file_id } => {
-                            references.push((file_id.as_str().into(), None))
-                        }
-                        TreeEntryTarget::Tree { tree_id } => {
-                            references.push((tree_id.as_str().into(), Some(ObjectKind::Tree)))
-                        }
-                        TreeEntryTarget::Conflict { conflict_id } => references
-                            .push((conflict_id.as_str().into(), Some(ObjectKind::Conflict))),
-                        TreeEntryTarget::Symlink { symlink_id } => {
-                            references.push((symlink_id.as_str().into(), Some(ObjectKind::Symlink)))
-                        }
-                        TreeEntryTarget::Tombstone { tombstone_id } => references
-                            .push((tombstone_id.as_str().into(), Some(ObjectKind::Tombstone))),
-                    }
-                }
-            }
-            ObjectKind::Step => {
-                let step: Step = serde_json::from_slice(&bytes)?;
-                references.push((step.root_tree_id().as_str().into(), Some(ObjectKind::Tree)));
-                references.extend(
-                    step.parent_step_ids()
-                        .iter()
-                        .map(|id| (id.as_str().into(), Some(ObjectKind::Step))),
-                );
-            }
-            ObjectKind::RepositoryView => {
-                let view: RepositoryView = serde_json::from_slice(&bytes)?;
-                references.extend(
-                    view.layer_heads()
-                        .iter()
-                        .flat_map(|heads| heads.step_ids().iter())
-                        .map(|id| (id.as_str().into(), Some(ObjectKind::Step))),
-                );
-            }
-            ObjectKind::PolicySet => {
-                let set: PolicySet = serde_json::from_slice(&bytes)?;
-                for version in set.policy_versions {
-                    references.push((
-                        version.policy_product_object_id.as_str().into(),
-                        Some(ObjectKind::Product),
-                    ));
-                    references.extend(
-                        version
-                            .dependency_object_ids
-                            .into_iter()
-                            .map(|id| (id.as_str().into(), None)),
-                    );
-                }
-            }
-            ObjectKind::Tombstone => {
-                let tombstone: Tombstone = serde_json::from_slice(&bytes)?;
-                if let Some(id) = tombstone.previous_object_id() {
-                    references.push((id.as_str().into(), None));
-                }
+                files.insert(verify_file(&cas, &objects, &bytes).await?);
             }
             ObjectKind::Product => {
-                let product: layrs_sync::v3::ProductEnvelope = serde_json::from_slice(&bytes)?;
+                let product: ProductEnvelope = serde_json::from_slice(&bytes)?;
                 products.insert(product.logical_id().to_owned());
-                product_dependencies.extend(
-                    product
-                        .dependencies()
-                        .1
-                        .iter()
-                        .map(|id| id.as_str().to_owned()),
-                );
-                references.extend(references::product_references(&product));
+                let named = product.dependencies().1.iter();
+                product_dependencies.extend(named.map(|id| id.as_str().to_owned()));
+                check(product_references(&product))?;
             }
-            ObjectKind::Conflict => {
-                references.extend(
-                    conflict_object_references(&bytes)?
-                        .into_iter()
-                        .map(|(id, kind)| (id.as_str().to_owned(), kind)),
-                );
-            }
-            _ => {}
+            kind => check(object_references(kind, &bytes)?)?,
         }
     }
     if !product_dependencies.is_subset(&products) {
         return Err("backup Product logical dependency closure is incomplete".into());
     }
-    for (id, kind) in references {
-        match objects.get(id.as_str()) {
-            Some(value) if kind.is_none_or(|expected| expected == value.kind) => {}
-            None if kind.is_none() && files.contains(&id) => {}
-            _ => return Err("backup canonical object closure is incomplete".into()),
-        }
+    if !named_files.is_subset(&files) {
+        return Err("backup canonical object closure is incomplete".into());
     }
     Ok(())
+}
+
+/// Reads a File again from its Chunks and returns its identity.
+async fn verify_file(
+    cas: &CatalogedFsCas,
+    objects: &BTreeMap<&str, &ObjectDescriptor>,
+    manifest: &[u8],
+) -> BackupResult<String> {
+    let file: FileManifest = serde_json::from_slice(manifest)?;
+    let mut hash = FileIdHasher::new();
+    for chunk in file.chunks() {
+        let descriptor = objects
+            .get(chunk.chunk_id().as_str())
+            .ok_or("backup file closure misses a chunk")?;
+        if descriptor.kind != ObjectKind::Chunk
+            || descriptor.canonical_byte_len != chunk.byte_length()
+        {
+            return Err("backup chunk kind or size mismatch".into());
+        }
+        hash.update(&read_canonical_object(cas, descriptor, MAX_OBJECT_BYTES).await?);
+    }
+    if &hash.finish() != file.file_id() {
+        return Err("backup FileManifest reconstructs the wrong FileId".into());
+    }
+    Ok(file.file_id().as_str().to_owned())
 }
 
 pub async fn restore_backup(
     pool: &PgPool,
     config: &ServerConfig,
     directory: &Path,
-    tools: Arc<dyn PgBackupTools>,
 ) -> BackupResult<()> {
     let manifest = verify_backup(directory).await?;
     if manifest.store_id != config.store_id || manifest.deployment_id != config.deployment_id {
@@ -457,32 +394,12 @@ pub async fn restore_backup(
     let file = private_file(&marker)?;
     file.sync_all()?;
     sync_dir(&config.cas_root)?;
-    let writer = &manifest.writer_role;
-    if !writer.starts_with("layrs_v3_w_")
-        || writer.len() != 35
-        || !writer
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err("invalid backup writer role".into());
-    }
-    let existing:Option<bool>=sqlx::query_scalar("SELECT NOT(rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls) FROM pg_roles WHERE rolname=$1").bind(writer).fetch_optional(pool).await?;
-    match existing {
-        Some(false) => return Err("restore writer role has unsafe privileges".into()),
-        Some(true) => {}
-        None => {
-            sqlx::query(&format!("CREATE ROLE {writer} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS")).execute(pool).await?;
-        }
-    }
+    ensure_writer_role(pool, &manifest.writer_role).await?;
     let source = FsServerCas::open(directory.join("cas"), CasLimits::default()).await?;
-    for object in &manifest.objects {
-        target
-            .put_if_absent(object, source.verified_stream(object).await?)
-            .await?;
-    }
-    let dump = directory.join("database.dump");
+    copy_objects(&source, &target, &manifest.objects).await?;
+    let dumped = directory.join("database.dump");
     let url = config.database_url.clone();
-    tokio::task::spawn_blocking(move || tools.restore(&url, &dump)).await??;
+    tokio::task::spawn_blocking(move || restore(&url, &dumped)).await??;
     installation::verify_identity_schema(pool).await?;
     let row = sqlx::query(schema::METADATA_PROBE_SQL)
         .fetch_one(pool)
@@ -511,6 +428,40 @@ pub async fn restore_backup(
     .await?;
     std::fs::remove_file(marker)?;
     sync_dir(&config.cas_root)?;
+    Ok(())
+}
+
+/// The role that owns the write rights of the dump, without any other right.
+async fn ensure_writer_role(pool: &PgPool, writer: &str) -> BackupResult<()> {
+    if !writer.starts_with("layrs_v3_w_")
+        || writer.len() != 35
+        || !writer
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("invalid backup writer role".into());
+    }
+    let existing:Option<bool>=sqlx::query_scalar("SELECT NOT(rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls) FROM pg_roles WHERE rolname=$1").bind(writer).fetch_optional(pool).await?;
+    match existing {
+        Some(false) => return Err("restore writer role has unsafe privileges".into()),
+        Some(true) => {}
+        None => {
+            sqlx::query(&format!("CREATE ROLE {writer} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS")).execute(pool).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn copy_objects(
+    source: &FsServerCas,
+    target: &FsServerCas,
+    objects: &[ObjectDescriptor],
+) -> BackupResult<()> {
+    for object in objects {
+        target
+            .put_if_absent(object, source.verified_stream(object).await?)
+            .await?;
+    }
     Ok(())
 }
 

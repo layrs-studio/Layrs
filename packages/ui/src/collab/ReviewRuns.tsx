@@ -4,18 +4,19 @@ import { Button } from "../components/Button";
 import { Badge, Banner, EmptyState, type Tone } from "../components/Feedback";
 import { Dialog } from "../components/Dialog";
 import { TextAreaField } from "../components/Field";
+import { When } from "../components/RelativeTime";
 import { SegmentedControl } from "../components/SegmentedControl";
 import { useToast } from "../components/Toast";
 import { formatDateTime } from "../foundation/format";
 import { nativeRunPresentation, type NativeRunPresentation } from "../native-run-state";
 import { captureTitle, denied, personInSentence, personLabel } from "./model";
-import { CollabError, DelayedRows, TechnicalDetails, When } from "./parts";
+import { CollabError, DelayedRows, TechnicalDetails } from "./parts";
 import type { CollabCapabilities, CollabTransport, PeopleDirectory, ProjectReferences, RunDetailData, RunSummary } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 
 const PAGE_SIZE = 50;
 
-export function runTone(presentation: NativeRunPresentation): Tone {
+function runTone(presentation: NativeRunPresentation): Tone {
   if (presentation.state === "completed") return presentation.label === "Réussi" ? "success" : "danger";
   if (presentation.state === "cancelled" || presentation.state === "unknown") return "warning";
   if (presentation.state === "expired") return "warning";
@@ -162,7 +163,6 @@ export function RunDetail({
   references,
   people,
   onBack,
-  backLabel = "Retour à la revue",
 }: {
   scope: string;
   transport: CollabTransport;
@@ -170,7 +170,6 @@ export function RunDetail({
   references: ProjectReferences;
   people?: PeopleDirectory;
   onBack?: () => void;
-  backLabel?: string;
 }) {
   const key = `${scope}|${runId}`;
   const tasks = useScopedTasks(key);
@@ -230,7 +229,7 @@ export function RunDetail({
       {onBack && (
         <div>
           <Button variant="ghost" size="sm" icon={<ArrowLeft aria-hidden size={16} />} onClick={onBack}>
-            {backLabel}
+            Retour à la revue
           </Button>
         </div>
       )}

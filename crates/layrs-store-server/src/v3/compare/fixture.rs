@@ -1,7 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 use layrs_core::scm::{Chunk, ChunkingDescriptor, RepoPathComponent, TreeEntry, TreeId};
-use layrs_sync::v3::{Compression, ObjectDescriptor};
+use layrs_sync::v3::ObjectDescriptor;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -49,13 +49,7 @@ impl Fixture {
 
     pub fn object(&mut self, id: &str, kind: ObjectKind, bytes: Vec<u8>) {
         let id = ObjectId::parse(id).unwrap();
-        let descriptor = ObjectDescriptor {
-            kind,
-            object_id: id.clone(),
-            canonical_byte_len: bytes.len() as u64,
-            encoded_byte_len: bytes.len() as u64,
-            compression: Compression::Identity,
-        };
+        let descriptor = ObjectDescriptor::uncompressed(kind, id.clone(), bytes.len() as u64);
         self.objects.insert(id, (descriptor, bytes));
     }
 

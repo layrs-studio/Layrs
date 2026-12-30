@@ -1,39 +1,34 @@
-//! Durable technical recovery journal for native SCM V1.
+//! The recovery journal of checkout writes. Before a write touches a folder it
+//! commits here what recovery needs to keep the new content or put the old one
+//! back; the transaction of the new metadata completes it. A journal is no part
+//! of the project's history: it is not an Operation.
 //!
-//! Recovery records are deliberately separate from the immutable Operation
-//! DAG. Every transition is short, idempotent, and committed under
-//! `BEGIN IMMEDIATE`; user-visible filesystem effects are delegated to an
-//! evidence-driven callback implemented by later phases.
-
-use super::{NativeCas, NativeCasWriter, NativeStoreExclusive};
-use layrs_core::scm::{OperationId, WorktreeId, canonical_json};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde::Serialize;
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+//! A Worktree has at most one unfinished journal. Whoever acts on it holds its
+//! lease: a claim gives the lease a new generation, and every later write to the
+//! journal names it, so an owner whose lease expired or was taken over changes
+//! nothing more.
+use super::NativeStoreExclusive;
+use super::checkout::CheckoutProjectionContent;
+use layrs_core::scm::{OperationId, WorktreeId};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt;
-use std::sync::Arc;
+
+/// How long a lease lasts after its claim or its last renewal.
+pub(crate) const LEASE_MS: i64 = 300_000;
 
 pub type RecoveryResult<T> = std::result::Result<T, RecoveryError>;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryId(String);
 
 impl RecoveryId {
     pub fn parse(value: impl Into<String>) -> RecoveryResult<Self> {
         let value = value.into();
-        if !value.starts_with("recovery:")
-            || value.len() > 255
-            || !value.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
-            })
-        {
-            return Err(RecoveryError::InvalidInput {
-                field: "recovery_id",
-                reason: "expected recovery:<ASCII token>, at most 255 bytes".into(),
-            });
+        let token = |byte: u8| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte);
+        if !value.starts_with("recovery:") || value.len() > 255 || !value.bytes().all(token) {
+            return Err(RecoveryError::InvalidId(value));
         }
         Ok(Self(value))
     }
@@ -49,618 +44,95 @@ impl fmt::Display for RecoveryId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryType {
-    Materialize,
-    Restore,
-    Quarantine,
-    CasStagingCleanup,
-}
-
-impl RecoveryType {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Materialize => "materialize",
-            Self::Restore => "restore",
-            Self::Quarantine => "quarantine",
-            Self::CasStagingCleanup => "cas_staging_cleanup",
-        }
-    }
-
-    fn parse(value: &str) -> RecoveryResult<Self> {
-        match value {
-            "materialize" => Ok(Self::Materialize),
-            "restore" => Ok(Self::Restore),
-            "quarantine" => Ok(Self::Quarantine),
-            "cas_staging_cleanup" => Ok(Self::CasStagingCleanup),
-            other => Err(RecoveryError::Corruption(format!(
-                "unknown recovery type {other}"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryState {
-    Pending,
-    Prepared,
-    Applying,
-    Completed,
-    Failed,
-}
-
-impl RecoveryState {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Prepared => "prepared",
-            Self::Applying => "applying",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-        }
-    }
-
-    fn parse(value: &str) -> RecoveryResult<Self> {
-        match value {
-            "pending" => Ok(Self::Pending),
-            "prepared" => Ok(Self::Prepared),
-            "applying" => Ok(Self::Applying),
-            "completed" => Ok(Self::Completed),
-            "failed" => Ok(Self::Failed),
-            other => Err(RecoveryError::Corruption(format!(
-                "unknown recovery state {other}"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryPathRole {
-    Source,
-    Destination,
-    Temporary,
-    Quarantine,
-    Materialized,
-}
-
-impl RecoveryPathRole {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Source => "source",
-            Self::Destination => "destination",
-            Self::Temporary => "temporary",
-            Self::Quarantine => "quarantine",
-            Self::Materialized => "materialized",
-        }
-    }
-
-    fn parse(value: &str) -> RecoveryResult<Self> {
-        match value {
-            "source" => Ok(Self::Source),
-            "destination" => Ok(Self::Destination),
-            "temporary" => Ok(Self::Temporary),
-            "quarantine" => Ok(Self::Quarantine),
-            "materialized" => Ok(Self::Materialized),
-            other => Err(RecoveryError::Corruption(format!(
-                "unknown recovery path role {other}"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryPathState {
-    Pending,
-    Verified,
-    Applied,
-    RolledBack,
-    Quarantined,
-}
-
-impl RecoveryPathState {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Verified => "verified",
-            Self::Applied => "applied",
-            Self::RolledBack => "rolled_back",
-            Self::Quarantined => "quarantined",
-        }
-    }
-
-    const fn is_terminal(self) -> bool {
-        matches!(self, Self::Applied | Self::RolledBack | Self::Quarantined)
-    }
-
-    fn parse(value: &str) -> RecoveryResult<Self> {
-        match value {
-            "pending" => Ok(Self::Pending),
-            "verified" => Ok(Self::Verified),
-            "applied" => Ok(Self::Applied),
-            "rolled_back" => Ok(Self::RolledBack),
-            "quarantined" => Ok(Self::Quarantined),
-            other => Err(RecoveryError::Corruption(format!(
-                "unknown recovery path state {other}"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct PathKey {
-    path: String,
-    role: RecoveryPathRole,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecoveryPathPlan {
-    path: String,
-    role: RecoveryPathRole,
-    expected_object_id: Option<String>,
-}
-
-impl RecoveryPathPlan {
-    pub fn new(
-        path: impl Into<String>,
-        role: RecoveryPathRole,
-        expected_object_id: Option<String>,
-    ) -> RecoveryResult<Self> {
-        let path = canonical_repo_path(path.into())?;
-        if expected_object_id
-            .as_deref()
-            .is_some_and(|value| value.is_empty() || value.contains('\0'))
-        {
-            return Err(RecoveryError::InvalidInput {
-                field: "expected_object_id",
-                reason: "must be non-empty and NUL-free".into(),
-            });
-        }
-        Ok(Self {
-            path,
-            role,
-            expected_object_id,
-        })
-    }
-
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    pub const fn role(&self) -> RecoveryPathRole {
-        self.role
-    }
-}
-
+/// What a checkout write is about to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryPlan {
-    id: RecoveryId,
-    idempotency_key: String,
-    request_digest: String,
-    worktree_id: WorktreeId,
-    operation_id: Option<OperationId>,
-    recovery_type: RecoveryType,
-    payload_json: String,
-    paths: Vec<RecoveryPathPlan>,
-    created_at_ms: i64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RecoveryPlanDigest<'a> {
-    id: &'a RecoveryId,
-    idempotency_key: &'a str,
-    worktree_id: &'a WorktreeId,
-    operation_id: &'a Option<OperationId>,
-    recovery_type: RecoveryType,
-    payload: &'a Value,
-    paths: &'a [RecoveryPathPlan],
-    created_at_ms: i64,
-}
-
-impl RecoveryPlan {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: RecoveryId,
-        idempotency_key: impl Into<String>,
-        worktree_id: WorktreeId,
-        operation_id: Option<OperationId>,
-        recovery_type: RecoveryType,
-        payload: Value,
-        mut paths: Vec<RecoveryPathPlan>,
-        created_at_ms: i64,
-    ) -> RecoveryResult<Self> {
-        let idempotency_key = validated_token("idempotency_key", idempotency_key.into())?;
-        valid_time("created_at_ms", created_at_ms)?;
-        paths.sort_by(|left, right| {
-            (left.path.as_str(), left.role).cmp(&(right.path.as_str(), right.role))
-        });
-        if paths
-            .windows(2)
-            .any(|pair| pair[0].path == pair[1].path && pair[0].role == pair[1].role)
-        {
-            return Err(RecoveryError::InvalidInput {
-                field: "paths",
-                reason: "duplicate path and role".into(),
-            });
-        }
-        if recovery_type != RecoveryType::CasStagingCleanup && paths.is_empty() {
-            return Err(RecoveryError::InvalidInput {
-                field: "paths",
-                reason: "non-CAS recovery requires at least one path".into(),
-            });
-        }
-        let payload_json = canonical_text(&payload)?;
-        let digest_payload = RecoveryPlanDigest {
-            id: &id,
-            idempotency_key: &idempotency_key,
-            worktree_id: &worktree_id,
-            operation_id: &operation_id,
-            recovery_type,
-            payload: &payload,
-            paths: &paths,
-            created_at_ms,
-        };
-        let digest_bytes = canonical_json(&digest_payload).map_err(json_error)?;
-        let request_digest = format!("blake3:{}", blake3::hash(&digest_bytes).to_hex());
-        Ok(Self {
-            id,
-            idempotency_key,
-            request_digest,
-            worktree_id,
-            operation_id,
-            recovery_type,
-            payload_json,
-            paths,
-            created_at_ms,
-        })
-    }
-
-    pub fn id(&self) -> &RecoveryId {
-        &self.id
-    }
+    pub id: RecoveryId,
+    pub worktree_id: WorktreeId,
+    /// The request digest of the batch that commits the new metadata.
+    pub batch_digest: String,
+    /// The Worktree's active Operation until then.
+    pub old_operation: OperationId,
+    pub checkout_root: String,
+    pub filesystem_identity: String,
+    /// The folder of `repair-backups` that receives the originals. None for a
+    /// first checkout: it replaces nothing and is written in place.
+    pub attempt_folder: Option<String>,
+    /// Every path the write changes, in order; none for a first checkout.
+    pub paths: Vec<RecoveryPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PathEvidence {
-    path: String,
-    role: RecoveryPathRole,
-    canonical_json: String,
-}
-
-impl PathEvidence {
-    pub fn new(
-        path: impl Into<String>,
-        role: RecoveryPathRole,
-        evidence: Value,
-    ) -> RecoveryResult<Self> {
-        Ok(Self {
-            path: canonical_repo_path(path.into())?,
-            role,
-            canonical_json: required_evidence(evidence)?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryPreparation {
-    evidence_json: String,
-    path_evidence: Vec<PathEvidence>,
-}
-
-impl RecoveryPreparation {
-    pub fn new(evidence: Value, mut path_evidence: Vec<PathEvidence>) -> RecoveryResult<Self> {
-        path_evidence.sort_by(|left, right| {
-            (left.path.as_str(), left.role).cmp(&(right.path.as_str(), right.role))
-        });
-        if path_evidence
-            .windows(2)
-            .any(|pair| pair[0].path == pair[1].path && pair[0].role == pair[1].role)
-        {
-            return Err(RecoveryError::InvalidInput {
-                field: "path_evidence",
-                reason: "duplicate path and role".into(),
-            });
-        }
-        Ok(Self {
-            evidence_json: required_evidence(evidence)?,
-            path_evidence,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryPathRecord {
+pub struct RecoveryPath {
     pub path: String,
-    pub role: RecoveryPathRole,
-    pub expected_object_id: Option<String>,
-    pub state: RecoveryPathState,
-    pub evidence: Value,
+    pub evidence: PathEvidence,
 }
 
-/// Evidence-backed terminal result for one and only one planned path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryPathResult {
-    path: String,
-    role: RecoveryPathRole,
-    state: RecoveryPathState,
-    evidence_json: String,
+/// What recovery recognises at a path: its content before the write and after
+/// it, and the very leaf staged for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PathEvidence {
+    pub before: Option<CheckoutProjectionContent>,
+    pub after: Option<CheckoutProjectionContent>,
+    pub staged: Option<LeafStamp>,
 }
 
-impl RecoveryPathResult {
-    pub fn new(
-        path: impl Into<String>,
-        role: RecoveryPathRole,
-        state: RecoveryPathState,
-        evidence: Value,
-    ) -> RecoveryResult<Self> {
-        if !state.is_terminal() {
-            return Err(RecoveryError::InvalidInput {
-                field: "path_state",
-                reason: "expected applied, rolled_back, or quarantined".into(),
-            });
-        }
-        Ok(Self {
-            path: canonical_repo_path(path.into())?,
-            role,
-            state,
-            evidence_json: required_evidence(evidence)?,
-        })
-    }
-
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    pub const fn role(&self) -> RecoveryPathRole {
-        self.role
-    }
-
-    pub const fn state(&self) -> RecoveryPathState {
-        self.state
-    }
+/// A file or symlink as its open handle shows it: which one it is, and whether
+/// anything wrote to it since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeafStamp {
+    pub identity: String,
+    pub length: u64,
+    /// Nanoseconds since the Unix epoch, when the volume gives them; none for a
+    /// symlink.
+    pub modified: Option<u64>,
 }
 
+/// An unfinished journal as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryRecord {
-    pub id: RecoveryId,
-    pub idempotency_key: String,
-    pub request_digest: String,
-    pub worktree_id: WorktreeId,
-    pub operation_id: Option<OperationId>,
-    pub recovery_type: RecoveryType,
-    pub state: RecoveryState,
-    pub payload: Value,
-    pub evidence: Value,
-    pub paths: Vec<RecoveryPathRecord>,
-    pub attempt_count: u64,
-    pub owner_token: Option<String>,
-    pub last_error: Option<String>,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-    pub completed_at_ms: Option<i64>,
+    pub plan: RecoveryPlan,
+    /// Who claimed it last, if anybody did.
+    pub owner: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MutationOutcome {
-    Applied,
-    Replayed,
-}
-
-/// Typed convenience boundary for the non-claim state transitions.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RecoveryTransition {
-    Prepare(RecoveryPreparation),
-    Complete {
-        owner_token: String,
-        expected_leases: Vec<ResourceLease>,
-        evidence: Value,
-        path_results: Vec<RecoveryPathResult>,
-    },
-    Fail {
-        owner_token: String,
-        expected_leases: Vec<ResourceLease>,
-        evidence: Value,
-        error: String,
-        path_results: Vec<RecoveryPathResult>,
-    },
-}
-
+/// The right to act on a journal, until it expires.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResourceLease {
-    pub resource_key: String,
+pub struct RecoveryLease {
+    pub recovery_id: RecoveryId,
+    pub owner: String,
     pub generation: u64,
     pub expires_at_ms: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimOutcome {
-    pub outcome: MutationOutcome,
-    pub leases: Vec<ResourceLease>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryFaultPoint {
-    AfterCreateCommit,
-    AfterPrepareCommit,
-    AfterClaimCommit,
-    BeforeHandler,
-    AfterHandler,
-    BeforeTerminalCommit,
-    AfterTerminalCommit,
-    BeforeCasStagingRecovery,
-    AfterCasStagingRecovery,
-}
-
-pub trait RecoveryFaultInjector: Send + Sync {
-    fn check(&self, point: RecoveryFaultPoint) -> std::result::Result<(), String>;
-}
-
-#[derive(Debug, Default)]
-struct NoFaults;
-
-impl RecoveryFaultInjector for NoFaults {
-    fn check(&self, _: RecoveryFaultPoint) -> std::result::Result<(), String> {
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RecoveryDecision {
-    Complete {
-        evidence: Value,
-        path_results: Vec<RecoveryPathResult>,
-    },
-    Fail {
-        evidence: Value,
-        error: String,
-        path_results: Vec<RecoveryPathResult>,
-    },
-    RecoverCasStaging {
-        evidence: Value,
-    },
-}
-
-pub trait RecoveryHandler {
-    fn recover(&mut self, record: &RecoveryRecord) -> RecoveryResult<RecoveryDecision>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecoveryFindingCode {
-    MissingEvidence,
-    LeaseFenced,
-    FailedNotRetryable,
-    HandlerFailed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryFinding {
-    pub recovery_id: RecoveryId,
-    pub code: RecoveryFindingCode,
-    pub message: String,
-}
-
-/// Maximum encoded UTF-8 size of any finding message emitted by recovery.
-///
-/// Handler errors are untrusted application text, so reports retain a bounded
-/// prefix without ever splitting a UTF-8 code point.
-pub const MAX_FINDING_MESSAGE_BYTES: usize = 4 * 1024;
-
-/// Maximum number of individual findings retained in one recovery report.
-pub const MAX_RECOVERY_FINDINGS: usize = 1024;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RecoveryReport {
-    pub completed: u64,
-    pub failed: u64,
-    pub skipped: u64,
-    pub findings: Vec<RecoveryFinding>,
-    pub truncated_findings: u64,
-}
-
-impl RecoveryReport {
-    pub fn is_clean(&self) -> bool {
-        self.failed == 0 && self.findings.is_empty()
-    }
-
-    fn finding(&mut self, finding: RecoveryFinding) {
-        if self.findings.len() < MAX_RECOVERY_FINDINGS {
-            self.findings.push(finding);
-        } else {
-            self.truncated_findings = self.truncated_findings.saturating_add(1);
-        }
-    }
 }
 
 #[derive(Debug)]
 pub enum RecoveryError {
     Sqlite(rusqlite::Error),
     Schema(super::ScmSchemaError),
-    Cas(super::CasError),
-    InvalidInput {
-        field: &'static str,
-        reason: String,
-    },
-    NotFound(RecoveryId),
-    ReplayMismatch {
-        idempotency_key: String,
-    },
-    InvalidTransition {
-        from: RecoveryState,
-        to: RecoveryState,
-    },
-    MissingEvidence(RecoveryId),
-    LeaseFenced {
-        worktree_id: WorktreeId,
-        resource_key: String,
-    },
-    OwnerMismatch(RecoveryId),
+    InvalidId(String),
+    /// The journal is completed, or its lease expired or is another owner's.
+    Fenced(RecoveryId),
     Corruption(String),
-    InjectedFault {
-        point: RecoveryFaultPoint,
-        message: String,
-    },
-    Handler(String),
-}
-
-impl RecoveryError {
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::Sqlite(_) => "recovery_sqlite_error",
-            Self::Schema(_) => "recovery_schema_error",
-            Self::Cas(_) => "recovery_cas_error",
-            Self::InvalidInput { .. } => "recovery_invalid_input",
-            Self::NotFound(_) => "recovery_not_found",
-            Self::ReplayMismatch { .. } => "recovery_replay_mismatch",
-            Self::InvalidTransition { .. } => "recovery_invalid_transition",
-            Self::MissingEvidence(_) => "recovery_missing_evidence",
-            Self::LeaseFenced { .. } => "recovery_lease_fenced",
-            Self::OwnerMismatch(_) => "recovery_owner_mismatch",
-            Self::Corruption(_) => "recovery_corruption",
-            Self::InjectedFault { .. } => "recovery_injected_fault",
-            Self::Handler(_) => "recovery_handler_error",
-        }
-    }
 }
 
 impl fmt::Display for RecoveryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sqlite(error) => write!(formatter, "recovery SQLite error: {error}"),
-            Self::Schema(error) => write!(formatter, "recovery schema error: {error}"),
-            Self::Cas(error) => write!(formatter, "recovery CAS error: {error}"),
-            Self::InvalidInput { field, reason } => {
-                write!(formatter, "invalid recovery {field}: {reason}")
-            }
-            Self::NotFound(id) => write!(formatter, "recovery {id} was not found"),
-            Self::ReplayMismatch { idempotency_key } => write!(
+            Self::Sqlite(error) => write!(formatter, "recovery journal: {error}"),
+            Self::Schema(error) => write!(formatter, "recovery journal: {error}"),
+            Self::InvalidId(id) => write!(
                 formatter,
-                "recovery idempotency key {idempotency_key} was replayed with another request"
+                "{id:?} is not a recovery id: recovery:<ASCII token>, at most 255 bytes"
             ),
-            Self::InvalidTransition { from, to } => {
-                write!(formatter, "invalid recovery transition {from:?} -> {to:?}")
-            }
-            Self::MissingEvidence(id) => write!(formatter, "recovery {id} has no durable evidence"),
-            Self::LeaseFenced {
-                worktree_id,
-                resource_key,
-            } => write!(
+            Self::Fenced(id) => write!(
                 formatter,
-                "recovery resource {resource_key} is actively fenced for {worktree_id}"
+                "{id} is completed, or its lease expired or is another owner's"
             ),
-            Self::OwnerMismatch(id) => {
-                write!(formatter, "recovery {id} is owned by another claimant")
-            }
             Self::Corruption(message) => {
                 write!(formatter, "recovery journal corruption: {message}")
             }
-            Self::InjectedFault { point, message } => {
-                write!(formatter, "injected recovery fault at {point:?}: {message}")
-            }
-            Self::Handler(message) => write!(formatter, "recovery handler failed: {message}"),
         }
     }
 }
@@ -670,7 +142,6 @@ impl Error for RecoveryError {
         match self {
             Self::Sqlite(error) => Some(error),
             Self::Schema(error) => Some(error),
-            Self::Cas(error) => Some(error),
             _ => None,
         }
     }
@@ -688,49 +159,311 @@ impl From<super::ScmSchemaError> for RecoveryError {
     }
 }
 
-impl From<super::CasError> for RecoveryError {
-    fn from(error: super::CasError) -> Self {
-        Self::Cas(error)
-    }
-}
-
+/// The journal within one exclusive Store session.
 pub struct NativeRecovery<'store> {
     connection: Connection,
-    cas: NativeCasWriter<'store>,
-    faults: Arc<dyn RecoveryFaultInjector>,
-    /// The metadata database, for `finish`'s check that no frame remains.
-    sqlite_path: std::path::PathBuf,
+    /// No session outlives its exclusive Store.
+    _store: &'store NativeStoreExclusive,
 }
 
-mod records;
-mod writer;
-use records::*;
-pub(crate) use writer::complete_in_transaction;
-#[cfg(test)]
-mod batch_completion_tests;
+impl<'store> NativeRecovery<'store> {
+    pub fn new(store: &'store mut NativeStoreExclusive) -> RecoveryResult<Self> {
+        let connection = store.begin_write_connection()?;
+        Ok(Self {
+            connection,
+            _store: store,
+        })
+    }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finding_collection_has_a_hard_count_cap() {
-        let mut report = RecoveryReport::default();
-        for index in 0..(MAX_RECOVERY_FINDINGS + 7) {
-            report.finding(RecoveryFinding {
-                recovery_id: RecoveryId::parse(format!("recovery:finding-{index}")).unwrap(),
-                code: RecoveryFindingCode::HandlerFailed,
-                message: "bounded".into(),
-            });
+    /// The journal on a writer the caller already opened on `store`, outside
+    /// any transaction: one connection per session.
+    pub(crate) fn with_writer(store: &'store NativeStoreExclusive, connection: Connection) -> Self {
+        Self {
+            connection,
+            _store: store,
         }
-        assert_eq!(report.findings.len(), MAX_RECOVERY_FINDINGS);
-        assert_eq!(report.truncated_findings, 7);
     }
 
-    #[test]
-    fn finding_message_truncation_preserves_utf8() {
-        let message = bounded_finding_message("界".repeat(MAX_FINDING_MESSAGE_BYTES));
-        assert!(message.len() <= MAX_FINDING_MESSAGE_BYTES);
-        assert!(message.is_char_boundary(message.len()));
+    /// The writer back, for a session that goes on after its journal committed:
+    /// the caller ends it with `sqlite::finish_writer`.
+    pub(crate) fn into_writer(self) -> Connection {
+        self.connection
+    }
+
+    /// Writes a journal nobody holds yet.
+    pub fn create(&mut self, plan: &RecoveryPlan, now_ms: i64) -> RecoveryResult<()> {
+        let _span = crate::perf::span("journal.create");
+        self.transact(|connection| insert(connection, plan, now_ms))
+    }
+
+    /// `create` and `claim` in one transaction.
+    pub fn create_and_claim(
+        &mut self,
+        plan: &RecoveryPlan,
+        owner: &str,
+        now_ms: i64,
+    ) -> RecoveryResult<RecoveryLease> {
+        let _span = crate::perf::span("journal.create_and_claim");
+        self.transact(|connection| {
+            insert(connection, plan, now_ms)?;
+            claim(connection, &plan.id, owner, now_ms)
+        })
+    }
+
+    /// Takes the lease of an unfinished journal: one nobody holds, one that
+    /// expired, or `owner`'s own (whose earlier lease ends here).
+    pub fn claim(
+        &mut self,
+        id: &RecoveryId,
+        owner: &str,
+        now_ms: i64,
+    ) -> RecoveryResult<RecoveryLease> {
+        let _span = crate::perf::span("journal.claim");
+        self.transact(|connection| claim(connection, id, owner, now_ms))
+    }
+
+    /// Makes a live lease last `LEASE_MS` from now.
+    pub fn renew(&mut self, lease: &RecoveryLease, now_ms: i64) -> RecoveryResult<RecoveryLease> {
+        let _span = crate::perf::span("journal.renew");
+        self.transact(|connection| renew(connection, lease, now_ms))
+    }
+
+    pub fn complete(&mut self, lease: &RecoveryLease, now_ms: i64) -> RecoveryResult<()> {
+        self.transact(|connection| complete(connection, lease, now_ms))
+    }
+
+    fn transact<T>(
+        &mut self,
+        write: impl FnOnce(&Connection) -> RecoveryResult<T>,
+    ) -> RecoveryResult<T> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let written = write(&transaction)?;
+        transaction.commit()?;
+        Ok(written)
+    }
+
+    pub fn unfinished(&self, worktree: &WorktreeId) -> RecoveryResult<Option<RecoveryRecord>> {
+        let _span = crate::perf::span("journal.unfinished");
+        let row = self
+            .connection
+            .query_row(
+                "SELECT recovery_id, batch_digest, old_operation_id, checkout_root,
+                        filesystem_identity, attempt_folder, owner_token
+                 FROM recovery_journals WHERE worktree_id=?1 AND state<>'completed'",
+                [worktree.as_str()],
+                |row| Ok(record(row, worktree)),
+            )
+            .optional()?;
+        let Some(record) = row else {
+            return Ok(None);
+        };
+        let mut record = record?;
+        record.plan.paths = paths(&self.connection, &record.plan.id)?;
+        Ok(Some(record))
     }
 }
+
+/// The journal's time: a wall clock set back never moves it back, so a lease
+/// ends by its owner's clock or a later one.
+const NOW: &str = "MAX(updated_at_ms, ?3)";
+
+/// The journal `?1` whose live lease is owner `?2`'s, of generation `?4`.
+const HELD: &str = "recovery_id=?1 AND owner_token=?2 AND lease_generation=?4
+                    AND lease_expires_at_ms>MAX(updated_at_ms, ?3)";
+
+pub(crate) fn is_unfinished(
+    connection: &Connection,
+    worktree: &WorktreeId,
+) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovery_journals WHERE worktree_id=?1 AND state<>'completed')",
+        [worktree.as_str()],
+        |row| row.get(0),
+    )
+}
+
+/// Extends `lease` for the batch its journal of `worktree` was written for, when
+/// it was live at `locked_at_ms`; false when it is not that lease.
+pub(crate) fn extend_for_batch(
+    connection: &Connection,
+    lease: &RecoveryLease,
+    worktree: &WorktreeId,
+    batch_digest: &str,
+    locked_at_ms: i64,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    let extended = connection.execute(
+        "UPDATE recovery_journals SET lease_expires_at_ms=MAX(lease_expires_at_ms, ?7)
+         WHERE recovery_id=?1 AND owner_token=?2 AND lease_generation=?3
+           AND worktree_id=?4 AND batch_digest=?5 AND lease_expires_at_ms>?6",
+        params![
+            lease.recovery_id.as_str(),
+            lease.owner,
+            lease.generation,
+            worktree.as_str(),
+            batch_digest,
+            locked_at_ms,
+            now_ms.saturating_add(LEASE_MS),
+        ],
+    )?;
+    Ok(extended == 1)
+}
+
+fn insert(connection: &Connection, plan: &RecoveryPlan, now_ms: i64) -> RecoveryResult<()> {
+    connection.execute(
+        "INSERT INTO recovery_journals(recovery_id, worktree_id, batch_digest, old_operation_id,
+                checkout_root, filesystem_identity, attempt_folder,
+                state, owner_token, lease_generation, lease_expires_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, 0, NULL, ?8)",
+        params![
+            plan.id.as_str(),
+            plan.worktree_id.as_str(),
+            plan.batch_digest,
+            plan.old_operation.as_str(),
+            plan.checkout_root,
+            plan.filesystem_identity,
+            plan.attempt_folder,
+            now_ms,
+        ],
+    )?;
+    let mut statement = connection.prepare(
+        "INSERT INTO recovery_paths(recovery_id, path, evidence_json) VALUES (?1, ?2, ?3)",
+    )?;
+    for path in &plan.paths {
+        let evidence = serde_json::to_string(&path.evidence).map_err(corruption)?;
+        statement.execute([plan.id.as_str(), &path.path, &evidence])?;
+    }
+    Ok(())
+}
+
+fn claim(
+    connection: &Connection,
+    id: &RecoveryId,
+    owner: &str,
+    now_ms: i64,
+) -> RecoveryResult<RecoveryLease> {
+    connection
+        .query_row(
+            &format!(
+                "UPDATE recovery_journals
+                 SET state='applying', owner_token=?2, lease_generation=lease_generation+1,
+                     updated_at_ms={NOW}, lease_expires_at_ms={NOW}+?4
+                 WHERE recovery_id=?1 AND state<>'completed'
+                   AND (owner_token IS NULL OR owner_token=?2 OR lease_expires_at_ms<={NOW})
+                 RETURNING lease_generation, lease_expires_at_ms"
+            ),
+            params![id.as_str(), owner, now_ms, LEASE_MS],
+            |row| {
+                Ok(RecoveryLease {
+                    recovery_id: id.clone(),
+                    owner: owner.to_owned(),
+                    generation: row.get(0)?,
+                    expires_at_ms: row.get(1)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| RecoveryError::Fenced(id.clone()))
+}
+
+fn renew(
+    connection: &Connection,
+    lease: &RecoveryLease,
+    now_ms: i64,
+) -> RecoveryResult<RecoveryLease> {
+    let expires_at_ms = connection
+        .query_row(
+            &format!(
+                "UPDATE recovery_journals SET updated_at_ms={NOW}, lease_expires_at_ms={NOW}+?5
+                 WHERE {HELD} RETURNING lease_expires_at_ms"
+            ),
+            params![
+                lease.recovery_id.as_str(),
+                lease.owner,
+                now_ms,
+                lease.generation,
+                LEASE_MS
+            ],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| RecoveryError::Fenced(lease.recovery_id.clone()))?;
+    Ok(RecoveryLease {
+        expires_at_ms,
+        ..lease.clone()
+    })
+}
+
+/// Completes the journal `lease` holds inside the caller's transaction (the
+/// batch of a checkout write): both commit, or neither. Nothing reads its paths
+/// any more; the journal itself stays, to number the attempts of its batch and
+/// name their folders.
+pub(crate) fn complete(
+    connection: &Connection,
+    lease: &RecoveryLease,
+    now_ms: i64,
+) -> RecoveryResult<()> {
+    let _span = crate::perf::span("journal.complete");
+    let completed = connection.execute(
+        &format!(
+            "UPDATE recovery_journals
+             SET state='completed', owner_token=NULL, lease_expires_at_ms=NULL, updated_at_ms={NOW}
+             WHERE {HELD}"
+        ),
+        params![
+            lease.recovery_id.as_str(),
+            lease.owner,
+            now_ms,
+            lease.generation
+        ],
+    )?;
+    if completed != 1 {
+        return Err(RecoveryError::Fenced(lease.recovery_id.clone()));
+    }
+    connection.execute(
+        "DELETE FROM recovery_paths WHERE recovery_id=?1",
+        [lease.recovery_id.as_str()],
+    )?;
+    Ok(())
+}
+
+/// A row of `unfinished`, its paths still to be read.
+fn record(row: &Row<'_>, worktree: &WorktreeId) -> RecoveryResult<RecoveryRecord> {
+    Ok(RecoveryRecord {
+        plan: RecoveryPlan {
+            id: RecoveryId::parse(row.get::<_, String>(0)?)?,
+            worktree_id: worktree.clone(),
+            batch_digest: row.get(1)?,
+            old_operation: OperationId::parse(row.get::<_, String>(2)?).map_err(corruption)?,
+            checkout_root: row.get(3)?,
+            filesystem_identity: row.get(4)?,
+            attempt_folder: row.get(5)?,
+            paths: Vec::new(),
+        },
+        owner: row.get(6)?,
+    })
+}
+
+fn paths(connection: &Connection, id: &RecoveryId) -> RecoveryResult<Vec<RecoveryPath>> {
+    connection
+        .prepare(
+            "SELECT path, evidence_json FROM recovery_paths WHERE recovery_id=?1 ORDER BY path",
+        )?
+        .query_and_then([id.as_str()], |row| {
+            let evidence: String = row.get(1)?;
+            Ok(RecoveryPath {
+                path: row.get(0)?,
+                evidence: serde_json::from_str(&evidence).map_err(corruption)?,
+            })
+        })?
+        .collect()
+}
+
+fn corruption(error: impl fmt::Display) -> RecoveryError {
+    RecoveryError::Corruption(error.to_string())
+}
+
+#[cfg(test)]
+mod tests;

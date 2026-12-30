@@ -1,10 +1,9 @@
 //! Storage growth qualification for the same AutomaticIdle path as Desktop.
 use layrs_client_core::native_scm::{CapturePlan, NativeWorkspace};
 use layrs_core::scm::CaptureReason;
-use layrs_store_local::scm_v1::{self, NativeStoreLayout};
-use rusqlite::{Connection, OpenFlags};
+use layrs_store_local::scm_v1::{self, NativeScmReader, NativeStoreLayout};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path, time::Instant};
+use std::{fs, path::Path, time::Instant};
 
 fn payload(version: u64) -> Vec<u8> {
     let mut state = version + 1;
@@ -20,16 +19,10 @@ fn payload(version: u64) -> Vec<u8> {
 fn tree_bytes(root: &Path) -> u64 {
     tree_bytes_except(root, &[])
 }
-/// Derived caches (ADR 0025 change index, projection cache), in their
-/// database (and the folders earlier versions used): rewritten when a racy
-/// entry gets a new proof time, so their size may change once; they are
-/// measured apart and must then stay stable.
-const DERIVED_CACHES: [&str; 4] = [
-    "change-index",
-    "projection-cache",
-    "derived.sqlite3",
-    "derived.sqlite3-journal",
-];
+/// The database of the derived caches (ADR 0025 change index, projection
+/// cache): rewritten when a racy entry gets a new proof time, so its size may
+/// change once; it is measured apart and must then stay stable.
+const DERIVED_CACHES: [&str; 2] = ["derived.sqlite3", "derived.sqlite3-journal"];
 fn tree_bytes_except(root: &Path, skipped: &[&str]) -> u64 {
     fs::read_dir(root)
         .unwrap()
@@ -60,34 +53,22 @@ fn cache_bytes(workspace: &NativeWorkspace) -> u64 {
 }
 fn measurement(workspace: &NativeWorkspace) -> Value {
     let layout = NativeStoreLayout::new(workspace.store_root()).unwrap();
-    let connection =
-        Connection::open_with_flags(layout.sqlite_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let count = |table: &str| {
-        connection
-            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                row.get::<_, u64>(0)
-            })
-            .unwrap()
-    };
-    let objects = connection
-        .prepare("SELECT object_kind,count(*) FROM objects GROUP BY object_kind")
+    let space = workspace.state().unwrap().space.id().clone();
+    let store = workspace.open_store().unwrap();
+    let observations: Vec<_> = NativeScmReader::new(&store)
         .unwrap()
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-        })
+        .observation_projection(&space, None)
         .unwrap()
-        .collect::<Result<BTreeMap<_, _>, _>>()
-        .unwrap();
-    let automatic: u64 = connection
-        .query_row(
-            "SELECT count(*) FROM step_observations WHERE capture_reason='automatic_idle'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    json!({"steps":count("steps"), "operations":count("operations"), "observations":count("step_observations"),
-        "automaticObservations":automatic,"objectsByKind":objects,
+        .by_step
+        .into_values()
+        .flatten()
+        .collect();
+    let automatic = observations
+        .iter()
+        .filter(|observation| observation.capture_reason() == CaptureReason::AutomaticIdle)
+        .count();
+    json!({"operations":workspace.operations(1000).unwrap().len(),
+        "observations":observations.len(), "automaticObservations":automatic,
         "casBytes":tree_bytes(layout.objects_dir()), "storeBytes":tree_bytes_except(workspace.store_root(), &DERIVED_CACHES),
         "sqliteFileBytes":fs::metadata(layout.sqlite_path()).unwrap().len()})
 }
@@ -104,10 +85,6 @@ fn noop(workspace: &NativeWorkspace) {
 
 #[test]
 fn automatic_capture_growth_preserves_history_deduplicates_payload_and_skips_idle() {
-    // Counts format 5's per-object SQL rows (`objectsByKind`): a format 5
-    // Store whatever LAYRS_STORE_FORMAT the suite runs with (the only test
-    // of this binary, so no other test sees the variable).
-    std::env::set_var("LAYRS_STORE_FORMAT", "5");
     let started = Instant::now();
     let root = std::env::temp_dir().join(format!("layrs-capture-growth-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
@@ -155,18 +132,14 @@ fn automatic_capture_growth_preserves_history_deduplicates_payload_and_skips_idl
     }
     let reused_ms = reused_started.elapsed().as_millis();
     let reused = measurement(&workspace);
-    assert_eq!(unique["objectsByKind"]["chunk_raw"].as_u64(), Some(33));
-    assert_eq!(reused["objectsByKind"]["chunk_raw"].as_u64(), Some(33));
+    // The 32 payloads captured again are not stored again.
+    let grown = |from: &Value, to: &Value| {
+        to["storeBytes"].as_u64().unwrap() - from["storeBytes"].as_u64().unwrap()
+    };
+    assert!(grown(&baseline, &unique) >= 32 * 64 * 1024);
+    assert!(grown(&unique, &reused) < 4 * 64 * 1024);
     assert_eq!(
-        unique["objectsByKind"]["file_manifest"],
-        reused["objectsByKind"]["file_manifest"]
-    );
-    assert_eq!(
-        unique["objectsByKind"]["tree"],
-        reused["objectsByKind"]["tree"]
-    );
-    assert_eq!(
-        reused["steps"].as_u64().unwrap() - baseline["steps"].as_u64().unwrap(),
+        reused["operations"].as_u64().unwrap() - baseline["operations"].as_u64().unwrap(),
         64
     );
     assert_eq!(reused["automaticObservations"], 64);

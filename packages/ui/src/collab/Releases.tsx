@@ -4,11 +4,12 @@ import { Button } from "../components/Button";
 import { Dialog } from "../components/Dialog";
 import { Badge, Banner, Card, EmptyState } from "../components/Feedback";
 import { TextAreaField } from "../components/Field";
+import { When } from "../components/RelativeTime";
 import { Tabs } from "../components/Tabs";
 import { useToast } from "../components/Toast";
 import { formatDateTime } from "../foundation/format";
 import { captureTitle, denied, personInSentence } from "./model";
-import { CollabError, DelayedRows, TechnicalDetails, When } from "./parts";
+import { CollabError, DelayedRows, TechnicalDetails } from "./parts";
 import type { CollabCapabilities, CollabTransport, PeopleDirectory, ProjectReferences, PublicationHistory, ReleaseEntry } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 
@@ -22,7 +23,7 @@ function publicationState(history: PublicationHistory | null) {
 }
 
 /**
- * P14 — named states of the project. A marker names a capture; a release can
+ * Named states of the project. A marker names a capture; a release can
  * be published to the team, and a publication can be revoked. Publication
  * designates one exact version; revocation keeps its manifest and history.
  */
@@ -197,7 +198,7 @@ function ReleaseList({
           <ul className="collab-rows" aria-label="Versions du projet">
             {releases.map(({ record }) => (
               <li key={record.releaseId}>
-                <button type="button" className="collab-row" aria-current={record.releaseId === selected ? "true" : undefined} onClick={() => setSelected(record.releaseId)}>
+                <button type="button" className="collab-row layrs-row-mark" aria-current={record.releaseId === selected ? "true" : undefined} onClick={() => setSelected(record.releaseId)}>
                   <span className="collab-row__icon" aria-hidden>
                     <Tag size={18} />
                   </span>

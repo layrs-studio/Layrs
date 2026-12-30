@@ -6,6 +6,8 @@ import { lstatSync, readFileSync, mkdirSync, writeFileSync, chmodSync } from "no
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
+/** The format of the complete Stores that this source creates and opens. */
+export const localStore = "native-format-8";
 export const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const MAX_ARCHIVE = 256 * 1024 * 1024, MAX_EXPANDED = 512 * 1024 * 1024;
 const safeName = (name) => typeof name === "string" && /^[A-Za-z0-9_.-]{1,100}$/.test(name)
@@ -62,7 +64,7 @@ export function readDistributionBytes(archive, expectedSha256) {
   assert.ok(manifestBytes.length <= 64 * 1024, "manifest size limit");
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
   assert.equal(manifest.schema, "layrs.native-distribution.v1");
-  assert.equal(manifest.protocol, "V3"); assert.equal(manifest.localStore, "native-format-2");
+  assert.equal(manifest.protocol, "V3"); assert.equal(manifest.localStore, localStore);
   assert.match(manifest.source?.treeSha256 ?? "", /^[a-f0-9]{64}$/, "source fingerprint required");
   assert.ok(Array.isArray(manifest.files) && manifest.files.length > 0 && manifest.files.length < 128);
   const declared = new Set(["manifest.json"]);

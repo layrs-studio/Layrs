@@ -26,7 +26,16 @@ time = { version = "=0.3.36", features = ["formatting", "parsing"] }
 uuid = { version = "1", features = ["v4"] }
 zstd = "0.13"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[features]
+# Test support: injected faults, a separate download cache, whole Steps read into
+# memory, the count of what a virtual checkout reads. Enabled only by test builds.
+test-support = []
+
 [dev-dependencies]
+layrs-client-core = { path = ".", features = ["test-support"] }
 layrs-store-local = { path = "../layrs-store-local", features = ["test-support"] }
 rcgen = "0.13"
 rusqlite = { version = "=0.32.1", features = ["bundled"] }

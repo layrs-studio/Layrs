@@ -8,6 +8,8 @@
 //!   every project. Each project gets its own subfolder there, so Rooms of
 //!   different projects never collide.
 use super::{rooms, NativeClientError, NativeWorkspace, Result};
+use crate::user_folder::user_configuration_folder;
+use layrs_store_local::scm_v1::durable_file;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -41,37 +43,11 @@ struct LocationSetting {
 
 /// The user's Rooms location setting file.
 pub fn user_rooms_location_file() -> Result<PathBuf> {
-    let missing = || NativeClientError::Missing("user configuration directory for Rooms");
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA")
-            .map(|base| {
-                PathBuf::from(base)
-                    .join("Layrs")
-                    .join("rooms-location.json")
-            })
-            .ok_or_else(missing)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .map(|home| {
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Layrs")
-                    .join("rooms-location.json")
-            })
-            .ok_or_else(missing)
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .map(|base| base.join("layrs").join("rooms-location.json"))
-            .ok_or_else(missing)
-    }
+    user_configuration_folder()
+        .map(|folder| folder.join("rooms-location.json"))
+        .ok_or(NativeClientError::Missing(
+            "user configuration directory for Rooms",
+        ))
 }
 
 /// The user's chosen parent of all projects' Rooms, if any.
@@ -98,6 +74,7 @@ impl NativeWorkspace {
     /// Sets (or with `None` clears) this project's Rooms location; returns the
     /// absolute folder now set.
     pub fn set_project_rooms_location(&self, parent: Option<&Path>) -> Result<Option<PathBuf>> {
+        self.create_rooms_registry()?;
         write_setting(&self.project_rooms_location_file(), parent)
     }
 
@@ -150,7 +127,7 @@ fn write_setting(path: &Path, parent: Option<&Path>) -> Result<Option<PathBuf>> 
             Err(error) => Err(error.into()),
         };
     };
-    let parent = std::path::absolute(parent)?;
+    let parent = layrs_store_local::absolute(parent)?;
     let text = parent
         .to_str()
         .ok_or(NativeClientError::InvalidState(
@@ -162,30 +139,20 @@ fn write_setting(path: &Path, parent: Option<&Path>) -> Result<Option<PathBuf>> 
             "Rooms location exists and is not a folder",
         ));
     }
-    let directory = path.parent().ok_or(NativeClientError::InvalidState(
-        "setting file has no folder",
-    ))?;
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(NativeClientError::InvalidState(
+            "setting file has no folder",
+        ));
+    };
     std::fs::create_dir_all(directory)?;
+    // The user's configuration folder may be a link of theirs.
+    let directory = std::fs::canonicalize(directory)?;
     let bytes = serde_json::to_vec_pretty(&LocationSetting {
         schema: SCHEMA.into(),
         parent: text,
     })
     .map_err(|_| NativeClientError::InvalidState("Rooms location encoding failed"))?;
-    let staged = directory.join(format!(".rooms-location.{}.tmp", uuid::Uuid::new_v4()));
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    // A setting, not history: replacing the previous choice is intended.
-    if let Err(error) = std::fs::rename(&staged, path) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(error.into());
-    }
+    durable_file::replace(&directory, &name.to_string_lossy(), &bytes)?;
     Ok(Some(parent))
 }
 

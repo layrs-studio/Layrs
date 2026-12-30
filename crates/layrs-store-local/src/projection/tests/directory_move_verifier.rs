@@ -56,7 +56,11 @@ fn late_destination_replacement_retains_journal_and_both_directories() {
         "replacement destination was committed: {outcome:?}"
     );
     assert_pending_without_capture(&fixture);
-    assert!(ProjectionStore::resume_namespace(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
 }
 
 #[test]
@@ -83,7 +87,11 @@ fn late_source_reappearance_retains_journal_and_external_bytes() {
         "reappeared source was committed: {outcome:?}"
     );
     assert_pending_without_capture(&fixture);
-    assert!(ProjectionStore::resume_namespace(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
 }
 
 #[test]
@@ -108,7 +116,11 @@ fn late_destination_content_edit_retains_journal_and_external_bytes() {
         "changed destination was committed: {outcome:?}"
     );
     assert_pending_without_capture(&fixture);
-    assert!(ProjectionStore::resume_namespace(&fixture.0).is_err());
+    assert!(
+        recovery(&fixture.0)
+            .and_then(|recovery| recovery.resume_namespace())
+            .is_err()
+    );
 }
 
 #[test]
@@ -163,7 +175,13 @@ fn every_present_source_and_mapped_destination_needs_exact_write_observation() {
             before.entries.sort_by(|a, b| a.path.cmp(&b.path));
             after.entries.sort_by(|a, b| a.path.cmp(&b.path));
         }
-        let store = ProjectionStore::create(&fixture.0, identity(), before).unwrap();
+        let store = ProjectionStore::create_selected(
+            &fixture.0,
+            identity(),
+            before,
+            ProjectionSelection::All,
+        )
+        .unwrap();
         let state = store.install_projection(0, &after, &mut provide).unwrap();
         assert!(
             store
@@ -203,7 +221,9 @@ fn reserved_destination_descendants_and_windows_aliases_are_fenced() {
         snapshot.entries.extend([reserved.clone(), absent.clone()]);
         snapshot.entries.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let store = ProjectionStore::create(&fixture.0, identity(), before).unwrap();
+    let store =
+        ProjectionStore::create_selected(&fixture.0, identity(), before, ProjectionSelection::All)
+            .unwrap();
     let state = store.install_projection(0, &after, &mut provide).unwrap();
     for destination in ["moved", "MOVED", "moved.", "MOVED~1", "moved:stream"] {
         assert!(
@@ -253,7 +273,9 @@ fn over_budget_source_path_is_rejected_before_durable_move() {
         .find(|e| e.path.as_str() == leaf)
         .unwrap()
         .state = EntryState::Materialized;
-    let store = ProjectionStore::create(&fixture.0, identity(), before).unwrap();
+    let store =
+        ProjectionStore::create_selected(&fixture.0, identity(), before, ProjectionSelection::All)
+            .unwrap();
     let state = store
         .install_projection(0, &after, &mut |_, out| out.write_all(b"beta"))
         .unwrap();

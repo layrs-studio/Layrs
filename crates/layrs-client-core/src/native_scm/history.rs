@@ -1,6 +1,6 @@
 //! Deterministic history pages pinned to immutable roots. Captures between page
 //! requests cannot insert rows into an existing traversal. No rename inference.
-use super::{NativeClientError, NativeWorkspace, Result};
+use super::{references::admitted_step, NativeClientError, NativeWorkspace, Result};
 use layrs_core::scm::{
     ActorId, Operation, OperationId, RepoPath, Step, StepId, StepObservation, Timestamp, TreeEntry,
     TreeEntryTarget, TreeId,
@@ -65,26 +65,10 @@ impl NativeWorkspace {
         cursor: Option<&StepHistoryCursor>,
         limit: usize,
         path: Option<&str>,
-    ) -> Result<StepHistoryPage> {
-        self.step_history_filtered(selector, cursor, limit, path, &StepHistoryFilter::default())
-    }
-
-    pub fn step_history_filtered(
-        &self,
-        selector: &str,
-        cursor: Option<&StepHistoryCursor>,
-        limit: usize,
-        path: Option<&str>,
         filter: &StepHistoryFilter,
     ) -> Result<StepHistoryPage> {
         validate_page(limit, cursor.map_or(0, |c| c.offset))?;
-        let since = filter.since.as_ref().map(instant).transpose()?;
-        let until = filter.until.as_ref().map(instant).transpose()?;
-        if since.zip(until).is_some_and(|(a, b)| a > b) {
-            return Err(NativeClientError::InvalidState(
-                "history since must precede until",
-            ));
-        }
+        let (since, until) = period(&filter.since, &filter.until)?;
         if let Some(path) = path {
             RepoPath::parse(path)?;
         }
@@ -93,13 +77,15 @@ impl NativeWorkspace {
                 "history cursor path differs from query",
             ));
         }
+        // One session: a Step the selector's resolution verified is not read
+        // again by the walk.
+        let store = self.session_store()?;
         let anchor = match cursor {
             Some(c) => c.anchor.clone(),
-            None => self.resolve_step_name(selector)?.step_id,
+            None => self.resolve_step_name_with(&store, selector)?.step_id,
         };
         let offset = cursor.map_or(0, |c| c.offset);
-        let state = self.state()?;
-        let store = self.open_store()?;
+        let state = self.state_with(&store)?;
         let reader = NativeScmReader::new(&store)?;
         let projection = reader
             .observation_projection(state.space.id(), cursor.map(|c| &c.observation_snapshot))?;
@@ -118,14 +104,7 @@ impl NativeWorkspace {
                     "history traversal limit exceeded",
                 ));
             }
-            if !reader
-                .object_admitted_to_space(&StoreObjectId::Step(id.clone()), state.space.id())?
-            {
-                return Err(NativeClientError::Missing("Step admitted to this Space"));
-            }
-            let step = reader
-                .get_step(&id)?
-                .ok_or(NativeClientError::Missing("history Step"))?;
+            let step = admitted_step(&reader, state.space.id(), &id)?;
             pending.extend(step.parent_step_ids().iter().rev().cloned());
             let step_observations = projection.by_step.get(&id).cloned().unwrap_or_default();
             let mut observation_matches = !filtered;
@@ -198,35 +177,20 @@ impl NativeWorkspace {
         cursor: Option<&OperationHistoryCursor>,
         limit: usize,
         search: &str,
-    ) -> Result<OperationHistoryPage> {
-        self.operation_history_filtered(cursor, limit, search, &OperationHistoryFilter::default())
-    }
-
-    pub fn operation_history_filtered(
-        &self,
-        cursor: Option<&OperationHistoryCursor>,
-        limit: usize,
-        search: &str,
         filter: &OperationHistoryFilter,
     ) -> Result<OperationHistoryPage> {
         validate_page(limit, cursor.map_or(0, |c| c.offset))?;
-        let since = filter.since.as_ref().map(instant).transpose()?;
-        let until = filter.until.as_ref().map(instant).transpose()?;
-        if since.zip(until).is_some_and(|(a, b)| a > b) {
-            return Err(NativeClientError::InvalidState(
-                "history since must precede until",
-            ));
-        }
+        let (since, until) = period(&filter.since, &filter.until)?;
         if search.len() > 1024 || cursor.is_some_and(|c| c.search != search || c.filter != *filter)
         {
             return Err(NativeClientError::InvalidState(
                 "invalid history search or cursor",
             ));
         }
-        let state = self.state()?;
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
         let anchor = cursor.map_or_else(|| state.operation.id().clone(), |c| c.anchor.clone());
         let offset = cursor.map_or(0, |c| c.offset);
-        let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let mut pending = vec![anchor.clone()];
         let mut visited = BTreeSet::new();
@@ -294,12 +258,27 @@ impl NativeWorkspace {
         })
     }
 }
-fn instant(timestamp: &Timestamp) -> Result<time::OffsetDateTime> {
-    time::OffsetDateTime::parse(
+fn instant(timestamp: &Timestamp) -> Result<Instant> {
+    Instant::parse(
         timestamp.as_str(),
         &time::format_description::well_known::Rfc3339,
     )
     .map_err(|_| NativeClientError::InvalidState("invalid history timestamp"))
+}
+type Instant = time::OffsetDateTime;
+
+fn period(
+    since: &Option<Timestamp>,
+    until: &Option<Timestamp>,
+) -> Result<(Option<Instant>, Option<Instant>)> {
+    let since = since.as_ref().map(instant).transpose()?;
+    let until = until.as_ref().map(instant).transpose()?;
+    if since.zip(until).is_some_and(|(a, b)| a > b) {
+        return Err(NativeClientError::InvalidState(
+            "history since must precede until",
+        ));
+    }
+    Ok((since, until))
 }
 fn validate_page(limit: usize, offset: usize) -> Result<()> {
     if !(1..=500).contains(&limit) || offset > 100_000 {
@@ -319,11 +298,7 @@ fn path_entry(reader: &impl ScmReader, root: &TreeId, path: &str) -> Result<Opti
         let tree = reader
             .get_tree(&id)?
             .ok_or(NativeClientError::Missing("history Tree"))?;
-        let Some(entry) = tree
-            .entries()
-            .iter()
-            .find(|entry| entry.name().as_str() == *part)
-        else {
+        let Some(entry) = tree.entry_named(part) else {
             return Ok(None);
         };
         if index + 1 == parts.len() {

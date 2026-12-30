@@ -1043,10 +1043,10 @@ dependencies = [
  "layrs-core",
  "layrs-git-bridge",
  "layrs-lens-sdk",
+ "layrs-store",
  "layrs-store-local",
  "rusqlite",
  "serde_json",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1056,6 +1056,7 @@ dependencies = [
  "base64",
  "blake3",
  "fs2",
+ "layrs-client-core",
  "layrs-core",
  "layrs-graph",
  "layrs-lens-sdk",
@@ -1064,6 +1065,7 @@ dependencies = [
  "layrs-sync",
  "layrs-vfs",
  "layrs-weave",
+ "libc",
  "rcgen",
  "reqwest",
  "rusqlite",
@@ -1091,20 +1093,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "layrs-daemon"
-version = "0.0.0"
-dependencies = [
- "layrs-steps",
-]
-
-[[package]]
-name = "layrs-gates"
-version = "0.0.0"
-dependencies = [
- "layrs-proof",
-]
-
-[[package]]
 name = "layrs-git-bridge"
 version = "0.0.0"
 dependencies = [
@@ -1116,6 +1104,7 @@ dependencies = [
  "layrs-graph",
  "layrs-store",
  "layrs-store-local",
+ "layrs-sync",
  "layrs-weave",
  "serde",
  "serde_json",
@@ -1140,25 +1129,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "layrs-lens-image"
-version = "0.0.0"
-dependencies = [
- "layrs-lens-sdk",
-]
-
-[[package]]
-name = "layrs-lens-raw"
-version = "0.0.0"
-dependencies = [
- "layrs-lens-sdk",
-]
-
-[[package]]
 name = "layrs-lens-sdk"
 version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1176,17 +1152,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "layrs-proof"
-version = "0.0.0"
-
-[[package]]
 name = "layrs-runner"
 version = "0.0.0"
 dependencies = [
- "blake3",
  "layrs-client-core",
  "layrs-core",
  "layrs-store-local",
+ "layrs-sync",
  "reqwest",
  "serde",
  "serde_jcs",
@@ -1212,12 +1184,9 @@ dependencies = [
  "hmac",
  "layrs-client-core",
  "layrs-core",
- "layrs-lens-code",
- "layrs-lens-image",
- "layrs-lens-raw",
  "layrs-lens-sdk",
- "layrs-lens-text",
  "layrs-runner",
+ "layrs-server",
  "layrs-store",
  "layrs-store-local",
  "layrs-store-server",
@@ -1226,7 +1195,6 @@ dependencies = [
  "libc",
  "rcgen",
  "reqwest",
- "rustls",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -1236,11 +1204,8 @@ dependencies = [
  "tower",
  "url",
  "uuid",
+ "zstd",
 ]
-
-[[package]]
-name = "layrs-steps"
-version = "0.0.0"
 
 [[package]]
 name = "layrs-store"
@@ -1264,14 +1229,12 @@ dependencies = [
  "layrs-store",
  "layrs-store-local",
  "layrs-sync",
- "layrs-vfs",
  "layrs-weave",
  "libc",
  "rusqlite",
  "serde",
  "serde_jcs",
  "serde_json",
- "time",
  "windows-sys 0.61.2",
  "zstd",
 ]

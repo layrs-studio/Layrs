@@ -22,10 +22,7 @@ pub(super) async fn inspect(
     Json(request): Json<Approval>,
 ) -> Result<Json<serde_json::Value>> {
     identity.check_origin(&headers)?;
-    identity
-        .verify_bearer(bearer(&headers)?)
-        .await
-        .map_err(|_| IdentityError::Unauthorized)?;
+    identity.verify_bearer(bearer(&headers)?).await?;
     let code = normalize_user_code(&request.user_code)?;
     let row=sqlx::query("SELECT label,expires_at::text AS expires_at FROM layrs_identity.device_requests WHERE user_digest=$1 AND deployment_id=$2 AND expires_at>clock_timestamp() AND consumed_at IS NULL AND approved_principal_id IS NULL")
         .bind(token_digest(&code)).bind(&identity.deployment_id).fetch_optional(&identity.pool).await.map_err(db)?.ok_or(IdentityError::Invalid)?;

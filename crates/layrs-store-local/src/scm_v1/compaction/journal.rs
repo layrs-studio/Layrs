@@ -4,12 +4,12 @@ use crate::{
         create_dir_all_durable, create_new_file_no_follow, open_read_no_follow,
         reject_reparse_components, sync_directory,
     },
-    scm_v1::NativeStoreLayout,
+    scm_v1::{NativeStoreLayout, durable_file},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -94,16 +94,13 @@ fn write_new(path: &Path, bytes: &[u8]) -> CompactionResult<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    let parent = path.parent().ok_or("journal parent")?;
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let staged = parent.join(format!(".record-{nonce:032x}.tmp"));
-    let mut file = create_new_file_no_follow(&staged)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    super::super::format::atomic_replace(&staged, path)?;
-    sync_directory(parent)?;
-    Ok(())
+    let folder = path.parent().ok_or("journal parent")?;
+    let name = path.file_name().and_then(|name| name.to_str());
+    Ok(durable_file::replace(
+        folder,
+        name.ok_or("journal name")?,
+        bytes,
+    )?)
 }
 fn read_bytes(path: &Path) -> CompactionResult<Vec<u8>> {
     reject_reparse_components(path)?;
@@ -163,15 +160,19 @@ pub fn publish(layout: &NativeStoreLayout, record: &Journal) -> CompactionResult
     validate(layout, record)?;
     let bytes = serde_jcs::to_vec(record)?;
     write_new(&record.report.backup_directory.join("journal.json"), &bytes)?;
-    let staged = record.report.backup_directory.join("active.json");
-    write_new(&staged, &bytes)?;
-    super::super::format::atomic_replace(&staged, &layout.metadata_dir().join(ACTIVE))?;
     sync_directory(&record.report.backup_directory)?;
-    sync_directory(layout.metadata_dir())?;
-    Ok(())
+    Ok(durable_file::replace(
+        layout.metadata_dir(),
+        ACTIVE,
+        &bytes,
+    )?)
 }
 pub fn read(layout: &NativeStoreLayout) -> CompactionResult<Journal> {
-    let bytes = read_bytes(&layout.metadata_dir().join(ACTIVE))?;
+    let path = layout.metadata_dir().join(ACTIVE);
+    if !path.try_exists()? {
+        return Err("no interrupted compaction to resume: `layrs compact` starts a new one".into());
+    }
+    let bytes = read_bytes(&path)?;
     let record: Journal = serde_json::from_slice(&bytes)?;
     if serde_jcs::to_vec(&record)? != bytes {
         return Err("compaction journal is not canonical".into());
@@ -179,7 +180,7 @@ pub fn read(layout: &NativeStoreLayout) -> CompactionResult<Journal> {
     validate(layout, &record)?;
     Ok(record)
 }
-pub fn complete(_layout: &NativeStoreLayout, record: &Journal) -> CompactionResult<()> {
+pub fn complete(record: &Journal) -> CompactionResult<()> {
     write_new(
         &record.report.backup_directory.join("completed.json"),
         &serde_jcs::to_vec(record)?,

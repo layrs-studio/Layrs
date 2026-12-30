@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -10,15 +10,15 @@ use rusqlite::Connection;
 
 use super::sqlite::{self, ScmSchemaError};
 use crate::layout::{
-    create_dir_all_durable, create_new_file_no_follow, open_read_no_follow,
+    absolute, create_dir_all_durable, create_new_file_no_follow, open_read_no_follow,
     reject_reparse_components, sync_directory,
 };
 use crate::lock::StoreLock;
+use crate::secure_fs::PinnedDirectory;
 
 pub const FORMAT_FILE_NAME: &str = "FORMAT";
 pub const OBJECTS_DIR_NAME: &str = "objects";
 pub const STAGING_DIR_NAME: &str = "staging";
-pub const STAGING_LEASE_FILE_NAME: &str = ".lease";
 pub const METADATA_DIR_NAME: &str = "metadata";
 pub const SQLITE_FILE_NAME: &str = "layrs.sqlite3";
 pub const LOCK_FILE_NAME: &str = "layrs.lock";
@@ -31,7 +31,6 @@ pub struct NativeStoreLayout {
     format_path: PathBuf,
     objects_dir: PathBuf,
     staging_dir: PathBuf,
-    staging_lease_path: PathBuf,
     metadata_dir: PathBuf,
     sqlite_path: PathBuf,
     lock_path: PathBuf,
@@ -61,7 +60,7 @@ pub(crate) fn remember_ready_boundaries_validated(root: &Path) {
 
 impl NativeStoreLayout {
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
-        let root = absolute_lexical(root.as_ref())?;
+        let root = absolute(root.as_ref())?;
         if root.file_name().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -88,19 +87,16 @@ impl NativeStoreLayout {
         }
 
         let metadata_dir = root.join(METADATA_DIR_NAME);
-        let staging_dir = root.join(STAGING_DIR_NAME);
         let layout = Self {
             format_path: root.join(FORMAT_FILE_NAME),
             objects_dir: root.join(OBJECTS_DIR_NAME),
-            staging_lease_path: staging_dir.join(STAGING_LEASE_FILE_NAME),
-            staging_dir,
+            staging_dir: root.join(STAGING_DIR_NAME),
             sqlite_path: metadata_dir.join(SQLITE_FILE_NAME),
             lock_path: metadata_dir.join(LOCK_FILE_NAME),
             repair_backups_dir: metadata_dir.join(REPAIR_BACKUPS_DIR_NAME),
             metadata_dir,
             root,
         };
-        layout.validate_containment()?;
         if !validated {
             layout.validate_existing_boundaries()?;
         }
@@ -123,10 +119,6 @@ impl NativeStoreLayout {
         &self.staging_dir
     }
 
-    pub fn staging_lease_path(&self) -> &Path {
-        &self.staging_lease_path
-    }
-
     pub fn metadata_dir(&self) -> &Path {
         &self.metadata_dir
     }
@@ -144,7 +136,6 @@ impl NativeStoreLayout {
     }
 
     pub(crate) fn ensure_bootstrap_directories(&self) -> io::Result<()> {
-        self.validate_containment()?;
         for directory in [
             &self.root,
             &self.objects_dir,
@@ -154,7 +145,6 @@ impl NativeStoreLayout {
         ] {
             create_dir_all_durable(directory)?;
         }
-        ensure_regular_file_durable(&self.staging_lease_path, &self.staging_dir)?;
         ensure_regular_file_durable(&self.lock_path, &self.metadata_dir)?;
         self.validate_existing_boundaries()
     }
@@ -162,7 +152,6 @@ impl NativeStoreLayout {
     /// Establishes the minimal lock boundary needed before bootstrap may mutate
     /// any subordinate Store state. No SQLite or CAS path is created here.
     pub(crate) fn ensure_lock_boundary(&self) -> io::Result<()> {
-        self.validate_containment()?;
         create_dir_all_durable(&self.root)?;
         create_dir_all_durable(&self.metadata_dir)?;
         ensure_regular_file_durable(&self.lock_path, &self.metadata_dir)?;
@@ -170,12 +159,11 @@ impl NativeStoreLayout {
     }
 
     pub(crate) fn validate_ready_boundaries(&self) -> io::Result<()> {
-        self.validate_containment()?;
         // One walk pins the root, refusing a link or reparse point at every
         // component (its ancestors included); every boundary is then opened
         // through its pinned parent, which refuses the same and checks the
         // object's type: no path is walked again per boundary.
-        let root = crate::secure_fs::PinnedDirectory::open(&self.root)?;
+        let root = PinnedDirectory::open(&self.root)?;
         let name = |path: &Path| {
             path.file_name()
                 .map(std::ffi::OsStr::to_os_string)
@@ -186,10 +174,9 @@ impl NativeStoreLayout {
                     )
                 })
         };
-        let child = |parent: &crate::secure_fs::PinnedDirectory, path: &Path| {
-            parent.open_child_for_traversal(&name(path)?)
-        };
-        let file = |parent: &crate::secure_fs::PinnedDirectory, path: &Path| -> io::Result<()> {
+        let child =
+            |parent: &PinnedDirectory, path: &Path| parent.open_child_for_traversal(&name(path)?);
+        let file = |parent: &PinnedDirectory, path: &Path| -> io::Result<()> {
             #[cfg(windows)]
             let opened = parent.open_readonly_file(&name(path)?);
             #[cfg(not(windows))]
@@ -197,12 +184,11 @@ impl NativeStoreLayout {
             opened.map(drop)
         };
         child(&root, &self.objects_dir)?;
-        let staging = child(&root, &self.staging_dir)?;
+        child(&root, &self.staging_dir)?;
         let metadata = child(&root, &self.metadata_dir)?;
         child(&metadata, &self.repair_backups_dir)?;
         file(&metadata, &self.sqlite_path)?;
         file(&metadata, &self.lock_path)?;
-        file(&staging, &self.staging_lease_path)?;
         file(&root, &self.format_path)
     }
 
@@ -212,49 +198,43 @@ impl NativeStoreLayout {
             &self.format_path,
             &self.objects_dir,
             &self.staging_dir,
-            &self.staging_lease_path,
             &self.metadata_dir,
             &self.sqlite_path,
             &self.lock_path,
             &self.repair_backups_dir,
         ])
     }
+}
 
-    fn validate_containment(&self) -> io::Result<()> {
-        for path in [
-            &self.format_path,
-            &self.objects_dir,
-            &self.staging_dir,
-            &self.metadata_dir,
-        ] {
-            if path.parent() != Some(self.root.as_path()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("native store path escapes root: {}", path.display()),
-                ));
+/// Values a session read and verified, by id, with their total weight.
+#[derive(Debug)]
+pub(crate) struct SessionMemo<K, V>(
+    Mutex<(std::collections::HashMap<K, std::sync::Arc<V>>, usize)>,
+);
+
+impl<K, V> Default for SessionMemo<K, V> {
+    fn default() -> Self {
+        Self(Mutex::new((std::collections::HashMap::new(), 0)))
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Clone> SessionMemo<K, V> {
+    pub(crate) fn get(&self, id: &K) -> Option<std::sync::Arc<V>> {
+        self.0.lock().ok()?.0.get(id).cloned()
+    }
+
+    /// Records `value` while all recorded values weigh at most 400,000 (a
+    /// weight counts the entries of a value: about 60 MB of Trees).
+    pub(crate) fn remember(&self, id: &K, value: &V, weight: usize) {
+        const MAX_WEIGHT: usize = 400_000;
+        if let Ok(mut guard) = self.0.lock() {
+            let (values, total) = &mut *guard;
+            let weight = weight.max(1);
+            if *total + weight <= MAX_WEIGHT && !values.contains_key(id) {
+                *total += weight;
+                values.insert(id.clone(), std::sync::Arc::new(value.clone()));
             }
         }
-        for path in [&self.sqlite_path, &self.lock_path, &self.repair_backups_dir] {
-            if path.parent() != Some(self.metadata_dir.as_path()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "native metadata path escapes metadata root: {}",
-                        path.display()
-                    ),
-                ));
-            }
-        }
-        if self.staging_lease_path.parent() != Some(self.staging_dir.as_path()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "native staging lease escapes staging root: {}",
-                    self.staging_lease_path.display()
-                ),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -265,23 +245,20 @@ pub struct NativeStoreOpen {
     _store_lock: StoreLock,
     layout: NativeStoreLayout,
     store_id: StoreId,
-    bound_directory: Option<crate::secure_fs::PinnedDirectory>,
-    bound_metadata: Option<crate::secure_fs::PinnedDirectory>,
+    bound: Option<BoundDirectories>,
     /// Last successful implicit identity check made by `connection()`.
     implicit_verified: Mutex<Option<std::time::Instant>>,
-    format_version: u32,
-    /// Format 6: the registered CAS catalog of this immutable snapshot,
-    /// loaded once by the first CAS view opened on it.
+    /// The registered CAS catalog of this immutable snapshot, loaded once by
+    /// the first CAS view opened on it.
     registered: std::sync::OnceLock<std::sync::Arc<super::cas::RegisteredCatalog>>,
-    /// Trees read and verified through this session (CAS bytes against
-    /// their id, `objects` row, edges). The shared Store lock excludes
-    /// writers for the session's life, so its rows cannot change and a Tree
+    /// Objects read and verified against their id through this session. The
+    /// shared Store lock excludes writers for the session's life, so what was
     /// verified once in it stays verified; nothing outlives the session.
-    /// With the total number of their entries (bounded).
-    verified_trees: Mutex<(
-        std::collections::HashMap<layrs_core::scm::TreeId, std::sync::Arc<layrs_core::scm::Tree>>,
-        usize,
-    )>,
+    pub(crate) verified_trees: SessionMemo<layrs_core::scm::TreeId, layrs_core::scm::Tree>,
+    pub(crate) verified_steps: SessionMemo<layrs_core::scm::StepId, layrs_core::scm::Step>,
+    pub(crate) verified_manifests:
+        SessionMemo<layrs_core::scm::FileManifestId, layrs_core::scm::FileManifest>,
+    pub(crate) verified_spaces: SessionMemo<layrs_core::scm::SpaceId, layrs_core::scm::Space>,
     /// The CAS view validated by this session's first reader (its root,
     /// objects and staging directories checked). Later readers of the same
     /// session reuse it: the session's shared lock excludes writers, and every
@@ -314,12 +291,13 @@ impl NativeStoreOpen {
             _store_lock: store_lock,
             layout,
             store_id,
-            bound_directory: None,
-            bound_metadata: None,
+            bound: None,
             implicit_verified: Mutex::new(None),
-            format_version: super::FORMAT_VERSION,
             registered: std::sync::OnceLock::new(),
-            verified_trees: Mutex::new((std::collections::HashMap::new(), 0)),
+            verified_trees: SessionMemo::default(),
+            verified_steps: SessionMemo::default(),
+            verified_manifests: SessionMemo::default(),
+            verified_spaces: SessionMemo::default(),
             cas_view: std::sync::OnceLock::new(),
             identities: std::sync::OnceLock::new(),
         }
@@ -341,29 +319,6 @@ impl NativeStoreOpen {
         Ok(self.identities.get_or_init(|| registry).clone())
     }
 
-    /// A Tree this session already read and verified.
-    pub(crate) fn verified_tree(
-        &self,
-        id: &layrs_core::scm::TreeId,
-    ) -> Option<std::sync::Arc<layrs_core::scm::Tree>> {
-        self.verified_trees.lock().ok()?.0.get(id).cloned()
-    }
-
-    /// Records a Tree this session read and verified, while all recorded
-    /// Trees hold at most 400,000 entries (about 60 MB); the memory goes
-    /// with the session.
-    pub(crate) fn remember_verified_tree(&self, tree: &layrs_core::scm::Tree) {
-        const MAX_ENTRIES: usize = 400_000;
-        if let Ok(mut guard) = self.verified_trees.lock() {
-            let (trees, entries) = &mut *guard;
-            let size = tree.entries().len().max(1);
-            if *entries + size <= MAX_ENTRIES && !trees.contains_key(tree.id()) {
-                *entries += size;
-                trees.insert(tree.id().clone(), std::sync::Arc::new(tree.clone()));
-            }
-        }
-    }
-
     pub(crate) fn registered_catalog(
         &self,
     ) -> &std::sync::OnceLock<std::sync::Arc<super::cas::RegisteredCatalog>> {
@@ -376,40 +331,6 @@ impl NativeStoreOpen {
 
     pub fn store_id(&self) -> &StoreId {
         &self.store_id
-    }
-
-    /// The validated format version of this Store (2, 5, 6, 7 or 8).
-    pub fn format_version(&self) -> u32 {
-        self.format_version
-    }
-
-    /// Whether this Store's CAS may hold packs v1 of small objects (ADR
-    /// 0026): format 5 only. Format 6 has packs v2 registered in SQLite.
-    pub fn packs_enabled(&self) -> bool {
-        self.format_version == super::PACKED_FORMAT_VERSION
-    }
-
-    /// Whether this Store has the compact format (ADR 0028): 6, or 7.
-    pub fn compact(&self) -> bool {
-        self.format_version == super::COMPACT_FORMAT_VERSION
-            || self.format_version == super::WHOLE_FILES_FORMAT_VERSION
-            || self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    /// Whether captures keep small files as `whole` records (format 7).
-    pub fn whole_files(&self) -> bool {
-        super::keeps_whole_files(self.format_version)
-    }
-
-    /// Whether every object kind is admitted by the pack bitmaps (format 8:
-    /// no `space_object_admissions`).
-    pub fn bitmap_admissions(&self) -> bool {
-        self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    pub(crate) fn with_format_version(mut self, format_version: u32) -> Self {
-        self.format_version = format_version;
-        self
     }
 
     pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, ScmStoreError> {
@@ -430,34 +351,10 @@ impl NativeStoreOpen {
         })
     }
 
-    /// Bind this shared capability to an identity retained by its caller.
-    pub fn with_filesystem_identity(mut self, expected: &str) -> io::Result<Self> {
-        self.bound_directory = Some(bind_directory(self.layout.root(), expected)?);
-        self.bound_metadata = Some(crate::secure_fs::PinnedDirectory::open(
-            self.layout.metadata_dir(),
-        )?);
-        Ok(self)
-    }
-
-    pub fn with_metadata_identity(mut self, expected: &str) -> io::Result<Self> {
-        self.bound_metadata = Some(bind_directory(self.layout.metadata_dir(), expected)?);
-        self.verify_filesystem_identity()?;
-        Ok(self)
-    }
-
-    /// `with_filesystem_identity` then `with_metadata_identity` in one pass:
-    /// the root is pinned from the volume root, then `metadata` is opened
-    /// through that pinned handle (no second walk of the path), and each must
-    /// have its expected identity.
+    /// Binds this capability to the root and metadata identities its caller
+    /// retained.
     pub fn with_identities(mut self, store: &str, metadata: &str) -> io::Result<Self> {
-        let root = bind_directory(self.layout.root(), store)?;
-        let pinned = root.open_child_for_traversal(std::ffi::OsStr::new(METADATA_DIR_NAME))?;
-        if pinned.identity_token() != metadata {
-            return Err(io::Error::other("Store filesystem identity changed"));
-        }
-        self.bound_directory = Some(root);
-        self.bound_metadata = Some(pinned);
-        self.verify_filesystem_identity()?;
+        self.bound = Some(BoundDirectories::open(&self.layout, store, metadata)?);
         Ok(self)
     }
 
@@ -473,32 +370,23 @@ impl NativeStoreOpen {
         let directory = if root.root() == self.layout.root() {
             root.pinned().try_clone()?
         } else {
-            bind_directory(self.layout.root(), &root.identity())?
+            let directory = PinnedDirectory::open(self.layout.root())?;
+            expect_identity(&directory, &root.identity())?;
+            directory
         };
-        let metadata =
-            directory.open_child_for_traversal(std::ffi::OsStr::new(METADATA_DIR_NAME))?;
-        let identities = (directory.identity_token(), metadata.identity_token());
-        self.bound_directory = Some(directory);
-        self.bound_metadata = Some(metadata);
-        self.verify_filesystem_identity()?;
+        let bound = BoundDirectories::below(directory)?;
+        let identities = (bound.root.identity_token(), bound.metadata.identity_token());
+        self.bound = Some(bound);
         Ok((self, identities.0, identities.1))
     }
 
     /// The identity of the Store root this session is bound to, if bound.
     pub(crate) fn bound_root_identity(&self) -> Option<String> {
-        self.bound_directory
-            .as_ref()
-            .map(crate::secure_fs::PinnedDirectory::identity_token)
+        self.bound.as_ref().map(|bound| bound.root.identity_token())
     }
 
     pub fn verify_filesystem_identity(&self) -> io::Result<()> {
-        if let Some(directory) = &self.bound_directory {
-            directory.verify_path_identity()?;
-        }
-        if let Some(directory) = &self.bound_metadata {
-            directory.verify_path_identity()?;
-        }
-        Ok(())
+        self.bound.as_ref().map_or(Ok(()), BoundDirectories::verify)
     }
 }
 
@@ -508,7 +396,6 @@ pub struct NativeStoreAudit {
     _store_lock: StoreLock,
     layout: NativeStoreLayout,
     store_id: StoreId,
-    format_version: u32,
 }
 
 impl NativeStoreAudit {
@@ -517,42 +404,7 @@ impl NativeStoreAudit {
             _store_lock: store_lock,
             layout,
             store_id,
-            format_version: super::FORMAT_VERSION,
         }
-    }
-
-    /// The validated format version of this Store (2, 5, 6, 7 or 8).
-    pub fn format_version(&self) -> u32 {
-        self.format_version
-    }
-
-    /// Whether this Store's CAS may hold packs v1 of small objects (ADR
-    /// 0026): format 5 only. Format 6 has packs v2 registered in SQLite.
-    pub fn packs_enabled(&self) -> bool {
-        self.format_version == super::PACKED_FORMAT_VERSION
-    }
-
-    /// Whether this Store has the compact format (ADR 0028): 6, or 7.
-    pub fn compact(&self) -> bool {
-        self.format_version == super::COMPACT_FORMAT_VERSION
-            || self.format_version == super::WHOLE_FILES_FORMAT_VERSION
-            || self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    /// Whether captures keep small files as `whole` records (format 7).
-    pub fn whole_files(&self) -> bool {
-        super::keeps_whole_files(self.format_version)
-    }
-
-    /// Whether every object kind is admitted by the pack bitmaps (format 8:
-    /// no `space_object_admissions`).
-    pub fn bitmap_admissions(&self) -> bool {
-        self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    pub(crate) fn with_format_version(mut self, format_version: u32) -> Self {
-        self.format_version = format_version;
-        self
     }
 
     pub fn layout(&self) -> &NativeStoreLayout {
@@ -578,9 +430,7 @@ pub struct NativeStoreExclusive {
     _store_lock: StoreLock,
     layout: NativeStoreLayout,
     store_id: StoreId,
-    bound_directory: Option<crate::secure_fs::PinnedDirectory>,
-    bound_metadata: Option<crate::secure_fs::PinnedDirectory>,
-    format_version: u32,
+    bound: Option<BoundDirectories>,
 }
 
 impl NativeStoreExclusive {
@@ -589,44 +439,8 @@ impl NativeStoreExclusive {
             _store_lock: store_lock,
             layout,
             store_id,
-            bound_directory: None,
-            bound_metadata: None,
-            format_version: super::FORMAT_VERSION,
+            bound: None,
         }
-    }
-
-    /// The validated format version of this Store (2, 5, 6, 7 or 8).
-    pub fn format_version(&self) -> u32 {
-        self.format_version
-    }
-
-    /// Whether this Store's CAS may hold packs v1 of small objects (ADR
-    /// 0026): format 5 only. Format 6 has packs v2 registered in SQLite.
-    pub fn packs_enabled(&self) -> bool {
-        self.format_version == super::PACKED_FORMAT_VERSION
-    }
-
-    /// Whether this Store has the compact format (ADR 0028): 6, or 7.
-    pub fn compact(&self) -> bool {
-        self.format_version == super::COMPACT_FORMAT_VERSION
-            || self.format_version == super::WHOLE_FILES_FORMAT_VERSION
-            || self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    /// Whether captures keep small files as `whole` records (format 7).
-    pub fn whole_files(&self) -> bool {
-        super::keeps_whole_files(self.format_version)
-    }
-
-    /// Whether every object kind is admitted by the pack bitmaps (format 8:
-    /// no `space_object_admissions`).
-    pub fn bitmap_admissions(&self) -> bool {
-        self.format_version == super::HISTORY_FORMAT_VERSION
-    }
-
-    pub(crate) fn with_format_version(mut self, format_version: u32) -> Self {
-        self.format_version = format_version;
-        self
     }
 
     pub fn layout(&self) -> &NativeStoreLayout {
@@ -643,9 +457,8 @@ impl NativeStoreExclusive {
         self.open_writer(sqlite::WriterDurability::EachCommit)
     }
 
-    /// A writer whose every successful path ends with `sqlite::finish_writer`
-    /// (or `NativeRecovery::finish`): its commits are durable at that checked
-    /// checkpoint, not at each COMMIT.
+    /// A writer whose every successful path ends with `sqlite::finish_writer`:
+    /// its commits are durable at that checked checkpoint, not at each COMMIT.
     pub(crate) fn begin_session_writer(&self) -> Result<Connection, ScmSchemaError> {
         self.open_writer(sqlite::WriterDurability::CheckedFinish)
     }
@@ -663,37 +476,84 @@ impl NativeStoreExclusive {
         )
     }
 
-    pub fn with_filesystem_identity(mut self, expected: &str) -> io::Result<Self> {
-        self.bound_directory = Some(bind_directory(self.layout.root(), expected)?);
-        self.bound_metadata = Some(crate::secure_fs::PinnedDirectory::open(
-            self.layout.metadata_dir(),
-        )?);
-        Ok(self)
-    }
-
-    pub fn with_metadata_identity(mut self, expected: &str) -> io::Result<Self> {
-        self.bound_metadata = Some(bind_directory(self.layout.metadata_dir(), expected)?);
-        self.verify_filesystem_identity()?;
+    /// Binds this capability to the root and metadata identities its caller
+    /// retained.
+    pub fn with_identities(mut self, store: &str, metadata: &str) -> io::Result<Self> {
+        self.bound = Some(BoundDirectories::open(&self.layout, store, metadata)?);
         Ok(self)
     }
 
     pub fn verify_filesystem_identity(&self) -> io::Result<()> {
-        if let Some(directory) = &self.bound_directory {
-            directory.verify_path_identity()?;
-        }
-        if let Some(directory) = &self.bound_metadata {
-            directory.verify_path_identity()?;
-        }
-        Ok(())
+        self.bound.as_ref().map_or(Ok(()), BoundDirectories::verify)
     }
 }
 
-fn bind_directory(root: &Path, expected: &str) -> io::Result<crate::secure_fs::PinnedDirectory> {
-    let directory = crate::secure_fs::PinnedDirectory::open(root)?;
+/// The Store's shared lock, its file opened and its path validated once
+/// (`open`), then held around each short read (`hold`) without the database
+/// or identity checks of a full open. A reader of immutable, admitted CAS
+/// objects thereby still waits for an exclusive writer like a shared open.
+pub struct SharedReadLocks {
+    lock: crate::lock::ReusableSharedLock,
+}
+
+/// One held shared read lock.
+pub struct SharedReadLock<'a> {
+    _hold: crate::lock::SharedHold<'a>,
+}
+
+impl SharedReadLocks {
+    pub fn open(root: &Path) -> Result<Self, crate::StoreError> {
+        let layout = NativeStoreLayout::new(root).map_err(crate::StoreError::Io)?;
+        Ok(Self {
+            lock: crate::lock::ReusableSharedLock::open(layout.lock_path())?,
+        })
+    }
+
+    /// `LockBusy` while an exclusive writer holds the Store.
+    pub fn hold(&self) -> Result<SharedReadLock<'_>, crate::StoreError> {
+        Ok(SharedReadLock {
+            _hold: self.lock.hold()?,
+        })
+    }
+}
+
+/// The Store root and its `metadata`, opened once, that a capability is bound
+/// to: its paths must still lead to them.
+#[derive(Debug)]
+struct BoundDirectories {
+    root: PinnedDirectory,
+    metadata: PinnedDirectory,
+}
+
+impl BoundDirectories {
+    /// Refuses directories other than those of the expected identities.
+    fn open(layout: &NativeStoreLayout, store: &str, metadata: &str) -> io::Result<Self> {
+        let root = PinnedDirectory::open(layout.root())?;
+        expect_identity(&root, store)?;
+        let bound = Self::below(root)?;
+        expect_identity(&bound.metadata, metadata)?;
+        Ok(bound)
+    }
+
+    /// `metadata` is opened through the pinned `root`: its path is not walked.
+    fn below(root: PinnedDirectory) -> io::Result<Self> {
+        let metadata = root.open_child_for_traversal(std::ffi::OsStr::new(METADATA_DIR_NAME))?;
+        let bound = Self { root, metadata };
+        bound.verify()?;
+        Ok(bound)
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.root.verify_path_identity()?;
+        self.metadata.verify_path_identity()
+    }
+}
+
+fn expect_identity(directory: &PinnedDirectory, expected: &str) -> io::Result<()> {
     if directory.identity_token() != expected {
         return Err(io::Error::other("Store filesystem identity changed"));
     }
-    Ok(directory)
+    Ok(())
 }
 
 fn ensure_regular_file_durable(path: &Path, parent: &Path) -> io::Result<()> {
@@ -716,37 +576,4 @@ fn ensure_regular_file_durable(path: &Path, parent: &Path) -> io::Result<()> {
         }
         Err(error) => Err(error),
     }
-}
-
-fn absolute_lexical(path: &Path) -> io::Result<PathBuf> {
-    if path.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "native store root must not be empty",
-        ));
-    }
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "native store path escapes filesystem root: {}",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    Ok(normalized)
 }

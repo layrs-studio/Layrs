@@ -1,10 +1,9 @@
 //! Bounded CFAPI prototype. This crate does not register anything at startup.
 //! Sources must provide immutable, verified bytes; native Worktree capture and
-//! CAS admission belong to the caller. See the provider plan for qualification.
+//! CAS admission belong to the caller.
 
 mod catalog;
 mod control;
-mod control_directory;
 mod evidence;
 mod range;
 mod registration;
@@ -15,13 +14,6 @@ mod windows;
 
 pub use catalog::{Cancellation, Catalog, CatalogEntry, SnapshotSource};
 pub use control::{ControlFileIdentity, ControlPublishFaults, NoControlPublishFaults};
-pub use control_directory::{
-    CONTROL_DIRECTORY_MAX_ENCODED_BYTES, CONTROL_DIRECTORY_MAX_FORMAT_BYTES,
-    CONTROL_DIRECTORY_MAX_PATH_UTF8_BYTES, CONTROL_DIRECTORY_STAGE_MAX_ENCODED_BYTES,
-    ControlDirectoryFailure, ControlDirectoryIdentity, ControlDirectoryPublishFaults,
-    ControlDirectoryPublishPoint, ControlDirectoryStageIdentity, NoControlDirectoryPublishFaults,
-    ObservedControlDirectory, ObservedControlDirectoryIdentity,
-};
 pub use evidence::{
     CaptureEvidence, Inspection, ListedFile, ListedPlaceholder, PlaceholderEvidence, Vouch,
     classify_placeholder,
@@ -30,13 +22,9 @@ pub use range::{HydrationRange, READ_BUFFER_SIZE, checked_range};
 pub use registration::Registration;
 #[cfg(windows)]
 pub use windows::{
-    CallbackFailure, CaptureFilter, ChangeSentinel, Checkpoint, ControlDirectoryGuard,
-    ControlRootPreflight, DEFAULT_WARM_BUDGET_BYTES, ExportCheckpoint, ExportParentGuard,
-    HydrationRequest, MAX_WARM_FILE_BYTES, ObservedAllocatedControlStage,
-    ObservedAllocatedControlStageIdentity, ObservedRootNamespace, OrdinaryRootGuard,
-    PopulationTimings, ProviderRootGuard, Session, TrustHook, capability,
-    discover_control_directory, observe_allocated_control_stage, observe_control_directory_stage,
-    publish_control_directory_recoverable, read_control_file, unregister_root,
+    CallbackFailure, CaptureFilter, ChangeSentinel, Checkpoint, DEFAULT_WARM_BUDGET_BYTES,
+    ExportCheckpoint, ExportParentGuard, HydrationRequest, MAX_WARM_FILE_BYTES, PopulationTimings,
+    Session, TrustHook, capability, read_control_file, unregister_root,
 };
 
 use std::fmt;
@@ -59,14 +47,6 @@ pub enum Error {
     },
     Cancelled,
     Busy,
-    ControlDirectory {
-        kind: ControlDirectoryFailure,
-        point: ControlDirectoryPublishPoint,
-        operation: &'static str,
-        root: std::path::PathBuf,
-        stage: std::path::PathBuf,
-        cause: Box<Error>,
-    },
     Windows {
         operation: &'static str,
         hresult: i32,
@@ -90,21 +70,6 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ControlDirectory {
-                kind,
-                point,
-                operation,
-                root,
-                stage,
-                cause,
-            } => {
-                write!(
-                    f,
-                    "control directory {kind:?} at {point:?}: {operation}; root={}, stage={}: {cause}",
-                    root.display(),
-                    stage.display()
-                )
-            }
             Self::Windows { operation, hresult } => {
                 write!(f, "{operation}: HRESULT 0x{:08X}", *hresult as u32)
             }
@@ -128,9 +93,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ExportRead { cause, .. }
-            | Self::ExportConsumer { cause, .. }
-            | Self::ControlDirectory { cause, .. } => Some(cause.as_ref()),
+            Self::ExportRead { cause, .. } | Self::ExportConsumer { cause, .. } => {
+                Some(cause.as_ref())
+            }
             Self::Io(error) => Some(error),
             _ => None,
         }

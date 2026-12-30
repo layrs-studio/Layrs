@@ -1,7 +1,8 @@
 # Native collaboration API v1
 
-Implementation in progress (T5/T6). This document defines the server-side contract;
-it is not evidence that every endpoint/UI is already delivered.
+This document defines the server-side contract; it is not evidence that every
+endpoint/UI is already delivered. See the
+[delivery registry](../design/redesign/03-delivery.md).
 
 Reviews use immutable canonical **Evidence** documents, referenced by rebuildable
 PostgreSQL projections. They do not introduce an undeclared variant into the closed
@@ -61,8 +62,6 @@ canonical native IDs; mutation idempotency keys must be 16–128 ASCII character
 - `/v3/spaces/:space/runs`: start exact-Step runs and submit bounded completion.
 - `/v3/spaces/:space/notifications`: app-local, ordered, deduplicated notifications
   with a per-Principal read watermark.
-
-Endpoint implementation and real integration proofs are tracked in journals T5/T6.
 
 `GET /runs/:run` returns runId, stepId, recipeObjectId, runnerPrincipalId,
 proofObjectId, outcome, expiresAt, completedAt, native product and evidence
@@ -163,8 +162,8 @@ created between pages are excluded, and the descending order cannot shift.
 Proposal versions and lifecycle remain current when each page is read; this is
 not a snapshot of historical review content. An epoch change returns409 and
 requires restarting. Cursors select a range and confer no authorization; every
-page rechecks membership and current policy. The previous `ListReviews` command
-returns the first page; `ListReviewsPage {cursor,limit}` exposes continuation.
+page rechecks membership and current policy. `ListReviewsPage {cursor,limit}`
+reads a page.
 
 `decisionState` on list and detail is
 `{state,approvals,blockingDecisions,requiredApprovals,stale,allowsIntegration:false}`.
@@ -347,7 +346,7 @@ The authenticated whoami response adds public actor_id alongside principal_id.
 
 `CloneCancellable` and `ReceiveCancellable` take a caller-generated `transferId`; `CancelTransfer` returns `cancelRequested`, `alreadyRequested`, `tooLate`, or `notFound`. The process registry is bounded to16 active entries, removed on scope exit and scoped to canonical server origin, canonical checkout root and a non-reversible session fingerprint. Cancellation is independent of the UI busy state. No bearer is stored in the registry.
 
-Cancellation and the start of local commit compete through one atomic state transition. An accepted cancellation leaves the View, Operation and checkout unchanged and removes private download spools; once commit starts, cancellation returns `tooLate`. Cancellable receive requires a clean checkout before and after HTTP and validates the original binding/Operation/View again; it never captures pending edits implicitly. No native writer capability or publication journal lock is held during download. Checks occur between bounded reads; an outstanding HTTP read has a30-second timeout, so cancellation is cooperative rather than immediate socket termination. Legacy receive retains its documented capture behavior. Publication and CLI Ctrl+C are outside this contract; a publication whose response was lost must retain its durable retry intent.
+Cancellation and the start of local commit compete through one atomic state transition. An accepted cancellation leaves the View, Operation and checkout unchanged and removes private download spools; once commit starts, cancellation returns `tooLate`. Cancellable receive requires a clean checkout before and after HTTP and validates the original binding/Operation/View again; it never captures pending edits implicitly. No native writer capability or publication journal lock is held during download. Checks occur between bounded reads; an outstanding HTTP read has a30-second timeout, so cancellation is cooperative rather than immediate socket termination. Legacy receive retains its documented capture behavior. Publication and CLI Ctrl+C are outside this contract; a publication whose response was lost must retain its durable retry intent. A client waits for a publication as long as the server says that its transaction is running. A cancellation in that time cannot stop the transaction: it returns `tooLate`, the wait ends, and the pending publication is kept for a retry.
 
 ## Publishing a rewritten history
 

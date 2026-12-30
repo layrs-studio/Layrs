@@ -3,91 +3,57 @@ use layrs_store_server::v3::{load_space_descriptor, read_canonical_object};
 use sqlx::Row;
 
 pub async fn closed_and_reopened(
-    app: &Router,
     base: &str,
-    author: &str,
-    other: &str,
+    author: &Api,
+    other: &Api,
     review: &Value,
     repository: &PgV3Repository,
 ) {
     let id = review["reviewId"].as_str().unwrap();
     let path = format!("{base}/reviews/{id}");
     let close = json!({"idempotencyKey":"review-lifecycle-close-01","version":1,"action":"close","body":"Withdraw this proposal temporarily","anchor":null,"replyTo":null});
-    assert_eq!(
-        call(
-            app,
-            "POST",
-            &format!("{path}/actions"),
-            other,
-            close.clone()
-        )
+    other
+        .post(&format!("{path}/actions"), close.clone())
         .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    let result = ok(
-        app,
-        "POST",
-        &format!("{path}/actions"),
-        author,
-        close.clone(),
-    )
-    .await;
+        .expect(StatusCode::FORBIDDEN);
+    let result = author
+        .post(&format!("{path}/actions"), close.clone())
+        .await
+        .ok();
     assert_eq!(
-        ok(app, "POST", &format!("{path}/actions"), author, close).await,
+        author.post(&format!("{path}/actions"), close).await.ok(),
         result
     );
-    assert_eq!(
-        ok(app, "GET", &path, author, Value::Null).await["lifecycle"],
-        "closed"
-    );
+    assert_eq!(author.get(&path).await.ok()["lifecycle"], "closed");
     for action in ["approve", "request_changes"] {
-        assert_eq!(call(app,"POST",&format!("{path}/actions"),other,json!({"idempotencyKey":format!("review-closed-{action}-01"),"version":1,"action":action,"body":"closed decision forbidden","anchor":null,"replyTo":null})).await.0, StatusCode::BAD_REQUEST);
+        other.post(&format!("{path}/actions"), json!({"idempotencyKey":format!("review-closed-{action}-01"),"version":1,"action":action,"body":"closed decision forbidden","anchor":null,"replyTo":null})).await.expect(StatusCode::BAD_REQUEST);
     }
-    assert_eq!(call(app,"POST",&format!("{path}/versions"),author,json!({"idempotencyKey":"review-closed-new-version","expectedVersion":1,"layerId":review["layerId"],"proposedStepId":review["proposedStepId"],"title":"must not update closed proposal","participants":[]})).await.0,StatusCode::BAD_REQUEST);
-    rebuild(app, &path, author, repository, id).await;
+    author.post(&format!("{path}/versions"), json!({"idempotencyKey":"review-closed-new-version","expectedVersion":1,"layerId":review["layerId"],"proposedStepId":review["proposedStepId"],"title":"must not update closed proposal","participants":[]})).await.expect(StatusCode::BAD_REQUEST);
+    rebuild(&path, author, repository, id).await;
     let reopen = json!({"idempotencyKey":"review-lifecycle-reopen-01","version":1,"action":"reopen","body":"Resume the same immutable proposal","anchor":null,"replyTo":null});
-    assert_eq!(
-        call(
-            app,
-            "POST",
-            &format!("{path}/actions"),
-            other,
-            reopen.clone()
-        )
+    other
+        .post(&format!("{path}/actions"), reopen.clone())
         .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    let result = ok(
-        app,
-        "POST",
-        &format!("{path}/actions"),
-        author,
-        reopen.clone(),
-    )
-    .await;
+        .expect(StatusCode::FORBIDDEN);
+    let result = author
+        .post(&format!("{path}/actions"), reopen.clone())
+        .await
+        .ok();
     assert_eq!(
-        ok(app, "POST", &format!("{path}/actions"), author, reopen).await,
+        author.post(&format!("{path}/actions"), reopen).await.ok(),
         result
     );
-    let detail = ok(app, "GET", &path, author, Value::Null).await;
+    let detail = author.get(&path).await.ok();
     assert_eq!(detail["lifecycle"], "open");
     assert_eq!(detail["versions"], json!([review]));
     assert_eq!(detail["actions"].as_array().unwrap().len(), 2);
-    rebuild(app, &path, author, repository, id).await;
+    rebuild(&path, author, repository, id).await;
 }
 
 /// Maintenance drill, not a new public API: authoritative ordered immutable
 /// events and their verified CAS documents suffice to recreate UI projections.
-pub async fn rebuild(
-    app: &Router,
-    path: &str,
-    token: &str,
-    repository: &PgV3Repository,
-    review: &str,
-) {
-    let before = ok(app, "GET", path, token, Value::Null).await;
+pub async fn rebuild(path: &str, api: &Api, repository: &PgV3Repository, review: &str) {
+    let before = api.get(path).await.ok();
     let space: SpaceId = serde_json::from_value(before["versions"][0]["spaceId"].clone()).unwrap();
     let mut latest = 0;
     let mut lifecycle = "open";
@@ -148,10 +114,7 @@ pub async fn rebuild(
     .execute(repository.pool())
     .await
     .unwrap();
-    assert_ne!(
-        ok(app, "GET", path, token, Value::Null).await["lifecycle"],
-        before["lifecycle"]
-    );
+    assert_ne!(api.get(path).await.ok()["lifecycle"], before["lifecycle"]);
     sqlx::query(
         "UPDATE layrs_collaboration.reviews SET lifecycle=$2,latest_version=$3 WHERE review_id=$1",
     )
@@ -162,7 +125,7 @@ pub async fn rebuild(
     .await
     .unwrap();
     assert_eq!(
-        ok(app, "GET", path, token, Value::Null).await,
+        api.get(path).await.ok(),
         before,
         "full detail and decision aggregate survive rebuild"
     );

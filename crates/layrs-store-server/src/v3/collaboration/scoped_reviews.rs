@@ -1,8 +1,9 @@
 //! Candidate-bound review access. Generic collaboration endpoints remain whole-Space only.
 use super::*;
+use crate::v3::path_patch_scope::ScopedIntegrationBinding;
+use crate::v3::transaction_plan::Checked;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use layrs_core::scm::RepoPath;
-use layrs_sync::v3::{Rejection, RejectionCode};
 use layrs_sync::v3::{
     ScopedIntegrationStatus, ScopedReview, ScopedReviewAction, ScopedReviewActionKind,
     ScopedReviewActionRequest, ScopedReviewDetail, ScopedReviewListQuery, ScopedReviewPage,
@@ -41,7 +42,9 @@ impl PgCollaborationStore {
         // Unlike `authority`, content-restricted principals pass: every scoped
         // operation then checks the candidate's exact paths.
         let authority = self.current_authority(space).await?;
-        require_allowed(self.decide(principal, &authority, action).await?)?;
+        self.repository
+            .require(&authority.check(principal, action))
+            .await?;
         Ok(authority)
     }
 
@@ -62,28 +65,15 @@ impl PgCollaborationStore {
         {
             return Err(V3StoreError::InvalidCapability);
         }
+        let action = if write {
+            V3Action::ScopedPathWrite
+        } else {
+            V3Action::ReadProjection
+        };
+        let base = (&candidate.base_step_id, &candidate.base_root_tree_id);
         for path in &candidate.changed_paths {
-            require_allowed(
-                self.repository
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action: if write {
-                            V3Action::ScopedPathWrite
-                        } else {
-                            V3Action::ReadProjection
-                        },
-                        target: AuthorizationTarget::ScopedPath {
-                            space_id: authority.space_id.clone(),
-                            base_step_id: candidate.base_step_id.clone(),
-                            root_tree_id: candidate.base_root_tree_id.clone(),
-                            repo_path: path.clone(),
-                        },
-                        policy_set_id: authority.policy_set_id.clone(),
-                        authorization_epoch: authority.authorization_epoch,
-                    })
-                    .await?,
-            )?;
+            let check = authority.check_path(principal, action, base, path);
+            self.repository.require(&check).await?;
         }
         Ok(())
     }
@@ -127,13 +117,7 @@ impl PgCollaborationStore {
     ) -> V3StoreResult<Option<String>> {
         self.repository
             .authorizer()
-            .read_visibility_fingerprint(&AuthorizationCheck {
-                principal: principal.clone(),
-                action,
-                target: AuthorizationTarget::Space(authority.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
+            .read_visibility_fingerprint(&authority.check(principal, action))
             .await
     }
 
@@ -153,10 +137,7 @@ impl PgCollaborationStore {
         let candidate = self
             .scoped_candidate(principal, &authority, &request.candidate_id, true)
             .await?;
-        if candidate.expected_view_id != authority.repository_view_id
-            || candidate.expected_policy_set_id != authority.policy_set_id
-            || candidate.expected_authorization_epoch != authority.authorization_epoch
-        {
+        if !candidate.is_current(&authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let review_id = key_id("scoped-review", principal, space, &request.idempotency_key);
@@ -167,9 +148,9 @@ impl PgCollaborationStore {
         let fingerprint = self
             .scoped_fingerprint(principal, &authority, V3Action::ScopedReviewWrite)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         if let Some(row) = sqlx::query("SELECT candidate_id,request_digest FROM layrs_collaboration.scoped_reviews WHERE review_id=$1 AND space_id=$2")
-            .bind(&review_id).bind(space.as_str()).fetch_optional(&mut *tx).await.map_err(pg_error)? {
+            .bind(&review_id).bind(space.as_str()).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("candidate_id") != request.candidate_id
                 || row.get::<String,_>("request_digest") != request_digest
             { return Err(types::invalid("idempotency_digest_mismatch")); }
@@ -177,10 +158,10 @@ impl PgCollaborationStore {
             sqlx::query("INSERT INTO layrs_collaboration.scoped_reviews(review_id,space_id,candidate_id,author_principal_id,request_digest,title,author_content_restricted,author_visibility_fingerprint) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
                 .bind(&review_id).bind(space.as_str()).bind(&request.candidate_id)
                 .bind(principal.principal_id.as_str()).bind(&request_digest).bind(&request.title)
-                .bind(restricted).bind(&fingerprint).execute(&mut *tx).await.map_err(pg_error)?;
+                .bind(restricted).bind(&fingerprint).execute(&mut *tx).await?;
         }
         let row = sqlx::query("SELECT title,lifecycle,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,author_content_restricted,author_visibility_fingerprint FROM layrs_collaboration.scoped_reviews WHERE review_id=$1")
-            .bind(&review_id).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(&review_id).fetch_one(&mut *tx).await?;
         let review = scoped_review_from(
             &review_id,
             &candidate,
@@ -190,7 +171,7 @@ impl PgCollaborationStore {
             &principal.principal_id,
             fingerprint.as_deref(),
         )?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(review)
     }
 
@@ -219,18 +200,15 @@ impl PgCollaborationStore {
             V3Action::ScopedReviewWrite
         };
         let authority = self.scoped_authority(principal, space, grant).await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let review = sqlx::query("SELECT candidate_id,author_principal_id,lifecycle FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
-            .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await.map_err(pg_error)?
+            .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await?
             .ok_or(V3StoreError::NotFound)?;
         let candidate_id: String = review.get("candidate_id");
         let candidate = self
             .scoped_candidate(principal, &authority, &candidate_id, false)
             .await?;
-        if candidate.expected_view_id != authority.repository_view_id
-            || candidate.expected_policy_set_id != authority.policy_set_id
-            || candidate.expected_authorization_epoch != authority.authorization_epoch
-        {
+        if !candidate.is_current(&authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let action_id = key_id(
@@ -241,7 +219,7 @@ impl PgCollaborationStore {
         );
         let request_digest = digest(&(review_id, &request))?;
         let existing = sqlx::query("SELECT action_id,review_id,actor_principal_id,action_kind,body,anchor_path,reply_to,request_digest,writer_content_restricted,writer_read_paths_jcs,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at FROM layrs_collaboration.scoped_review_actions WHERE action_id=$1")
-            .bind(&action_id).fetch_optional(&mut *tx).await.map_err(pg_error)?;
+            .bind(&action_id).fetch_optional(&mut *tx).await?;
         if let Some(row) = existing {
             if row.get::<String, _>("request_digest") != request_digest
                 || row.get::<String, _>("review_id") != review_id
@@ -280,7 +258,7 @@ impl PgCollaborationStore {
         }
         if let Some(reply) = &request.reply_to {
             let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.scoped_review_actions WHERE action_id=$1 AND review_id=$2)")
-                .bind(reply).bind(review_id).fetch_one(&mut *tx).await.map_err(pg_error)?;
+                .bind(reply).bind(review_id).fetch_one(&mut *tx).await?;
             if !exists {
                 return Err(types::invalid("reply_outside_review"));
             }
@@ -295,7 +273,7 @@ impl PgCollaborationStore {
             .bind(request.anchor_path.as_ref().map(RepoPath::as_str)).bind(&request.reply_to)
             .bind(&request_digest).bind(restricted).bind(&fingerprint).bind(jcs(&candidate.changed_paths)?)
             .bind(authority.policy_set_id.as_str()).bind(authority.authorization_epoch as i64)
-            .execute(&mut *tx).await.map_err(pg_error)?;
+            .execute(&mut *tx).await?;
         if matches!(
             request.action,
             ScopedReviewActionKind::Close | ScopedReviewActionKind::Reopen
@@ -310,13 +288,12 @@ impl PgCollaborationStore {
             })
             .bind(review_id)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         }
         let row = sqlx::query("SELECT action_id,review_id,actor_principal_id,action_kind,body,anchor_path,reply_to,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at FROM layrs_collaboration.scoped_review_actions WHERE action_id=$1")
-            .bind(&action_id).fetch_one(&mut *tx).await.map_err(pg_error)?;
+            .bind(&action_id).fetch_one(&mut *tx).await?;
         let action = action_from(&row, true)?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(action)
     }
 
@@ -351,15 +328,14 @@ impl PgCollaborationStore {
                 Ok(value)
             })
             .transpose()?;
-        let mut tx = self.locked(principal, &authority).await?;
         let anchor = if let Some(cursor) = &cursor {
             cursor.anchor.clone()
         } else {
             sqlx::query_scalar::<_,String>("SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
-                .fetch_one(&mut *tx).await.map_err(pg_error)?
+                .fetch_one(self.repository.pool()).await?
         };
         let rows = sqlx::query("SELECT r.review_id,r.candidate_id,r.author_principal_id,r.title,r.lifecycle,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,r.author_content_restricted,r.author_visibility_fingerprint FROM layrs_collaboration.scoped_reviews r WHERE r.space_id=$1 AND r.created_at <= $2::timestamptz ORDER BY r.created_at,r.review_id LIMIT 10001")
-            .bind(space.as_str()).bind(&anchor).fetch_all(&mut *tx).await.map_err(pg_error)?;
+            .bind(space.as_str()).bind(&anchor).fetch_all(self.repository.pool()).await?;
         if rows.len() > 10000 {
             return Err(V3StoreError::LimitExceeded {
                 resource: "scoped_reviews",
@@ -378,12 +354,12 @@ impl PgCollaborationStore {
             let Some(candidate) = load_candidate(&self.repository, space, &id).await? else {
                 continue;
             };
-            if self
+            match self
                 .scoped_paths(principal, &authority, &candidate, false)
                 .await
-                .is_err()
             {
-                continue;
+                Err(V3StoreError::InvalidCapability) => continue,
+                read => read?,
             }
             let author = parse(row.get("author_principal_id"))?;
             visible.push(scoped_review_from(
@@ -431,9 +407,9 @@ impl PgCollaborationStore {
         let authority = self
             .scoped_authority(principal, space, V3Action::ScopedReviewRead)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row = sqlx::query("SELECT review_id,candidate_id,author_principal_id,title,lifecycle,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,author_content_restricted,author_visibility_fingerprint FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
-            .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let candidate = self
             .scoped_candidate(
                 principal,
@@ -458,7 +434,7 @@ impl PgCollaborationStore {
             fingerprint.as_deref(),
         )?;
         let rows = sqlx::query("SELECT action_id,review_id,actor_principal_id,action_kind,body,anchor_path,reply_to,writer_content_restricted,writer_visibility_fingerprint,writer_read_paths_jcs,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at FROM layrs_collaboration.scoped_review_actions WHERE review_id=$1 ORDER BY sequence LIMIT 10001")
-            .bind(review_id).fetch_all(&mut *tx).await.map_err(pg_error)?;
+            .bind(review_id).fetch_all(&mut *tx).await?;
         if rows.len() > 10000 {
             return Err(V3StoreError::LimitExceeded {
                 resource: "scoped_review_actions",
@@ -501,9 +477,9 @@ impl PgCollaborationStore {
         let authority = self
             .scoped_authority(principal, space, V3Action::ScopedReviewRead)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let candidate_id: String = sqlx::query_scalar("SELECT candidate_id FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
-            .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await.map_err(pg_error)?.ok_or(V3StoreError::NotFound)?;
+            .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await?.ok_or(V3StoreError::NotFound)?;
         let candidate = self
             .scoped_candidate(principal, &authority, &candidate_id, false)
             .await?;
@@ -521,9 +497,9 @@ impl PgCollaborationStore {
         let authority = self
             .scoped_authority(principal, space, V3Action::ScopedReviewWrite)
             .await?;
-        let mut tx = self.locked(principal, &authority).await?;
+        let (_writer, mut tx) = self.locked(principal, &authority).await?;
         let row = sqlx::query("SELECT candidate_id,lifecycle FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND review_id=$2")
-            .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await.map_err(pg_error)?
+            .bind(space.as_str()).bind(review_id).fetch_optional(&mut *tx).await?
             .ok_or(V3StoreError::NotFound)?;
         if row.get::<String, _>("lifecycle") != "open" {
             return Err(types::invalid("scoped_review_not_open"));
@@ -536,10 +512,7 @@ impl PgCollaborationStore {
                 true,
             )
             .await?;
-        if candidate.expected_view_id != authority.repository_view_id
-            || candidate.expected_policy_set_id != authority.policy_set_id
-            || candidate.expected_authorization_epoch != authority.authorization_epoch
-        {
+        if !candidate.is_current(&authority) {
             return Err(V3StoreError::AuthorizationEpochChanged);
         }
         let status = scoped_status(self, &mut tx, &authority, &candidate, review_id).await?;
@@ -561,44 +534,40 @@ impl PgCollaborationStore {
 
     /// Called by the trusted candidate integration path under its Space lock.
     /// The candidate ID must come from that path's verified request binding.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enforce_scoped_candidate_gates(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         authority: &SpaceAuthority,
-        review_id: &str,
-        candidate_id: &str,
-        step: &layrs_core::scm::StepId,
-        layer: &layrs_core::scm::LayerId,
+        binding: &ScopedIntegrationBinding,
         locked_reviewers: &BTreeSet<String>,
-    ) -> V3StoreResult<Option<Rejection>> {
-        let reject = |reason: &str| {
-            Some(super::super::transaction_plan::reject(
-                RejectionCode::GateRejected,
-                reason,
-            ))
-        };
+    ) -> Checked {
+        let ScopedIntegrationBinding {
+            review_id,
+            candidate_id,
+            step_id,
+            layer_id,
+        } = binding;
         let Some(candidate) =
             load_candidate(&self.repository, &authority.space_id, candidate_id).await?
         else {
-            return Ok(reject("scoped candidate provenance missing"));
+            return Err(gates::closed("scoped candidate provenance missing"));
         };
-        if &candidate.candidate_step_id != step
-            || &candidate.layer_id != layer
-            || candidate.expected_view_id != authority.repository_view_id
-            || candidate.expected_policy_set_id != authority.policy_set_id
-            || candidate.expected_authorization_epoch != authority.authorization_epoch
+        if &candidate.candidate_step_id != step_id
+            || &candidate.layer_id != layer_id
+            || !candidate.is_current(authority)
         {
-            return Ok(reject("scoped candidate root, view or policy changed"));
+            return Err(gates::closed(
+                "scoped candidate root, view or policy changed",
+            ));
         }
         let row = sqlx::query("SELECT review_id,lifecycle FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND candidate_id=$2 AND review_id=$3")
             .bind(authority.space_id.as_str()).bind(candidate_id).bind(review_id)
-            .fetch_optional(&mut **tx).await.map_err(pg_error)?;
+            .fetch_optional(&mut **tx).await?;
         let Some(row) = row else {
-            return Ok(reject("scoped candidate requires review"));
+            return Err(gates::closed("scoped candidate requires review"));
         };
         if row.get::<String, _>("lifecycle") != "open" {
-            return Ok(reject("scoped review is not open"));
+            return Err(gates::closed("scoped review is not open"));
         }
         let status = scoped_status_with_locked(
             self,
@@ -610,14 +579,16 @@ impl PgCollaborationStore {
         )
         .await?;
         if status.state != "approved" {
-            return Ok(reject(
+            return Err(gates::closed(
                 "scoped review has insufficient current approvals or blocking decisions",
             ));
         }
         if status.proof_status != "passed" && status.proof_status != "not_required" {
-            return Ok(reject("missing current passing Proof for scoped candidate"));
+            return Err(gates::closed(
+                "missing current passing Proof for scoped candidate",
+            ));
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Record the exact transaction binding only after a successful candidate
@@ -627,10 +598,14 @@ impl PgCollaborationStore {
         tx: &mut Transaction<'_, Postgres>,
         principal: &PrincipalContext,
         authority: &SpaceAuthority,
-        review_id: &str,
-        candidate_id: &str,
+        binding: &ScopedIntegrationBinding,
         receipt: &layrs_sync::v3::SyncTransactionReceipt,
     ) -> V3StoreResult<()> {
+        let ScopedIntegrationBinding {
+            review_id,
+            candidate_id,
+            ..
+        } = binding;
         let candidate = load_candidate(&self.repository, &authority.space_id, candidate_id)
             .await?
             .ok_or(V3StoreError::NotFound)?;
@@ -652,16 +627,16 @@ impl PgCollaborationStore {
         }
         let found: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.scoped_reviews WHERE space_id=$1 AND candidate_id=$2 AND review_id=$3 AND lifecycle='open')")
             .bind(authority.space_id.as_str()).bind(candidate_id).bind(review_id)
-            .fetch_one(&mut **tx).await.map_err(pg_error)?;
+            .fetch_one(&mut **tx).await?;
         if !found {
             return Err(V3StoreError::InvalidCapability);
         }
         sqlx::query("INSERT INTO layrs_collaboration.scoped_review_integrations(review_id,space_id,candidate_id,transaction_id,integrated_by) VALUES($1,$2,$3,$4,$5)")
             .bind(review_id).bind(authority.space_id.as_str()).bind(candidate_id)
             .bind(receipt.transaction_id.as_str()).bind(principal.principal_id.as_str())
-            .execute(&mut **tx).await.map_err(pg_error)?;
+            .execute(&mut **tx).await?;
         sqlx::query("UPDATE layrs_collaboration.scoped_reviews SET lifecycle='integrated' WHERE review_id=$1 AND lifecycle='open'")
-            .bind(review_id).execute(&mut **tx).await.map_err(pg_error)?;
+            .bind(review_id).execute(&mut **tx).await?;
         Ok(())
     }
 }
@@ -756,7 +731,7 @@ async fn scoped_status_with_locked(
     locked_reviewers: Option<&BTreeSet<String>>,
 ) -> V3StoreResult<ScopedIntegrationStatus> {
     let raw: Option<String> = sqlx::query_scalar("SELECT canonical_document_jcs FROM layrs_collaboration.layer_protections WHERE space_id=$1 AND layer_id=$2")
-        .bind(authority.space_id.as_str()).bind(candidate.layer_id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+        .bind(authority.space_id.as_str()).bind(candidate.layer_id.as_str()).fetch_optional(&mut **tx).await?;
     let protection: Option<LayerProtection> = raw
         .map(|value| serde_json::from_str(&value).map_err(bad))
         .transpose()?;
@@ -765,9 +740,9 @@ async fn scoped_status_with_locked(
         .map_or(1, |p| p.minimum_approvals.max(1));
     let allow_self = protection.as_ref().is_some_and(|p| p.allow_self_approval);
     let review_author: String = sqlx::query_scalar("SELECT author_principal_id FROM layrs_collaboration.scoped_reviews WHERE review_id=$1 AND space_id=$2")
-        .bind(review_id).bind(authority.space_id.as_str()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        .bind(review_id).bind(authority.space_id.as_str()).fetch_one(&mut **tx).await?;
     let decisions = sqlx::query("SELECT DISTINCT ON (a.actor_principal_id) a.actor_principal_id,a.action_kind,p.actor_id,p.deployment_id,p.subject_digest FROM layrs_collaboration.scoped_review_actions a JOIN principals p ON p.principal_id=a.actor_principal_id JOIN spaces s ON s.space_id=$2 JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.principal_id=p.principal_id WHERE a.review_id=$1 AND a.action_kind IN ('approve','request_changes') AND p.status='active' AND p.principal_kind IN ('account','bootstrap_admin') AND m.state='active' ORDER BY a.actor_principal_id,a.sequence DESC LIMIT 257")
-        .bind(review_id).bind(authority.space_id.as_str()).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .bind(review_id).bind(authority.space_id.as_str()).fetch_all(&mut **tx).await?;
     if decisions.len() > 256 {
         return Err(V3StoreError::LimitExceeded {
             resource: "scoped_review_decisions",
@@ -810,10 +785,8 @@ async fn scoped_status_with_locked(
         }
     }
     let integrated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.scoped_review_integrations WHERE review_id=$1 AND space_id=$2 AND candidate_id=$3)")
-        .bind(review_id).bind(authority.space_id.as_str()).bind(&candidate.candidate_id).fetch_one(&mut **tx).await.map_err(pg_error)?;
-    let stale = candidate.expected_view_id != authority.repository_view_id
-        || candidate.expected_policy_set_id != authority.policy_set_id
-        || candidate.expected_authorization_epoch != authority.authorization_epoch;
+        .bind(review_id).bind(authority.space_id.as_str()).bind(&candidate.candidate_id).fetch_one(&mut **tx).await?;
+    let stale = !candidate.is_current(authority);
     let proof_status = if let Some(protection) = &protection {
         if let Some(recipe) = &protection.recipe_object_id {
             if scoped_proof_passed(
@@ -872,7 +845,7 @@ async fn scoped_proof_passed(
         .bind(authority.space_id.as_str()).bind(candidate.candidate_step_id.as_str())
         .bind(recipe.as_str()).bind(authority.policy_set_id.as_str())
         .bind(authority.authorization_epoch as i64).bind(protection.maximum_proof_age_seconds as i64)
-        .fetch_all(&mut **tx).await.map_err(pg_error)?;
+        .fetch_all(&mut **tx).await?;
     if runs.len() > 256 {
         return Err(V3StoreError::LimitExceeded {
             resource: "scoped_proof_producers",

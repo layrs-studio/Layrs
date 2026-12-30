@@ -1,4 +1,4 @@
-use super::canonical::{canonical_json, domain_hash, domain_separated_bytes};
+use super::canonical::{canonical_json, domain_hash};
 use super::error::{Result, ScmError};
 use super::ids::*;
 use super::serde_support::deserialize_present_nullable;
@@ -181,12 +181,6 @@ impl Space {
     pub fn name(&self) -> &str {
         &self.name
     }
-    pub fn created_at(&self) -> &Timestamp {
-        &self.created_at
-    }
-    pub fn metadata(&self) -> &Metadata {
-        &self.metadata
-    }
 }
 
 #[derive(Deserialize)]
@@ -249,12 +243,6 @@ impl LayerSettings {
             automatic_capture,
             automatic_capture_idle_ms,
         })
-    }
-    pub fn automatic_capture(&self) -> bool {
-        self.automatic_capture
-    }
-    pub fn automatic_capture_idle_ms(&self) -> u64 {
-        self.automatic_capture_idle_ms
     }
 }
 
@@ -341,11 +329,9 @@ impl Layer {
     pub fn parent_layer_ids(&self) -> &[LayerId] {
         &self.parent_layer_ids
     }
-    pub fn settings(&self) -> &LayerSettings {
-        &self.settings
-    }
-    pub fn created_at(&self) -> &Timestamp {
-        &self.created_at
+    /// Whether it is a Layer that a project starts from.
+    pub fn is_root_base(&self) -> bool {
+        self.kind == LayerKind::Base && self.parent_layer_ids.is_empty()
     }
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
@@ -571,24 +557,12 @@ impl RepositoryView {
     pub fn release_ids(&self) -> &[ReleaseId] {
         &self.release_ids
     }
+    pub fn worktree(&self, id: &WorktreeId) -> Option<&WorktreeViewState> {
+        let mut worktrees = self.worktrees.iter();
+        worktrees.find(|state| state.worktree_id() == id)
+    }
     pub fn worktrees(&self) -> &[WorktreeViewState] {
         &self.worktrees
-    }
-    pub fn canonical_payload(&self) -> Result<Vec<u8>> {
-        canonical_json(&RepositoryViewPayload {
-            schema_version: "layrs.repository-view.v1",
-            space_id: &self.space_id,
-            layer_heads: &self.layer_heads,
-            marker_ids: &self.marker_ids,
-            release_ids: &self.release_ids,
-            worktrees: &self.worktrees,
-        })
-    }
-    pub fn identity_bytes(&self) -> Result<Vec<u8>> {
-        Ok(domain_separated_bytes(
-            "layrs-repository-view-v1",
-            &self.canonical_payload()?,
-        ))
     }
 }
 

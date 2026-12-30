@@ -4,7 +4,7 @@ import { gzipSync } from "node:zlib";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readDistributionBytes, readDistribution, extractDistribution, sha256, validateUpgradePair } from "./native-upgrade-input.mjs";
+import { localStore, readDistributionBytes, readDistribution, extractDistribution, sha256, validateUpgradePair } from "./native-upgrade-input.mjs";
 
 function header(name, bytes, type = "0", link = "", declaredSize = bytes.length) {
   const h = Buffer.alloc(512); h.write(name); h.write("0000700\0", 100);
@@ -14,7 +14,7 @@ function header(name, bytes, type = "0", link = "", declaredSize = bytes.length)
   return Buffer.concat([h, bytes, Buffer.alloc((512 - bytes.length % 512) % 512)]);
 }
 function archive(extra = [], mutate = (m) => m, text = "old") {
-  const cli = Buffer.from(text), manifest = mutate({ schema: "layrs.native-distribution.v1", protocol: "V3", localStore: "native-format-2", target: "x86_64-unknown-linux-gnu", profile: "release", source: { treeSha256: sha256(cli) }, files: [{ path: "layrs", bytes: cli.length, sha256: sha256(cli) }] });
+  const cli = Buffer.from(text), manifest = mutate({ schema: "layrs.native-distribution.v1", protocol: "V3", localStore, target: "x86_64-unknown-linux-gnu", profile: "release", source: { treeSha256: sha256(cli) }, files: [{ path: "layrs", bytes: cli.length, sha256: sha256(cli) }] });
   return gzipSync(Buffer.concat([header("pkg/", Buffer.alloc(0), "5"), header("pkg/layrs", cli), header("pkg/manifest.json", Buffer.from(JSON.stringify(manifest))), ...extra, Buffer.alloc(1024)]));
 }
 const read = (bytes) => readDistributionBytes(bytes, sha256(bytes));
@@ -41,6 +41,11 @@ test("traversal, absolute paths, links, devices, PAX overrides and duplicates fa
   for (const [name, type, link] of [["../escape", "0", ""], ["/absolute", "0", ""], ["pkg/../escape", "0", ""], ["pkg/C:escape", "0", ""], ["pkg/CON", "0", ""], ["pkg/link", "2", "../../user"], ["pkg/link", "1", "pkg/layrs"], ["pkg/device", "3", ""], ["pkg/pax", "x", ""], ["pkg/LAYRS", "0", ""], ["other/file", "0", ""]]) {
     assert.throws(() => read(archive([header(name, Buffer.alloc(0), type, link)])), name);
   }
+});
+test("archives name the format of the Store in this source, and another one is refused", () => {
+  const source = readFileSync(new URL("../crates/layrs-store-local/src/scm_v1/format.rs", import.meta.url), "utf8");
+  assert.equal(localStore, `native-format-${/pub const FORMAT_VERSION: u32 = (\d+);/.exec(source)[1]}`);
+  assert.throws(() => read(archive([], (m) => ({ ...m, localStore: "native-format-2" }))));
 });
 test("manifest hashes, inventory, format, platform and identical builds fail closed", () => {
   assert.throws(() => read(archive([], (m) => ({ ...m, localStore: "native-format-999" }))));

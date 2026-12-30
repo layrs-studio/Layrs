@@ -200,6 +200,10 @@ struct BatchPayload<'a> {
 /// available without repository state. Existence, graph closure, admission,
 /// and CAS preconditions remain the backend's responsibility inside the same
 /// atomic transaction as publication.
+///
+/// A batch is checked and digested once, by `new`, its only constructor: the
+/// fields are private, no method changes them, and there is no `Deserialize`.
+/// A backend relies on it; keep it so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteBatch {
     transaction_id: TransactionId,
@@ -226,19 +230,19 @@ impl WriteBatch {
             return Err(StoreError::EmptyBatch);
         }
 
-        canonical_objects.sort_by_key(|value| {
+        canonical_objects.sort_by_cached_key(|value| {
             let id = value.object_id();
             (id.kind(), id.as_str().to_owned())
         });
-        entity_records.sort_by_key(|value| (value.kind(), value.id_str().to_owned()));
-        admissions.sort_by_key(|value| {
+        entity_records.sort_by_cached_key(|value| (value.kind(), value.id_str().to_owned()));
+        admissions.sort_by_cached_key(|value| {
             (
                 value.space_id().as_str().to_owned(),
                 value.object_id().kind(),
                 value.object_id().as_str().to_owned(),
             )
         });
-        mutations.sort_by_key(StoreMutation::target_key);
+        mutations.sort_by_cached_key(StoreMutation::target_key);
         let request_digest =
             checked_digest(&canonical_objects, &entity_records, &admissions, &mutations)?;
 
@@ -250,32 +254,6 @@ impl WriteBatch {
             admissions,
             mutations,
         })
-    }
-
-    /// Whether this batch is exactly what `new` builds from its own
-    /// collections: each in canonical order without duplicates, Operation
-    /// publications coupled, and its digest theirs. Checked in place, without
-    /// copying the objects (a backend's preflight).
-    pub fn verify(&self) -> Result<()> {
-        if self.canonical_objects.is_empty()
-            && self.entity_records.is_empty()
-            && self.admissions.is_empty()
-            && self.mutations.is_empty()
-        {
-            return Err(StoreError::EmptyBatch);
-        }
-        let digest = checked_digest(
-            &self.canonical_objects,
-            &self.entity_records,
-            &self.admissions,
-            &self.mutations,
-        )?;
-        if digest != self.request_digest {
-            return Err(StoreError::Corruption {
-                message: "WriteBatch digest changed after construction".into(),
-            });
-        }
-        Ok(())
     }
 
     pub fn transaction_id(&self) -> &TransactionId {
@@ -303,71 +281,45 @@ impl WriteBatch {
     }
 }
 
-/// The checks `WriteBatch::new` makes of its sorted collections (each
-/// strictly in canonical order: an equal neighbour is a duplicate), then
-/// their digest.
+/// The checks `WriteBatch::new` makes of its collections, in canonical order
+/// (an equal neighbour is a duplicate), then their digest.
 fn checked_digest(
     canonical_objects: &[CanonicalObject],
     entity_records: &[EntityRecord],
     admissions: &[SpaceObjectAdmission],
     mutations: &[StoreMutation],
 ) -> Result<RequestDigest> {
-    use std::cmp::Ordering;
-    let out_of_order = || StoreError::Corruption {
-        message: "WriteBatch collections are not in canonical order".into(),
-    };
     for pair in canonical_objects.windows(2) {
-        let first = pair[0].object_id();
-        let second = pair[1].object_id();
-        match (first.kind(), first.as_str()).cmp(&(second.kind(), second.as_str())) {
-            Ordering::Less => {}
-            Ordering::Equal => {
-                return Err(StoreError::DuplicateObject {
-                    kind: first.kind(),
-                    id: first.to_string(),
-                });
-            }
-            Ordering::Greater => return Err(out_of_order()),
+        let id = pair[0].object_id();
+        if id == pair[1].object_id() {
+            return Err(StoreError::DuplicateObject {
+                kind: id.kind(),
+                id: id.to_string(),
+            });
         }
     }
     for pair in entity_records.windows(2) {
-        match (pair[0].kind(), pair[0].id_str()).cmp(&(pair[1].kind(), pair[1].id_str())) {
-            Ordering::Less => {}
-            Ordering::Equal => {
-                return Err(StoreError::DuplicateEntity {
-                    kind: pair[0].kind(),
-                    id: pair[0].id_str().to_owned(),
-                });
-            }
-            Ordering::Greater => return Err(out_of_order()),
+        let (kind, id) = (pair[0].kind(), pair[0].id_str());
+        if (kind, id) == (pair[1].kind(), pair[1].id_str()) {
+            return Err(StoreError::DuplicateEntity {
+                kind,
+                id: id.to_owned(),
+            });
         }
     }
-    let admission_key = |value: &SpaceObjectAdmission| {
-        let object = value.object_id();
-        (
-            value.space_id().as_str().to_owned(),
-            object.kind(),
-            object.as_str().to_owned(),
-        )
-    };
     for pair in admissions.windows(2) {
-        match admission_key(&pair[0]).cmp(&admission_key(&pair[1])) {
-            Ordering::Less => {}
-            Ordering::Equal => {
-                return Err(StoreError::DuplicateAdmission {
-                    space_id: pair[0].space_id().to_string(),
-                    object_id: pair[0].object_id().to_string(),
-                });
-            }
-            Ordering::Greater => return Err(out_of_order()),
+        let (space_id, object_id) = (pair[0].space_id(), pair[0].object_id());
+        if (space_id, object_id) == (pair[1].space_id(), pair[1].object_id()) {
+            return Err(StoreError::DuplicateAdmission {
+                space_id: space_id.to_string(),
+                object_id: object_id.to_string(),
+            });
         }
     }
     for pair in mutations.windows(2) {
         let target = pair[1].target_key();
-        match pair[0].target_key().cmp(&target) {
-            Ordering::Less => {}
-            Ordering::Equal => return Err(StoreError::DuplicateMutableTarget { target }),
-            Ordering::Greater => return Err(out_of_order()),
+        if pair[0].target_key() == target {
+            return Err(StoreError::DuplicateMutableTarget { target });
         }
     }
 
@@ -385,17 +337,33 @@ fn checked_digest(
 
 /// `canonical_json(payload)`, byte for byte (keys in UTF-16 order:
 /// admissions, canonicalObjects, entityRecords, mutations, schemaVersion),
-/// each Tree written by its own canonical encoder instead of through a JSON
-/// value per entry: a capture of a folder of 10,000 files carries a Tree of
-/// that many entries (`batch_json_matches_the_general_encoder`).
+/// each Tree and FileManifest written by its own canonical encoder, and the
+/// admissions here, instead of through a JSON value per entry: a capture of
+/// 10,000 files carries that many of each
+/// (`batch_json_matches_the_general_encoder`).
 fn batch_canonical_json(payload: &BatchPayload<'_>) -> Result<Vec<u8>> {
     let serialization = |error: layrs_core::scm::ScmError| StoreError::Serialization {
         message: error.to_string(),
     };
     let mut out = Vec::new();
-    out.extend_from_slice(b"{\"admissions\":");
-    out.extend(canonical_json(&payload.admissions).map_err(serialization)?);
-    out.extend_from_slice(b",\"canonicalObjects\":[");
+    out.extend_from_slice(b"{\"admissions\":[");
+    for (index, admission) in payload.admissions.iter().enumerate() {
+        let object = admission.object_id();
+        let mut string = |before: &[u8], value: &str| {
+            out.extend_from_slice(before);
+            serde_json::to_writer(&mut out, value).map_err(|error| serialization(error.into()))
+        };
+        let open: &[u8] = if index == 0 {
+            b"{\"objectId\":{\"id\":"
+        } else {
+            b",{\"objectId\":{\"id\":"
+        };
+        string(open, object.as_str())?;
+        string(b",\"kind\":", &object.kind().to_string())?;
+        string(b"},\"spaceId\":", admission.space_id().as_str())?;
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"],\"canonicalObjects\":[");
     for (index, object) in payload.canonical_objects.iter().enumerate() {
         if index != 0 {
             out.push(b',');
@@ -404,6 +372,11 @@ fn batch_canonical_json(payload: &BatchPayload<'_>) -> Result<Vec<u8>> {
             CanonicalObject::Tree(tree) => {
                 out.extend_from_slice(b"{\"kind\":\"tree\",\"value\":");
                 out.extend(tree.canonical_json().map_err(serialization)?);
+                out.push(b'}');
+            }
+            CanonicalObject::FileManifest(manifest) => {
+                out.extend_from_slice(b"{\"kind\":\"file_manifest\",\"value\":");
+                out.extend(manifest.canonical_json().map_err(serialization)?);
                 out.push(b'}');
             }
             other => out.extend(canonical_json(other).map_err(serialization)?),
@@ -584,7 +557,8 @@ fn validate_operation_head_transition(
 mod tests {
     use super::*;
     use layrs_core::scm::{
-        FileId, RepoPathComponent, Symlink, Tree, TreeEntry, TreeEntryTarget, TreeId,
+        Chunk, ChunkingDescriptor, FileId, FileManifest, RepoPathComponent, Symlink, Tree,
+        TreeEntry, TreeEntryTarget, TreeId,
     };
 
     fn id(seed: &str) -> String {
@@ -619,12 +593,24 @@ mod tests {
             CanonicalObject::Symlink(Symlink::new("target \"quoted\"").unwrap()),
             tree("two"),
             CanonicalObject::Tree(Tree::new(Vec::new()).unwrap()),
+            CanonicalObject::FileManifest(
+                FileManifest::from_chunks(
+                    ChunkingDescriptor::deterministic_fixed(1024 * 1024).unwrap(),
+                    &[Chunk::new(b"content".to_vec()).unwrap()],
+                )
+                .unwrap(),
+            ),
         ];
+        let space = SpaceId::parse("space:01-batch.json").unwrap();
+        let admissions: Vec<_> = objects
+            .iter()
+            .map(|object| SpaceObjectAdmission::new(space.clone(), object.object_id()))
+            .collect();
         let payload = BatchPayload {
             schema_version: "layrs.store-write-batch.v1",
             canonical_objects: &objects,
             entity_records: &[],
-            admissions: &[],
+            admissions: &admissions,
             mutations: &[],
         };
         assert_eq!(
@@ -633,6 +619,7 @@ mod tests {
         );
         let empty = BatchPayload {
             canonical_objects: &[],
+            admissions: &[],
             ..payload
         };
         assert_eq!(

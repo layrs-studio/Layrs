@@ -1,72 +1,14 @@
 //! Process boundaries exercise validated secondary discovery and the shared Store.
+mod command;
+
+use command::*;
 use layrs_client_core::native_scm::{
     NativeWorkspace, WorkspaceAction, WorktreeCreationFaults, execute_workspace,
 };
 use layrs_store_local::scm_v1::materialize::{MaterializationFaults, MaterializationPoint};
 use serde_json::{Value, json};
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, io, process::Command};
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        // Parallel tests may read the same clock tick: a counter keeps each
-        // fixture's folder its own.
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "layrs-cli-worktrees-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        Self(root)
-    }
-    fn directory(&self, name: &str) -> PathBuf {
-        let root = self.0.join(name);
-        fs::create_dir(&root).unwrap();
-        root
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
-fn text(path: &Path) -> &str {
-    path.to_str().unwrap()
-}
-fn run(root: &Path, args: &[&str], success: bool) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(root)
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        result.status.success(),
-        success,
-        "{args:?}: {} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let envelope: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(envelope["ok"], success);
-    if success {
-        envelope["data"].clone()
-    } else {
-        envelope
-    }
-}
 fn own_state(status: &Value) -> &Value {
     status["state"]["view"]["worktrees"]
         .as_array()
@@ -78,7 +20,7 @@ fn own_state(status: &Value) -> &Value {
 
 #[test]
 fn secondary_commands_share_store_and_keep_independent_checkout_and_history() {
-    let f = Fixture::new();
+    let f = TempDir::new("cli-worktrees");
     let primary = f.directory("primary");
     let secondary = f.directory("secondary");
     fs::write(primary.join("shared.txt"), b"original").unwrap();
@@ -156,7 +98,7 @@ fn secondary_commands_share_store_and_keep_independent_checkout_and_history() {
 
 #[test]
 fn exact_layer_ids_from_another_private_view_work_in_cli_and_desktop() {
-    let f = Fixture::new();
+    let f = TempDir::new("cli-worktrees");
     let primary_root = f.directory("primary");
     let secondary_root = f.directory("secondary");
     let primary = NativeWorkspace::initialize(&primary_root, "Worktrees").unwrap();
@@ -237,7 +179,7 @@ fn exact_layer_ids_from_another_private_view_work_in_cli_and_desktop() {
 
 #[test]
 fn create_rejects_bad_selectors_flags_and_targets_without_registering_worktrees() {
-    let f = Fixture::new();
+    let f = TempDir::new("cli-worktrees");
     let primary = f.directory("primary");
     let target = f.directory("target");
     run(&primary, &["init", "Worktrees"], true);
@@ -295,7 +237,7 @@ fn create_rejects_bad_selectors_flags_and_targets_without_registering_worktrees(
 
 #[test]
 fn copied_and_malformed_locators_are_errors_and_desktop_uses_the_same_contract() {
-    let f = Fixture::new();
+    let f = TempDir::new("cli-worktrees");
     let primary = f.directory("primary");
     let secondary = f.directory("secondary");
     let copied = f.directory("copied");
@@ -339,7 +281,7 @@ impl WorktreeCreationFaults for StopBeforeLocatorPublication {
 
 #[test]
 fn nested_resume_discovers_staged_reservation_and_preserves_its_exact_base() {
-    let f = Fixture::new();
+    let f = TempDir::new("cli-worktrees");
     let primary = f.directory("primary");
     let secondary = f.directory("secondary");
     fs::write(primary.join("shared.txt"), b"base bytes").unwrap();
@@ -399,7 +341,7 @@ impl WorktreeCreationFaults for StopAfterLocator {
 
 #[test]
 fn resume_registers_durable_intent_even_when_ordinary_open_fails() {
-    let f = Fixture::new();
+    let f = TempDir::new("cli-worktrees");
     let primary = f.directory("primary");
     fs::write(primary.join("shared.txt"), b"base bytes").unwrap();
     run(&primary, &["init", "Worktrees"], true);
@@ -462,7 +404,7 @@ impl MaterializationFaults for Stop {
 
 #[test]
 fn interrupted_secondary_creation_recovers_and_resumes_through_cli() {
-    let f = Fixture::new();
+    let f = TempDir::new("cli-worktrees");
     let primary = f.directory("primary");
     let secondary = f.directory("secondary");
     fs::write(primary.join("shared.txt"), b"base bytes").unwrap();

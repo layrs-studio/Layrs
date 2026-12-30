@@ -6,6 +6,7 @@ import { Checkbox, SelectField, TextAreaField, TextField } from "../components/F
 import { useToast } from "../components/Toast";
 import { when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
+import { PanelError } from "./PanelError";
 import { personName, type LayerRef, type Person, type Protection, type TeamTransport } from "./types";
 import type { Directory } from "./useDirectory";
 import { useTask } from "./useTask";
@@ -37,7 +38,7 @@ function fromProtection(value: Protection | null): Form {
 }
 
 /**
- * P17 · Protections: integration policy of one Layer (approvals, conflicts)
+ * Protections: integration policy of one Layer (approvals, conflicts)
  * and its automatic validation requirement. The server stores the recipe by
  * reference only, so keeping CI while changing anything requires the exact
  * recipe again; the form says so rather than silently dropping it.
@@ -77,15 +78,19 @@ export function ProtectionsPanel({
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
-  useEffect(() => {
-    if (!layerId) return;
-    void task.run("load", async (live) => {
+  const load = () =>
+    task.run("load", async (live) => {
       const value = await administration<Protection | null>({ action: "protection", layer: layerId });
       if (!live()) return;
       setCurrent(value);
       setForm(fromProtection(value));
       setLoadedFor(layerId);
     }, "La protection n’a pas pu être lue.");
+  useEffect(() => {
+    if (!layerId) return;
+    // The Layer shown before may still be read: its answer is no longer wanted.
+    task.invalidate();
+    void load();
   }, [layerId, scope]);
 
   const services: Person[] = useMemo(
@@ -178,9 +183,9 @@ export function ProtectionsPanel({
           </option>
         ))}
       </SelectField>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
-      {task.pending === "load" && loadedFor !== layerId ? (
-        <Loading label="Lecture de la protection…" />
+      <PanelError error={task.error} onRetry={loadedFor !== layerId && load} />
+      {loadedFor !== layerId ? (
+        !task.error && <Loading label="Lecture de la protection…" />
       ) : (
         <>
           <Card className="settings-card">

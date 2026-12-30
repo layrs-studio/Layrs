@@ -1,11 +1,15 @@
-use super::{references::base_step, NativeClientError, NativeWorkspace, Result};
+use super::{
+    references::{admitted_step, base_step},
+    tree_projection::TreeProjector,
+    NativeClientError, NativeWorkspace, Result,
+};
 use layrs_core::scm::StepId;
 pub use layrs_core::scm::{NativeDiffLine, NativeFileChange};
 use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::{
     checkout::{
-        CheckoutContent, CheckoutEntry, CheckoutLimits, CheckoutProjectionContent,
-        CheckoutProjectionEntry, CheckoutReader,
+        CheckoutContent, CheckoutEntry, CheckoutProjectionContent, CheckoutProjectionEntry,
+        CheckoutReader,
     },
     NativeScmReader,
 };
@@ -26,6 +30,27 @@ pub struct StatusReport {
     pub state: super::WorkspaceState,
 }
 
+/// A folder observed different from its base, not described yet: the entries
+/// that differ.
+pub(super) struct ChangedFolder {
+    base: super::CaptureBase,
+    step: StepId,
+    checkout: CheckoutReader,
+    before: Vec<CheckoutProjectionEntry>,
+    after: Vec<CheckoutProjectionEntry>,
+}
+
+impl ChangedFolder {
+    /// What decides the whole description, without reading any content: the
+    /// changed files by content id, and whether their text is included.
+    pub(super) fn summary(&self) -> (Vec<NativeFileChange>, bool) {
+        (
+            diff_projection_entries(&self.before, &self.after),
+            text_is_shown(&self.before, &self.after),
+        )
+    }
+}
+
 impl NativeWorkspace {
     pub fn working_diff(&self) -> Result<Vec<NativeFileChange>> {
         self.working_diff_with(true)
@@ -33,24 +58,24 @@ impl NativeWorkspace {
 
     /// `trust_index: false` reads every file (ADR 0025 `--full`).
     pub fn working_diff_with(&self, trust_index: bool) -> Result<Vec<NativeFileChange>> {
-        Ok(self.working_changes(trust_index, true)?.unwrap_or_default())
+        match self.changed_folder(trust_index)? {
+            Some(folder) => self.describe_changes(&folder),
+            None => Ok(vec![]),
+        }
     }
 
     /// Whether the folder differs from its base, from the projection
     /// comparison alone (no diff text, no extra content read).
-    pub(super) fn working_tree_changed(&self, trust_index: bool) -> Result<bool> {
-        Ok(self
-            .working_changes(trust_index, false)?
-            .is_none_or(|changes| !changes.is_empty()))
+    pub(super) fn working_tree_changed(&self) -> Result<bool> {
+        Ok(self.changed_folder(true)?.is_some())
     }
 
     /// Everything `layrs status` reports, reading the Store in one session
     /// before the folder scan: whether a repair is pending, else whether the
-    /// folder changed, and the Workspace state. An observation as of that
-    /// session (council s7, Q3): the base is not read again after the scan,
-    /// as git status does not; a status racing a merge may report what the
-    /// merge was writing. Nothing may act on it: every write checks its own
-    /// base, and `is_dirty` still rechecks.
+    /// folder changed, and the Workspace state. Like git, it does not read the
+    /// base again after the scan, so a status racing a merge may report what
+    /// the merge was writing. Nothing may act on it: every write checks its
+    /// own base, and so does `is_dirty`.
     pub fn status_report(&self, trust_index: bool) -> Result<StatusReport> {
         let store = self.open_store()?;
         let state = self.state_with(&store)?;
@@ -81,8 +106,7 @@ impl NativeWorkspace {
                         state,
                     });
                 }
-                // The status view (council s20): bound to the base Step, or
-                // to its root Tree when the Step was not recorded.
+                // A view without a Step is bound to its root Tree.
                 let step = base_step(&state)?;
                 let bound = match view.step() {
                     Some(bound) => bound == step.as_str(),
@@ -157,31 +181,20 @@ impl NativeWorkspace {
         let indexed = self.resolved_change_index(&store, trust_index, &step, &before, index)?;
         drop(store);
         drop(span);
-        let changes = self.working_changes_from(
-            trust_index,
-            false,
-            base,
-            &state,
-            before,
-            indexed,
-            Recheck::No,
-        )?;
+        let changed =
+            self.changed_folder_from(trust_index, base, &state, before, indexed, Recheck::No)?;
         Ok(StatusReport {
             needs_repair: false,
-            dirty: Some(changes.is_none_or(|changes| !changes.is_empty())),
+            dirty: Some(changed.is_some()),
             state,
         })
     }
 
-    /// `None` when the folder changed and `details` was not requested.
-    fn working_changes(
-        &self,
-        trust_index: bool,
-        details: bool,
-    ) -> Result<Option<Vec<NativeFileChange>>> {
+    /// The folder compared with its base; `None` when they are equal.
+    pub(super) fn changed_folder(&self, trust_index: bool) -> Result<Option<ChangedFolder>> {
         let span = layrs_store_local::perf::span("dirty.base_state");
         let (base, state, before, indexed) = {
-            let store = self.open_store()?;
+            let store = self.session_store()?;
             let base = self
                 .client()
                 .capture_base_with(&store, self.worktree_id())?;
@@ -197,15 +210,9 @@ impl NativeWorkspace {
             (base, state, before, indexed)
         };
         drop(span);
-        self.working_changes_from(
-            trust_index,
-            details,
-            base,
-            &state,
-            before,
-            indexed,
-            Recheck::Base,
-        )
+        // No Store lock is held while the folder is read.
+        self.release_session();
+        self.changed_folder_from(trust_index, base, &state, before, indexed, Recheck::Base)
     }
 
     /// The Worktree's change index as its file holds it (`None` when it is
@@ -217,10 +224,10 @@ impl NativeWorkspace {
         )
     }
 
-    /// The Worktree's change index (`loaded`) with its bound projection supplied
-    /// (council s3, D1), the base Step's root Tree, and whether the index is
-    /// bound to the base projection; `None` when the index is not trusted
-    /// (`--full`) or not enabled.
+    /// The Worktree's change index (`loaded`) with its bound projection
+    /// supplied, the base Step's root Tree, and whether the index is bound to
+    /// the base projection; `None` when the index is not trusted (`--full`) or
+    /// not enabled.
     fn resolved_change_index(
         &self,
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
@@ -246,27 +253,20 @@ impl NativeWorkspace {
         Ok(Some((index, root, bound)))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn working_changes_from(
+    fn changed_folder_from(
         &self,
         trust_index: bool,
-        details: bool,
         base: super::CaptureBase,
         state: &super::WorkspaceState,
         before: Vec<CheckoutProjectionEntry>,
         indexed: Option<IndexedBase>,
         recheck: Recheck,
-    ) -> Result<Option<Vec<NativeFileChange>>> {
+    ) -> Result<Option<ChangedFolder>> {
         let checkout = CheckoutReader::open(
             state.worktree.checkout_root(),
             Some(state.worktree.filesystem_identity()),
         )?;
-        let limits = CheckoutLimits {
-            max_entries: layrs_core::scm::MAX_CHECKOUT_ENTRIES,
-            max_depth: 128,
-            max_file_bytes: usize::MAX,
-            max_total_bytes: usize::MAX,
-        };
+        let limits = super::SnapshotLimits::streaming().into();
         let span = layrs_store_local::perf::span("status.tracked");
         let tracked: std::collections::BTreeSet<String> =
             before.iter().map(|e| e.path.clone()).collect();
@@ -285,7 +285,7 @@ impl NativeWorkspace {
                 // no other file needs reading. Such a file stands in the
                 // observation with its listed length; nothing is recorded
                 // from it (only hashed files refresh the index).
-                let decide_only = !details && recheck == Recheck::No;
+                let decide_only = recheck == Recheck::No;
                 let changed = std::sync::atomic::AtomicBool::new(false);
                 let base_lengths: std::collections::HashMap<&str, Option<u64>> = if decide_only {
                     before
@@ -305,13 +305,7 @@ impl NativeWorkspace {
                 };
                 let stand_in = layrs_core::scm::FileId::from_bytes(&[]);
                 let trust = |path: &str, listed: &std::fs::Metadata| {
-                    let trusted = layrs_store_local::scm_v1::change_index::StatKey::of(listed)
-                        .and_then(|stat| index.trusted(path, &stat))
-                        .map(|entry| layrs_store_local::scm_v1::checkout::TrustedFile {
-                            file_id: entry.file_id.clone(),
-                            length: entry.length,
-                            executable: entry.executable,
-                        });
+                    let trusted = super::filesystem::trusted_file(index, path, listed);
                     if trusted.is_some() || !decide_only {
                         return trusted;
                     }
@@ -331,7 +325,7 @@ impl NativeWorkspace {
                 // Taken before the listing: no hashed content is credited
                 // later than the metadata observed for it.
                 let verified_at = layrs_store_local::scm_v1::change_index::now();
-                // Read-only: one pass, as git status (council r5, D4).
+                // Read-only: one pass, as git status.
                 let captured =
                     checkout.observe_streaming_trusting(limits, &tracked, Some(&before), &trust)?;
                 refresh_racy_entries(
@@ -362,60 +356,54 @@ impl NativeWorkspace {
             return Err(NativeClientError::StaleCapture);
         }
         if before == after {
-            return Ok(Some(vec![]));
-        }
-        drop(span);
-        if !details {
             return Ok(None);
         }
-        if small_projection(&before, &after) {
-            // Only paths whose projection differs can produce diff lines; read
-            // (and verify) base content for those alone, not the whole Step.
-            let prior: std::collections::BTreeMap<_, _> = before
-                .iter()
-                .map(|e| (e.path.as_str(), &e.content))
-                .collect();
-            let next: std::collections::BTreeMap<_, _> = after
-                .iter()
-                .map(|e| (e.path.as_str(), &e.content))
-                .collect();
-            let changed: std::collections::BTreeSet<String> = prior
-                .keys()
-                .chain(next.keys())
-                .filter(|path| prior.get(*path) != next.get(*path))
-                .map(|path| (*path).to_owned())
-                .collect();
-            let old = self.read_step_files_selected(&base_step(state)?, &changed)?;
-            // Current bytes of the changed paths only, each proven equal to
-            // the projection just observed (otherwise the folder moved on).
-            let current = read_changed_files(checkout.root(), &after, &changed)?;
-            if self.client().capture_base(self.worktree_id())? != base {
-                return Err(NativeClientError::StaleCapture);
-            }
-            return Ok(Some(diff_entries(&old, &current)));
-        }
-        Ok(Some(diff_projection_entries(&before, &after)))
+        drop(span);
+        let (before, after) = differing(&before, &after);
+        Ok(Some(ChangedFolder {
+            base,
+            step: base_step(state)?,
+            checkout,
+            before,
+            after,
+        }))
     }
+
+    pub(super) fn describe_changes(&self, folder: &ChangedFolder) -> Result<Vec<NativeFileChange>> {
+        let ChangedFolder { before, after, .. } = folder;
+        if !text_is_shown(before, after) {
+            return Ok(diff_projection_entries(before, after));
+        }
+        let changed = paths(before, after);
+        let old = self.read_step_files_selected(&folder.step, &changed)?;
+        // Current bytes of the changed paths only, each proven equal to
+        // the projection just observed (otherwise the folder moved on).
+        let current = read_files(folder.checkout.root(), after)?;
+        if self.client().capture_base(self.worktree_id())? != folder.base {
+            return Err(NativeClientError::StaleCapture);
+        }
+        Ok(diff_entries(&old, &current))
+    }
+
     pub fn step_diff(
         &self,
         step: &StepId,
         parent: Option<&StepId>,
     ) -> Result<Vec<NativeFileChange>> {
-        let target_step = step;
-        let after = self.read_step_projection(step)?;
-        let store = self.open_store()?;
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
+        let space = state.space.id();
         let reader = NativeScmReader::new(&store)?;
-        let step = reader
-            .get_step(step)?
-            .ok_or(NativeClientError::Missing("Step"))?;
+        let after = admitted_step(&reader, space, step)?;
+        let parents = after.parent_step_ids();
         let selected = match parent {
-            Some(parent) if step.parent_step_ids().contains(parent) => Some(parent),
+            Some(parent) if parents.contains(parent) => Some(parent),
             Some(_) => {
                 return Err(NativeClientError::InvalidState(
                     "selected base is not a Step parent",
                 ));
             }
-            None => match step.parent_step_ids() {
+            None => match parents {
                 [] => None,
                 [single] => Some(single),
                 _ => {
@@ -426,29 +414,85 @@ impl NativeWorkspace {
             },
         };
         let before = selected
-            .map(|p| self.read_step_projection(p))
-            .transpose()?
-            .unwrap_or_default();
-        if small_projection(&before, &after) {
-            let old = selected
-                .map(|p| self.read_step_files(p))
-                .transpose()?
-                .unwrap_or_default();
-            return Ok(diff_entries(&old, &self.read_step_files(target_step)?));
+            .map(|parent| admitted_step(&reader, space, parent))
+            .transpose()?;
+        let [before, after] = TreeProjector::new(&reader).differences(
+            before.as_ref().map(|step| step.root_tree_id()),
+            after.root_tree_id(),
+        )?;
+        if !text_is_shown(&before, &after) {
+            return Ok(diff_projection_entries(&before, &after));
         }
-        Ok(diff_projection_entries(&before, &after))
+        let changed = paths(&before, &after);
+        let files = |step| self.read_step_files_with(&store, space, step, &changed);
+        let old = selected.map(files).transpose()?.unwrap_or_default();
+        Ok(diff_entries(&old, &files(step)?))
     }
 }
 
-/// Reads the changed paths of `after` from the checkout, each verified against
-/// its observed projection entry (content id, length, link target).
-fn read_changed_files(
-    root: &std::path::Path,
+/// What differs between two checkouts, both sorted by path: the entry of each
+/// at a path where the other holds something else, or nothing.
+pub(super) fn changes<'a>(
+    before: &'a [CheckoutProjectionEntry],
+    after: &'a [CheckoutProjectionEntry],
+) -> impl Iterator<
+    Item = (
+        Option<&'a CheckoutProjectionEntry>,
+        Option<&'a CheckoutProjectionEntry>,
+    ),
+> {
+    use std::cmp::Ordering;
+    debug_assert!(before.is_sorted_by(|x, y| x.path < y.path));
+    debug_assert!(after.is_sorted_by(|x, y| x.path < y.path));
+    let (mut old, mut new) = (before.iter().peekable(), after.iter().peekable());
+    std::iter::from_fn(move || loop {
+        let order = match (old.peek(), new.peek()) {
+            (Some(old), Some(new)) => old.path.cmp(&new.path),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return None,
+        };
+        let left = old.next_if(|_| order.is_le());
+        let right = new.next_if(|_| order.is_ge());
+        if left != right {
+            return Some((left, right));
+        }
+    })
+}
+
+/// The entries of two checkouts that the other does not hold as they are:
+/// only they make a difference, so only they are read.
+pub(super) fn differing(
+    before: &[CheckoutProjectionEntry],
     after: &[CheckoutProjectionEntry],
-    changed: &std::collections::BTreeSet<String>,
+) -> (Vec<CheckoutProjectionEntry>, Vec<CheckoutProjectionEntry>) {
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    for (old, new) in changes(before, after) {
+        removed.extend(old.cloned());
+        added.extend(new.cloned());
+    }
+    (removed, added)
+}
+
+fn paths(
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+) -> std::collections::BTreeSet<String> {
+    before
+        .iter()
+        .chain(after)
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+/// The files of `entries` in the checkout, each verified against its observed
+/// entry (content id, length, link target).
+fn read_files(
+    root: &std::path::Path,
+    entries: &[CheckoutProjectionEntry],
 ) -> Result<Vec<CheckoutEntry>> {
     let mut current = Vec::new();
-    for entry in after.iter().filter(|entry| changed.contains(&entry.path)) {
+    for entry in entries {
         let full = entry
             .path
             .split('/')
@@ -488,7 +532,11 @@ fn read_changed_files(
     Ok(current)
 }
 
-fn small_projection(before: &[CheckoutProjectionEntry], after: &[CheckoutProjectionEntry]) -> bool {
+/// Whether entries that differ are few enough to read them and show their text.
+pub(super) fn text_is_shown(
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+) -> bool {
     before
         .iter()
         .chain(after)
@@ -608,8 +656,7 @@ pub(super) fn diff_entries(
 ///
 /// An index bound to another projection than the base's (after a
 /// materialization, or a crash before a capture saved it) is bound again to
-/// the base's, so the next command needs no other projection (council s3,
-/// D1).
+/// the base's, so the next command needs no other projection.
 fn refresh_racy_entries(
     store_root: &std::path::Path,
     index: &layrs_store_local::scm_v1::change_index::ChangeIndex,
@@ -646,9 +693,8 @@ fn refresh_racy_entries(
             changed = true;
         }
     }
-    // Bound again (and so its status view rebuilt, council s20) when it was
-    // bound to another projection or a proof was refreshed: otherwise the
-    // next `status` would read the refreshed files again.
+    // Binding also rebuilds the status view: without it, the next `status`
+    // would read the refreshed files again.
     if !bound || changed {
         refreshed.bind(root, base);
         if let Some(step) = base_step {
@@ -666,6 +712,6 @@ fn refresh_racy_entries(
 enum Recheck {
     /// Required wherever an answer may lead to a write (`is_dirty`, diffs).
     Base,
-    /// The informational `status` (council s7, Q3).
+    /// For `status`, on which nothing acts.
     No,
 }

@@ -62,18 +62,11 @@ impl NativeRemote {
         workspace_slug: &str,
         space_slug: &str,
     ) -> RemoteResult<RemoteProvisionedSpace> {
-        let (workspace, before, binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project is missing"))?;
-        if before.space.id() != expected || binding.is_some() {
-            return Err(NativeRemoteError::Invalid(
-                "local project changed or is already bound",
-            ));
-        }
+        let before = unbound_project(root, expected)?;
         match self.bootstrap(expected) {
             Ok(bootstrap) => {
                 receive::require_complete_access(&bootstrap)?;
-                if !matching_base(&before, &bootstrap) {
+                if !matching_base(&before.1, &bootstrap) {
                     return Err(NativeRemoteError::Invalid(
                         "local project differs from server",
                     ));
@@ -88,43 +81,8 @@ impl NativeRemote {
             }
             Err(error) => return Err(error),
         }
-        let (verified, current, current_binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project changed"))?;
-        if current.space.id() != expected
-            || current.worktree != before.worktree
-            || current.operation.id() != before.operation.id()
-            || current_binding.is_some()
-            || verified.checkout_root()? != workspace.checkout_root()?
-        {
-            return Err(NativeRemoteError::Invalid("local project changed"));
-        }
-        let bases: Vec<_> = current
-            .layers
-            .iter()
-            .filter(|layer| layer.kind() == LayerKind::Base && layer.parent_layer_ids().is_empty())
-            .collect();
-        if bases.len() != 1 {
-            return Err(NativeRemoteError::Invalid(
-                "initial publication requires one base Layer",
-            ));
-        }
-        let response: RemoteProvisionedSpace = self.post(
-            "v3/workspaces/provision",
-            &serde_json::json!({
-                "workspaceSlug":workspace_slug,
-                "spaceSlug":space_slug,
-                "name":current.space.name(),
-                "initialLayer":bases[0],
-                "contextId":context_id,
-            }),
-        )?;
-        if response.space_id != *expected || response.layer_id != *bases[0].id() {
-            return Err(NativeRemoteError::Invalid(
-                "provisioned identities differ from native identities",
-            ));
-        }
-        Ok(response)
+        let (_, current, _) = unchanged_project(root, &before)?;
+        self.provision_state(&current, workspace_slug, space_slug, Some(context_id))
     }
 
     pub fn inspect_clone_destination(
@@ -185,30 +143,15 @@ impl NativeRemote {
     /// Link an existing checkout on this origin. No capture, receive, or file
     /// materialization occurs. The local Space ID is the compare-and-swap key.
     pub fn link_existing(&self, root: &Path, expected: &SpaceId) -> RemoteResult<WorkspaceState> {
-        let (workspace, state, initial_binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("clone destination is empty"))?;
-        if state.space.id() != expected {
-            return Err(NativeRemoteError::Invalid("local project changed"));
-        }
-        let _lock = remote_lock(&workspace)?;
-        let (workspace, state, existing) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project changed"))?;
-        if state.space.id() != expected {
-            return Err(NativeRemoteError::Invalid("local project changed"));
-        }
-        if existing
-            .as_ref()
-            .is_some_and(|binding| !binding_matches(self, expected, binding))
-        {
+        let _lock = remote_lock(&local_project(root, expected)?.0)?;
+        let before = local_project(root, expected)?;
+        if (before.2.as_ref()).is_some_and(|binding| !binding_matches(self, expected, binding)) {
             return Err(NativeRemoteError::Invalid(
                 "foreign or pending remote binding",
             ));
         }
-        let bootstrap = self.bootstrap(expected)?;
-        receive::require_complete_access(&bootstrap)?;
-        if !matching_base(&state, &bootstrap) {
+        let bootstrap = self.complete_bootstrap(expected)?;
+        if !matching_base(&before.1, &bootstrap) {
             return Err(NativeRemoteError::Invalid(
                 "local project differs from server",
             ));
@@ -217,31 +160,9 @@ impl NativeRemote {
         if capabilities["contextId"].as_str().is_none() {
             return Err(NativeRemoteError::Invalid("project context unavailable"));
         }
-        let (verified, current, current_binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project changed"))?;
-        if current.space.id() != expected
-            || current.worktree != state.worktree
-            || current.operation.id() != state.operation.id()
-            || verified.checkout_root()? != workspace.checkout_root()?
-            || serde_json::to_vec(&initial_binding)? != serde_json::to_vec(&current_binding)?
-        {
-            return Err(NativeRemoteError::Invalid(
-                "local project changed during access check",
-            ));
-        }
-        if current_binding.is_none() {
-            let binding = Binding {
-                origin: self.origin.to_string(),
-                space_id: expected.clone(),
-                client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4()))
-                    .map_err(|_| NativeRemoteError::Invalid("invalid client identity"))?,
-                clone_pending: false,
-                observed: None,
-                pending: None,
-                last_receipt: None,
-            };
-            write_new_binding(&verified, &binding)?;
+        let (workspace, current, binding) = unchanged_project(root, &before)?;
+        if binding.is_none() {
+            save_first_binding(&workspace, &Binding::new(self, expected, None))?;
         }
         Ok(current)
     }
@@ -254,14 +175,7 @@ impl NativeRemote {
         expected: &SpaceId,
         context_id: &str,
     ) -> RemoteResult<(WorkspaceState, String)> {
-        let (workspace, state, binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("clone destination is empty"))?;
-        if state.space.id() != expected || binding.is_some() {
-            return Err(NativeRemoteError::Invalid(
-                "local project changed or is already bound",
-            ));
-        }
+        let before = unbound_project(root, expected)?;
         match self.bootstrap(expected) {
             Ok(_) => {
                 return Err(NativeRemoteError::Invalid(
@@ -272,17 +186,7 @@ impl NativeRemote {
             Err(error) => return Err(error),
         }
         let context = self.check_local_project(expected, Some(context_id))?;
-        let (rechecked, current, current_binding) = inspect_local(root)
-            .map_err(NativeRemoteError::Invalid)?
-            .ok_or(NativeRemoteError::Invalid("local project changed"))?;
-        if current.space.id() != expected
-            || current.worktree != state.worktree
-            || current.operation.id() != state.operation.id()
-            || current_binding.is_some()
-            || rechecked.checkout_root()? != workspace.checkout_root()?
-        {
-            return Err(NativeRemoteError::Invalid("local project changed"));
-        }
+        let (_, current, _) = unchanged_project(root, &before)?;
         Ok((current, context))
     }
 
@@ -307,6 +211,34 @@ impl NativeRemote {
     }
 }
 
+/// The project `expected`, which must be at `root`.
+fn local_project(root: &Path, expected: &SpaceId) -> RemoteResult<LocalInspection> {
+    inspect_local(root)
+        .map_err(NativeRemoteError::Invalid)?
+        .filter(|(_, state, _)| state.space.id() == expected)
+        .ok_or(NativeRemoteError::Invalid(
+            "the folder does not hold this project",
+        ))
+}
+fn unbound_project(root: &Path, expected: &SpaceId) -> RemoteResult<LocalInspection> {
+    let local = local_project(root, expected)?;
+    match local.2 {
+        None => Ok(local),
+        Some(_) => Err(NativeRemoteError::Invalid("local project is already bound")),
+    }
+}
+/// The project at `root` once the server has answered: the one of `before`.
+fn unchanged_project(root: &Path, before: &LocalInspection) -> RemoteResult<LocalInspection> {
+    let (_, state, binding) = before;
+    let current = local_project(root, state.space.id())?;
+    if !is_same_state(&current.1, state)
+        || serde_json::to_vec(&current.2)? != serde_json::to_vec(binding)?
+    {
+        return Err(NativeRemoteError::Invalid("local project changed"));
+    }
+    Ok(current)
+}
+
 fn binding_matches(remote: &NativeRemote, space: &SpaceId, binding: &Binding) -> bool {
     binding.origin == remote.origin.as_str()
         && &binding.space_id == space
@@ -318,14 +250,12 @@ fn matching_base(state: &WorkspaceState, remote: &SpaceBootstrap) -> bool {
     let local: Vec<_> = state
         .layers
         .iter()
-        .filter(|layer| layer.kind() == LayerKind::Base && layer.parent_layer_ids().is_empty())
+        .filter(|layer| layer.is_root_base())
         .collect();
     let server: Vec<_> = remote
         .layers
         .iter()
-        .filter(|layer| {
-            layer.record.kind() == LayerKind::Base && layer.record.parent_layer_ids().is_empty()
-        })
+        .filter(|layer| layer.record.is_root_base())
         .collect();
     local.len() == 1 && server.len() == 1 && local[0] == &server[0].record
 }
@@ -360,7 +290,10 @@ fn inspect_local(root: &Path) -> std::result::Result<Option<LocalInspection>, &'
         }
         Ok(_) => {}
     }
-    let workspace = NativeWorkspace::open(&root).map_err(|_| "invalidLayrsStore")?;
+    let workspace = NativeWorkspace::open(&root).map_err(|_| match checkout_kind(&root) {
+        Ok("projection") => "projection",
+        _ => "invalidLayrsStore",
+    })?;
     let state = workspace.state().map_err(|_| "invalidLayrsStore")?;
     if state.view.space_id() != state.space.id()
         || state
@@ -378,22 +311,13 @@ fn inspect_local(root: &Path) -> std::result::Result<Option<LocalInspection>, &'
     if workspace.needs_repair().map_err(|_| "invalidLayrsStore")? {
         return Err("repairRequired");
     }
-    let binding_path = workspace.store_root().join("native-remote.json");
-    let binding = match std::fs::symlink_metadata(&binding_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err("invalidRemoteBinding"),
-        Ok(metadata) => {
-            if reparse(&metadata) || !metadata.is_file() {
-                return Err("invalidRemoteBinding");
-            }
-            Some(
-                serde_json::from_slice(
-                    &bounded_file(&binding_path, MAX_OBJECT).map_err(|_| "invalidRemoteBinding")?,
-                )
-                .map_err(|_| "invalidRemoteBinding")?,
-            )
-        }
-    };
+    let binding = binding_bytes(&workspace)
+        .and_then(|bytes| {
+            Ok(bytes
+                .map(|bytes| serde_json::from_slice(&bytes))
+                .transpose()?)
+        })
+        .map_err(|_| "invalidRemoteBinding")?;
     Ok(Some((workspace, state, binding)))
 }
 
@@ -412,27 +336,11 @@ fn reparse(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
-fn write_new_binding(workspace: &NativeWorkspace, binding: &Binding) -> RemoteResult<()> {
-    let path = workspace.store_root().join("native-remote.json");
-    let temp = workspace
-        .store_root()
-        .join(format!("native-remote-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    file.write_all(&serde_json::to_vec(binding)?)?;
-    file.sync_all()?;
-    drop(file);
-    let result = std::fs::hard_link(&temp, &path);
-    let _ = std::fs::remove_file(&temp);
-    result?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layrs_core::projection::ProjectionSelection;
+    use layrs_store_local::projection::ProjectionStore;
 
     #[test]
     fn inspect_secondary_worktree_uses_validated_locator_and_shared_binding() {
@@ -444,12 +352,7 @@ mod tests {
         std::fs::write(primary_root.join("keep.txt"), b"local work").unwrap();
         let primary = NativeWorkspace::initialize(&primary_root, "Destination").unwrap();
         let state = primary.state().unwrap();
-        let selected = state
-            .view
-            .worktrees()
-            .iter()
-            .find(|value| value.worktree_id() == primary.worktree_id())
-            .unwrap();
+        let selected = state.view.worktree(primary.worktree_id()).unwrap();
         let secondary = primary
             .create_worktree(
                 &secondary_root,
@@ -471,7 +374,7 @@ mod tests {
             pending: None,
             last_receipt: None,
         };
-        write_new_binding(&inspected, &binding).unwrap();
+        save_first_binding(&inspected, &binding).unwrap();
         for checkout in [&primary_root, &secondary_root] {
             let (_, _, current_binding) = inspect_local(checkout).unwrap().unwrap();
             assert_eq!(current_binding.unwrap().space_id, binding.space_id);
@@ -488,6 +391,29 @@ mod tests {
             Err("invalidLayrsStore")
         ));
         drop((inspected, secondary, primary));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_partial_checkout_is_not_an_invalid_store() {
+        let root = std::env::temp_dir().join(format!("layrs-destination-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let hash = |n: u8| format!("blake3:{n:064x}");
+        let identity = serde_json::from_value(serde_json::json!({
+            "storeId": "store:destination", "worktreeId": "worktree:destination",
+            "spaceId": "space:destination", "origin": "https://example.invalid",
+            "principalId": "principal:alice"
+        }))
+        .unwrap();
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "schemaVersion": "layrs.projection-snapshot.v1", "baseStepId": hash(1),
+            "baseRootTreeId": hash(2), "observedPolicySetId": hash(3),
+            "observedAuthorizationEpoch": 1, "pathSemantics": "portable_windows",
+            "entries": []
+        }))
+        .unwrap();
+        ProjectionStore::create_selected(&root, identity, snapshot, ProjectionSelection::All)
+            .unwrap();
+        assert!(matches!(inspect_local(&root), Err("projection")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

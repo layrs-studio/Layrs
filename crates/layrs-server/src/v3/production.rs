@@ -1,7 +1,8 @@
 //! Real V3 adapter over PostgreSQL, native CAS, policy and authenticated identity.
 use super::{
-    AuthenticatedPrincipal, ByteRange, DownloadResult, RequestedRange, StoredTransactionReceipt,
-    UploadDisposition, UploadResult, UploadStream, V3Facade, V3ServiceError, resolve_range,
+    AuthenticatedPrincipal, ByteRange, DownloadResult, DownloadStream, RequestedRange,
+    StoredTransactionReceipt, UploadDisposition, UploadResult, UploadStream, V3Facade,
+    V3ServiceError, resolve_range,
 };
 use crate::identity::BearerVerifier;
 use async_trait::async_trait;
@@ -17,7 +18,6 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use store::RootedFetchAvailability;
 
 pub struct ProductionV3Facade {
     repository: store::PgV3Repository,
@@ -42,16 +42,22 @@ impl ProductionV3Facade {
             plan_lifetime_seconds: 900,
         }
     }
-    /// Shorten signed transfer grants without changing the maximum lifetime.
-    /// Already persisted plans keep their original immutable expiry.
-    pub fn with_plan_lifetime_seconds(mut self, seconds: u64) -> Result<Self, V3ServiceError> {
-        if !(1..=900).contains(&seconds) {
-            return Err(V3ServiceError::InvalidRequest {
-                code: "invalid_plan_lifetime",
-            });
-        }
+    /// Lets a test wait for a plan to expire.
+    #[cfg(feature = "test-support")]
+    pub fn with_plan_lifetime_seconds(mut self, seconds: u64) -> Self {
         self.plan_lifetime_seconds = seconds;
-        Ok(self)
+        self
+    }
+    /// One connection for statements that follow each other. It is given back
+    /// before anything that needs its own.
+    async fn connection(
+        &self,
+    ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, V3ServiceError> {
+        self.repository
+            .pool()
+            .acquire()
+            .await
+            .map_err(|_| V3ServiceError::Unavailable)
     }
     async fn principal(
         &self,
@@ -62,10 +68,12 @@ impl ProductionV3Facade {
             .map_err(map_error)
     }
     async fn authority(&self, space: &SpaceId) -> Result<store::SpaceAuthority, V3ServiceError> {
-        store::PgBootstrapStore::new(self.repository.clone(), self.cursors.clone())
-            .load_authority(space)
+        store::load_authority(self.repository.pool(), space)
             .await
             .map_err(map_error)
+    }
+    fn patches(&self) -> store::PgPathPatchService {
+        store::PgPathPatchService::new(self.repository.clone(), self.cursors.clone())
     }
     async fn context(
         &self,
@@ -119,34 +127,29 @@ impl ProductionV3Facade {
             transfer_base_url: self.transfer_base_url.clone(),
         })
     }
-    async fn transfer_authority(
-        &self,
+    async fn transfer_identity(
+        db: &mut sqlx::PgConnection,
         actor: &store::CapabilityActor,
-        action: store::V3Action,
     ) -> Result<(store::PrincipalContext, store::SpaceAuthority), V3ServiceError> {
-        let principal = store::load_principal_context(self.repository.pool(), &actor.principal_id)
+        let principal = store::load_principal_context(&mut *db, &actor.principal_id)
             .await
             .map_err(map_error)?;
-        let authority = self.authority(&actor.space_id).await?;
+        let authority = store::load_authority(db, &actor.space_id)
+            .await
+            .map_err(map_error)?;
         if authority.authorization_epoch != actor.authorization_epoch {
             return Err(V3ServiceError::AuthorizationEpochChanged);
         }
-        let decision = self
-            .repository
-            .authorizer()
-            .authorize(&store::AuthorizationCheck {
-                principal: principal.clone(),
-                action,
-                target: store::AuthorizationTarget::Space(actor.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
-            .await
-            .map_err(map_error)?;
-        if !decision.allowed {
-            return Err(V3ServiceError::Forbidden);
-        }
         Ok((principal, authority))
+    }
+    async fn authorize_transfer(
+        &self,
+        principal: &store::PrincipalContext,
+        authority: &store::SpaceAuthority,
+        action: store::V3Action,
+    ) -> Result<(), V3ServiceError> {
+        let check = authority.check(principal, action);
+        self.repository.require(&check).await.map_err(map_error)
     }
 }
 
@@ -160,25 +163,10 @@ impl V3Facade for ProductionV3Facade {
         request: ScopedReviewIntegrationRequest,
     ) -> Result<SyncTransactionReceipt, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .integrate_scoped_review(&principal, space, review_id, &request.idempotency_key)
-        .await
-        .map_err(|error| match error {
-            store::TransactionServiceError::Store(error) => map_error(error),
-            store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
-                code: "request_digest_mismatch",
-            },
-            store::TransactionServiceError::IdempotencyDigestMismatch => {
-                V3ServiceError::IdempotencyDigestMismatch
-            }
-            store::TransactionServiceError::Busy => V3ServiceError::Conflict {
-                code: "view_generation_conflict",
-            },
-        })
+        self.patches()
+            .integrate_scoped_review(&principal, space, review_id, &request.idempotency_key)
+            .await
+            .map_err(map_transaction_error)
     }
     async fn begin_scoped_patch(
         &self,
@@ -186,14 +174,10 @@ impl V3Facade for ProductionV3Facade {
         request: ScopedPathPatchRequest,
     ) -> Result<ScopedPatchProgress, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .begin_scoped(&principal, &request)
-        .await
-        .map_err(map_error)
+        self.patches()
+            .begin_scoped(&principal, &request)
+            .await
+            .map_err(map_error)
     }
     async fn scoped_patch_progress(
         &self,
@@ -202,14 +186,10 @@ impl V3Facade for ProductionV3Facade {
         session_id: &str,
     ) -> Result<ScopedPatchProgress, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .scoped_progress(&principal, space, session_id)
-        .await
-        .map_err(map_error)
+        self.patches()
+            .scoped_progress(&principal, space, session_id)
+            .await
+            .map_err(map_error)
     }
     async fn upload_scoped_patch_chunk(
         &self,
@@ -221,14 +201,10 @@ impl V3Facade for ProductionV3Facade {
         bytes: Vec<u8>,
     ) -> Result<(), V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .upload_scoped_chunk(&principal, space, session_id, file_index, ordinal, bytes)
-        .await
-        .map_err(map_error)
+        self.patches()
+            .upload_scoped_chunk(&principal, space, session_id, file_index, ordinal, bytes)
+            .await
+            .map_err(map_error)
     }
     async fn finalize_scoped_patch(
         &self,
@@ -237,51 +213,10 @@ impl V3Facade for ProductionV3Facade {
         session_id: &str,
     ) -> Result<ScopedPathPatchReceipt, V3ServiceError> {
         let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .finalize_scoped(&principal, space, session_id)
-        .await
-        .map_err(|error| match error {
-            store::TransactionServiceError::Store(error) => map_error(error),
-            store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
-                code: "request_digest_mismatch",
-            },
-            store::TransactionServiceError::IdempotencyDigestMismatch => {
-                V3ServiceError::IdempotencyDigestMismatch
-            }
-            store::TransactionServiceError::Busy => V3ServiceError::Conflict {
-                code: "view_generation_conflict",
-            },
-        })
-    }
-    async fn submit_path_patch(
-        &self,
-        principal: &AuthenticatedPrincipal,
-        submission: PathPatchSubmission,
-    ) -> Result<PathPatchReceipt, V3ServiceError> {
-        let principal = self.principal(principal).await?;
-        store::PgPathPatchService::new(
-            self.repository.clone(),
-            self.cursors.clone(),
-            self.transfer_base_url.clone(),
-        )
-        .submit(&principal, &submission)
-        .await
-        .map_err(|error| match error {
-            store::TransactionServiceError::Store(error) => map_error(error),
-            store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
-                code: "request_digest_mismatch",
-            },
-            store::TransactionServiceError::IdempotencyDigestMismatch => {
-                V3ServiceError::IdempotencyDigestMismatch
-            }
-            store::TransactionServiceError::Busy => V3ServiceError::Conflict {
-                code: "view_generation_conflict",
-            },
-        })
+        self.patches()
+            .finalize_scoped(&principal, space, session_id)
+            .await
+            .map_err(map_transaction_error)
     }
     async fn projection_access(
         &self,
@@ -355,16 +290,6 @@ impl V3Facade for ProductionV3Facade {
     ) -> Result<store::ProvisionSpaceResponse, V3ServiceError> {
         self.repository
             .provision_space(&self.principal(principal).await?, &request)
-            .await
-            .map_err(map_error)
-    }
-    async fn creatable_workspaces(
-        &self,
-        principal: &AuthenticatedPrincipal,
-        cursor: Option<String>,
-    ) -> Result<store::CreatableWorkspacesPage, V3ServiceError> {
-        self.repository
-            .creatable_workspaces(&self.principal(principal).await?, cursor.as_deref())
             .await
             .map_err(map_error)
     }
@@ -471,6 +396,20 @@ impl V3Facade for ProductionV3Facade {
             .object_plan_response(&context, &plan)
             .map_err(map_error)
     }
+    async fn step_closure(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        request: StepClosureRequest,
+    ) -> Result<DownloadStream, V3ServiceError> {
+        let principal = self.principal(principal).await?;
+        let authority = self.authority(&request.space_id).await?;
+        let records = self
+            .repository
+            .step_closure(&principal, &authority, request)
+            .await
+            .map_err(map_error)?;
+        Ok(Box::pin(records.map(|piece| piece.map_err(map_error))))
+    }
     async fn fetch_plan(
         &self,
         principal: &AuthenticatedPrincipal,
@@ -488,8 +427,10 @@ impl V3Facade for ProductionV3Facade {
                 true,
             )
             .await?;
-        let (principal, authority) = self
-            .transfer_authority(&context.actor, store::V3Action::PlanFetch)
+        let mut db = self.connection().await?;
+        let (principal, authority) = Self::transfer_identity(&mut db, &context.actor).await?;
+        drop(db);
+        self.authorize_transfer(&principal, &authority, store::V3Action::PlanFetch)
             .await?;
         let resolver = store::PgRootedFetchResolver::new(
             self.repository.clone(),
@@ -531,19 +472,23 @@ impl V3Facade for ProductionV3Facade {
         let receipt = store::PgTransactionStore::new(self.repository.clone(), self.cursors.clone())
             .transact(&principal, &request)
             .await
-            .map_err(|e| match e {
-                store::TransactionServiceError::Store(e) => map_error(e),
-                store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
-                    code: "request_digest_mismatch",
-                },
-                store::TransactionServiceError::IdempotencyDigestMismatch => {
-                    V3ServiceError::IdempotencyDigestMismatch
-                }
-                store::TransactionServiceError::Busy => V3ServiceError::Conflict {
-                    code: "view_generation_conflict",
-                },
-            })?;
+            .map_err(map_transaction_error)?;
         StoredTransactionReceipt::new(receipt.receipt, Bytes::from(receipt.canonical_jcs))
+    }
+    async fn transaction_receipt(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        transaction: &TransactionReference,
+    ) -> Result<Option<StoredTransactionReceipt>, V3ServiceError> {
+        let principal = self.principal(principal).await?;
+        store::PgTransactionStore::new(self.repository.clone(), self.cursors.clone())
+            .replay(&principal, transaction)
+            .await
+            .map_err(map_transaction_error)?
+            .map(|receipt| {
+                StoredTransactionReceipt::new(receipt.receipt, Bytes::from(receipt.canonical_jcs))
+            })
+            .transpose()
     }
     async fn events(
         &self,
@@ -577,11 +522,13 @@ impl V3Facade for ProductionV3Facade {
         if grant.descriptor.encoded_byte_len != length {
             return Err(V3ServiceError::LengthMismatch);
         }
-        let (principal, _) = self
-            .transfer_authority(&grant.actor, store::V3Action::CompleteUpload)
-            .await?;
+        let mut db = self.connection().await?;
+        let (principal, authority) = Self::transfer_identity(&mut db, &grant.actor).await?;
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM upload_capabilities c JOIN object_plans p ON p.plan_id=c.plan_id WHERE c.token_digest=$1 AND c.plan_id=$2 AND c.object_id=$3 AND p.plan_state='finalized' AND c.expires_at>clock_timestamp() AND p.expires_at>clock_timestamp())")
-            .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).fetch_one(self.repository.pool()).await.map_err(|_|V3ServiceError::Unavailable)?;
+            .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).fetch_one(&mut *db).await.map_err(|_|V3ServiceError::Unavailable)?;
+        drop(db);
+        self.authorize_transfer(&principal, &authority, store::V3Action::CompleteUpload)
+            .await?;
         if !valid {
             return Err(V3ServiceError::TransferUnavailable);
         }
@@ -622,11 +569,11 @@ impl V3Facade for ProductionV3Facade {
             .capabilities()
             .authenticate_download(token, now()?)
             .map_err(map_error)?;
-        let (principal, authority) = self
-            .transfer_authority(&grant.actor, store::V3Action::FetchObject)
-            .await?;
+        let mut db = self.connection().await?;
+        let (principal, authority) = Self::transfer_identity(&mut db, &grant.actor).await?;
         let row=sqlx::query("SELECT c.claim_canonical_jcs FROM fetch_capabilities cap JOIN fetch_plans p ON p.plan_id=cap.plan_id JOIN fetch_plan_claims c ON c.plan_id=cap.plan_id AND c.ordinal=cap.claim_ordinal WHERE cap.token_digest=$1 AND cap.plan_id=$2 AND cap.object_id=$3 AND cap.resume_token_digest=$4 AND p.plan_state='finalized' AND c.decision='allowed' AND cap.expires_at>clock_timestamp() AND p.expires_at>clock_timestamp()")
-            .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).bind(token_digest(&grant.resume_token)).fetch_optional(self.repository.pool()).await.map_err(|_|V3ServiceError::Unavailable)?.ok_or(V3ServiceError::TransferUnavailable)?;
+            .bind(token_digest(token)).bind(grant.actor.plan_id.as_str()).bind(grant.descriptor.object_id.as_str()).bind(token_digest(&grant.resume_token)).fetch_optional(&mut *db).await.map_err(|_|V3ServiceError::Unavailable)?.ok_or(V3ServiceError::TransferUnavailable)?;
+        drop(db);
         let claim: store::FetchClaim =
             serde_json::from_str(&row.get::<String, _>("claim_canonical_jcs"))
                 .map_err(|_| V3ServiceError::Internal)?;
@@ -637,7 +584,7 @@ impl V3Facade for ProductionV3Facade {
             authority.authorization_epoch,
         );
         let resolved = resolver
-            .resolve(&grant.actor.space_id, &claim)
+            .resolve_transfer(&grant.actor.space_id, &claim)
             .await
             .map_err(map_error)?;
         if !matches!(resolved,store::ClaimResolution::Available {descriptors,..} if descriptors.contains(&grant.descriptor))
@@ -741,5 +688,19 @@ fn map_error(error: store::V3StoreError) -> V3ServiceError {
         store::V3StoreError::LengthMismatch { .. } => V3ServiceError::LengthMismatch,
         store::V3StoreError::Backend(_) | store::V3StoreError::Io(_) => V3ServiceError::Unavailable,
         error => V3ServiceError::InvalidRequest { code: error.code() },
+    }
+}
+fn map_transaction_error(error: store::TransactionServiceError) -> V3ServiceError {
+    match error {
+        store::TransactionServiceError::Store(error) => map_error(error),
+        store::TransactionServiceError::RequestDigestMismatch => V3ServiceError::Conflict {
+            code: "request_digest_mismatch",
+        },
+        store::TransactionServiceError::IdempotencyDigestMismatch => {
+            V3ServiceError::IdempotencyDigestMismatch
+        }
+        store::TransactionServiceError::Busy => V3ServiceError::Conflict {
+            code: "view_generation_conflict",
+        },
     }
 }

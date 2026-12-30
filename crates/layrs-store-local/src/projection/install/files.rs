@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Read;
+use layrs_core::scm::FileIdHasher;
 pub(in crate::projection) fn destination_selected_absent(
     root: &PinnedDirectory,
     base: &Path,
@@ -74,40 +74,6 @@ pub(in crate::projection) fn destination_absent(
         )),
     }
 }
-pub(super) fn verify_file(path: &Path, record: &FileRecord) -> Result<()> {
-    let pinned = super::super::file::DatabasePin::open(path)?;
-    if pinned.identity() != record.identity || pinned.file.metadata()?.len() != record.bytes {
-        return Err(invalid("projection file identity or length changed"));
-    }
-    let mut file = &pinned.file;
-    let mut h = blake3::Hasher::new();
-    h.update(b"layrs-file-v1\0");
-    let mut buffer = [0u8; 64 * 1024];
-    let mut count = 0u64;
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        count += n as u64;
-        if count > record.bytes {
-            return Err(invalid("projection file grew"));
-        }
-        h.update(&buffer[..n]);
-    }
-    if count != record.bytes || format!("blake3:{}", h.finalize()) != record.file_id.as_str() {
-        return Err(invalid("projection file content changed"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if (pinned.file.metadata()?.permissions().mode() & 0o111 != 0) != record.executable {
-            return Err(invalid("projection executable mode changed"));
-        }
-    }
-    pinned.verify(path)?;
-    Ok(())
-}
 pub(in crate::projection) fn set_mode(file: &fs::File, executable: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -126,25 +92,23 @@ pub(in crate::projection) fn set_mode(file: &fs::File, executable: bool) -> io::
 }
 pub(in crate::projection) struct FileWriter<'a> {
     out: &'a mut dyn Write,
-    hasher: blake3::Hasher,
+    hasher: FileIdHasher,
     count: u64,
     limit: u64,
     failed: bool,
 }
 impl<'a> FileWriter<'a> {
     pub fn new(out: &'a mut dyn Write, limit: u64) -> Self {
-        let mut h = blake3::Hasher::new();
-        h.update(b"layrs-file-v1\0");
         Self {
             out,
-            hasher: h,
+            hasher: FileIdHasher::new(),
             count: 0,
             limit,
             failed: false,
         }
     }
     pub fn finish(self, expected: &FileId) -> Result<u64> {
-        if self.failed || format!("blake3:{}", self.hasher.finalize()) != expected.as_str() {
+        if self.failed || &self.hasher.finish() != expected {
             return Err(invalid("hydrated file does not match its exact FileId"));
         }
         Ok(self.count)

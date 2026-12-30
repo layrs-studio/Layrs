@@ -12,12 +12,12 @@ use layrs_sync::v3::{
     UploadCapability as WireUploadCapability, UploadMethod,
 };
 use sqlx::Row;
+use std::collections::BTreeMap;
 
 use super::{
-    AuthorizationCheck, AuthorizationTarget, CapabilityActor, DeniedCode, FetchClaim, FetchPlan,
-    ObjectPlan, ObjectPlanBuilder, PgCatalogStore, PgV3Repository, PlanContext, PlanLimits,
-    PrincipalContext, UploadCapability, V3Action, V3StoreError, V3StoreResult, compression,
-    i64_from_u64, object_kind, pg_error, require_allowed,
+    CapabilityActor, DeniedCode, FetchClaim, FetchPlan, ObjectPlan, ObjectPlanBuilder,
+    PgCatalogStore, PgV3Repository, PlanContext, PlanLimits, PrincipalContext, UploadCapability,
+    V3Action, V3StoreError, V3StoreResult, compression, i64_from_u64, load_authority, object_kind,
 };
 
 #[derive(Clone)]
@@ -43,78 +43,8 @@ impl PgPlanStore {
         context: &PlanContext,
         requested: Vec<ObjectDescriptor>,
     ) -> V3StoreResult<ObjectPlan> {
-        self.create_object_plan_inner(principal, context, requested, None)
-            .await
-    }
-
-    pub(crate) async fn create_scoped_object_plan(
-        &self,
-        principal: &PrincipalContext,
-        context: &PlanContext,
-        requested: Vec<ObjectDescriptor>,
-        scope: &super::path_patch_scope::ScopedPatch,
-        transaction: &layrs_sync::v3::SyncTransactionRequest,
-    ) -> V3StoreResult<ObjectPlan> {
-        self.create_object_plan_inner(principal, context, requested, Some((scope, transaction)))
-            .await
-    }
-
-    async fn create_object_plan_inner(
-        &self,
-        principal: &PrincipalContext,
-        context: &PlanContext,
-        requested: Vec<ObjectDescriptor>,
-        scope: Option<(
-            &super::path_patch_scope::ScopedPatch,
-            &layrs_sync::v3::SyncTransactionRequest,
-        )>,
-    ) -> V3StoreResult<ObjectPlan> {
-        if context.actor.plan_id
-            != deterministic_plan_id(
-                &context.actor.space_id,
-                &context.actor.client_id,
-                &context.actor.request_id,
-            )?
-        {
-            return Err(V3StoreError::InvalidCapability);
-        }
-        let (policy_set_id, epoch) = self.space_authority(&context.actor).await?;
-        if principal.principal_id != context.actor.principal_id
-            || epoch != context.actor.authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        if let Some((scope, transaction)) = scope {
-            let authority = super::SpaceAuthority {
-                space_id: context.actor.space_id.clone(),
-                repository_view_id: scope.request.expected_repository_view_id.clone(),
-                repository_view_generation: scope.request.expected_generation,
-                policy_set_id: policy_set_id.clone(),
-                authorization_epoch: epoch,
-                watermark_sequence: 0,
-            };
-            if scope
-                .decisions(&self.repository, principal, &authority, transaction, &[])
-                .await?
-                .iter()
-                .any(|d| !d.allowed)
-            {
-                return Err(V3StoreError::InvalidCapability);
-            }
-        } else {
-            require_allowed(
-                self.repository
-                    .authorizer()
-                    .authorize(&AuthorizationCheck {
-                        principal: principal.clone(),
-                        action: V3Action::PlanUpload,
-                        target: AuthorizationTarget::Space(context.actor.space_id.clone()),
-                        policy_set_id,
-                        authorization_epoch: epoch,
-                    })
-                    .await?,
-            )?;
-        }
+        self.authorize(principal, context, V3Action::PlanUpload)
+            .await?;
 
         let request_digest =
             super::capability::digest_json("layrs.sync.v3/object-plan-request", &requested)?;
@@ -125,9 +55,7 @@ impl PgPlanStore {
             ObjectPlanBuilder::new(&self.catalog, self.repository.capabilities(), self.limits)
                 .build(context, requested)
                 .await?;
-        let _budget_writer = self.repository.cas_budget_writer().await;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
-        self.repository.lock_cas_budget(&mut tx).await?;
+        let (_writer, mut tx) = self.repository.begin_writer().await?;
         let lock_key = format!(
             "object-plan/{}/{}/{}",
             context.actor.space_id, context.actor.client_id, context.actor.request_id
@@ -135,8 +63,7 @@ impl PgPlanStore {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(lock_key)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         revalidate_plan_authority(&mut tx, principal, context).await?;
 
         if let Some(row) = sqlx::query(
@@ -151,8 +78,7 @@ impl PgPlanStore {
         .bind(context.actor.client_id.as_str())
         .bind(context.actor.request_id.as_str())
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?
+        .await?
         {
             if row.get::<String, _>("request_descriptors_digest") != request_digest.as_str() {
                 return Err(V3StoreError::InvalidCapability);
@@ -172,7 +98,7 @@ impl PgPlanStore {
                     &mut tx,
                 )
                 .await?;
-            tx.commit().await.map_err(pg_error)?;
+            tx.commit().await?;
             return Ok(plan);
         }
 
@@ -192,7 +118,7 @@ impl PgPlanStore {
             .await?;
         self.insert_object_plan(&mut tx, context, &request_digest, &plan)
             .await?;
-        tx.commit().await.map_err(pg_error)?;
+        tx.commit().await?;
         Ok(plan)
     }
 
@@ -250,36 +176,11 @@ impl PgPlanStore {
         request_claims: &[FetchClaim],
         plan: &FetchPlan,
     ) -> V3StoreResult<()> {
-        if context.actor.plan_id
-            != deterministic_plan_id(
-                &context.actor.space_id,
-                &context.actor.client_id,
-                &context.actor.request_id,
-            )?
-        {
-            return Err(V3StoreError::InvalidCapability);
-        }
-        let (policy_set_id, epoch) = self.space_authority(&context.actor).await?;
-        if principal.principal_id != context.actor.principal_id
-            || epoch != context.actor.authorization_epoch
-        {
-            return Err(V3StoreError::AuthorizationEpochChanged);
-        }
-        require_allowed(
-            self.repository
-                .authorizer()
-                .authorize(&AuthorizationCheck {
-                    principal: principal.clone(),
-                    action: V3Action::PlanFetch,
-                    target: AuthorizationTarget::Space(context.actor.space_id.clone()),
-                    policy_set_id,
-                    authorization_epoch: epoch,
-                })
-                .await?,
-        )?;
+        self.authorize(principal, context, V3Action::PlanFetch)
+            .await?;
         let request_digest =
             super::capability::digest_json("layrs.sync.v3/fetch-claims", &request_claims)?;
-        let mut tx = self.repository.pool().begin().await.map_err(pg_error)?;
+        let mut tx = self.repository.pool().begin().await?;
         let lock_key = format!(
             "fetch-plan/{}/{}/{}",
             context.actor.space_id, context.actor.client_id, context.actor.request_id
@@ -287,8 +188,7 @@ impl PgPlanStore {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(lock_key)
             .execute(&mut *tx)
-            .await
-            .map_err(pg_error)?;
+            .await?;
         revalidate_plan_authority(&mut tx, principal, context).await?;
         if let Some(row) = sqlx::query(
             r#"
@@ -302,8 +202,7 @@ impl PgPlanStore {
         .bind(context.actor.client_id.as_str())
         .bind(context.actor.request_id.as_str())
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?
+        .await?
         {
             let exact = row.get::<String, _>("plan_id") == context.actor.plan_id.as_str()
                 && row.get::<String, _>("request_claims_digest") == request_digest.as_str()
@@ -316,12 +215,12 @@ impl PgPlanStore {
             }
             self.verify_persisted_fetch_plan(&mut tx, context, request_claims, plan)
                 .await?;
-            tx.commit().await.map_err(pg_error)?;
+            tx.commit().await?;
             return Ok(());
         }
         self.insert_fetch_plan(&mut tx, context, &request_digest, request_claims, plan)
             .await?;
-        tx.commit().await.map_err(pg_error)
+        tx.commit().await.map_err(V3StoreError::from)
     }
 
     pub fn fetch_plan_response(
@@ -390,24 +289,27 @@ impl PgPlanStore {
         })
     }
 
-    async fn space_authority(&self, actor: &CapabilityActor) -> V3StoreResult<(ObjectId, u64)> {
-        let row = sqlx::query(
-            r#"
-            SELECT current_policy_set_id, authorization_epoch
-            FROM spaces
-            WHERE space_id = $1 AND lifecycle_state = 'ready'
-            "#,
-        )
-        .bind(actor.space_id.as_str())
-        .fetch_optional(self.repository.pool())
-        .await
-        .map_err(pg_error)?
-        .ok_or(V3StoreError::InvalidCapability)?;
-        let policy = ObjectId::parse(row.get::<String, _>("current_policy_set_id"))
-            .map_err(|_| V3StoreError::CorruptObject("invalid PolicySet ID".into()))?;
-        let epoch = u64::try_from(row.get::<i64, _>("authorization_epoch"))
-            .map_err(|_| V3StoreError::CorruptObject("invalid authorization epoch".into()))?;
-        Ok((policy, epoch))
+    /// Refuses a plan that is not the one of its request, or not allowed now.
+    async fn authorize(
+        &self,
+        principal: &PrincipalContext,
+        context: &PlanContext,
+        action: V3Action,
+    ) -> V3StoreResult<()> {
+        let actor = &context.actor;
+        let plan = deterministic_plan_id(&actor.space_id, &actor.client_id, &actor.request_id)?;
+        if actor.plan_id != plan {
+            return Err(V3StoreError::InvalidCapability);
+        }
+        let authority = load_authority(self.repository.pool(), &actor.space_id).await?;
+        if principal.principal_id != actor.principal_id
+            || authority.authorization_epoch != actor.authorization_epoch
+        {
+            return Err(V3StoreError::AuthorizationEpochChanged);
+        }
+        self.repository
+            .require(&authority.check(principal, action))
+            .await
     }
 
     async fn insert_object_plan(
@@ -434,78 +336,95 @@ impl PgPlanStore {
         .bind(request_digest.as_str())
         .bind(i64_from_u64(context.expires_at_unix_seconds)?)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
 
         let mut all = Vec::with_capacity(plan.present_objects.len() + plan.missing_objects.len());
-        all.extend(plan.present_objects.iter().cloned().map(|d| (d, "present")));
-        all.extend(plan.missing_objects.iter().cloned().map(|d| (d, "missing")));
-        all.sort_by(|left, right| left.0.cmp(&right.0));
+        all.extend(plan.present_objects.iter().map(|d| (d, "present")));
+        all.extend(plan.missing_objects.iter().map(|d| (d, "missing")));
+        all.sort();
+        let tokens: BTreeMap<_, _> = plan
+            .upload_capabilities
+            .iter()
+            .map(|capability| (&capability.descriptor, &capability.token))
+            .collect();
+        let mut canonical = Vec::with_capacity(all.len());
+        let mut encoded = Vec::with_capacity(all.len());
+        let mut digests = Vec::with_capacity(all.len());
+        let mut capability_ids = Vec::with_capacity(all.len());
+        let mut token_digests = Vec::with_capacity(all.len());
         for (ordinal, (descriptor, disposition)) in all.iter().enumerate() {
-            let digest = super::capability::digest_json("layrs.sync.v3/descriptor", descriptor)?;
-            sqlx::query(
-                r#"
-                INSERT INTO object_plan_items (
-                    plan_id, ordinal, object_id, object_kind,
-                    canonical_byte_length, encoded_byte_length, compression,
-                    descriptor_digest, disposition
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                "#,
-            )
-            .bind(context.actor.plan_id.as_str())
-            .bind(i32::try_from(ordinal).map_err(|_| V3StoreError::InvalidCapability)?)
-            .bind(descriptor.object_id.as_str())
-            .bind(object_kind(descriptor.kind))
-            .bind(i64_from_u64(descriptor.canonical_byte_len)?)
-            .bind(i64_from_u64(descriptor.encoded_byte_len)?)
-            .bind(compression(descriptor.compression))
-            .bind(digest.as_str())
-            .bind(*disposition)
-            .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
-            if *disposition == "missing" {
-                let capability = plan
-                    .upload_capabilities
-                    .iter()
-                    .find(|candidate| candidate.descriptor == *descriptor)
-                    .ok_or_else(|| {
-                        V3StoreError::CorruptObject("missing capability in plan".into())
-                    })?;
-                sqlx::query(
-                    r#"
-                    INSERT INTO upload_capabilities (
-                        capability_id, plan_id, item_ordinal, object_id,
-                        descriptor_digest, space_id, client_id, request_id,
-                        principal_id, authorization_epoch, token_digest,
-                        method, expires_at
-                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'PUT',to_timestamp($12))
-                    "#,
-                )
-                .bind(capability_id("upload", &context.actor.plan_id, ordinal))
-                .bind(context.actor.plan_id.as_str())
-                .bind(i32::try_from(ordinal).map_err(|_| V3StoreError::InvalidCapability)?)
-                .bind(descriptor.object_id.as_str())
-                .bind(digest.as_str())
-                .bind(context.actor.space_id.as_str())
-                .bind(context.actor.client_id.as_str())
-                .bind(context.actor.request_id.as_str())
-                .bind(context.actor.principal_id.as_str())
-                .bind(i64_from_u64(context.actor.authorization_epoch)?)
-                .bind(token_digest(&capability.token))
-                .bind(i64_from_u64(context.expires_at_unix_seconds)?)
-                .execute(&mut **tx)
-                .await
-                .map_err(pg_error)?;
-            }
+            canonical.push(i64_from_u64(descriptor.canonical_byte_len)?);
+            encoded.push(i64_from_u64(descriptor.encoded_byte_len)?);
+            digests.push(
+                super::capability::digest_json("layrs.sync.v3/descriptor", descriptor)?.to_string(),
+            );
+            capability_ids.push(capability_id("upload", &context.actor.plan_id, ordinal));
+            token_digests.push(match tokens.get(descriptor) {
+                Some(token) => Some(token_digest(token)),
+                None if *disposition == "present" => None,
+                None => {
+                    return Err(V3StoreError::CorruptObject(
+                        "missing capability in plan".into(),
+                    ));
+                }
+            });
         }
+        let object_ids: Vec<_> = all.iter().map(|(d, _)| d.object_id.as_str()).collect();
+        sqlx::query(
+            r#"
+            INSERT INTO object_plan_items (
+                plan_id, ordinal, object_id, object_kind,
+                canonical_byte_length, encoded_byte_length, compression,
+                descriptor_digest, disposition
+            )
+            SELECT $1, ordinal-1, object_id, object_kind, canonical, encoded, compression, digest, disposition
+            FROM UNNEST($2::TEXT[],$3::TEXT[],$4::BIGINT[],$5::BIGINT[],$6::TEXT[],$7::TEXT[],$8::TEXT[])
+                WITH ORDINALITY AS item(object_id,object_kind,canonical,encoded,compression,digest,disposition,ordinal)
+            "#,
+        )
+        .bind(context.actor.plan_id.as_str())
+        .bind(&object_ids)
+        .bind(all.iter().map(|(d, _)| object_kind(d.kind)).collect::<Vec<_>>())
+        .bind(canonical)
+        .bind(encoded)
+        .bind(all.iter().map(|(d, _)| compression(d.compression)).collect::<Vec<_>>())
+        .bind(&digests)
+        .bind(all.iter().map(|(_, disposition)| *disposition).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO upload_capabilities (
+                capability_id, plan_id, item_ordinal, object_id,
+                descriptor_digest, space_id, client_id, request_id,
+                principal_id, authorization_epoch, token_digest,
+                method, expires_at
+            )
+            SELECT capability_id, $1, ordinal-1, object_id, digest, $2, $3, $4, $5, $6, token_digest, 'PUT', to_timestamp($7)
+            FROM UNNEST($8::TEXT[],$9::TEXT[],$10::TEXT[],$11::TEXT[])
+                WITH ORDINALITY AS item(capability_id,object_id,digest,token_digest,ordinal)
+            WHERE token_digest IS NOT NULL
+            "#,
+        )
+        .bind(context.actor.plan_id.as_str())
+        .bind(context.actor.space_id.as_str())
+        .bind(context.actor.client_id.as_str())
+        .bind(context.actor.request_id.as_str())
+        .bind(context.actor.principal_id.as_str())
+        .bind(i64_from_u64(context.actor.authorization_epoch)?)
+        .bind(i64_from_u64(context.expires_at_unix_seconds)?)
+        .bind(capability_ids)
+        .bind(object_ids)
+        .bind(digests)
+        .bind(token_digests)
+        .execute(&mut **tx)
+        .await?;
         sqlx::query(
             "UPDATE object_plans SET plan_state='finalized', finalized_at=transaction_timestamp() WHERE plan_id=$1 AND plan_state='open'",
         )
         .bind(context.actor.plan_id.as_str())
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         Ok(())
     }
 
@@ -530,8 +449,7 @@ impl PgPlanStore {
         )
         .bind(actor.plan_id.as_str())
         .fetch_all(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         let mut present_objects = Vec::new();
         let mut missing_objects = Vec::new();
         let mut upload_capabilities = Vec::new();
@@ -615,123 +533,76 @@ impl PgPlanStore {
         .bind(i32::try_from(last_scanned).map_err(|_| V3StoreError::InvalidCapability)?)
         .bind(i64_from_u64(context.expires_at_unix_seconds)?)
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
 
-        for (claim_ordinal, claim, decision) in processed {
-            let claim_jcs = serde_jcs::to_string(claim)
-                .map_err(|error| V3StoreError::Backend(error.to_string()))?;
-            let (decision_name, denied_code) = match decision {
-                ProcessedDecision::Allowed => ("allowed", None),
-                ProcessedDecision::Denied(code) => ("denied", Some(denied_code(code))),
-            };
-            let selected_manifest = plan
-                .file_manifest_selections
-                .iter()
-                .find(|selection| match claim {
-                    FetchClaim::File { file_id, .. } => selection.file_id == *file_id,
-                    _ => false,
-                })
-                .map(|selection| selection.file_manifest_id.as_str());
-            sqlx::query(
-                r#"
-                INSERT INTO fetch_plan_claims (
-                    plan_id, ordinal, claim_kind, claim_canonical_jcs,
-                    decision, denied_code, selected_file_manifest_id
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7)
-                "#,
+        let (claims, objects) = fetch_rows(&context.actor.plan_id, processed, plan)?;
+        sqlx::query(
+            r#"
+            INSERT INTO fetch_plan_claims (
+                plan_id, ordinal, claim_kind, claim_canonical_jcs,
+                decision, denied_code, selected_file_manifest_id
             )
-            .bind(context.actor.plan_id.as_str())
-            .bind(i32::try_from(claim_ordinal).map_err(|_| V3StoreError::InvalidCapability)?)
-            .bind(claim_kind(claim))
-            .bind(claim_jcs)
-            .bind(decision_name)
-            .bind(denied_code)
-            .bind(selected_manifest)
-            .execute(&mut **tx)
-            .await
-            .map_err(pg_error)?;
-
-            if decision == ProcessedDecision::Allowed {
-                let capabilities = plan
-                    .download_capabilities
-                    .iter()
-                    .filter(|capability| capability.claim == *claim)
-                    .collect::<Vec<_>>();
-                if capabilities.is_empty() {
-                    return Err(V3StoreError::InvalidDescriptor(
-                        "allowed fetch claim has no capability".into(),
-                    ));
-                }
-                for (object_ordinal, capability) in capabilities.into_iter().enumerate() {
-                    let descriptor_digest = super::capability::digest_json(
-                        "layrs.sync.v3/descriptor",
-                        &capability.descriptor,
-                    )?;
-                    sqlx::query(
-                        r#"
-                        INSERT INTO fetch_claim_objects (
-                            plan_id, claim_ordinal, object_ordinal, object_id, descriptor_digest
-                        ) VALUES ($1,$2,$3,$4,$5)
-                        "#,
-                    )
-                    .bind(context.actor.plan_id.as_str())
-                    .bind(
-                        i32::try_from(claim_ordinal)
-                            .map_err(|_| V3StoreError::InvalidCapability)?,
-                    )
-                    .bind(
-                        i32::try_from(object_ordinal)
-                            .map_err(|_| V3StoreError::InvalidCapability)?,
-                    )
-                    .bind(capability.descriptor.object_id.as_str())
-                    .bind(descriptor_digest.as_str())
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(pg_error)?;
-                    sqlx::query(
-                        r#"
-                        INSERT INTO fetch_capabilities (
-                            capability_id, plan_id, claim_ordinal, object_id,
-                            descriptor_digest, space_id, client_id, request_id,
-                            principal_id, authorization_epoch, token_digest,
-                            resume_token_digest, method, expires_at
-                        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'GET',to_timestamp($13))
-                        "#,
-                    )
-                    .bind(capability_id(
-                        "fetch",
-                        &context.actor.plan_id,
-                        claim_ordinal.saturating_mul(10_001) + object_ordinal,
-                    ))
-                    .bind(context.actor.plan_id.as_str())
-                    .bind(
-                        i32::try_from(claim_ordinal)
-                            .map_err(|_| V3StoreError::InvalidCapability)?,
-                    )
-                    .bind(capability.descriptor.object_id.as_str())
-                    .bind(descriptor_digest.as_str())
-                    .bind(context.actor.space_id.as_str())
-                    .bind(context.actor.client_id.as_str())
-                    .bind(context.actor.request_id.as_str())
-                    .bind(context.actor.principal_id.as_str())
-                    .bind(i64_from_u64(context.actor.authorization_epoch)?)
-                    .bind(token_digest(&capability.token))
-                    .bind(token_digest(&capability.resume_token))
-                    .bind(i64_from_u64(context.expires_at_unix_seconds)?)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(pg_error)?;
-                }
-            }
-        }
+            SELECT $1, * FROM UNNEST($2::INTEGER[],$3::TEXT[],$4::TEXT[],$5::TEXT[],$6::TEXT[],$7::TEXT[])
+            "#,
+        )
+        .bind(context.actor.plan_id.as_str())
+        .bind(claims.ordinals)
+        .bind(claims.kinds)
+        .bind(claims.canonical)
+        .bind(claims.decisions)
+        .bind(claims.denied_codes)
+        .bind(claims.manifests)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO fetch_claim_objects (
+                plan_id, claim_ordinal, object_ordinal, object_id, descriptor_digest
+            )
+            SELECT $1, * FROM UNNEST($2::INTEGER[],$3::INTEGER[],$4::TEXT[],$5::TEXT[])
+            "#,
+        )
+        .bind(context.actor.plan_id.as_str())
+        .bind(&objects.claim_ordinals)
+        .bind(objects.ordinals)
+        .bind(&objects.object_ids)
+        .bind(&objects.digests)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO fetch_capabilities (
+                capability_id, plan_id, claim_ordinal, object_id,
+                descriptor_digest, space_id, client_id, request_id,
+                principal_id, authorization_epoch, token_digest,
+                resume_token_digest, method, expires_at
+            )
+            SELECT capability_id, $1, claim_ordinal, object_id, digest, $2, $3, $4, $5, $6, token, resume_token, 'GET', to_timestamp($7)
+            FROM UNNEST($8::TEXT[],$9::INTEGER[],$10::TEXT[],$11::TEXT[],$12::TEXT[],$13::TEXT[])
+                AS object(capability_id,claim_ordinal,object_id,digest,token,resume_token)
+            "#,
+        )
+        .bind(context.actor.plan_id.as_str())
+        .bind(context.actor.space_id.as_str())
+        .bind(context.actor.client_id.as_str())
+        .bind(context.actor.request_id.as_str())
+        .bind(context.actor.principal_id.as_str())
+        .bind(i64_from_u64(context.actor.authorization_epoch)?)
+        .bind(i64_from_u64(context.expires_at_unix_seconds)?)
+        .bind(objects.capability_ids)
+        .bind(objects.claim_ordinals)
+        .bind(objects.object_ids)
+        .bind(objects.digests)
+        .bind(objects.tokens)
+        .bind(objects.resume_tokens)
+        .execute(&mut **tx)
+        .await?;
         sqlx::query(
             "UPDATE fetch_plans SET plan_state='finalized', finalized_at=transaction_timestamp() WHERE plan_id=$1 AND plan_state='open'",
         )
         .bind(context.actor.plan_id.as_str())
         .execute(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         Ok(())
     }
 
@@ -754,8 +625,7 @@ impl PgPlanStore {
         )
         .bind(context.actor.plan_id.as_str())
         .fetch_one(&mut **tx)
-        .await
-        .map_err(pg_error)?;
+        .await?;
         if counts.get::<i64, _>("claim_count")
             != i64::try_from(processed.len()).map_err(|_| V3StoreError::InvalidCapability)?
             || counts.get::<i64, _>("object_count")
@@ -777,8 +647,7 @@ impl PgPlanStore {
             .bind(context.actor.plan_id.as_str())
             .bind(i32::try_from(claim_ordinal).map_err(|_| V3StoreError::InvalidCapability)?)
             .fetch_optional(&mut **tx)
-            .await
-            .map_err(pg_error)?
+            .await?
             .ok_or_else(|| V3StoreError::CorruptObject("missing fetch claim".into()))?;
             let expected_jcs = serde_jcs::to_string(claim)
                 .map_err(|error| V3StoreError::Backend(error.to_string()))?;
@@ -838,8 +707,7 @@ impl PgPlanStore {
                 .bind(token_digest(&capability.resume_token))
                 .bind(i64_from_u64(context.expires_at_unix_seconds)?)
                 .fetch_one(&mut **tx)
-                .await
-                .map_err(pg_error)?;
+                .await?;
                 if !matches {
                     return Err(V3StoreError::CorruptObject(
                         "persisted fetch capability mismatch".into(),
@@ -849,6 +717,92 @@ impl PgPlanStore {
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct FetchClaimRows<'a> {
+    ordinals: Vec<i32>,
+    kinds: Vec<&'static str>,
+    canonical: Vec<String>,
+    decisions: Vec<&'static str>,
+    denied_codes: Vec<Option<&'static str>>,
+    manifests: Vec<Option<&'a str>>,
+}
+
+#[derive(Default)]
+struct FetchObjectRows<'a> {
+    claim_ordinals: Vec<i32>,
+    ordinals: Vec<i32>,
+    object_ids: Vec<&'a str>,
+    digests: Vec<String>,
+    capability_ids: Vec<String>,
+    tokens: Vec<String>,
+    resume_tokens: Vec<String>,
+}
+
+/// The rows of a fetch plan: each processed claim, then the objects that the
+/// allowed ones may download.
+fn fetch_rows<'a>(
+    plan_id: &layrs_sync::v3::PlanId,
+    processed: Vec<(usize, &FetchClaim, ProcessedDecision)>,
+    plan: &'a FetchPlan,
+) -> V3StoreResult<(FetchClaimRows<'a>, FetchObjectRows<'a>)> {
+    let mut claims = FetchClaimRows::default();
+    let mut objects = FetchObjectRows::default();
+    for (claim_ordinal, claim, decision) in processed {
+        let ordinal = i32::try_from(claim_ordinal).map_err(|_| V3StoreError::InvalidCapability)?;
+        claims.ordinals.push(ordinal);
+        claims.kinds.push(claim_kind(claim));
+        claims.canonical.push(
+            serde_jcs::to_string(claim)
+                .map_err(|error| V3StoreError::Backend(error.to_string()))?,
+        );
+        let (decision_name, denied_code) = match decision {
+            ProcessedDecision::Allowed => ("allowed", None),
+            ProcessedDecision::Denied(code) => ("denied", Some(denied_code(code))),
+        };
+        claims.decisions.push(decision_name);
+        claims.denied_codes.push(denied_code);
+        claims.manifests.push(
+            plan.file_manifest_selections
+                .iter()
+                .find(|selection| match claim {
+                    FetchClaim::File { file_id, .. } => selection.file_id == *file_id,
+                    _ => false,
+                })
+                .map(|selection| selection.file_manifest_id.as_str()),
+        );
+        if decision != ProcessedDecision::Allowed {
+            continue;
+        }
+        let capabilities = plan
+            .download_capabilities
+            .iter()
+            .filter(|capability| capability.claim == *claim);
+        for (object_ordinal, capability) in capabilities.enumerate() {
+            objects.claim_ordinals.push(ordinal);
+            objects
+                .ordinals
+                .push(i32::try_from(object_ordinal).map_err(|_| V3StoreError::InvalidCapability)?);
+            objects
+                .object_ids
+                .push(capability.descriptor.object_id.as_str());
+            objects.digests.push(
+                super::capability::digest_json("layrs.sync.v3/descriptor", &capability.descriptor)?
+                    .to_string(),
+            );
+            objects.capability_ids.push(capability_id(
+                "fetch",
+                plan_id,
+                claim_ordinal.saturating_mul(10_001) + object_ordinal,
+            ));
+            objects.tokens.push(token_digest(&capability.token));
+            objects
+                .resume_tokens
+                .push(token_digest(&capability.resume_token));
+        }
+    }
+    Ok((claims, objects))
 }
 
 pub fn deterministic_plan_id(

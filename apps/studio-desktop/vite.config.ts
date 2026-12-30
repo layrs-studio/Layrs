@@ -8,6 +8,8 @@ export default defineConfig({
     port: 5174
   },
   build: {
-    outDir: "dist"
+    outDir: "dist",
+    // Pages are loaded while idle: for each of their files, a preload hint would first search the whole document.
+    modulePreload: { resolveDependencies: (_file, files, { hostType }) => (hostType === "html" ? files : []) }
   }
 });

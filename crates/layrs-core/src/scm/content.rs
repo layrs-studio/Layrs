@@ -1,14 +1,16 @@
-use super::canonical::{canonical_json, domain_hash, domain_separated_bytes};
+use super::canonical::{canonical_json, domain_hash};
 use super::error::{Result, ScmError};
 use super::ids::{ChunkId, FileId, FileManifestId};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::sync::Arc;
 
 const CHUNK_DOMAIN: &str = "layrs-chunk-v1";
 const FILE_DOMAIN: &str = "layrs-file-v1";
 const FILE_MANIFEST_DOMAIN: &str = "layrs-file-manifest-v1";
 mod stream;
+use stream::hasher;
 pub use stream::{FileManifestBuilder, FileManifestVerifier};
 
 /// Chunk size of every capture's fixed chunking (ADR 0027): 1 MiB up to
@@ -37,15 +39,14 @@ pub fn fixed_chunking(byte_length: u64) -> ChunkingDescriptor {
     })
 }
 
-/// Largest file the `whole` recipe holds (council s13 Q5): one chunk of at
-/// most a fixed chunk's size.
+/// Largest file the `whole` recipe holds: one chunk of at most a fixed
+/// chunk's size.
 pub const WHOLE_MAX_BYTES: u64 = BASE_CHUNK_BYTES;
 
 /// The recipe a capture uses for a file of `byte_length` bytes: `whole` for
-/// a non-empty file up to `WHOLE_MAX_BYTES` when the Store holds it
-/// (`whole_files`), else the fixed chunking.
-pub fn capture_chunking(byte_length: u64, whole_files: bool) -> ChunkingDescriptor {
-    if whole_files && (1..=WHOLE_MAX_BYTES).contains(&byte_length) {
+/// a non-empty file up to `WHOLE_MAX_BYTES`, else the fixed chunking.
+pub fn capture_chunking(byte_length: u64) -> ChunkingDescriptor {
+    if (1..=WHOLE_MAX_BYTES).contains(&byte_length) {
         ChunkingDescriptor::whole()
     } else {
         fixed_chunking(byte_length)
@@ -53,13 +54,13 @@ pub fn capture_chunking(byte_length: u64, whole_files: bool) -> ChunkingDescript
 }
 
 /// A chunk of content. Its id is a digest of its bytes in the chunk domain
-/// (`layrs-chunk-v1`), or, for the single chunk of a `whole` file (council
-/// s13 Q5), in the file domain: then it equals the file's FileId digest, so
-/// a Store keeps one digest for both.
+/// (`layrs-chunk-v1`), or, for the single chunk of a `whole` file, in the
+/// file domain: then it equals the file's FileId digest, so a Store keeps one
+/// digest for both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     id: ChunkId,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     whole: bool,
 }
 
@@ -71,10 +72,10 @@ impl Chunk {
                 "chunks must contain at least one byte".into(),
             ));
         }
-        let id = ChunkId::from_digest(domain_hash(CHUNK_DOMAIN, &bytes));
+        let id = ChunkId::from_bytes(&bytes);
         Ok(Self {
             id,
-            bytes,
+            bytes: Arc::new(bytes),
             whole: false,
         })
     }
@@ -91,7 +92,7 @@ impl Chunk {
         let id = ChunkId::from_digest(domain_hash(FILE_DOMAIN, &bytes));
         Ok(Self {
             id,
-            bytes,
+            bytes: Arc::new(bytes),
             whole: true,
         })
     }
@@ -129,20 +130,13 @@ impl Chunk {
     pub fn is_whole(&self) -> bool {
         self.whole
     }
-
-    pub fn identity_bytes(&self) -> Vec<u8> {
-        domain_separated_bytes(
-            if self.whole {
-                FILE_DOMAIN
-            } else {
-                CHUNK_DOMAIN
-            },
-            &self.bytes,
-        )
-    }
 }
 
 impl ChunkId {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self::from_digest(domain_hash(CHUNK_DOMAIN, bytes))
+    }
+
     /// The chunk of the `whole` file `file_id`: the same digest.
     pub fn of_whole_file(file_id: &FileId) -> Self {
         Self::from_digest_bytes(&file_id.digest_bytes())
@@ -152,6 +146,24 @@ impl ChunkId {
 impl FileId {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self::from_digest(domain_hash(FILE_DOMAIN, bytes))
+    }
+}
+
+/// The FileId of a file whose bytes come in pieces, in order.
+pub struct FileIdHasher(blake3::Hasher);
+
+impl FileIdHasher {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(hasher(FILE_DOMAIN))
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> FileId {
+        FileId::from_digest(self.0.finalize())
     }
 }
 
@@ -198,7 +210,7 @@ impl Serialize for Chunk {
             byte_length: self.byte_length(),
             content: Base64Content {
                 encoding: Base64Encoding::Base64,
-                bytes: STANDARD.encode(&self.bytes),
+                bytes: STANDARD.encode(self.bytes()),
             },
         }
         .serialize(serializer)
@@ -250,7 +262,7 @@ const WHOLE_CHUNK_SCHEMA: &str = "layrs.chunk.whole.v1";
 enum ChunkingWire {
     #[serde(rename = "single")]
     Single { version: u8 },
-    /// One chunk named by the file's own digest (council s13 Q5).
+    /// One chunk named by the file's own digest.
     #[serde(rename = "whole")]
     Whole { version: u8 },
     #[serde(rename = "deterministic_fixed", rename_all = "camelCase")]
@@ -270,7 +282,8 @@ impl ChunkingDescriptor {
     }
 
     /// One chunk covering the whole file, named in the file domain: its
-    /// ChunkId digest is the FileId digest (council s13 Q5).
+    /// ChunkId digest is the FileId digest, so one digest is computed and
+    /// stored instead of two.
     pub fn whole() -> Self {
         Self(ChunkingWire::Whole { version: 1 })
     }
@@ -285,17 +298,6 @@ impl ChunkingDescriptor {
         let value = Self(ChunkingWire::DeterministicFixed {
             version: 1,
             chunk_bytes,
-        });
-        value.validate()?;
-        Ok(value)
-    }
-
-    pub fn fast_cdc(min_bytes: u64, target_bytes: u64, max_bytes: u64) -> Result<Self> {
-        let value = Self(ChunkingWire::FastCdc {
-            version: 1,
-            min_bytes,
-            target_bytes,
-            max_bytes,
         });
         value.validate()?;
         Ok(value)
@@ -423,14 +425,40 @@ impl PartialEq for FileManifest {
 }
 impl Eq for FileManifest {}
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FileManifestPayload<'a> {
-    schema_version: &'static str,
-    file_id: &'a FileId,
+/// The canonical (JCS) JSON of a manifest's payload, written directly (as
+/// `tree_payload`): keys in UTF-16 order, ids ASCII. With `id`, that of the
+/// manifest as it serializes: byte for byte `canonical_json(manifest)`
+/// (pinned in `manifest_json_matches_the_general_encoder`).
+fn manifest_json(
+    file_id: &FileId,
     byte_length: u64,
-    chunking: &'a ChunkingDescriptor,
-    chunks: &'a [FileChunk],
+    chunking: &ChunkingDescriptor,
+    chunks: &[FileChunk],
+    id: Option<&FileManifestId>,
+) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let io = |error: std::io::Error| ScmError::Serialization(error.to_string());
+    let mut out = Vec::with_capacity(384 + 136 * chunks.len());
+    write!(out, "{{\"byteLength\":{byte_length},\"chunking\":").map_err(io)?;
+    out.extend(canonical_json(chunking)?);
+    out.extend_from_slice(b",\"chunks\":[");
+    for (index, chunk) in chunks.iter().enumerate() {
+        let comma = if index == 0 { "" } else { "," };
+        write!(
+            out,
+            "{comma}{{\"byteLength\":{},\"chunkId\":\"{}\",\"offset\":{}}}",
+            chunk.byte_length,
+            chunk.chunk_id.as_str(),
+            chunk.offset
+        )
+        .map_err(io)?;
+    }
+    write!(out, "],\"fileId\":\"{}\"", file_id.as_str()).map_err(io)?;
+    if let Some(id) = id {
+        write!(out, ",\"manifestId\":\"{}\"", id.as_str()).map_err(io)?;
+    }
+    out.extend_from_slice(b",\"schemaVersion\":\"layrs.file-manifest.v1\"}");
+    Ok(out)
 }
 
 #[derive(Serialize)]
@@ -467,17 +495,8 @@ impl FileManifest {
         if chunking.is_whole() {
             validate_whole(&file_id, byte_length, &chunks)?;
         }
-        let payload = FileManifestPayload {
-            schema_version: "layrs.file-manifest.v1",
-            file_id: &file_id,
-            byte_length,
-            chunking: &chunking,
-            chunks: &chunks,
-        };
-        let id = FileManifestId::from_digest(domain_hash(
-            FILE_MANIFEST_DOMAIN,
-            &canonical_json(&payload)?,
-        ));
+        let payload = manifest_json(&file_id, byte_length, &chunking, &chunks, None)?;
+        let id = FileManifestId::from_digest(domain_hash(FILE_MANIFEST_DOMAIN, &payload));
         Ok(Self {
             id,
             file_id,
@@ -604,20 +623,22 @@ impl FileManifest {
     }
 
     pub fn canonical_payload(&self) -> Result<Vec<u8>> {
-        canonical_json(&FileManifestPayload {
-            schema_version: "layrs.file-manifest.v1",
-            file_id: &self.file_id,
-            byte_length: self.byte_length,
-            chunking: &self.chunking,
-            chunks: &self.chunks,
-        })
+        self.json(None)
     }
 
-    pub fn identity_bytes(&self) -> Result<Vec<u8>> {
-        Ok(domain_separated_bytes(
-            FILE_MANIFEST_DOMAIN,
-            &self.canonical_payload()?,
-        ))
+    /// The canonical (JCS) JSON of this manifest as it serializes.
+    pub fn canonical_json(&self) -> Result<Vec<u8>> {
+        self.json(Some(&self.id))
+    }
+
+    fn json(&self, id: Option<&FileManifestId>) -> Result<Vec<u8>> {
+        manifest_json(
+            &self.file_id,
+            self.byte_length,
+            &self.chunking,
+            &self.chunks,
+            id,
+        )
     }
 }
 
@@ -702,13 +723,6 @@ impl<'de> Deserialize<'de> for FileManifest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", content = "fileId", rename_all = "snake_case")]
-pub enum FileState {
-    Absent,
-    Present(FileId),
-}
-
 #[cfg(test)]
 mod chunking_tests {
     use super::*;
@@ -728,6 +742,42 @@ mod chunking_tests {
             fixed_chunking(5 * GIB),
             ChunkingDescriptor::deterministic_fixed(8 * MIB).unwrap()
         );
+    }
+
+    #[test]
+    fn manifest_json_matches_the_general_encoder() {
+        let chunk = |seed: u8, offset, length| {
+            FileChunk::new(ChunkId::from_digest(blake3::hash(&[seed])), offset, length).unwrap()
+        };
+        let file = |seed: u8| FileId::from_digest(blake3::hash(&[seed]));
+        let whole = file(9);
+        let manifests = [
+            FileManifest::empty(fixed_chunking(0)).unwrap(),
+            FileManifest::new(file(1), 7, fixed_chunking(7), vec![chunk(1, 0, 7)]).unwrap(),
+            FileManifest::whole(whole, 300).unwrap(),
+            // Sizes past a byte, and past the integers a double holds.
+            FileManifest::new(
+                file(2),
+                (1 << 60) + 1300,
+                fixed_chunking(u64::MAX),
+                vec![
+                    chunk(2, 0, 300),
+                    chunk(3, 300, 1000),
+                    chunk(4, 1300, 1 << 60),
+                ],
+            )
+            .unwrap(),
+        ];
+        for manifest in manifests {
+            let general = canonical_json(&manifest).unwrap();
+            assert_eq!(manifest.canonical_json().unwrap(), general);
+            let mut payload = serde_json::to_value(&manifest).unwrap();
+            payload.as_object_mut().unwrap().remove("manifestId");
+            assert_eq!(
+                manifest.canonical_payload().unwrap(),
+                canonical_json(&payload).unwrap()
+            );
+        }
     }
 
     #[test]
@@ -858,10 +908,42 @@ mod whole_tests {
                 .is_err()
         );
         // The capture recipe.
-        assert!(capture_chunking(1, true).is_whole());
-        assert!(capture_chunking(WHOLE_MAX_BYTES, true).is_whole());
-        assert!(!capture_chunking(WHOLE_MAX_BYTES + 1, true).is_whole());
-        assert!(!capture_chunking(0, true).is_whole());
-        assert!(!capture_chunking(5, false).is_whole());
+        assert!(capture_chunking(1).is_whole());
+        assert!(capture_chunking(WHOLE_MAX_BYTES).is_whole());
+        assert!(!capture_chunking(WHOLE_MAX_BYTES + 1).is_whole());
+        assert!(!capture_chunking(0).is_whole());
+    }
+
+    #[test]
+    fn a_file_hashed_on_a_second_thread_keeps_its_ids_and_the_thread_ends_with_its_builder() {
+        let chunks = [b"abc", b"def"].map(|bytes| Chunk::new(bytes.to_vec()).unwrap());
+        for pushed in 0..=chunks.len() {
+            let manifest = |beside: bool| {
+                let mut builder = FileManifestBuilder::new(fixed_chunking(6), 6, 2).unwrap();
+                if beside {
+                    builder.hash_beside();
+                }
+                for chunk in &chunks[..pushed] {
+                    builder.push_chunk(chunk).unwrap();
+                }
+                builder.finish().unwrap()
+            };
+            assert_eq!(manifest(true), manifest(false));
+        }
+        // An abandoned builder leaves neither a thread nor a chunk behind.
+        let mut builder = FileManifestBuilder::new(fixed_chunking(6), 6, 2).unwrap();
+        builder.hash_beside();
+        builder.push_chunk(&chunks[0]).unwrap();
+        assert!(
+            builder
+                .push_chunk(&Chunk::whole(b"def".to_vec()).unwrap())
+                .is_err()
+        );
+        drop(builder);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| Arc::strong_count(&chunk.bytes) == 1)
+        );
     }
 }

@@ -1,11 +1,12 @@
 //! Existing native folders must be inspected without replacing local files.
-use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
+use crate::endpoint::Endpoint;
+use layrs_client_core::native_scm::NativeWorkspace;
 use layrs_core::scm::SpaceId;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(super) fn run(origin: &str, token: &str, ca: &str, root: &Path, published: &SpaceId) {
-    let remote = NativeRemote::with_trusted_ca(origin, token, ca.as_bytes()).unwrap();
+pub(super) fn run(server: &Endpoint, root: &Path, published: &SpaceId) {
+    let remote = server.remote();
     let known = root.join("empty-first");
     let same = remote.inspect_clone_destination(&known, Some(published), None);
     assert_eq!(same.kind, "sameProject");
@@ -63,25 +64,13 @@ pub(super) fn run(origin: &str, token: &str, ca: &str, root: &Path, published: &
     );
     assert!(!unpublished.store_root().join("native-remote.json").exists());
 
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
-        .build()
-        .unwrap();
-    let occupied: Value = json!({"spaceId":published,"contextId":context});
-    let response = http
-        .post(format!("{origin}/v3/projects/check-local"))
-        .bearer_auth(token)
-        .json(&occupied)
-        .send()
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
-    let response = http
-        .post(format!("{origin}/v3/projects/check-local"))
-        .bearer_auth(token)
-        .json(&json!({"spaceId":local_space,"contextId":"workspace:missing"}))
-        .send()
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    for project in [
+        json!({"spaceId":published,"contextId":context}),
+        json!({"spaceId":local_space,"contextId":"workspace:missing"}),
+    ] {
+        let response = server.post("/v3/projects/check-local", project);
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
 
     let binding_path = unpublished.store_root().join("native-remote.json");
     let provision = remote

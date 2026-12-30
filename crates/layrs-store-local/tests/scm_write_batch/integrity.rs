@@ -26,214 +26,114 @@ fn missing_object_closure_is_rejected_before_metadata() {
     .unwrap();
     let mut repository = NativeScmRepository::new(&root);
     assert!(repository.apply_batch(&batch).is_err());
-    drop(repository);
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    let count: i64 = connection
-        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 0);
-    drop(connection);
+    assert_no_metadata(&root, "missing closure");
     cleanup(&root);
 }
 
+/// Files a failed batch published are complete and registered nowhere; its
+/// retry takes them.
 #[test]
-fn fault_after_second_cas_leaves_complete_orphans_and_zero_metadata() {
+fn a_fault_after_the_second_object_leaves_complete_files_and_no_metadata() {
     let root = unique_root("multi-cas-fault");
-    drop(init(&root, StoreId::parse("store:multi-cas-fault").unwrap()).unwrap());
-    let space = Space::new(
-        SpaceId::parse("space:multi-cas-fault").unwrap(),
-        "Multi",
-        timestamp(),
-        Metadata::empty(),
-    )
-    .unwrap();
-    let first = Chunk::new(b"first".to_vec()).unwrap();
-    let second = Chunk::new(b"second".to_vec()).unwrap();
-    let objects = vec![
-        CanonicalObject::ChunkRaw(first.clone()),
-        CanonicalObject::ChunkRaw(second.clone()),
-    ];
-    let admissions = objects
-        .iter()
-        .map(|o| SpaceObjectAdmission::new(space.id().clone(), o.object_id()))
-        .collect();
-    let batch = WriteBatch::new(
-        TransactionId::new("transaction:multi-cas-fault").unwrap(),
-        objects,
-        vec![EntityRecord::Space(space)],
-        admissions,
-        vec![],
-    )
-    .unwrap();
+    let chunks = [loose_chunk(1), loose_chunk(2)];
+    let batch = initialize_with_chunks(&root, "multicasfault", &chunks);
     let mut repository = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(NthFault {
-            point: RepositoryFaultPoint::AfterEachCas,
-            target: 2,
-            count: AtomicU64::new(0),
-        }),
+        Arc::new(FailAt::passages(RepositoryFaultPoint::AfterEachCas, 2..=2)),
     );
     assert!(repository.apply_batch(&batch).is_err());
-    drop(repository);
-    let store = open(&root).unwrap();
-    let cas = NativeCas::open(&store).unwrap();
-    assert!(
-        cas.contains(&StoreObjectId::ChunkRaw(first.id().clone()))
-            .unwrap()
-    );
-    assert!(
-        cas.contains(&StoreObjectId::ChunkRaw(second.id().clone()))
-            .unwrap()
-    );
-    drop(cas);
-    drop(store);
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    let count: i64 = connection
-        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 0);
-    drop(connection);
+    assert_no_metadata(&root, "fault after the second object");
+    for chunk in &chunks {
+        let id = StoreObjectId::ChunkRaw(chunk.id().clone());
+        assert_eq!(fs::read(object_path(&root, &id)).unwrap(), chunk.bytes());
+        assert_eq!(repository.get_chunk(chunk.id()).unwrap(), None);
+    }
+    NativeScmRepository::new(&root).apply_batch(&batch).unwrap();
+    assert_clean(&root);
     cleanup(&root);
 }
 
+/// A fault anywhere in the publication of a pack file or of a loose file is the
+/// error reported, whatever objects came before; it leaves no metadata, and the
+/// same batch then applies.
 #[test]
 fn apply_batch_cas_fault_boundaries_never_publish_metadata() {
     for (index, point) in [
         CasFaultPoint::BeforeStagingSync,
+        CasFaultPoint::AfterStagingValidation,
         CasFaultPoint::AfterPublication,
         CasFaultPoint::AfterObjectDirectorySync,
+        CasFaultPoint::BeforePackPublication,
+        CasFaultPoint::AfterPackPublication,
     ]
     .into_iter()
     .enumerate()
     {
         let root = unique_root(&format!("cas-boundary-{index}"));
-        let batch = initialize(&root, &format!("casboundary{index}"));
-        let object = batch.canonical_objects()[0].object_id();
+        // Small chunks whose ids sort on both sides of the loose one's.
+        let mut chunks = vec![loose_chunk(3)];
+        chunks.extend((0..8).map(|byte| Chunk::new(vec![byte; 64]).unwrap()));
+        let batch = initialize_with_chunks(&root, &format!("casboundary{index}"), &chunks);
+        set_inline_pack_limit(&root, Some(0));
         let mut repository =
-            NativeScmRepository::with_cas_fault_injector(&root, Arc::new(OneCasFault { point }));
-        assert!(repository.apply_batch(&batch).is_err());
-        drop(repository);
-        let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-        for table in [
-            "objects",
-            "spaces",
-            "operations",
-            "repository_views",
-            "space_object_admissions",
-            "current_repository_views",
-            "operation_heads",
-            "gc_roots",
-            "applied_transactions",
-        ] {
-            let count: i64 = connection
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(count, 0, "{point:?}");
-        }
-        drop(connection);
-        let store = open(&root).unwrap();
-        let cas = NativeCas::open(&store).unwrap();
-        let published = cas.contains(&object).unwrap();
-        assert_eq!(
-            published,
-            point != CasFaultPoint::BeforeStagingSync,
-            "{point:?}"
-        );
-        drop(cas);
-        drop(store);
-        let exclusive = open_exclusive(&root).unwrap();
-        let writer = NativeCas::open_exclusive(&exclusive).unwrap();
-        assert!(writer.recover_staging().unwrap() <= 1);
-        drop(writer);
-        drop(exclusive);
-        assert!(
-            fs::read_dir(root.join("staging"))
-                .unwrap()
-                .all(|entry| entry.unwrap().file_name() == ".lease")
-        );
+            NativeScmRepository::with_cas_fault_injector(&root, Arc::new(FailAt::always(point)));
+        let error = repository.apply_batch(&batch).unwrap_err().to_string();
+        assert!(error.contains(&format!("injected at {point:?}")), "{error}");
+        assert_no_metadata(&root, &format!("{point:?}"));
         let mut retry = NativeScmRepository::new(&root);
         assert!(matches!(
             retry.apply_batch(&batch).unwrap(),
             ApplyBatchOutcome::Applied { .. }
         ));
-        let space = batch
-            .entity_records()
-            .iter()
-            .find_map(|e| {
-                if let EntityRecord::Space(v) = e {
-                    Some(v)
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-        assert_eq!(
-            retry
-                .current_repository_view(space.id())
-                .unwrap()
-                .unwrap()
-                .generation(),
-            1
-        );
-        drop(retry);
-        assert_clean_db(&root);
+        let packs = fs::read_dir(root.join("objects/packs")).unwrap().count();
+        assert_eq!(packs, 1, "{point:?}: an unregistered pack is collected");
+        let staged = fs::read_dir(root.join("staging")).unwrap().count();
+        assert_eq!(staged, 0, "{point:?}: a failed write leaves nothing staged");
+        assert_clean(&root);
         cleanup(&root);
     }
 }
 
 #[test]
-fn exact_canonical_object_reapply_is_one_row_and_cas_tamper_is_corruption() {
+fn an_object_applied_again_is_stored_once_and_a_damaged_copy_is_written_again() {
     let root = unique_root("object-reapply");
     let initial = initialize(&root, "objectreapply");
-    let space = initial
-        .entity_records()
-        .iter()
-        .find_map(|e| {
-            if let EntityRecord::Space(v) = e {
-                Some(v.clone())
-            } else {
-                None
-            }
-        })
-        .unwrap();
+    let space = initial.admissions()[0].space_id().clone();
     let object = initial.canonical_objects()[0].clone();
     let object_id = object.object_id();
     let mut repository = NativeScmRepository::new(&root);
     repository.apply_batch(&initial).unwrap();
-    let reapply = WriteBatch::new(
-        TransactionId::new("transaction:object-reapply").unwrap(),
-        vec![object],
-        vec![],
-        vec![SpaceObjectAdmission::new(
-            space.id().clone(),
-            object_id.clone(),
-        )],
-        vec![],
-    )
-    .unwrap();
-    repository.apply_batch(&reapply).unwrap();
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    let count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM objects WHERE object_id=?1",
-            [object_id.as_str()],
-            |r| r.get(0),
+    let mut reapply = |transaction: &str| {
+        let batch = WriteBatch::new(
+            TransactionId::new(transaction).unwrap(),
+            vec![object.clone()],
+            vec![],
+            vec![SpaceObjectAdmission::new(space.clone(), object_id.clone())],
+            vec![],
         )
         .unwrap();
-    assert_eq!(count, 1);
-    drop(connection);
+        repository.apply_batch(&batch).unwrap();
+        let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
+        connection
+            .query_row::<i64, _, _>("SELECT count(*) FROM cas_packs", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(reapply("transaction:object-reapply"), 1);
     let store = open(&root).unwrap();
-    let cas = NativeCas::open(&store).unwrap();
-    let path = cas.object_path(&object_id).unwrap();
-    drop(cas);
+    let copy = NativeCas::open(&store)
+        .unwrap()
+        .locate(&object_id)
+        .unwrap()
+        .unwrap();
     drop(store);
-    let bytes = fs::read(&path).unwrap();
-    fs::write(&path, vec![b'x'; bytes.len()]).unwrap();
+    copy.flip_stored_byte().unwrap();
+    assert_eq!(reapply("transaction:object-rewrite"), 2);
+    let store = open(&root).unwrap();
     assert_eq!(
-        repository.apply_batch(&reapply).unwrap_err().code(),
-        "corruption"
+        NativeCas::open(&store).unwrap().read(&object_id).unwrap(),
+        object
     );
-    drop(repository);
+    drop(store);
     cleanup(&root);
 }
 
@@ -304,6 +204,6 @@ fn forward_step_reference_child_sorts_before_parent_and_roundtrips() {
             .unwrap()
     );
     drop(repository);
-    assert_clean_db(&root);
+    assert_clean(&root);
     cleanup(&root);
 }

@@ -1,3 +1,5 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::StepId;
 use layrs_store_local::scm_v1::{
@@ -5,16 +7,17 @@ use layrs_store_local::scm_v1::{
     materialize::{MaterializationFaults, MaterializationPoint},
 };
 use std::{
+    collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("layrs-type-change-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&p).unwrap();
+        let p = TempDir::best_effort("type-change");
         fs::write(p.join("p"), [0, 255, 1]).unwrap();
         fs::write(p.join("keep"), b"unchanged").unwrap();
         Self(p)
@@ -47,13 +50,6 @@ impl Fixture {
             assert_eq!(fs::read(self.0.join("p/deep/b")).unwrap(), [0, 255, 7]);
         } else {
             assert_eq!(fs::read(self.0.join("p")).unwrap(), [0, 255, 1]);
-        }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 }
@@ -123,8 +119,8 @@ fn type_changes_recover_at_every_phase_before_and_after_commit() {
                 "{target_directory:?} {point:?}"
             );
             let reopened = NativeWorkspace::open(&f.0).unwrap();
-            // The metadata and the completed journal commit together (council
-            // s2 r1, B2): stopping after that commit leaves nothing to recover.
+            // The metadata and the completed journal commit together: stopping
+            // after that commit leaves nothing to recover.
             assert_eq!(
                 reopened.recover().unwrap(),
                 usize::from(point != MaterializationPoint::AfterMetadata),
@@ -158,6 +154,21 @@ fn edits_after_type_change_interruption_are_preserved_instead_of_removed() {
         b"editor changed newly installed file"
     );
     assert!(w.needs_repair().unwrap());
+}
+
+/// The write had not touched it: the edit is a working change like any other.
+#[test]
+fn an_edit_of_a_file_that_the_write_never_moved_does_not_block_recovery() {
+    let f = Fixture::new();
+    let (w, file, _) = f.prepare();
+    let stop = Stop::at(MaterializationPoint::AfterBackup);
+    w.restore_step_with_faults(&file, None, &stop).unwrap_err();
+    assert!(!f.0.join("p/a").exists(), "moved first");
+    fs::write(f.0.join("p/deep/b"), b"edited since").unwrap();
+    assert_eq!(w.recover().unwrap(), 1);
+    assert_eq!(fs::read(f.0.join("p/a")).unwrap(), b"first child\0");
+    assert_eq!(fs::read(f.0.join("p/deep/b")).unwrap(), b"edited since");
+    assert!(w.is_dirty().unwrap());
 }
 
 #[test]
@@ -209,15 +220,72 @@ fn recovery_itself_can_be_interrupted_and_restarted_in_both_directions() {
                     &Stop::at(MaterializationPoint::BeforeMetadata)
                 )
                 .is_err());
-            assert!(scm_v1::materialize::recover_checkout_with_faults(
-                w.store_root(),
-                w.worktree_id(),
-                &Stop::at(point)
-            )
-            .is_err());
+            assert!(w.recover_with_faults(&Stop::at(point)).is_err());
             assert_eq!(NativeWorkspace::open(&f.0).unwrap().recover().unwrap(), 1);
             f.assert_shape(!target_directory);
             assert!(!w.is_dirty().unwrap());
         }
+    }
+}
+
+fn head(w: &NativeWorkspace) -> StepId {
+    w.worktree_base_step(w.worktree_id()).unwrap()
+}
+
+/// Every file of `folder` but the Store's, by its path as the folder spells it.
+/// An emptied folder may stay.
+fn listing(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![String::new()];
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(folder.join(&parent)).unwrap() {
+            let entry = entry.unwrap();
+            let path = format!("{parent}{}", entry.file_name().to_str().unwrap());
+            if entry.file_type().unwrap().is_file() {
+                found.insert(path, fs::read(entry.path()).unwrap());
+            } else if path != ".layrs" {
+                pending.push(format!("{path}/"));
+            }
+        }
+    }
+    found
+}
+
+/// Where names are compared without their case, both names of such a rename
+/// open the same file.
+#[test]
+fn a_rename_by_case_is_written_and_recovered_both_ways() {
+    for renamed in [b"same", b"new!"] {
+        let folder = TempDir::best_effort("case-rename");
+        fs::write(folder.join("Readme"), b"same").unwrap();
+        fs::create_dir(folder.join("Docs")).unwrap();
+        fs::write(folder.join("Docs/a"), b"a").unwrap();
+        let w = NativeWorkspace::initialize(&folder, "case").unwrap();
+        let old = (head(&w), listing(&folder));
+        fs::rename(folder.join("Readme"), folder.join("README")).unwrap();
+        fs::write(folder.join("README"), renamed).unwrap();
+        fs::rename(folder.join("Docs"), folder.join("docs")).unwrap();
+        w.capture().unwrap();
+        let new = (head(&w), listing(&folder));
+        assert_ne!(old, new);
+
+        for point in [
+            MaterializationPoint::AfterJournal,
+            MaterializationPoint::AfterBackup,
+            MaterializationPoint::AfterDirectoryRemoval,
+            MaterializationPoint::AfterPath,
+            MaterializationPoint::BeforeMetadata,
+        ] {
+            w.restore_step_with_faults(&old.0, None, &Stop::at(point))
+                .unwrap_err();
+            assert_eq!(w.recover().unwrap(), 1, "{point:?}");
+            assert_eq!(listing(&folder), new.1, "{point:?}");
+        }
+        w.undo().unwrap();
+        assert_eq!(listing(&folder), old.1, "undone");
+        let layer = w.layer_named("main").unwrap();
+        assert!(w.fast_forward_layer(&layer, &old.0, &new.0).unwrap());
+        assert_eq!(listing(&folder), new.1, "fast-forwarded");
+        assert!(!w.is_dirty().unwrap());
     }
 }

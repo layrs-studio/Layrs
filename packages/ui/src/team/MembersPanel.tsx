@@ -2,10 +2,10 @@ import { useMemo, useState } from "react";
 import { ShieldCheck, UserCog, UserPlus, Users } from "lucide-react";
 import { Button } from "../components/Button";
 import { Avatar, Badge, Banner, EmptyState, Loading } from "../components/Feedback";
-import { Dialog } from "../components/Dialog";
 import { useToast } from "../components/Toast";
 import { roleSummary } from "./access-model";
-import { describeError } from "./errors";
+import { FormDialog } from "./FormDialog";
+import { PanelError } from "./PanelError";
 import { PersonPicker } from "./PersonPicker";
 import { memberRoles, type MemberRole, type Person, type TeamTransport } from "./types";
 import type { Directory } from "./useDirectory";
@@ -16,7 +16,7 @@ function rolesFor(kind: string): MemberRole[] {
   return kind === "service" ? ["automation", "auditor", "release_manager", "revoked"] : ["member", "auditor", "release_manager", "revoked"];
 }
 
-/** P15 · Membres: who works here, with which role, and role changes. */
+/** Membres: who works here, with which role, and role changes. */
 export function MembersPanel({
   directory,
   administration,
@@ -53,7 +53,7 @@ export function MembersPanel({
   if (!canAdminister)
     return (
       <EmptyState icon={<Users size={22} />} title="Liste des membres réservée aux administrateurs du projet">
-        {error ? <Banner tone="danger">{error}</Banner> : "Votre compte peut consulter les équipes et vos propres accès (Accès aux fichiers), mais pas la liste nominative des membres."}
+        {error ? <PanelError error={error} onRetry={directory.reload} /> : "Votre compte peut consulter les équipes et vos propres accès (Accès aux fichiers), mais pas la liste nominative des membres."}
       </EmptyState>
     );
 
@@ -159,14 +159,11 @@ function GrantDialog({
   const toast = useToast();
   const [principalId, setPrincipalId] = useState("");
   const [role, setRole] = useState<MemberRole | "">("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   const [opened, setOpened] = useState<Grant | null>(null);
   if (value !== opened) {
     setOpened(value);
     setPrincipalId(value?.principalId ?? "");
     setRole("");
-    setError("");
   }
   const candidates: Person[] = useMemo(() => {
     const map = new Map<string, Person>();
@@ -181,90 +178,68 @@ function GrantDialog({
 
   async function submit() {
     if (!role || !principalId) return;
-    setBusy(true);
-    setError("");
-    try {
-      await administration({ action: "grantMember", request: { principalId, role } });
-      await directory.reload();
-      onChanged?.();
-      toast.show({
-        tone: "success",
-        title: role === "revoked" ? "Accès retiré" : "Rôle appliqué",
-        description: `${name} · ${memberRoles[role].label}. Les droits ont été relus sur le serveur.`,
-      });
-      onClose();
-    } catch (cause) {
-      setError(describeError(cause, "Le rôle n’a pas été modifié."));
-    } finally {
-      setBusy(false);
-    }
+    await administration({ action: "grantMember", request: { principalId, role } });
+    await directory.reload();
+    onChanged?.();
+    toast.show({
+      tone: "success",
+      title: role === "revoked" ? "Accès retiré" : "Rôle appliqué",
+      description: `${name} · ${memberRoles[role].label}. Les droits ont été relus sur le serveur.`,
+    });
+    onClose();
   }
 
   return (
-    <Dialog
+    <FormDialog
       open={value !== null}
-      onClose={() => !busy && onClose()}
-      dismissible={!busy}
+      onClose={onClose}
       size="lg"
       title={value?.direct ? "Accorder un accès direct" : `Changer le rôle de ${name}`}
       description={`Projet ${projectName}. Le changement prend effet pour les prochaines actions de la personne.`}
-      footer={
-        <>
-          <Button onClick={onClose} disabled={busy}>
-            Annuler
-          </Button>
-          <Button
-            variant={role === "revoked" ? "danger" : "primary"}
-            busy={busy}
-            busyLabel="Application…"
-            disabledReason={!principalId ? "Choisissez une personne." : !role ? "Choisissez un rôle." : role === value?.current ? "C’est déjà son rôle." : undefined}
-            onClick={() => void submit()}
-          >
-            {role === "revoked" ? "Retirer l’accès" : "Appliquer ce rôle"}
-          </Button>
-        </>
-      }
+      submitLabel={role === "revoked" ? "Retirer l’accès" : "Appliquer ce rôle"}
+      busyLabel="Application…"
+      danger={role === "revoked"}
+      disabledReason={!principalId ? "Choisissez une personne." : !role ? "Choisissez un rôle." : role === value?.current ? "C’est déjà son rôle." : undefined}
+      onSubmit={submit}
+      failure="Le rôle n’a pas été modifié."
     >
-      <div className="team-form">
-        {value?.direct && (
-          <>
-            <p className="team-muted">
-              L’accès direct ajoute la personne au projet sans invitation à accepter. Préférez une invitation pour une personne qui doit confirmer sa participation.
-            </p>
-            <PersonPicker
-              label="Personne"
-              people={candidates}
-              value={principalId}
-              onChange={setPrincipalId}
-              exclude={self ? [self.principalId] : []}
-              hint={directory.accounts.length ? "Comptes actifs de l’instance." : "Membres actifs de l’organisation du projet."}
-            />
-          </>
-        )}
-        <fieldset className="team-choices">
-          <legend className="layrs-field__label">Rôle dans le projet</legend>
-          {rolesFor(kind).map((option) => (
-            <label key={option} className={["team-choice", option === "revoked" && "team-choice--danger"].filter(Boolean).join(" ")}>
-              <input type="radio" name="member-role" value={option} checked={role === option} onChange={() => setRole(option)} />
-              <span>
-                <strong>
-                  {memberRoles[option].label}
-                  {option === value?.current && " (rôle actuel)"}
-                </strong>
-                <small>{memberRoles[option].description}</small>
-              </span>
-            </label>
-          ))}
-        </fieldset>
-        {chosen && principalId && (
-          <Banner tone={role === "revoked" ? "warning" : "info"} title="Ce qui va se passer">
-            {role === "revoked"
-              ? `${name} ne pourra plus ouvrir ce projet, même si une équipe lui donne un rôle. Les copies déjà téléchargées ne sont pas effacées.`
-              : `${name} aura le rôle « ${chosen.label} » : ${chosen.description} Les validations obtenues sous l’ancienne politique deviennent obsolètes.`}
-          </Banner>
-        )}
-        {error && <Banner tone="danger">{error}</Banner>}
-      </div>
-    </Dialog>
+      {value?.direct && (
+        <>
+          <p className="team-muted">
+            L’accès direct ajoute la personne au projet sans invitation à accepter. Préférez une invitation pour une personne qui doit confirmer sa participation.
+          </p>
+          <PersonPicker
+            label="Personne"
+            people={candidates}
+            value={principalId}
+            onChange={setPrincipalId}
+            exclude={self ? [self.principalId] : []}
+            hint={directory.accounts.length ? "Comptes actifs de l’instance." : "Membres actifs de l’organisation du projet."}
+          />
+        </>
+      )}
+      <fieldset className="team-choices">
+        <legend className="layrs-field__label">Rôle dans le projet</legend>
+        {rolesFor(kind).map((option) => (
+          <label key={option} className={["team-choice", option === "revoked" && "team-choice--danger"].filter(Boolean).join(" ")}>
+            <input type="radio" name="member-role" value={option} checked={role === option} onChange={() => setRole(option)} />
+            <span>
+              <strong>
+                {memberRoles[option].label}
+                {option === value?.current && " (rôle actuel)"}
+              </strong>
+              <small>{memberRoles[option].description}</small>
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      {chosen && principalId && (
+        <Banner tone={role === "revoked" ? "warning" : "info"} title="Ce qui va se passer">
+          {role === "revoked"
+            ? `${name} ne pourra plus ouvrir ce projet, même si une équipe lui donne un rôle. Les copies déjà téléchargées ne sont pas effacées.`
+            : `${name} aura le rôle « ${chosen.label} » : ${chosen.description} Les validations obtenues sous l’ancienne politique deviennent obsolètes.`}
+        </Banner>
+      )}
+    </FormDialog>
   );
 }

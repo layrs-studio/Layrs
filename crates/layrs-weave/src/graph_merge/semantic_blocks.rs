@@ -229,10 +229,52 @@ impl PlannedConflict {
         Ok(ids)
     }
 
+    /// What it names, in every term, placement and block.
+    pub fn references(&self) -> MergeResult<ConflictReferences> {
+        let mut names = ConflictReferences {
+            files: self.payload_file_ids()?,
+            ..ConflictReferences::default()
+        };
+        for term in array(&self.0, "bases")?
+            .iter()
+            .chain(array(&self.0, "sides")?)
+        {
+            let origin = text(&term["provenance"]["stepId"])?;
+            names
+                .origins
+                .insert(StepId::parse(origin).map_err(invalid)?);
+            for placed in array(term, "values")? {
+                let value = &placed["value"];
+                let object = || text(&value["objectId"]);
+                match text(&value["kind"])? {
+                    "absent" => {}
+                    "file" => {
+                        let file = FileId::parse(object()?).map_err(invalid)?;
+                        names.files.insert(file);
+                    }
+                    "tree" => {
+                        let tree = TreeId::parse(object()?).map_err(invalid)?;
+                        names.trees.insert(tree);
+                    }
+                    "symlink" => {
+                        let symlink = SymlinkId::parse(object()?).map_err(invalid)?;
+                        names.symlinks.insert(symlink);
+                    }
+                    _ => return Err(invalid("unsupported canonical conflict value")),
+                }
+            }
+        }
+        Ok(names)
+    }
+
     /// Check that immutable fragments and spans reconstruct all three originals
     /// exactly. Never use a search for an ambiguous repeated substring.
-    pub fn validate_payload(&self, files: &BTreeMap<FileId, Vec<u8>>) -> MergeResult<()> {
-        self.validate_payload_in(&Files::memory_only(files))
+    pub fn validate_payload(
+        &self,
+        files: &BTreeMap<FileId, Vec<u8>>,
+        source: Option<&dyn MergeFileSource>,
+    ) -> MergeResult<()> {
+        self.validate_payload_in(&Files::new(files, source, usize::MAX))
     }
 
     /// [`PlannedConflict::validate_payload`] over resident and lazily loaded

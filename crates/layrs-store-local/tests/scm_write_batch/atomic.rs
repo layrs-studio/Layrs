@@ -14,16 +14,7 @@ fn guarded_accept_checks_before_cas_and_before_commit_with_rollback_and_replay()
             .apply_batch_guarded(&batch, || Err(failure()))
             .is_err()
     );
-    let store = open(&root).unwrap();
-    let object = batch.canonical_objects()[0].object_id();
-    assert!(
-        !NativeCas::open(&store)
-            .unwrap()
-            .object_path(&object)
-            .unwrap()
-            .exists()
-    );
-    drop(store);
+    assert_no_metadata(&root, "refused before the installation");
     let mut checks = 0;
     assert!(
         repository
@@ -35,15 +26,7 @@ fn guarded_accept_checks_before_cas_and_before_commit_with_rollback_and_replay()
     );
     assert_eq!(checks, 2);
     assert!(repository.get_operation(&operation).unwrap().is_none());
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    assert_eq!(
-        connection
-            .query_row::<i64, _, _>("SELECT COUNT(*) FROM applied_transactions", [], |row| row
-                .get(0))
-            .unwrap(),
-        0
-    );
-    drop(connection);
+    assert_no_metadata(&root, "refused before the commit");
     assert!(matches!(
         repository.apply_batch_guarded(&batch, || Ok(())).unwrap(),
         ApplyBatchOutcome::Applied { .. }
@@ -60,7 +43,7 @@ fn guarded_accept_checks_before_cas_and_before_commit_with_rollback_and_replay()
     ));
     assert_eq!(replay_checks, 2);
     assert!(repository.get_operation(&operation).unwrap().is_some());
-    assert_clean_db(&root);
+    assert_clean(&root);
     cleanup(&root);
 }
 
@@ -105,18 +88,9 @@ fn existing_receipt_preserves_cas_before_replay_collision_and_corruption_checks(
         "transaction_replay_mismatch"
     );
     assert_eq!(checks.0.load(Ordering::SeqCst), 2);
-    let store = open(&root).unwrap();
-    assert_eq!(
-        NativeCas::open(&store)
-            .unwrap()
-            .read(&StoreObjectId::Tree(tree.id().clone()))
-            .unwrap(),
-        CanonicalObject::Tree(tree.clone())
-    );
-    drop(store);
     assert!(
         repository.get_tree(tree.id()).unwrap().is_none(),
-        "collision must not index its CAS orphan"
+        "a refused collision registers nothing"
     );
     let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
     assert_eq!(
@@ -127,13 +101,7 @@ fn existing_receipt_preserves_cas_before_replay_collision_and_corruption_checks(
         1
     );
     connection
-        .execute(
-            "UPDATE applied_transactions SET receipt_json='{}' WHERE transaction_id=?1",
-            [original.transaction_id().as_str()],
-        )
-        .unwrap();
-    connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .execute("UPDATE applied_transactions SET receipt=zeroblob(14)", [])
         .unwrap();
     drop(connection);
     assert_eq!(
@@ -173,41 +141,12 @@ fn complete_initialize_is_atomic_readable_and_strictly_replayable() {
     assert_eq!(current.generation(), 1);
     assert_eq!(current.view_id(), Some(view.id()));
 
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    let receipt: String = connection
-        .query_row(
-            "SELECT receipt_json FROM applied_transactions WHERE transaction_id=?1",
-            [batch.transaction_id().as_str()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        receipt,
-        serde_jcs::to_string(&serde_json::from_str::<serde_json::Value>(&receipt).unwrap())
-            .unwrap()
-    );
-    assert!(receipt.contains("layrs.apply-batch-receipt.v1"));
-    assert!(receipt.contains("\"outcome\":\"applied\""));
-    assert_eq!(
-        connection
-            .query_row::<String, _, _>("PRAGMA integrity_check", [], |r| r.get(0))
-            .unwrap(),
-        "ok"
-    );
-    let fk: i64 = connection
-        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(fk, 0);
-    drop(connection);
-    let report = fsck_existing(&root, FsckOptions::default()).unwrap();
-    assert!(report.is_clean(), "{:#?}", report.findings);
+    assert_clean(&root);
     cleanup(&root);
 }
 
 #[test]
-fn non_admitted_view_publication_rolls_back_metadata_but_may_leave_verified_cas_orphans() {
+fn a_view_published_without_its_admission_rolls_everything_back() {
     let root = unique_root("rollback");
     let mut batch = initialize(&root, "b");
     batch = WriteBatch::new(
@@ -220,15 +159,7 @@ fn non_admitted_view_publication_rolls_back_metadata_but_may_leave_verified_cas_
     .unwrap();
     let mut repository = NativeScmRepository::new(&root);
     assert!(repository.apply_batch(&batch).is_err());
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    for table in ["objects", "spaces", "operations", "applied_transactions"] {
-        let count: i64 = connection
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 0, "unexpected metadata in {table}");
-    }
-    drop(connection);
-    assert!(fs::read_dir(root.join("objects")).unwrap().next().is_some());
+    assert_no_metadata(&root, "unadmitted View");
     cleanup(&root);
 }
 
@@ -238,23 +169,16 @@ fn faults_before_commit_rollback_and_fault_after_commit_recovers_by_replay() {
     let batch = initialize(&root, "c");
     let mut repository = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(OneFault::new(
+        Arc::new(FailAt::once(
             RepositoryFaultPoint::AfterEntitiesAndProjections,
         )),
     );
     assert!(repository.apply_batch(&batch).is_err());
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    let count: i64 = connection
-        .query_row("SELECT COUNT(*) FROM applied_transactions", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 0);
-    drop(connection);
+    assert_no_metadata(&root, "fault before the commit");
 
     let mut repository = NativeScmRepository::with_fault_injector(
         &root,
-        Arc::new(OneFault::new(RepositoryFaultPoint::AfterCommit)),
+        Arc::new(FailAt::once(RepositoryFaultPoint::AfterCommit)),
     );
     assert!(repository.apply_batch(&batch).is_err());
     let space = batch
@@ -294,11 +218,9 @@ fn faults_before_commit_rollback_and_fault_after_commit_recovers_by_replay() {
     );
     let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
     let receipts: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM applied_transactions WHERE transaction_id=?1",
-            [batch.transaction_id().as_str()],
-            |r| r.get(0),
-        )
+        .query_row("SELECT count(*) FROM applied_transactions", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(receipts, 1);
     drop(connection);
@@ -315,7 +237,7 @@ fn faults_before_commit_rollback_and_fault_after_commit_recovers_by_replay() {
             .generation(),
         1
     );
-    assert_clean_db(&root);
+    assert_clean(&root);
     drop(retry);
     cleanup(&root);
 }
@@ -348,92 +270,35 @@ fn transaction_id_reuse_and_corrupt_receipts_are_rejected() {
     );
 
     let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    let original: String = connection
+    let (digest, receipt): (Vec<u8>, Vec<u8>) = connection
         .query_row(
-            "SELECT receipt_json FROM applied_transactions WHERE transaction_id=?1",
-            [batch.transaction_id().as_str()],
-            |row| row.get(0),
+            "SELECT request_digest, receipt FROM applied_transactions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    connection.execute("UPDATE applied_transactions SET request_digest=?1,receipt_json='{}' WHERE transaction_id=?2",rusqlite::params![format!("blake3:{}","0".repeat(64)),batch.transaction_id().as_str()]).unwrap();
-    connection
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
     drop(connection);
-    assert_eq!(
-        repository.apply_batch(&batch).unwrap_err().code(),
-        "transaction_replay_mismatch"
-    );
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    connection.execute("UPDATE applied_transactions SET request_digest=?1,receipt_json=?2 WHERE transaction_id=?3",rusqlite::params![batch.request_digest().to_string(),original,batch.transaction_id().as_str()]).unwrap();
-    connection
-        .execute(
-            "UPDATE applied_transactions SET receipt_json=?1 WHERE transaction_id=?2",
-            rusqlite::params![format!(" {original}"), batch.transaction_id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    drop(connection);
-    assert_eq!(
-        repository.apply_batch(&batch).unwrap_err().code(),
-        "corruption"
-    );
-    for field in ["schemaVersion", "outcome"] {
+    let mut replay = |digest: &[u8], receipt: &[u8]| {
         let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-        let mut wrong: serde_json::Value = serde_json::from_str(&original).unwrap();
-        wrong[field] = serde_json::Value::String("wrong".into());
-        let wrong = serde_jcs::to_string(&wrong).unwrap();
         connection
             .execute(
-                "UPDATE applied_transactions SET receipt_json=?1 WHERE transaction_id=?2",
-                rusqlite::params![wrong, batch.transaction_id().as_str()],
+                "UPDATE applied_transactions SET request_digest=?1, receipt=?2",
+                rusqlite::params![digest, receipt],
             )
             .unwrap();
-        connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-            .unwrap();
         drop(connection);
-        assert_eq!(
-            repository.apply_batch(&batch).unwrap_err().code(),
-            "corruption",
-            "{field}"
-        );
+        repository.apply_batch(&batch).unwrap_err().code()
+    };
+    assert_eq!(replay(&[0; 32], &receipt), "transaction_replay_mismatch");
+    // Every byte counts: the version, the outcome, the counts and the tag.
+    for at in 0..receipt.len() {
+        let mut damaged = receipt.clone();
+        damaged[at] ^= 1;
+        assert_eq!(replay(&digest, &damaged), "corruption", "byte {at}");
     }
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    let mut tampered: serde_json::Value = serde_json::from_str(&original).unwrap();
-    tampered["requestDigest"] = serde_json::Value::String(format!("blake3:{}", "0".repeat(64)));
-    let tampered = serde_jcs::to_string(&tampered).unwrap();
-    connection
-        .execute(
-            "UPDATE applied_transactions SET receipt_json=?1 WHERE transaction_id=?2",
-            rusqlite::params![tampered, batch.transaction_id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    drop(connection);
-    assert_eq!(
-        repository.apply_batch(&batch).unwrap_err().code(),
-        "corruption"
-    );
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    connection
-        .execute(
-            "UPDATE applied_transactions SET receipt_json='{}' WHERE transaction_id=?1",
-            [batch.transaction_id().as_str()],
-        )
-        .unwrap();
-    connection
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    drop(connection);
-    assert_eq!(
-        repository.apply_batch(&batch).unwrap_err().code(),
-        "corruption"
-    );
+    let mut padded = receipt.clone();
+    padded.push(0);
+    assert_eq!(replay(&digest, &padded), "corruption");
     cleanup(&root);
 }
 
@@ -442,7 +307,6 @@ fn every_reachable_precommit_fault_boundary_leaves_no_logical_metadata() {
     let points = [
         RepositoryFaultPoint::AfterEachCas,
         RepositoryFaultPoint::AfterAllCas,
-        RepositoryFaultPoint::AfterWriterOpen,
         RepositoryFaultPoint::AfterBeginImmediate,
         RepositoryFaultPoint::AfterReplayCheck,
         RepositoryFaultPoint::AfterValidation,
@@ -458,48 +322,23 @@ fn every_reachable_precommit_fault_boundary_leaves_no_logical_metadata() {
         let root = unique_root(&format!("matrix-{index}"));
         let batch = initialize(&root, &format!("matrix{index}"));
         let mut repository =
-            NativeScmRepository::with_fault_injector(&root, Arc::new(OneFault::new(point)));
+            NativeScmRepository::with_fault_injector(&root, Arc::new(FailAt::once(point)));
         assert!(repository.apply_batch(&batch).is_err(), "{point:?}");
-        let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-        for table in [
-            "objects",
-            "spaces",
-            "operations",
-            "current_repository_views",
-            "operation_heads",
-            "gc_roots",
-            "applied_transactions",
-        ] {
-            let count: i64 = connection
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(count, 0, "{point:?} leaked {table}");
-        }
-        drop(connection);
+        assert_no_metadata(&root, &format!("{point:?}"));
         cleanup(&root);
     }
 }
 
 #[test]
-fn corrupt_preexisting_cas_target_aborts_before_any_metadata() {
+fn a_folder_at_a_loose_path_aborts_the_batch_and_is_kept() {
     let root = unique_root("cas-failure");
-    let batch = initialize(&root, "casfailure");
-    let object_id = batch.canonical_objects()[0].object_id();
-    let store = open(&root).unwrap();
-    let cas = NativeCas::open(&store).unwrap();
-    let path = cas.object_path(&object_id).unwrap();
-    drop(cas);
-    drop(store);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, b"deliberately-invalid").unwrap();
+    let chunk = loose_chunk(7);
+    let batch = initialize_with_chunks(&root, "casfailure", std::slice::from_ref(&chunk));
+    let path = object_path(&root, &StoreObjectId::ChunkRaw(chunk.id().clone()));
+    fs::create_dir_all(&path).unwrap();
     let mut repository = NativeScmRepository::new(&root);
     assert!(repository.apply_batch(&batch).is_err());
-    let connection = Connection::open(root.join("metadata/layrs.sqlite3")).unwrap();
-    let count: i64 = connection
-        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 0);
-    drop(connection);
-    drop(repository);
+    assert!(path.is_dir());
+    assert_no_metadata(&root, "folder in the way");
     cleanup(&root);
 }

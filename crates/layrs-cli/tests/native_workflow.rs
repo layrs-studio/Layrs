@@ -1,3 +1,6 @@
+mod command;
+
+use command::*;
 use serde_json::Value;
 use std::{
     fs,
@@ -6,43 +9,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-struct Checkout(PathBuf);
+struct Checkout(TempDir);
 impl Checkout {
     fn new() -> Self {
-        // pid + nanos alone collide between tests running in parallel.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "layrs-cli-native-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(TempDir::new("cli-native"))
     }
     fn run(&self, args: &[&str]) -> Value {
         self.run_env(args, &[])
     }
     fn run_env(&self, args: &[&str], environment: &[(&str, &str)]) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-            .current_dir(&self.0)
-            .arg("--json")
-            .args(args)
-            .envs(environment.iter().copied())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "args={args:?} stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["ok"], true);
-        value["data"].clone()
+        let mut command = layrs(&self.0, args);
+        outcome(command.envs(environment.iter().copied()), true)
     }
 }
 
@@ -207,15 +184,6 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
     );
     fs::remove_file(manual).unwrap();
 }
-impl Drop for Checkout {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("preserved {}", self.0.display());
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
 
 #[test]
 fn cli_git_cache_resumes_without_source_rejects_wrong_digest_and_exports_only_selected_refs() {
@@ -269,7 +237,7 @@ fn cli_git_cache_resumes_without_source_rejects_wrong_digest_and_exports_only_se
     assert_eq!(source.0.parent(), Some(std::env::temp_dir().as_path()));
     assert_eq!(moved.parent(), source.0.parent());
     fs::rename(&source.0, &moved).unwrap();
-    source.0 = moved;
+    source.0.0 = moved;
     let checkout = Checkout::new();
     let dry = checkout.run(&[
         "git",
@@ -363,7 +331,7 @@ fn cli_operation_history_filters_and_cursor_keep_stdout_json() {
 }
 
 #[test]
-fn preview_with_pending_edits_never_captures_or_changes_checkout() {
+fn a_preview_or_a_refused_command_leaves_pending_edits_uncaptured() {
     let checkout = Checkout::new();
     fs::write(checkout.0.join("a"), "base").unwrap();
     checkout.run(&["init", "Preview"]);
@@ -371,11 +339,21 @@ fn preview_with_pending_edits_never_captures_or_changes_checkout() {
     checkout.run(&["layer", "create", "topic"]);
     fs::write(checkout.0.join("a"), "pending edit").unwrap();
     let before = checkout.run(&["status"]);
-    for args in [
-        vec!["weave", "topic", "--target", "main", "--preview"],
-        vec!["replay", "@marker:base", "--preview"],
-        vec!["revert", "@marker:base", "--preview"],
-        vec!["squash", "@marker:base", "--preview"],
+    let (preview, missing) = ("read-only preview", "missing");
+    let unknown = "operation:00000000-0000-0000-0000-000000000000";
+    for (args, why) in [
+        (
+            vec!["weave", "topic", "--target", "main", "--preview"],
+            preview,
+        ),
+        (vec!["replay", "@marker:base", "--preview"], preview),
+        (vec!["revert", "@marker:base", "--preview"], preview),
+        (vec!["squash", "@marker:base", "--preview"], preview),
+        (vec!["layer", "use", "other"], missing),
+        (vec!["weave", "other", "--target", "main"], missing),
+        (vec!["weave", "topic", "--target", "other"], missing),
+        (vec!["redo", unknown], missing),
+        (vec!["restore-view", unknown], missing),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
             .current_dir(&checkout.0)
@@ -383,7 +361,7 @@ fn preview_with_pending_edits_never_captures_or_changes_checkout() {
             .output()
             .unwrap();
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("read-only preview"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(why));
         assert_eq!(checkout.run(&["status"]), before);
         assert_eq!(
             fs::read_to_string(checkout.0.join("a")).unwrap(),
@@ -475,10 +453,7 @@ fn cli_weave_conflict_resolution_and_history_keep_both_parents() {
             .unwrap();
         assert!(!output.status.success());
         let message = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            message.contains("resolve-term") || message.contains("restore-view"),
-            "{message}"
-        );
+        assert!(message.contains("resolve-term"), "{message}");
     }
     assert_eq!(checkout.run(&["timeline"]), previous);
     assert_eq!(fs::read(checkout.0.join("hello")).unwrap(), b"main\n");
@@ -525,6 +500,131 @@ fn cli_weave_conflict_resolution_and_history_keep_both_parents() {
         fs::read(checkout.0.join("hello")).unwrap(),
         [0, 255, 10, 13]
     );
+}
+
+/// The folder is read in blocks, never whole files in memory.
+#[test]
+fn conflicts_are_recorded_and_resolved_beside_a_file_larger_than_64_mib() {
+    let checkout = Checkout::new();
+    let hello = checkout.0.join("hello");
+    let large = checkout.0.join("large.bin");
+    let length = 64 * 1024 * 1024 + 1;
+    fs::File::create(&large).unwrap().set_len(length).unwrap();
+    fs::write(&hello, b"base\n").unwrap();
+    checkout.run(&["init", "Large"]);
+    checkout.run(&["layer", "create", "topic"]);
+    fs::write(&hello, b"main\n").unwrap();
+    let main = checkout.run(&["step"])["stepId"].clone();
+    checkout.run(&["layer", "use", "topic"]);
+    fs::write(&hello, b"topic\n").unwrap();
+    let topic = checkout.run(&["step"])["stepId"].clone();
+    checkout.run(&["layer", "use", "main"]);
+    checkout.run(&["weave", "topic", "--target", "main"]);
+
+    let conflicts = checkout.run(&["weave", "conflicts"]);
+    let conflict = &conflicts["conflicts"][0];
+    let side = conflict["document"]["sides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|side| side["provenance"]["stepId"] == topic)
+        .unwrap();
+    checkout.run(&[
+        "resolve-term",
+        conflict["conflictId"].as_str().unwrap(),
+        side["termId"].as_str().unwrap(),
+        "--layer",
+        "main",
+    ]);
+    assert_eq!(fs::read(&hello).unwrap(), b"topic\n");
+
+    // "main" is no longer there to be taken back: this rewrite conflicts.
+    let main = main.as_str().unwrap();
+    let preview = checkout.run(&["revert", main, "--preview"]);
+    assert_eq!(preview["preview"]["conflictCount"], 1);
+    checkout.run(&["revert", main]);
+    let conflicts = checkout.run(&["weave", "conflicts"]);
+    assert_eq!(conflicts["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(&hello).unwrap(), b"topic\n");
+    assert_eq!(fs::metadata(&large).unwrap().len(), length);
+}
+
+#[test]
+fn a_command_that_conflicts_says_so_and_where_to_see_it() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("list.txt");
+    let lines = |second: &str| {
+        let mut lines: Vec<_> = (0..600).map(|line| format!("line {line}")).collect();
+        lines[1] = second.into();
+        lines.join("\n")
+    };
+    let said = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
+        let output = command.current_dir(&checkout.0).args(args).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::write(&file, lines("base")).unwrap();
+    checkout.run(&["init", "Large"]);
+    fs::write(&file, lines("first")).unwrap();
+    let first = checkout.run(&["step"])["stepId"].clone();
+    fs::write(&file, lines("second")).unwrap();
+    checkout.run(&["step"]);
+    assert_eq!(said(&["weave", "conflicts"]).trim(), "None.");
+
+    let reverted = said(&["revert", first.as_str().unwrap()]);
+    assert!(reverted.starts_with("1 conflict(s) in Step "), "{reverted}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), lines("second"));
+    let listed = said(&["weave", "conflicts"]);
+    let conflicts = checkout.run(&["weave", "conflicts"]);
+    let conflict = &conflicts["conflicts"][0];
+    assert!(listed.starts_with("list.txt  "), "{listed}");
+    assert!(listed.contains(conflict["conflictId"].as_str().unwrap()));
+    for side in conflict["document"]["sides"].as_array().unwrap() {
+        assert!(listed.contains(side["termId"].as_str().unwrap()));
+    }
+    assert!(said(&["status"]).contains("Unresolved conflict"));
+    assert_eq!(checkout.run(&["status"])["conflicted"], true);
+    checkout.run(&["undo"]);
+    assert!(said(&["status"]).contains("Working tree clean"));
+
+    // The Layer that the conflict lands on need not be the active one.
+    // A shell runs nothing of its name when the command is copied.
+    for (name, edit) in [("my side", "third"), ("my `side`", "fourth")] {
+        let created = checkout.run(&["layer", "create", name]);
+        fs::write(&file, lines(edit)).unwrap();
+        checkout.run(&["step"]);
+        checkout.run(&["layer", "use", name]);
+        fs::write(&file, lines("other")).unwrap();
+        checkout.run(&["step"]);
+        checkout.run(&["layer", "use", "main"]);
+        let woven = said(&["weave", "main", "--target", name]);
+        let label = match name {
+            "my side" => "\"my side\"",
+            _ => created["layer"]["layerId"].as_str().unwrap(),
+        };
+        let see = format!("`layrs weave conflicts --layer {label}`");
+        assert!(woven.contains(&see), "{woven}");
+        assert_eq!(said(&["weave", "conflicts"]).trim(), "None.");
+        let listed = said(&["weave", "conflicts", "--layer", name]);
+        assert!(listed.starts_with("list.txt  "), "{listed}");
+    }
+
+    // An undo takes away the edits alone, and they come back as it says.
+    let before = fs::read_to_string(&file).unwrap();
+    fs::write(&file, "edited").unwrap();
+    let undone = said(&["undo"]);
+    assert!(undone.contains("`layrs redo` brings them back"), "{undone}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    checkout.run(&["redo"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+    // Those the redo shows again were not taken away.
+    checkout.run(&["undo"]);
+    fs::write(&file, "edited").unwrap();
+    let redone = said(&["redo"]);
+    assert!(!redone.contains("brings them back"), "{redone}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
 }
 
 #[test]
@@ -604,8 +704,11 @@ fn cli_replay_revert_squash_and_named_selection_preserve_points() {
     checkout.run(&["replay", "@marker:one"]);
     assert_eq!(fs::read(checkout.0.join("a")).unwrap(), b"one\n");
     assert!(!checkout.0.join("b").exists());
-    checkout.run(&["restore", "@layer:main", "--path", "b"]);
+    let restore = ["restore", "@layer:main", "--path", "b"];
+    assert!(checkout.run(&restore)["capturedStepId"].is_null());
     assert_eq!(fs::read(checkout.0.join("b")).unwrap(), b"independent");
+    fs::write(checkout.0.join("b"), b"edited").unwrap();
+    assert!(checkout.run(&restore)["capturedStepId"].is_string());
 }
 
 #[test]
@@ -766,14 +869,23 @@ fn restore_preview_refuses_changed_work_and_marker_visibility_preserves_it() {
     );
     let fresh = checkout.run(&["restore", step, "--path", "file.txt", "--preview"]);
     let guard = serde_json::to_string(&fresh["preview"]["expected"]).unwrap();
-    checkout.run(&["restore", step, "--path", "file.txt", "--expected", &guard]);
+    let guarded = ["restore", step, "--path", "file.txt", "--expected", &guard];
+    let restored = checkout.run(&guarded);
     assert_eq!(fs::read(checkout.0.join("file.txt")).unwrap(), b"original");
+    assert!(restored["capturedStepId"].is_string(), "{restored}");
     assert_eq!(checkout.run(&["markers"])["markers"][0], marker);
     checkout.run(&["undo"]);
     assert_eq!(
         fs::read(checkout.0.join("file.txt")).unwrap(),
         b"changed after preview"
     );
+
+    // A guarded View names the Step that took the edits, as an undo does.
+    fs::write(checkout.0.join("file.txt"), b"edited").unwrap();
+    let view = checkout.run(&["restore-view", first_operation, "--preview"]);
+    let guard = serde_json::to_string(&view["preview"]["expected"]).unwrap();
+    let shown = checkout.run(&["restore-view", first_operation, "--expected", &guard]);
+    assert!(shown["capturedStepId"].is_string(), "{shown}");
 }
 
 #[test]

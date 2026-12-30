@@ -46,8 +46,9 @@ Une révocation ne prétend pas effacer les copies précédemment obtenues.
 
 Les trois fondations peuvent avancer en parallèle ; leur présence ne clôt pas
 la fonctionnalité avant raccordement et qualification des parcours complets.
-Les journaux `PARTIAL-STORE`, `PARTIAL-SERVER` et `PARTIAL-UI` sous
-`docs/plans/pme/journal` indiquent les preuves et le travail restant.
+Le comportement livré est dans le
+[contrat des projections partielles](../contracts/partial-projections.md), le
+reste dans le [travail ouvert](../plans/open-work.md).
 
 Cette décision complète ADR0023 : ses protections v2 restent valables pour les
 anciens parcours. Les artefacts qualified4 précèdent ce travail et ne le livrent

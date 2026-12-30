@@ -50,8 +50,11 @@ fn large_capture_streams_immutable_chunks_and_rolls_back_atomically() {
     assert_eq!(manifest.byte_length(), 17 * CAPTURE_CHUNK_BYTES as u64 + 4);
     assert_eq!(manifest.chunks().len(), 18);
     let mut chunk = Vec::new();
+    let verified = store
+        .verify_captured_file(captured.sequence, &repo_path)
+        .unwrap();
     store
-        .read_captured_chunk(captured.sequence, &repo_path, 17, &mut chunk)
+        .read_verified_captured_chunk(&verified, 17, &mut chunk)
         .unwrap();
     assert_eq!(chunk, b"tail");
     fs::write(&path, b"subsequent edit").unwrap();
@@ -71,76 +74,30 @@ fn large_capture_streams_immutable_chunks_and_rolls_back_atomically() {
     .unwrap();
     drop(db);
     assert!(reopened.captured_patch(captured.sequence).is_err());
-    let mut out = Vec::new();
     assert!(
         reopened
-            .read_captured_chunk(captured.sequence, &repo_path, 0, &mut out)
+            .verify_captured_file(captured.sequence, &repo_path)
             .is_err()
     );
-    assert!(out.is_empty());
 }
 
 #[test]
-fn legacy_blob_capture_survives_explicit_schema_migration() {
+fn an_empty_file_is_captured_and_missed_when_its_row_is_gone() {
     let (fixture, store) = super::capture::ready(false);
-    fs::write(fixture.0.join("a.txt"), b"legacy edit").unwrap();
+    fs::write(fixture.0.join("a.txt"), b"").unwrap();
     let captured = store.capture_patch(1).unwrap();
-    let id = captured.changes[0]
-        .replacement
-        .as_ref()
-        .unwrap()
-        .file_id
-        .as_str();
+    let path = RepoPath::parse("a.txt").unwrap();
+    let mut out = Vec::new();
+    store
+        .write_captured_file(captured.sequence, &path, &mut out)
+        .unwrap();
+    assert!(out.is_empty());
+    let check = store.fsck().unwrap();
+    assert_eq!((check.captured_files, check.captured_bytes), (1, 0));
     let db =
         rusqlite::Connection::open(fixture.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
-    let bytes: Vec<u8> = db
-        .query_row(
-            "SELECT bytes FROM projection_capture_chunks WHERE file_id=?1 AND ordinal=0",
-            [id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    db.execute(
-        "INSERT INTO projection_capture_files(file_id,bytes) VALUES(?1,?2)",
-        rusqlite::params![id, bytes],
-    )
-    .unwrap();
-    db.execute(
-        "DELETE FROM projection_capture_chunks WHERE file_id=?1",
-        [id],
-    )
-    .unwrap();
-    db.execute_batch("DROP TABLE projection_selections;
-        DROP TABLE projection_rebase_pending;
-        DROP TABLE projection_rebase_history;
-        DROP TABLE projection_rebase_previews;
-        DROP TABLE projection_capture_chunks;
-        DROP TABLE projection_namespace_pending;
-        DROP TABLE projection_namespace_operations;
-        CREATE TABLE projection_namespace_pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1),payload BLOB NOT NULL CHECK(length(payload)<=65536)) STRICT;
-        CREATE TABLE projection_namespace_operations(preview_digest TEXT PRIMARY KEY CHECK(length(preview_digest)=71),capture_sequence INTEGER NOT NULL REFERENCES projection_captures(sequence) ON DELETE RESTRICT,payload BLOB NOT NULL CHECK(length(payload)<=65536)) STRICT;
-        PRAGMA user_version=3;")
+    db.execute("DELETE FROM projection_capture_chunks", [])
         .unwrap();
     drop(db);
-    let reopened = ProjectionStore::open(&fixture.0).unwrap();
-    assert_eq!(
-        reopened.captured_patch(captured.sequence).unwrap(),
-        captured
-    );
-    let mut out = Vec::new();
-    reopened
-        .write_captured_file(
-            captured.sequence,
-            &RepoPath::parse("a.txt").unwrap(),
-            &mut out,
-        )
-        .unwrap();
-    assert_eq!(out, b"legacy edit");
-    let db =
-        rusqlite::Connection::open(fixture.0.join(".layrs/metadata/projection.sqlite3")).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        6
-    );
+    assert!(store.captured_patch(captured.sequence).is_err());
 }

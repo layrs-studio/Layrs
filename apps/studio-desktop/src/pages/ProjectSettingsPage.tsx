@@ -7,7 +7,7 @@ import { useWorkspace } from "../app/workspace";
 import { nativeWorkspace } from "../tauri";
 import { SharedStorageSettings } from "./limited/SharedStorageSettings";
 
-/** P17 on Desktop: this folder, local capture, identity of future captures, server and advanced tools. */
+/** On Desktop: this folder, local capture, identity of future captures, server and advanced tools. */
 export function ProjectSettingsPage() {
   const workspace = useWorkspace();
   const projection = workspace.kind === "projection";
@@ -184,7 +184,7 @@ function ServerSettings() {
     <section className="settings-section" aria-labelledby="settings-server">
       <h2 id="settings-server">Serveur</h2>
       <p className="settings-section__hint">
-        Le serveur est mémorisé pour ce dossier sur cet ordinateur. Le jeton de connexion reste dans le coffre du système.
+        Le serveur est mémorisé pour ce dossier sur cet ordinateur, qui garde aussi le jeton de connexion.
       </p>
       <Card className="settings-card">
         <dl className="settings-facts">

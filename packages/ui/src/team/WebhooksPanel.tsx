@@ -8,6 +8,8 @@ import { useToast } from "../components/Toast";
 import { when } from "./time";
 import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import { describeError } from "./errors";
+import { FormDialog } from "./FormDialog";
+import { PanelError } from "./PanelError";
 import { SecretReveal, type RevealedSecret } from "./SecretReveal";
 import { eventLabels, webhookEvents, type Delivery, type TeamTransport, type Webhook } from "./types";
 import { useTask } from "./useTask";
@@ -25,7 +27,7 @@ const deliveryErrors: Record<string, string> = {
   attempts_exhausted: "Huit tentatives sans succès.",
 };
 
-/** P17 · Webhooks: destination, events, one-time secrets, deliveries and replay. */
+/** Webhooks: destination, events, one-time secrets, deliveries and replay. */
 export function WebhooksPanel({
   scope,
   administration,
@@ -48,34 +50,29 @@ export function WebhooksPanel({
   const [deliveriesFor, setDeliveriesFor] = useState<Webhook | null>(null);
   const clearSecret = useCallback(() => setSecret(null), []);
 
-  const load = useCallback(
-    () =>
-      task.run("load", async (live) => {
-        try {
-          const value = await administration<{ webhooks: Webhook[] }>({ action: "listWebhooks" });
-          if (live()) setHooks(value.webhooks);
-        } catch (cause) {
-          const status = (cause as { status?: unknown })?.status;
-          if (status === 403 && live()) {
-            setForbidden(true);
-            return;
-          }
-          throw cause;
+  const load = () =>
+    task.run("load", async (live) => {
+      try {
+        const value = await administration<{ webhooks: Webhook[] }>({ action: "listWebhooks" });
+        if (live()) setHooks(value.webhooks);
+      } catch (cause) {
+        const status = (cause as { status?: unknown })?.status;
+        if (status === 403 && live()) {
+          setForbidden(true);
+          return;
         }
-      }, "Les webhooks n’ont pas pu être lus."),
-    [administration, task],
-  );
+        throw cause;
+      }
+    }, "Les webhooks n’ont pas pu être lus.");
 
   // Secrets never survive a change of project or account.
   useEffect(() => setSecret(null), [scope]);
-  const initialLoad = useRef(load);
-  initialLoad.current = load;
   useEffect(() => {
     if (canManage === false) {
       setForbidden(true);
       return;
     }
-    void initialLoad.current();
+    void load();
   }, [scope, canManage]);
 
   if (forbidden)
@@ -95,9 +92,9 @@ export function WebhooksPanel({
           Nouveau webhook
         </Button>
       </div>
-      {task.error && <Banner tone="danger">{task.error}</Banner>}
+      <PanelError error={task.error} onRetry={!hooks && load} />
       {!hooks ? (
-        <Loading label="Lecture des webhooks…" />
+        !task.error && <Loading label="Lecture des webhooks…" />
       ) : !hooks.length ? (
         <EmptyState compact icon={<WebhookIcon size={22} />} title="Aucun webhook">
           Ajoutez une destination pour prévenir un outil externe des revues, validations ou changements d’accès.
@@ -219,13 +216,10 @@ function CreateWebhook({
 }) {
   const [url, setUrl] = useState("");
   const [events, setEvents] = useState<string[]>(["review.proposed", "proof.completed"]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   useEffect(() => {
     if (!open) return;
     setUrl("");
     setEvents(["review.proposed", "proof.completed"]);
-    setError("");
   }, [open]);
   let urlError: string | undefined;
   try {
@@ -238,65 +232,48 @@ function CreateWebhook({
   const invalid = !url ? "Indiquez l’adresse du récepteur." : urlError ?? (!events.length ? "Choisissez au moins un événement." : events.length > 8 ? "Huit événements au plus." : undefined);
 
   async function submit() {
-    setBusy(true);
-    setError("");
-    try {
-      const value = await administration<{ webhookId: string; secret: string; secretGeneration: number }>({ action: "createWebhook", request: { url, eventKinds: events } });
-      onCreated(value, url);
-      onClose();
-    } catch (cause) {
-      setError(describeError(cause, "Le webhook n’a pas été créé."));
-    } finally {
-      setBusy(false);
-    }
+    const value = await administration<{ webhookId: string; secret: string; secretGeneration: number }>({ action: "createWebhook", request: { url, eventKinds: events } });
+    onCreated(value, url);
+    onClose();
   }
 
   return (
-    <Dialog
+    <FormDialog
       open={open}
-      onClose={() => !busy && onClose()}
-      dismissible={!busy}
+      onClose={onClose}
       title="Nouveau webhook"
       description={`Projet ${projectName}. Seuls les événements postérieurs à la création sont envoyés.`}
-      footer={
-        <>
-          <Button onClick={onClose} disabled={busy}>
-            Annuler
-          </Button>
-          <Button variant="primary" busy={busy} busyLabel="Création…" disabledReason={invalid} onClick={() => void submit()}>
-            Créer le webhook
-          </Button>
-        </>
-      }
+      submitLabel="Créer le webhook"
+      busyLabel="Création…"
+      disabledReason={invalid}
+      onSubmit={submit}
+      failure="Le webhook n’a pas été créé."
     >
-      <div className="team-form">
-        <TextField
-          label="Adresse HTTPS du récepteur"
-          type="url"
-          value={url}
-          maxLength={2048}
-          placeholder="https://outils.exemple/webhooks/layrs"
-          error={urlError}
-          onChange={(event) => setUrl(event.target.value.trim())}
-        />
-        <fieldset className="team-choices team-choices--compact">
-          <legend className="layrs-field__label">Événements transmis ({events.length}/8)</legend>
-          {webhookEvents.map((kind) => (
-            <label key={kind} className="team-check">
-              <input
-                type="checkbox"
-                checked={events.includes(kind)}
-                disabled={!events.includes(kind) && events.length >= 8}
-                onChange={(event) => setEvents(event.target.checked ? [...events, kind] : events.filter((item) => item !== kind))}
-              />
-              {eventLabels[kind]}
-            </label>
-          ))}
-        </fieldset>
-        <p className="team-muted team-small">Le secret de signature s’affichera une seule fois après la création.</p>
-        {error && <Banner tone="danger">{error}</Banner>}
-      </div>
-    </Dialog>
+      <TextField
+        label="Adresse HTTPS du récepteur"
+        type="url"
+        value={url}
+        maxLength={2048}
+        placeholder="https://outils.exemple/webhooks/layrs"
+        error={urlError}
+        onChange={(event) => setUrl(event.target.value.trim())}
+      />
+      <fieldset className="team-choices team-choices--compact">
+        <legend className="layrs-field__label">Événements transmis ({events.length}/8)</legend>
+        {webhookEvents.map((kind) => (
+          <label key={kind} className="team-check">
+            <input
+              type="checkbox"
+              checked={events.includes(kind)}
+              disabled={!events.includes(kind) && events.length >= 8}
+              onChange={(event) => setEvents(event.target.checked ? [...events, kind] : events.filter((item) => item !== kind))}
+            />
+            {eventLabels[kind]}
+          </label>
+        ))}
+      </fieldset>
+      <p className="team-muted team-small">Le secret de signature s’affichera une seule fois après la création.</p>
+    </FormDialog>
   );
 }
 
@@ -335,7 +312,7 @@ function Deliveries({ hook, onClose, administration }: { hook: Webhook | null; o
       </div>
       {error && <Banner tone="danger">{error}</Banner>}
       {!items ? (
-        <Loading label="Lecture des livraisons…" />
+        !error && <Loading label="Lecture des livraisons…" />
       ) : !items.length ? (
         <p className="team-muted">Aucune livraison pour le moment.</p>
       ) : (

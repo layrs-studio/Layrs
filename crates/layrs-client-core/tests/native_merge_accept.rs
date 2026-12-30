@@ -1,16 +1,18 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, materialize::*, NativeScmReader};
 use layrs_sync::v3::ProductEnvelope;
 use layrs_weave::{graph_merge::GraphMergeLimits, reconciliation::*};
-use std::{fs, path::PathBuf};
+use std::fs;
+use temp_dir::TempDir;
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("layrs-accept-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&p).unwrap();
+        let p = TempDir::best_effort("accept");
         fs::write(p.join("code.ts"), b"a\nb\nc\n").unwrap();
         fs::write(p.join("b"), b"old\n").unwrap();
         Self(p)
@@ -20,13 +22,6 @@ impl Fixture {
     }
     fn write(&self, path: &str, bytes: &[u8]) {
         fs::write(self.0.join(path), bytes).unwrap();
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if !std::thread::panicking() && self.0.parent() == Some(std::env::temp_dir().as_path()) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 }
 fn head(w: &NativeWorkspace) -> StepId {
@@ -158,11 +153,11 @@ fn clean(f: &Fixture, w: &NativeWorkspace) -> NativeMergePreview {
     let source = branch(f, w);
     f.write("b", b"new\n");
     w.capture().unwrap();
-    w.preview_merge(&[source], &layer(w), policy(), GraphMergeLimits::default())
+    w.preview_structural_merge(&[source], &layer(w), policy(), GraphMergeLimits::default())
         .unwrap()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 fn wasm_host(limits: layrs_weave::wasm_host::SandboxLimits) -> layrs_weave::wasm_host::WasmHost {
     let executable = std::env::current_exe()
         .unwrap()
@@ -170,14 +165,18 @@ fn wasm_host(limits: layrs_weave::wasm_host::SandboxLimits) -> layrs_weave::wasm
         .unwrap()
         .parent()
         .unwrap()
-        .join("layrs-lens-worker.exe");
+        .join(if cfg!(windows) {
+            "layrs-lens-worker.exe"
+        } else {
+            "layrs-lens-worker"
+        });
     let bytes = fs::read(&executable)
         .expect("build fixture first: cargo build -p layrs-weave --bin layrs-lens-worker");
     let digest = layrs_lens_sdk::sha256_digest(&bytes);
     layrs_weave::wasm_host::WasmHost::open(&executable, &digest, limits).unwrap()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn wasm_semantic_acceptance_persists_exact_module_and_enforced_budgets() {
     use layrs_weave::wasm_host::{self, SandboxLimits};
@@ -225,7 +224,7 @@ fn wasm_semantic_acceptance_persists_exact_module_and_enforced_budgets() {
     assert!(w.accept_merge(&preview).unwrap().already_accepted);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn wasm_conflict_receipt_preserves_projection_and_failed_budget_changes_nothing() {
     use layrs_weave::wasm_host::SandboxLimits;
@@ -330,7 +329,7 @@ fn clean_acceptance_materializes_and_persists_canonical_receipt_with_replay() {
 
 /// A conflicting merge into a folder with an unrelated working change is
 /// refused before anything is written: resolving or undoing a Conflicted
-/// Worktree needs the folder equal to its base (council s11 r2).
+/// Worktree needs the folder equal to its base.
 #[test]
 fn conflicting_merge_refuses_a_folder_with_working_changes() {
     let f = Fixture::new();
@@ -417,18 +416,7 @@ fn structural_conflict_keeps_honest_old_projection_and_persists_variants() {
 }
 
 #[test]
-fn actual_lens_execution_and_dirty_checkout_are_not_accepted() {
-    let f = Fixture::new();
-    let w = f.workspace();
-    let source = branch(&f, &w);
-    f.write("code.ts", b"a\nb\nC\n");
-    w.capture().unwrap();
-    let preview = w
-        .preview_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
-        .unwrap();
-    let old = w.state().unwrap().operation.id().clone();
-    assert!(w.accept_merge(&preview).is_err());
-    assert_eq!(w.state().unwrap().operation.id(), &old);
+fn a_merge_into_a_file_with_working_changes_is_not_accepted() {
     let f = Fixture::new();
     let w = f.workspace();
     let preview = clean(&f, &w);
@@ -440,7 +428,7 @@ fn actual_lens_execution_and_dirty_checkout_are_not_accepted() {
 }
 
 /// A graph-only join writes no file: a working change is carried as git's
-/// merge carries it, neither refused nor recorded (council s10, Q2).
+/// merge carries it, neither refused nor recorded.
 #[test]
 fn graph_only_join_carries_dirty_files_unrecorded() {
     let f = Fixture::new();
@@ -451,7 +439,7 @@ fn graph_only_join_carries_dirty_files_unrecorded() {
     f.write("code.ts", b"A\nb\nc\n");
     w.capture().unwrap();
     let preview = w
-        .preview_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
+        .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
         .unwrap();
     let old = w.state().unwrap().operation.id().clone();
     f.write("code.ts", b"uncommitted\n");
@@ -482,7 +470,7 @@ fn crash_around_atomic_metadata_recovers_and_retries_once() {
         let preview = clean(&f, &w);
         let old = w.state().unwrap().operation.id().clone();
         assert!(w.accept_merge_with_faults(&preview, &Fail(point)).is_err());
-        recover_checkout(w.store_root(), w.worktree_id()).unwrap();
+        w.recover().unwrap();
         if point == MaterializationPoint::BeforeMetadata {
             assert_eq!(w.state().unwrap().operation.id(), &old);
         }
@@ -606,6 +594,76 @@ fn partial_then_complete_resolution_preserves_ancestry_and_old_conflict() {
     );
 }
 
+/// The output budget bounds what a resolution makes, not the checkout it is
+/// written into.
+#[test]
+fn a_conflict_is_resolved_beside_files_larger_than_the_output_budget() {
+    let f = Fixture::new();
+    f.write("unrelated.bin", &[7; 128 * 1024]);
+    let w = f.workspace();
+    let source = branch(&f, &w);
+    f.write("code.ts", b"OTHER\nb\nc\n");
+    w.capture().unwrap();
+    let preview = w
+        .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
+        .unwrap();
+    let conflict = w.accept_merge(&preview).unwrap().conflict_ids.remove(0);
+    let document = preview.plan().conflicts()[&conflict].document();
+    let base = ObjectId::parse(document["bases"][0]["termId"].as_str().unwrap()).unwrap();
+    let limits = GraphMergeLimits {
+        max_output_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let resolution = w
+        .preview_conflict_resolution(&layer(&w), &[(conflict, base)].into(), limits)
+        .unwrap();
+    assert!(
+        w.accept_conflict_resolution(&resolution)
+            .unwrap()
+            .materialized
+    );
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"a\nb\nc\n");
+}
+
+/// Admission reads a merge's history up to its base: what lies below it may be
+/// of any length.
+#[test]
+fn a_merge_above_a_long_history_is_admitted() {
+    let f = Fixture::new();
+    let w = f.workspace();
+    let base = head(&w);
+    let store = scm_v1::open(w.store_root()).unwrap();
+    let reader = NativeScmReader::new(&store).unwrap();
+    let tree = reader
+        .get_step(&base)
+        .unwrap()
+        .unwrap()
+        .root_tree_id()
+        .clone();
+    drop(reader);
+    drop(store);
+    let mut top = base.clone();
+    let mut steps = Vec::new();
+    for _ in 0..16_385 {
+        let step = Step::new(vec![top], tree.clone()).unwrap();
+        top = step.id().clone();
+        steps.push(CanonicalObject::Step(step));
+    }
+    let space = w.state().unwrap().space.id().clone();
+    let admissions = steps
+        .iter()
+        .map(|step| SpaceObjectAdmission::new(space.clone(), step.object_id()))
+        .collect();
+    let transaction = MutationStamp::fresh().unwrap().transaction_id;
+    let history = WriteBatch::new(transaction, steps, vec![], admissions, vec![]).unwrap();
+    scm_v1::plant_records(w.store_root(), &history).unwrap();
+    assert!(w.fast_forward_layer(&layer(&w), &base, &top).unwrap());
+    let preview = clean(&f, &w);
+    w.accept_merge(&preview).unwrap();
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"A\nb\nc\n");
+    assert_eq!(fs::read(f.0.join("b")).unwrap(), b"new\n");
+}
+
 #[test]
 fn store_refuses_a_local_weave_operation_without_canonical_receipt() {
     let f = Fixture::new();
@@ -640,7 +698,7 @@ fn store_refuses_a_local_weave_operation_without_canonical_receipt() {
 }
 
 #[test]
-fn undo_and_redo_conflicted_weave_preserve_projection_and_reject_local_edits() {
+fn undo_and_redo_of_a_conflicted_weave_keep_the_files_and_later_edits() {
     let f = Fixture::new();
     let w = f.workspace();
     let source = branch(&f, &w);
@@ -652,16 +710,71 @@ fn undo_and_redo_conflicted_weave_preserve_projection_and_reject_local_edits() {
         .unwrap();
     w.accept_merge(&preview).unwrap();
     let conflicted = w.state().unwrap().view.clone();
-    f.write("code.ts", b"local edits\n");
-    assert!(w.undo().is_err());
-    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
-    f.write("code.ts", b"target\n");
     w.undo().unwrap();
     assert_eq!(w.state().unwrap().view, before);
     assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"target\n");
     w.redo(None).unwrap();
     assert_eq!(w.state().unwrap().view, conflicted);
     assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"target\n");
+
+    // Edits cannot be captured on the conflict, nor replaced by older files.
+    f.write("code.ts", b"local edits\n");
+    assert!(w.capture().is_err());
+    let first = w.operations(100).unwrap().last().unwrap().id().clone();
+    assert!(w.restore_operation(&first).is_err());
+    assert_eq!(w.state().unwrap().view, conflicted);
+    // The undo of the conflict moves no file: it keeps them, to capture.
+    w.undo().unwrap();
+    assert_eq!(w.state().unwrap().view, before);
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
+    w.capture().unwrap();
+    assert!(!w.is_dirty().unwrap());
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
+}
+/// Two conflicts, one resolved: each undo goes further back, to the edits.
+#[test]
+fn repeated_undos_leave_a_half_resolved_weave() {
+    let f = Fixture::new();
+    let w = f.workspace();
+    w.create_layer("topic").unwrap();
+    w.switch_layer("topic").unwrap();
+    f.write("code.ts", b"source a\n");
+    f.write("b", b"source b\n");
+    w.capture().unwrap();
+    let source = head(&w);
+    w.switch_layer("main").unwrap();
+    f.write("code.ts", b"target a\n");
+    f.write("b", b"target b\n");
+    w.capture().unwrap();
+    let view = || w.state().unwrap().view;
+    let before = view();
+    let preview = w
+        .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
+        .unwrap();
+    w.accept_merge(&preview).unwrap();
+    let woven = view();
+    let (id, conflict) = preview.plan().conflicts().iter().next().unwrap();
+    let kept = conflict.document()["bases"][0]["termId"].as_str().unwrap();
+    let choice = [(id.clone(), ObjectId::parse(kept).unwrap())].into();
+    let plan = w
+        .preview_conflict_resolution(&layer(&w), &choice, GraphMergeLimits::default())
+        .unwrap();
+    w.accept_conflict_resolution(&plan).unwrap();
+    let half = view();
+    assert!(w.state().unwrap().conflicted());
+
+    f.write("code.ts", b"local edits\n");
+    for expected in [&woven, &before] {
+        w.undo().unwrap();
+        assert_eq!(&view(), expected);
+        assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
+    }
+    f.write("code.ts", b"target a\n");
+    for expected in [&woven, &half] {
+        w.redo(None).unwrap();
+        assert_eq!(&view(), expected);
+    }
+    assert!(w.redo(None).is_err());
 }
 #[test]
 fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_replayable() {
@@ -682,14 +795,11 @@ fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_repla
     let preview = w
         .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
         .unwrap();
-    let entries = preview
-        .plan()
-        .trees()
-        .get(preview.plan().step().root_tree_id())
-        .unwrap()
-        .entries();
+    let bundle = preview.plan().installation_bundle().unwrap();
     let conflict = |name: &str| {
-        entries
+        let root = bundle.step.root_tree_id();
+        let root = bundle.trees.iter().find(|tree| tree.id() == root).unwrap();
+        root.entries()
             .iter()
             .find(|entry| entry.name().as_str() == name)
             .unwrap()
@@ -807,10 +917,9 @@ fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_repla
     );
 }
 
-/// Format 8 keeps none of the foreign keys through which formats 5 to 7
-/// refuse a Product dependency the Store does not hold (council s26 r1): a
-/// Weave Product only carried, never admitted, naming a missing Conflict is
-/// refused in every format.
+/// No foreign key covers the dependencies of a Product: the writer checks them
+/// itself, even for a Weave Product only carried, never admitted, that names a
+/// missing Conflict.
 #[test]
 fn a_carried_product_naming_a_missing_conflict_is_refused() {
     let f = Fixture::new();
@@ -873,20 +982,97 @@ c
     .unwrap();
     let mut repository = scm_v1::NativeScmRepository::new(w.store_root());
     let error = repository.apply_batch(&batch).unwrap_err();
-    // Format 8 refuses by its reference check; 5 to 7 by a foreign key.
-    if std::env::var("LAYRS_STORE_FORMAT").as_deref() == Ok("8") {
-        assert!(
-            matches!(
-                &error,
-                StoreError::NotFound {
-                    kind: "Conflict",
-                    ..
-                }
-            ),
-            "{error:?}"
-        );
-    } else {
-        assert!(error.to_string().contains("FOREIGN KEY"), "{error:?}");
-    }
+    assert!(
+        matches!(
+            &error,
+            StoreError::NotFound {
+                kind: "Conflict",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
     assert_eq!(repository.get_product(dangling.id()).unwrap(), None);
+}
+
+/// Every command that resolves a conflict finds it in this list.
+#[test]
+fn a_merge_with_many_conflicts_lists_them_all() {
+    const FILES: usize = 1_001;
+    let f = Fixture::new();
+    let w = f.workspace();
+    let write_all = |text: &str| {
+        for n in 0..FILES {
+            f.write(&format!("file-{n}"), format!("{text} {n}\n").as_bytes());
+        }
+        w.capture().unwrap();
+    };
+    write_all("base");
+    w.create_layer("topic").unwrap();
+    w.switch_layer("topic").unwrap();
+    write_all("topic");
+    w.switch_layer("main").unwrap();
+    write_all("main");
+    let preview = w.prepare_named_weave("topic", "main").unwrap();
+    let accepted = w.accept_merge(&preview).unwrap();
+    assert_eq!(accepted.conflict_ids.len(), FILES);
+    assert_eq!(w.layer_conflicts(&layer(&w)).unwrap().len(), FILES);
+}
+
+/// A clone holds the Steps its heads reach, not always those a retained
+/// Conflict comes from: only a rename is checked against them.
+#[test]
+fn a_conflict_whose_origin_steps_are_absent_is_merged() {
+    let elsewhere = Fixture::new();
+    let w = elsewhere.workspace();
+    let source = branch(&elsewhere, &w);
+    elsewhere.write("code.ts", b"OTHER\nb\nc\n");
+    w.capture().unwrap();
+    let conflicted = w
+        .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
+        .unwrap();
+    let bundle = conflicted.plan().installation_bundle().unwrap();
+
+    let f = Fixture::new();
+    let w = f.workspace();
+    let mut objects = Vec::new();
+    for bytes in [&b"A\nb\nc\n"[..], b"OTHER\nb\nc\n"] {
+        let chunk = Chunk::new(bytes.to_vec()).unwrap();
+        let chunks = std::slice::from_ref(&chunk);
+        let manifest = FileManifest::from_chunks(ChunkingDescriptor::single(), chunks).unwrap();
+        objects.push(CanonicalObject::ChunkRaw(chunk));
+        objects.push(CanonicalObject::FileManifest(manifest));
+    }
+    let conflict = &bundle.conflicts[0];
+    let bytes = conflict.canonical_bytes().unwrap();
+    let object = CanonicalConflict::new(conflict.id(), bytes).unwrap();
+    objects.push(CanonicalObject::Conflict(object));
+    objects.extend(bundle.trees.iter().cloned().map(CanonicalObject::Tree));
+    let step = Step::new(
+        vec![head(&w)],
+        conflicted.plan().step().root_tree_id().clone(),
+    )
+    .unwrap();
+    objects.push(CanonicalObject::Step(step.clone()));
+    let space = w.state().unwrap().space.id().clone();
+    let admissions = objects
+        .iter()
+        .map(|object| SpaceObjectAdmission::new(space.clone(), object.object_id()))
+        .collect();
+    let transaction = TransactionId::new("transaction:received").unwrap();
+    let batch = WriteBatch::new(transaction, objects, vec![], admissions, vec![]).unwrap();
+    scm_v1::NativeScmRepository::new(w.store_root())
+        .apply_batch(&batch)
+        .unwrap();
+
+    f.write("b", b"new\n");
+    w.capture().unwrap();
+    let source = [step.id().clone()];
+    let preview = w
+        .preview_structural_merge(&source, &layer(&w), policy(), GraphMergeLimits::default())
+        .unwrap();
+    let accepted = w.accept_merge(&preview).unwrap();
+    assert_eq!(accepted.conflict_ids.len(), 1);
+    let report = scm_v1::fsck_existing(w.store_root(), scm_v1::fsck::FsckOptions::default());
+    assert_eq!(report.unwrap().findings, []);
 }

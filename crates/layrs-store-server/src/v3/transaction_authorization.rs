@@ -1,6 +1,5 @@
 //! Authorization evidence shared by ordinary and administrative transactions.
 use super::*;
-use bytes::Bytes;
 use layrs_core::scm::Timestamp;
 use layrs_sync::v3::*;
 
@@ -17,13 +16,7 @@ pub(crate) async fn snapshot(
     let decision = if scope.is_none() {
         repository
             .authorizer()
-            .authorize(&AuthorizationCheck {
-                principal: principal.clone(),
-                action: V3Action::ApplyTransaction,
-                target: AuthorizationTarget::Space(request.space_id.clone()),
-                policy_set_id: authority.policy_set_id.clone(),
-                authorization_epoch: authority.authorization_epoch,
-            })
+            .authorize(&authority.check(principal, V3Action::ApplyTransaction))
             .await?
     } else {
         super::AuthorizationDecision::deny("scoped_authorization_required")
@@ -67,7 +60,7 @@ pub(crate) async fn snapshot(
             client_id: request.client_id.clone(),
             idempotency_key: request.idempotency_key.clone(),
             request_digest: request.request_digest.clone(),
-            path_patch_request_digest: scope.map(|scope| scope.request.request_digest.clone()),
+            path_patch_request_digest: scope.map(|scope| scope.source.request_digest.clone()),
         },
         decisions: vec![layrs_sync::v3::AuthorizationDecision {
             action: V3Action::ApplyTransaction.as_policy_action().into(),
@@ -115,9 +108,10 @@ pub(crate) async fn snapshot(
     snapshot.authorization_snapshot_id = snapshot.computed_id().map_err(json_error)?;
     let snapshot_object = repository
         .cas()
-        .prepare_generated(
+        .store_canonical(
             ObjectKind::AuthorizationSnapshot,
-            Bytes::from(serde_jcs::to_vec(&snapshot).map_err(json_error)?),
+            snapshot.authorization_snapshot_id.clone(),
+            serde_jcs::to_vec(&snapshot).map_err(json_error)?,
         )
         .await?;
     Ok((snapshot, snapshot_object, authorized && choose_allowed))

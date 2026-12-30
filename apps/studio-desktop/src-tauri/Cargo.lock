@@ -1724,6 +1724,7 @@ dependencies = [
  "layrs-sync",
  "layrs-vfs",
  "layrs-weave",
+ "libc",
  "reqwest",
  "serde",
  "serde_jcs",
@@ -1759,6 +1760,7 @@ dependencies = [
  "layrs-graph",
  "layrs-store",
  "layrs-store-local",
+ "layrs-sync",
  "serde",
  "serde_json",
  "sha1",
@@ -1785,6 +1787,7 @@ name = "layrs-lens-sdk"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "sha2",
 ]
 
 [[package]]
@@ -1815,14 +1818,12 @@ dependencies = [
  "layrs-graph",
  "layrs-store",
  "layrs-sync",
- "layrs-vfs",
  "layrs-weave",
  "libc",
  "rusqlite",
  "serde",
  "serde_jcs",
  "serde_json",
- "time",
  "windows-sys 0.61.2",
  "zstd",
 ]

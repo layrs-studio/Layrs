@@ -15,33 +15,35 @@ import {
   Tag,
   Users,
 } from "lucide-react";
-import { Banner, Button, EmptyState, Link, Loading, NavItem, NavSection, PageHeader, Spinner, ProjectLensProvider, navigate, segment, useLocation, type Command, type LensTransport, type SpaceCapabilities } from "@layrs/ui";
-import { MergePage } from "../merge/MergePage";
+import { Banner, Button, EmptyState, Link, Loading, NavItem, NavSection, PageHeader, Spinner, ProjectLensProvider, lazyPage, navigate, segment, useLocation, type Command, type LensTransport, type SpaceCapabilities } from "@layrs/ui";
 import { ChangesPage } from "../pages/ChangesPage";
-import { HealthPage } from "../pages/HealthPage";
-import { GitPage } from "../pages/GitPage";
-import { HistoryPage } from "../pages/HistoryPage";
-import { LayersPage } from "../pages/LayersPage";
-import { LimitedChanges } from "../pages/limited/LimitedChanges";
-import { LimitedFiles } from "../pages/limited/LimitedFiles";
-import { LimitedWorktrees } from "../pages/limited/LimitedWorktrees";
-import { ProjectSettingsPage } from "../pages/ProjectSettingsPage";
-import { TeamPage } from "../pages/TeamPage";
-import { VersionsPage } from "../pages/VersionsPage";
-import { WorktreesPage } from "../pages/WorktreesPage";
-import { GitBridgePage } from "../pages/GitBridgePage";
-import { ConnectFlow } from "../sync/ConnectFlow";
 import { SyncButton } from "../sync/SyncPanel";
-import { SyncPage } from "../sync/SyncPage";
-import { explainError } from "./errors";
 import { Frame, openProject } from "./Frame";
 import { PreviewDialog } from "./PreviewDialog";
 import { ProjectionProvider, useProjection } from "./projection";
 import { folderName, readRecents } from "./recents";
 import { RemoteProvider, useRemote } from "./remote";
 import { WorkspaceProvider, useWorkspace } from "./workspace";
+import { WorkspaceError } from "./WorkspaceError";
 import { useDesktopContexts } from "./contexts";
 import { rememberRecentContext } from "./recentContext";
+
+// Loaded ahead of time in this order; Changes is the first page of a project.
+const HistoryPage = lazyPage(() => import("../pages/HistoryPage").then((module) => module.HistoryPage));
+const SyncPage = lazyPage(() => import("../sync/SyncPage").then((module) => module.SyncPage));
+const TeamPage = lazyPage(() => import("../pages/TeamPage").then((module) => module.TeamPage));
+const LayersPage = lazyPage(() => import("../pages/LayersPage").then((module) => module.LayersPage));
+const WorktreesPage = lazyPage(() => import("../pages/WorktreesPage").then((module) => module.WorktreesPage));
+const VersionsPage = lazyPage(() => import("../pages/VersionsPage").then((module) => module.VersionsPage));
+const MergePage = lazyPage(() => import("../merge/MergePage").then((module) => module.MergePage));
+const ConnectFlow = lazyPage(() => import("../sync/ConnectFlow").then((module) => module.ConnectFlow));
+const ProjectSettingsPage = lazyPage(() => import("../pages/ProjectSettingsPage").then((module) => module.ProjectSettingsPage));
+const HealthPage = lazyPage(() => import("../pages/HealthPage").then((module) => module.HealthPage));
+const GitPage = lazyPage(() => import("../pages/GitPage").then((module) => module.GitPage));
+const GitBridgePage = lazyPage(() => import("../pages/GitBridgePage").then((module) => module.GitBridgePage));
+const LimitedChanges = lazyPage(() => import("../pages/limited/LimitedChanges").then((module) => module.LimitedChanges));
+const LimitedFiles = lazyPage(() => import("../pages/limited/LimitedFiles").then((module) => module.LimitedFiles));
+const LimitedWorktrees = lazyPage(() => import("../pages/limited/LimitedWorktrees").then((module) => module.LimitedWorktrees));
 
 export type ProjectView = "changes" | "files" | "history" | "layers" | "worktrees" | "versions" | "team" | "merge" | "sync" | "connect" | "settings" | "health" | "git" | "git-assistant" | "reviews" | "published" | "access" | "admin" | "remote-settings";
 
@@ -106,8 +108,8 @@ function RemoteLenses({ children }: { children: ReactNode }) {
   const offline = remote.session.state === "unreachable";
   const principalId = remote.session.state === "connected" ? remote.session.principalId : offline && remembered?.key === identityKey ? remembered.principal : "";
   const transport = useCallback<LensTransport>(command => remote.transport({ action: "administration", command }, { root: workspace.root, origin: remote.origin, principalId }), [remote.transport, remote.origin, workspace.root, principalId]);
-  if (!principalId || !workspace.data?.state.space.spaceId) return <>{children}</>;
-  const scope = `${workspace.root}|${remote.origin}|${principalId}|${workspace.data.state.space.spaceId}`;
+  const spaceId = workspace.data?.state.space.spaceId;
+  const scope = principalId && spaceId ? `${workspace.root}|${remote.origin}|${principalId}|${spaceId}` : null;
   return <ProjectLensProvider scope={scope} transport={transport} offline={offline} persist>{children}</ProjectLensProvider>;
 }
 
@@ -131,25 +133,28 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
   const remote = useRemote();
   const contexts = useDesktopContexts();
   const { data, kind, busy, error, root } = workspace;
-  const [projectContextKind, setProjectContextKind] = useState<SpaceCapabilities["contextKind"] | null>(null);
-  const [contextChecked, setContextChecked] = useState(false);
+  const spaceId = data?.state.space.spaceId;
+  const principalId = remote.session.state === "connected" ? remote.session.principalId : "";
+  const identity = spaceId && principalId ? `${remote.origin}|${principalId}|${spaceId}` : "";
+  /** `value` is null when the server did not answer. */
+  const [checked, setChecked] = useState<{ identity: string; value: SpaceCapabilities | null } | null>(null);
+  const contextChecked = Boolean(identity) && checked?.identity === identity;
+  const capabilities = contextChecked ? checked!.value : null;
+  const projectContextKind = capabilities?.contextKind ?? null;
   useEffect(() => {
-    const spaceId = data?.state.space.spaceId;
-    if (!spaceId || remote.session.state !== "connected") { setProjectContextKind(null); setContextChecked(false); return; }
+    if (!identity) return;
     let active = true;
-    setProjectContextKind(null);
-    setContextChecked(false);
-    void remote.transport<SpaceCapabilities>({ action: "spaceCapabilities", space: spaceId }).then((result) => {
-      if (!active) return;
-      setProjectContextKind(result.contextKind);
-      setContextChecked(true);
-      if (remote.origin === contexts.origin && remote.session.state === "connected" && remote.session.principalId === contexts.principalId) {
-        contexts.adopt(result.contextId);
-        rememberRecentContext(root, remote.origin, remote.session.principalId, result.contextId, spaceId);
-      }
-    }).catch(() => { if (active) { setProjectContextKind(null); setContextChecked(true); } });
+    void remote.transport<SpaceCapabilities>({ action: "spaceCapabilities", space: spaceId }).catch(() => null).then((value) => {
+      if (active) setChecked({ identity, value });
+    });
     return () => { active = false; };
-  }, [data?.state.space.spaceId, remote.origin, remote.session, remote.transport, contexts.origin, contexts.principalId, contexts.adopt, root]);
+  }, [identity, spaceId, remote.transport]);
+  // The catalogue follows the organisation of the opened project.
+  useEffect(() => {
+    if (!capabilities || !spaceId || remote.origin !== contexts.origin || principalId !== contexts.principalId) return;
+    contexts.adopt(capabilities.contextId);
+    rememberRecentContext(root, remote.origin, principalId, capabilities.contextId, spaceId);
+  }, [capabilities, spaceId, remote.origin, principalId, contexts.origin, contexts.principalId, contexts.adopt, root]);
   const limited = kind === "projection";
   const key = segment(root);
   const name = data?.state.space.name || readRecents().find((entry) => entry.root === root)?.name || folderName(root);
@@ -176,7 +181,7 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
     [key, name, limited],
   );
 
-  const projectNav = kind !== "absent" && (
+  const projectNav = kind !== "absent" && kind !== "vfs" && (
     <>
       <NavSection title={name}>
         {pages
@@ -199,6 +204,7 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
   if (view === "health") content = <HealthPage />;
   else if (kind === null && !error) content = <div className="layrs-page"><Loading label="Ouverture du projet…" /></div>;
   else if (kind === "absent") content = <NotAProject root={root} />;
+  else if (kind === "vfs") content = <VirtualRoom root={root} />;
   else if (!known) content = <Unavailable view={view} limited={limited} />;
   else if (view === "connect") content = <ConnectPage />;
   else if (view === "sync") content = <SyncPage />;
@@ -221,7 +227,6 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
       versions: <VersionsPage />,
     }[view as "changes" | "history" | "layers" | "versions"];
 
-  const explained = error ? explainError(error) : null;
   return (
     <Frame
       crumbs={[{ label: name, to: `/projects/${key}/changes` }, { label: current?.label ?? contextual[view] ?? "Changements" }]}
@@ -251,11 +256,9 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
       topbarActions={kind === "complete" || kind === "projection" ? <SyncButton /> : undefined}
       commands={commands}
     >
-      {explained && (
+      {error && (
         <div className="project-error">
-          <Banner
-            tone="danger"
-            title={explained.title}
+          <WorkspaceError
             actions={
               <>
                 <Button size="sm" variant="ghost" onClick={() => navigate(`/projects/${key}/health`)} icon={<Activity aria-hidden size={14} />}>
@@ -266,10 +269,7 @@ function ProjectFrame({ view, detail }: { view: ProjectView; detail: string }) {
                 </Button>
               </>
             }
-          >
-            {explained.body}
-            <code className="project-error__detail">{explained.detail}</code>
-          </Banner>
+          />
         </div>
       )}
       {limited && <LimitedNotice />}
@@ -372,6 +372,20 @@ function Unavailable({ view, limited }: { view: ProjectView; limited: boolean })
         {limited
           ? `« ${view} » agit sur le projet complet. Cet accès limité ne propose que les actions prises en charge par ses capacités.`
           : "Cette adresse ne correspond à aucune vue du projet."}
+      </EmptyState>
+    </div>
+  );
+}
+
+function VirtualRoom({ root }: { root: string }) {
+  return (
+    <div className="layrs-page">
+      <EmptyState
+        icon={<FolderTree size={22} />}
+        title="Ce dossier est une Room virtuelle"
+        actions={<Button onClick={() => navigate("/projects")}>Choisir un autre dossier</Button>}
+      >
+        Desktop n’y travaille pas : ses fichiers n’apparaissent qu’à la lecture. Utilisez <code>layrs room</code> dans un terminal, ou ouvrez le dossier du projet. <code>{root}</code>
       </EmptyState>
     </div>
   );

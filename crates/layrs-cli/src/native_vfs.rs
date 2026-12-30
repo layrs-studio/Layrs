@@ -1,4 +1,6 @@
 //! User-process VFS lifecycle. Ordinary workspace commands never fall back to a scan.
+#[cfg(windows)]
+use crate::error::error;
 use crate::{
     args::{Cli, VfsCommand},
     error::{CliError, ExitCode},
@@ -12,13 +14,6 @@ mod process;
 #[cfg(windows)]
 #[path = "native_vfs_windows.rs"]
 mod windows;
-
-/// Makes this process's standard handles non-inheritable before spawning a
-/// long-lived child (see `process::keep_standard_handles_private`).
-pub(crate) fn keep_standard_handles_private() {
-    #[cfg(any(windows, test))]
-    process::keep_standard_handles_private();
-}
 
 pub fn run_foreground(cli: &Cli) -> Option<ExitCode> {
     let crate::args::CliCommand::Vfs(command) = &cli.command else {
@@ -153,10 +148,6 @@ pub(crate) fn refuse_ordinary_workspace(start: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn error(error: impl std::fmt::Display) -> CliError {
-    CliError::runtime(error.to_string())
-}
 #[cfg(not(windows))]
 fn unsupported() -> CliError {
     CliError::runtime(

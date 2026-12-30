@@ -3,7 +3,7 @@
 use axum::{
     Json, Router,
     extract::{Request, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     middleware::Next,
     response::Response,
     routing::post,
@@ -78,17 +78,13 @@ pub async fn pause_download(
     request: Request,
     next: Next,
 ) -> Response {
-    let path = request.uri().path();
-    let selected = match control.target.load(Ordering::SeqCst) {
-        0 => request.method() == "GET" && path == "/v3/transfers/downloads",
-        1 => request.method() == "PUT" && path == "/v3/transfers/uploads",
-        2 => {
-            request.method() == "POST"
-                && path.starts_with("/v3/spaces/")
-                && path.ends_with("/transactions")
-        }
-        _ => false,
+    // A clone receives all of a small project from the step closures.
+    let (method, route) = match control.target.load(Ordering::SeqCst) {
+        0 => (Method::POST, "/step-closures"),
+        1 => (Method::PUT, "/v3/transfers/uploads"),
+        _ => (Method::POST, "/transactions"),
     };
+    let selected = request.method() == method && request.uri().path().ends_with(route);
     if selected {
         let mut paused = control.paused.subscribe();
         if *paused.borrow() {

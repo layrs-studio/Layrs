@@ -19,6 +19,9 @@ export type PreparedPolicyChange = {
   danger?: boolean;
 };
 
+/** Effect of a preview that was already sent, without a receipt. */
+export const alreadySent = "Une demande identique a déjà été envoyée, mais son reçu n’a pas été confirmé. Rejouez cet aperçu exact pour connaître son résultat ; aucun nouveau changement n’est préparé.";
+
 type NativeIntent = PolicyPreview & {
   origin?: string;
   principalId?: string;
@@ -28,7 +31,7 @@ type NativeIntent = PolicyPreview & {
 const uncertainInMemory = new Set<string>();
 
 /** Only non-secret identity fields; no policy document, preview, or token is stored. */
-export function policyUncertaintyKey(preview: PolicyPreview): string | null {
+function policyUncertaintyKey(preview: PolicyPreview): string | null {
   const native = preview as NativeIntent;
   const request = native.request;
   if (!native.origin || !native.principalId || !native.worktreeId || !request?.clientId || !request.idempotencyKey || !request.requestDigest)

@@ -1,5 +1,6 @@
 //! Real chronological expiry, using the production signer and SQL grants.
 //! Only this isolated fixture shortens a plan; production lifetime is unchanged.
+use crate::endpoint::{Endpoint, applied};
 use axum::{
     Router,
     extract::Request,
@@ -8,7 +9,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
-use layrs_sync::v3::{FetchPlanResponse, LayerMutationMode, ReceiptStatus};
+use layrs_sync::v3::{FetchPlanResponse, LayerMutationMode, MAX_CLOSURE_FILE_BYTES};
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
@@ -158,26 +159,22 @@ pub fn wrap(app: Router, short_plans: Router) -> (Router, Arc<Probe>) {
     (app, probe)
 }
 
-pub fn run(remote: &NativeRemote, root: &Path, origin: &str, token: &str, ca: &str, probe: &Probe) {
+pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, probe: &Probe) {
     let source = root.join("expiry-source");
     std::fs::create_dir(&source).unwrap();
-    let expected = (0..128 * 1024)
+    let expected = (0..MAX_CLOSURE_FILE_BYTES + 128 * 1024)
         .map(|i| ((i * 37) % 251) as u8)
         .collect::<Vec<_>>();
     std::fs::write(source.join("asset.bin"), &expected).unwrap();
     let workspace = NativeWorkspace::initialize(&source, "Expiry").unwrap();
-    let provision = remote.provision(&workspace, "expiry", "expiry").unwrap();
-    assert_eq!(
-        remote
-            .publish(&workspace, LayerMutationMode::Advance)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    let provision = remote
+        .provision(&workspace, "expiry", "expiry", None)
+        .unwrap();
+    applied(remote.publish(&workspace, LayerMutationMode::Advance));
     let target = root.join("expiry-clone");
     std::fs::create_dir(&target).unwrap();
-    let client = NativeRemote::with_trusted_ca(origin, token, ca.as_bytes())
-        .unwrap()
+    let client = server
+        .remote()
         .with_download_cache(root.join("expiry-cache"));
     probe.armed.store(true, Ordering::SeqCst);
     client

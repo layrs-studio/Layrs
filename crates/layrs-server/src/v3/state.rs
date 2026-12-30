@@ -3,14 +3,18 @@ use bytes::Bytes;
 use futures_core::Stream;
 use layrs_core::scm::SpaceId;
 use layrs_sync::v3::{
-    FetchPlanRequest, FetchPlanResponse, ObjectPlanRequest, ObjectPlanResponse, PrincipalId,
-    SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest, SyncTransactionReceipt,
-    SyncTransactionRequest, ValidateV3,
+    FetchPlanRequest, FetchPlanResponse, MAX_TRANSACTION_BYTES, ObjectPlanRequest,
+    ObjectPlanResponse, PrincipalId, SpaceBootstrap, SpaceEventPage, SpaceEventPageRequest,
+    StepClosureRequest, SyncTransactionReceipt, SyncTransactionRequest, TransactionReference,
+    ValidateV3,
 };
 use serde::Serialize;
 use std::{pin::Pin, sync::Arc};
 
-use super::range::{ByteRange, RequestedRange};
+use super::{
+    range::{ByteRange, RequestedRange},
+    running::RunningTransactions,
+};
 
 pub type UploadStream = Pin<Box<dyn Stream<Item = Result<Bytes, V3ServiceError>> + Send + 'static>>;
 pub type DownloadStream =
@@ -37,6 +41,7 @@ pub struct UploadResult {
     pub encoded_len: u64,
 }
 
+#[derive(Clone)]
 pub struct StoredTransactionReceipt {
     receipt: SyncTransactionReceipt,
     canonical_jcs: Bytes,
@@ -112,13 +117,6 @@ pub trait V3Facade: Send + Sync {
         _space: &SpaceId,
         _request: layrs_sync::v3::ProjectionAccessRequest,
     ) -> Result<layrs_sync::v3::ProjectionAccess, V3ServiceError> {
-        Err(V3ServiceError::Unavailable)
-    }
-    async fn submit_path_patch(
-        &self,
-        _principal: &AuthenticatedPrincipal,
-        _submission: layrs_sync::v3::PathPatchSubmission,
-    ) -> Result<layrs_sync::v3::PathPatchReceipt, V3ServiceError> {
         Err(V3ServiceError::Unavailable)
     }
     async fn begin_scoped_patch(
@@ -203,13 +201,6 @@ pub trait V3Facade: Send + Sync {
     ) -> Result<layrs_store_server::v3::ProvisionSpaceResponse, V3ServiceError> {
         Err(V3ServiceError::Unavailable)
     }
-    async fn creatable_workspaces(
-        &self,
-        _principal: &AuthenticatedPrincipal,
-        _cursor: Option<String>,
-    ) -> Result<layrs_store_server::v3::CreatableWorkspacesPage, V3ServiceError> {
-        Err(V3ServiceError::Unavailable)
-    }
     async fn create_project(
         &self,
         _principal: &AuthenticatedPrincipal,
@@ -274,11 +265,29 @@ pub trait V3Facade: Send + Sync {
         request: FetchPlanRequest,
     ) -> Result<FetchPlanResponse, V3ServiceError>;
 
+    /// The records of a step closure, in the media type of its contract.
+    async fn step_closure(
+        &self,
+        _principal: &AuthenticatedPrincipal,
+        _request: StepClosureRequest,
+    ) -> Result<DownloadStream, V3ServiceError> {
+        Err(V3ServiceError::Unavailable)
+    }
+
     async fn transact(
         &self,
         principal: &AuthenticatedPrincipal,
         request: SyncTransactionRequest,
     ) -> Result<StoredTransactionReceipt, V3ServiceError>;
+
+    /// The receipt of a transaction already finished.
+    async fn transaction_receipt(
+        &self,
+        _principal: &AuthenticatedPrincipal,
+        _transaction: &TransactionReference,
+    ) -> Result<Option<StoredTransactionReceipt>, V3ServiceError> {
+        Err(V3ServiceError::Unavailable)
+    }
 
     async fn events(
         &self,
@@ -304,6 +313,7 @@ pub trait V3Facade: Send + Sync {
 pub struct V3HttpLimits {
     pub object_plan_json_bytes: usize,
     pub fetch_plan_json_bytes: usize,
+    pub step_closure_json_bytes: usize,
     pub transaction_json_bytes: usize,
     pub events_json_bytes: usize,
     pub upload_encoded_bytes: u64,
@@ -314,7 +324,8 @@ impl Default for V3HttpLimits {
         Self {
             object_plan_json_bytes: 4 * 1024 * 1024,
             fetch_plan_json_bytes: 4 * 1024 * 1024,
-            transaction_json_bytes: 16 * 1024 * 1024,
+            step_closure_json_bytes: 1024 * 1024,
+            transaction_json_bytes: MAX_TRANSACTION_BYTES,
             events_json_bytes: 64 * 1024,
             upload_encoded_bytes: 64 * 1024 * 1024,
         }
@@ -325,11 +336,16 @@ impl Default for V3HttpLimits {
 pub struct V3HttpState {
     facade: Arc<dyn V3Facade>,
     limits: V3HttpLimits,
+    transactions: RunningTransactions,
 }
 
 impl V3HttpState {
     pub fn new(facade: Arc<dyn V3Facade>, limits: V3HttpLimits) -> Self {
-        Self { facade, limits }
+        Self {
+            facade,
+            limits,
+            transactions: RunningTransactions::default(),
+        }
     }
 
     pub fn facade(&self) -> &Arc<dyn V3Facade> {
@@ -338,6 +354,10 @@ impl V3HttpState {
 
     pub const fn limits(&self) -> V3HttpLimits {
         self.limits
+    }
+
+    pub(super) fn transactions(&self) -> &RunningTransactions {
+        &self.transactions
     }
 }
 

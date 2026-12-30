@@ -1,3 +1,5 @@
+use crate::content_acl_drill::remote_file;
+use crate::endpoint::applied;
 use layrs_client_core::native_scm::{NativePolicyPreview, NativeRemote, NativeWorkspace};
 use layrs_core::scm::RepoPath;
 use layrs_sync::v3::{NativePolicyRules, ReceiptStatus, RejectionCode};
@@ -22,14 +24,8 @@ pub fn run(
     let denied = admin
         .preview_policy_rules(workspace, &rules("deny"))
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &denied)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
-    assert!(reader.read_remote_file(workspace, &step, &path).is_err());
+    applied(admin.apply_policy_preview(workspace, &denied));
+    assert!(remote_file(reader, workspace, &step, &path).is_err());
     assert!(
         reader.read_policy_rules(workspace).is_err(),
         "restricted reader cannot enumerate opaque policies/rules"
@@ -92,13 +88,12 @@ pub fn run(
     );
     let roundtrip: NativePolicyPreview =
         serde_json::from_slice(&serde_json::to_vec(&recovered).unwrap()).unwrap();
-    let receipt = admin.apply_policy_preview(workspace, &roundtrip).unwrap();
-    assert_eq!(receipt.status, ReceiptStatus::Applied);
+    let receipt = applied(admin.apply_policy_preview(workspace, &roundtrip));
     assert_eq!(
         admin.apply_policy_preview(workspace, &preview).unwrap(),
         receipt
     );
-    let (_, bytes) = reader.read_remote_file(workspace, &step, &path).unwrap();
+    let (_, bytes) = remote_file(reader, workspace, &step, &path).unwrap();
     assert_eq!(bytes, b"immutable checkout bytes");
     let current = admin.read_policy_rules(workspace).unwrap();
     assert_eq!(current.policies.len(), old.policies.len());
@@ -133,13 +128,7 @@ pub fn run(
     let restore = admin
         .preview_stored_policy(workspace, &base.current_policy_set_id)
         .unwrap();
-    assert_eq!(
-        admin
-            .apply_policy_preview(workspace, &restore)
-            .unwrap()
-            .status,
-        ReceiptStatus::Applied
-    );
+    applied(admin.apply_policy_preview(workspace, &restore));
     assert_eq!(workspace.state().unwrap().operation, before.operation);
     eprintln!(
         "HTTPS Policy replacement: exact predecessor, rules readback, deny removed, other policies retained, lost-response pending/replay, stale rejection and managed restore passed"

@@ -1,6 +1,8 @@
 //! Read-only verification and bounded history of the distinct partial Store.
 use super::*;
-use layrs_core::scm::FileId;
+use layrs_core::{projection::ProjectionSelection, scm::FileId};
+use rusqlite::Connection;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,162 +28,48 @@ impl ProjectionStore {
     /// Check all immutable history. Does not alter or validate live checkout edits.
     pub fn fsck(&self) -> Result<ProjectionCheck> {
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-        database::require_idle(&access.connection)?;
-        let c = &access.connection;
-        retention::fsck(c, self)?;
-        let integrity: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if integrity != "ok" {
-            return Err(invalid("projection SQLite integrity failure"));
-        }
-        let current = database::current(c)?;
-        let (count, max): (u64, u64) = c.query_row(
-            "SELECT COUNT(*),MAX(generation) FROM projection_snapshots",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if count
-            != current
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| invalid("generation overflow"))?
-            || max != current.generation
-        {
-            return Err(invalid(
-                "projection snapshot history has gaps or detached rows",
-            ));
-        }
-        let mut previous = None;
-        let mut previous_selection = None;
-        for generation in 0..count {
-            let len: u64 = c.query_row(
-                "SELECT length(payload) FROM projection_snapshots WHERE generation=?1",
-                [generation],
-                |r| r.get(0),
-            )?;
-            if len > 64 * 1024 * 1024 {
-                return Err(invalid("oversized projection snapshot"));
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            retention::fsck(c, held)?;
+            let integrity: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            if integrity != "ok" {
+                return Err(invalid("projection SQLite integrity failure"));
             }
-            let (claimed, parent, bytes): (String, Option<String>, Vec<u8>) = c.query_row(
-                "SELECT digest,parent_digest,payload FROM projection_snapshots WHERE generation=?1",
-                [generation],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            let snapshot: ProjectionSnapshot = serde_json::from_slice(&bytes).map_err(invalid)?;
-            let selection = selection::at(c, generation)?;
-            selection.validate_snapshot(&snapshot)?;
-            if previous_selection
-                .as_ref()
-                .is_some_and(|old| !selection.is_expansion_of(old))
-            {
-                return Err(invalid("historical selection shrank"));
-            }
-            previous_selection = Some(selection);
-            if parent != previous
-                || database::digest(generation, parent.as_deref(), &bytes) != claimed
-                || snapshot.canonical_bytes()? != bytes
-            {
-                return Err(invalid("historical projection corruption"));
-            }
-            previous = Some(claimed);
-        }
-        let captures: u64 =
-            c.query_row("SELECT COUNT(*) FROM projection_captures", [], |r| r.get(0))?;
-        let mut completed_publications = 0;
-        let mut shared_captured = std::collections::BTreeMap::new();
-        for sequence in 1..=captures {
-            let patch = capture::storage::load(c, self, sequence)?;
-            if self.is_shared() {
+            let snapshots = check_generations(c)?;
+            let captures: u64 =
+                c.query_row("SELECT COUNT(*) FROM projection_captures", [], |r| r.get(0))?;
+            let mut completed_publications = 0;
+            let mut files = private_files(c, held)?;
+            for sequence in 1..=captures {
+                let patch = capture::storage::load(c, held, sequence)?;
                 for file in patch.changes.into_iter().filter_map(|v| v.replacement) {
-                    if shared_captured
-                        .insert(file.file_id, file.bytes)
-                        .is_some_and(|bytes| bytes != file.bytes)
-                    {
-                        return Err(invalid("shared capture length mismatch"));
+                    let known = files.insert(file.file_id, file.bytes);
+                    if known.is_some_and(|bytes| bytes != file.bytes) {
+                        return Err(invalid("capture length mismatch"));
                     }
                 }
+                if publication::storage::completed_record(c, held, sequence)?.is_some() {
+                    completed_publications += 1;
+                }
             }
-            if publication::storage::completed_record(c, self, sequence)?.is_some() {
-                completed_publications += 1;
-            }
-        }
-        let mut statement = c.prepare(
-            "SELECT file_id,length(bytes) FROM projection_capture_files ORDER BY file_id",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut captured_files = 0;
-        let mut captured_bytes = 0u64;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let len: u64 = row.get(1)?;
-            if len > MAX_PATCH_BYTES as u64 {
-                return Err(invalid("oversized captured file"));
-            }
-            capture::storage::file_manifest(
-                c,
-                self,
-                &CapturedFile {
-                    file_id: FileId::parse(id).map_err(invalid)?,
-                    executable: false,
-                    bytes: len,
-                },
-            )?;
-            captured_files += 1;
-            captured_bytes = captured_bytes
-                .checked_add(len)
+            let captured_bytes = files
+                .values()
+                .try_fold(0u64, |n, bytes| n.checked_add(*bytes))
                 .ok_or_else(|| invalid("capture size overflow"))?;
-        }
-        let mut statement = c.prepare(
-            "SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id",
-        )?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let len: u64 = row.get(1)?;
-            let file = capture::CapturedFile {
-                file_id: FileId::parse(id).map_err(invalid)?,
-                executable: false,
-                bytes: len,
+            let check = ProjectionCheck {
+                snapshots,
+                captures,
+                captured_files: files.len() as u64,
+                captured_bytes,
+                completed_publications,
+                publication_pending: publication::storage::pending(c, held)?.is_some(),
+                namespace_operations: namespace::verify_history(c, held)?,
+                refresh_operations: refresh::verify_history(c)?,
+                restore_operations: restore::verify_history(c, held)?,
+                rebase_operations: rebase::verify_history(c, held)?,
             };
-            capture::storage::file_manifest(c, self, &file)?;
-            let legacy: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM projection_capture_files WHERE file_id=?1)",
-                [file.file_id.as_str()],
-                |r| r.get(0),
-            )?;
-            if !legacy {
-                captured_files += 1;
-                captured_bytes = captured_bytes
-                    .checked_add(len)
-                    .ok_or_else(|| invalid("capture size overflow"))?;
-            }
-        }
-        if self.is_shared() {
-            captured_files = shared_captured.len() as u64;
-            captured_bytes = shared_captured.values().try_fold(0u64, |n, bytes| {
-                n.checked_add(*bytes)
-                    .ok_or_else(|| invalid("shared capture size overflow"))
-            })?;
-        }
-        let publication_pending = publication::storage::pending(c, self)?.is_some();
-        let namespace_operations = namespace::verify_history(c, self)?;
-        let refresh_operations = refresh::verify_history(c)?;
-        let restore_operations = restore::verify_history(c, self)?;
-        let rebase_operations = rebase::verify_history(c, self)?;
-        rebase_preview::verify(c, self)?;
-        access.verify()?;
-        Ok(ProjectionCheck {
-            snapshots: count,
-            captures,
-            captured_files,
-            captured_bytes,
-            completed_publications,
-            publication_pending,
-            namespace_operations,
-            refresh_operations,
-            restore_operations,
-            rebase_operations,
-        })
+            rebase_preview::verify(c, held)?;
+            Ok(check)
         })
     }
     /// Descending immutable local captures; the exclusive cursor is a sequence.
@@ -194,31 +82,80 @@ impl ProjectionStore {
             return Err(invalid("capture history limit must be 1..100"));
         }
         let access = format::access(self, SessionMode::Shared)?;
-        access.run(|access: &mut format::Access| -> Result<_> {
-        access.with_content(|c, scope| database::require_idle_with_scope(c, self, scope))?;
-        let mut statement=access.connection.prepare(
-            "SELECT sequence FROM projection_captures WHERE sequence<?1 ORDER BY sequence DESC LIMIT ?2")?;
-        let sequences = statement
-            .query_map(
-                rusqlite::params![before.unwrap_or(i64::MAX as u64), u64::from(limit) + 1],
-                |r| r.get::<_, u64>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let next_before =
-            (sequences.len() > usize::from(limit)).then(|| sequences[usize::from(limit) - 1]);
-        let mut captures = Vec::new();
-        drop(statement);
-        for sequence in sequences.into_iter().take(usize::from(limit)) {
-            // Admitted provenance is interpreted only through the borrowed scope.
-            captures.push(access.with_content(|c, scope| {
-                capture::storage::load_with_scope(c, self, sequence, Some(scope))
-            })?);
+        access.run(|c, held| {
+            database::require_idle(c)?;
+            let mut statement=c.prepare(
+                "SELECT sequence FROM projection_captures WHERE sequence<?1 ORDER BY sequence DESC LIMIT ?2")?;
+            let sequences = statement
+                .query_map(
+                    rusqlite::params![before.unwrap_or(i64::MAX as u64), u64::from(limit) + 1],
+                    |r| r.get::<_, u64>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let next_before =
+                (sequences.len() > usize::from(limit)).then(|| sequences[usize::from(limit) - 1]);
+            let mut captures = Vec::new();
+            drop(statement);
+            for sequence in sequences.into_iter().take(usize::from(limit)) {
+                captures.push(capture::storage::load(c, held, sequence)?);
         }
-        access.verify()?;
         Ok(ProjectionHistoryPage {
             captures,
             next_before,
         })
         })
     }
+}
+
+/// Every generation is there and names the one before. Returns their number.
+fn check_generations(c: &Connection) -> Result<u64> {
+    let current = database::current(c)?.generation;
+    let (count, max): (u64, u64) = c.query_row(
+        "SELECT COUNT(*),MAX(generation) FROM projection_snapshots",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if current.checked_add(1) != Some(count) || max != current {
+        return Err(invalid(
+            "projection snapshot history has gaps or detached rows",
+        ));
+    }
+    let mut previous: Option<(String, ProjectionSelection)> = None;
+    for generation in 0..count {
+        let state = offline::snapshot_at(c, generation, None)?;
+        let parent: Option<String> = c.query_row(
+            "SELECT parent_digest FROM projection_snapshots WHERE generation=?1",
+            [generation],
+            |r| r.get(0),
+        )?;
+        let selection = selection::at(c, generation)?;
+        selection.validate_snapshot(&state.snapshot)?;
+        if parent.as_ref() != previous.as_ref().map(|(digest, _)| digest) {
+            return Err(invalid("historical projection corruption"));
+        }
+        if previous.is_some_and(|(_, old)| !selection.is_expansion_of(&old)) {
+            return Err(invalid("historical selection shrank"));
+        }
+        previous = Some((state.digest, selection));
+    }
+    Ok(count)
+}
+
+/// The captured files whose bytes this checkout keeps itself, with their length.
+fn private_files(c: &Connection, held: &format::Held) -> Result<BTreeMap<FileId, u64>> {
+    let mut query = c.prepare(
+        "SELECT file_id,SUM(length(bytes)) FROM projection_capture_chunks GROUP BY file_id ORDER BY file_id",
+    )?;
+    let mut files = BTreeMap::new();
+    for row in query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
+        let (id, bytes) = row?;
+        let file = CapturedFile {
+            file_id: FileId::parse(id).map_err(invalid)?,
+            executable: false,
+            bytes,
+        };
+        capture::storage::file_manifest(c, held, &file)?;
+        files.insert(file.file_id, bytes);
+    }
+    Ok(files)
 }

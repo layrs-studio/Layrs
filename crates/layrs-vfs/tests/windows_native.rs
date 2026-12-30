@@ -10,73 +10,15 @@
 //! cargo test -p layrs-vfs --test windows_native -- --ignored --exact export_seeded_dirty_partial_qualification --nocapture
 //! cargo test -p layrs-vfs --test windows_native -- --ignored --exact disconnected_placeholder_visibility_and_root_probe --nocapture
 //! cargo test -p layrs-vfs --test windows_native -- --ignored --exact retained_export_parent_guard --nocapture
-//! cargo test -p layrs-vfs --test windows_native -- --ignored --exact control_directory_native_feasibility --nocapture
-//! cargo test -p layrs-vfs --test windows_native -- --ignored --exact control_directory_retained_format_handoff --nocapture
-//! cargo test -p layrs-vfs --test windows_native -- --ignored --exact control_directory_close_window_feasibility --nocapture
-//! cargo test -p layrs-vfs --test windows_native -- --ignored --exact control_directory_close_window_r2 --nocapture
-//! cargo test -p layrs-vfs --test windows_native -- --ignored --exact control_directory_step1_native --nocapture
-//! cargo test -p layrs-vfs --test windows_native -- --ignored --exact control_directory_step1_process_recovery --nocapture
 //! Roots and tickets are retained, including on failure; no automatic deletion.
 #![cfg(windows)]
 
 #[path = "support/compatibility.rs"]
 mod compatibility;
-#[path = "support/control_close_window.rs"]
-mod control_close_window;
-#[path = "support/control_close_window_r2.rs"]
-mod control_close_window_r2;
-#[path = "support/control_directory.rs"]
-mod control_directory;
-#[path = "support/control_directory_step1.rs"]
-mod control_directory_step1;
-#[path = "support/control_handoff.rs"]
-mod control_handoff;
 #[path = "support/export_parent.rs"]
 mod export_parent;
 #[path = "support/seeded_partial.rs"]
 mod seeded_partial;
-
-#[test]
-#[ignore = "Step1 production API native gates; explicit disposable parent; registrations/fixtures retained"]
-fn control_directory_step1_native() {
-    control_directory_step1::run_native();
-}
-
-#[test]
-#[ignore = "Step1 eight process-exit/resume boundaries; explicit disposable parent; all fixtures retained"]
-fn control_directory_step1_process_recovery() {
-    control_directory_step1::run_process();
-}
-
-#[test]
-#[ignore = "internal owned child; only run through control_directory_step1_process_recovery"]
-fn control_directory_step1_child() {
-    control_directory_step1::run_child();
-}
-
-#[test]
-#[ignore = "Stage1b R2 test-only gates; explicit disposable parent; registrations/fixtures retained"]
-fn control_directory_close_window_r2() {
-    control_close_window_r2::run();
-}
-
-#[test]
-#[ignore = "Stage1b close-window feasibility only; explicit disposable parent; no production guard/readiness"]
-fn control_directory_close_window_feasibility() {
-    control_close_window::run();
-}
-
-#[test]
-#[ignore = "Stage1b retained FORMAT handoff feasibility only; explicit disposable parent; no close/retry"]
-fn control_directory_retained_format_handoff() {
-    control_handoff::run();
-}
-
-#[test]
-#[ignore = "Stage1b feasibility only; explicit disposable parent; strong FORMAT rename refusal fails gate"]
-fn control_directory_native_feasibility() {
-    control_directory::run();
-}
 
 #[test]
 #[ignore = "real retained export-parent guards; explicit disposable parent required"]
@@ -982,6 +924,8 @@ fn native_child_io() {
             std::fs::read(root.join("notes.txt")).unwrap(),
             b"immutable notes\n"
         ),
+        // Read by another process than the provider's: Windows hydrates it.
+        "full-pattern" => assert_eq!(std::fs::read(root.join(value)).unwrap(), pattern()),
         "write" => {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -1162,9 +1106,7 @@ fn native_child_io() {
             let source = Arc::new(Fixture::new());
             let session = Session::reconnect(ticket, source.clone()).unwrap();
             child(&root, "verify-write", "private A\n");
-            session
-                .hydrate_for_hash(&RepoPath::parse("untouched.bin").unwrap())
-                .unwrap();
+            child(&root, "full-pattern", "untouched.bin");
             assert_eq!(
                 std::fs::read(root.join("untouched.bin")).unwrap(),
                 pattern()
@@ -1509,9 +1451,7 @@ fn two_roots_real_cfapi() {
         Session::reconnect(Registration::decode(&ticket_b).unwrap(), source.clone()).unwrap();
     child(&a, "verify-write", "private A\n");
     child(&b, "verify-write", "private B\n");
-    first
-        .hydrate_for_hash(&RepoPath::parse("untouched.bin").unwrap())
-        .unwrap();
+    child(&a, "full-pattern", "untouched.bin");
     assert_eq!(std::fs::read(a.join("untouched.bin")).unwrap(), pattern());
     child(&a, "delete", "zero.bin");
     assert!(matches!(

@@ -2,37 +2,9 @@ use super::{ScmGraphError, StepDag};
 use layrs_core::scm::{RepositoryView, StepId};
 use std::collections::BTreeSet;
 
-/// A sorted, duplicate-free Step antichain.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NormalizedHeads {
-    heads: Vec<StepId>,
-}
-
-impl NormalizedHeads {
-    pub fn as_slice(&self) -> &[StepId] {
-        &self.heads
-    }
-
-    pub fn into_vec(self) -> Vec<StepId> {
-        self.heads
-    }
-
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &StepId> {
-        self.heads.iter()
-    }
-
-    pub fn len(&self) -> usize {
-        self.heads.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.heads.is_empty()
-    }
-}
-
 /// Validates that `heads` is a duplicate-free antichain of known Steps.
-pub fn validate_heads(graph: &StepDag, heads: &[StepId]) -> Result<(), ScmGraphError> {
-    let sorted = checked_heads(graph, heads)?;
+fn validate_heads(graph: &StepDag, heads: &[StepId]) -> Result<(), ScmGraphError> {
+    let sorted = graph.checked_heads(heads)?;
     for (index, first) in sorted.iter().enumerate() {
         for second in sorted.iter().skip(index + 1) {
             if graph.is_ancestor(first, second)? {
@@ -52,26 +24,9 @@ pub fn validate_heads(graph: &StepDag, heads: &[StepId]) -> Result<(), ScmGraphE
     Ok(())
 }
 
-/// Removes only redundant ancestor heads. Divergent heads are preserved.
-pub fn normalize_heads(
-    graph: &StepDag,
-    heads: &[StepId],
-) -> Result<NormalizedHeads, ScmGraphError> {
-    let sorted = checked_heads(graph, heads)?;
-    normalize_checked(graph, sorted)
-}
-
-/// Integrates an incoming head set with an already normalized one. A head
-/// present in both sets is idempotent; duplicates inside `incoming` are not.
-pub fn integrate_heads(
-    graph: &StepDag,
-    current: &NormalizedHeads,
-    incoming: &[StepId],
-) -> Result<NormalizedHeads, ScmGraphError> {
-    validate_heads(graph, current.as_slice())?;
-    let incoming = checked_heads(graph, incoming)?;
-    let union: BTreeSet<_> = current.iter().cloned().chain(incoming).collect();
-    normalize_checked(graph, union.into_iter().collect())
+/// `heads` without those that are ancestors of others, sorted. Divergent heads stay.
+pub fn normalize_heads(graph: &StepDag, heads: &[StepId]) -> Result<Vec<StepId>, ScmGraphError> {
+    Ok(graph.ancestry(heads)?.maximal())
 }
 
 /// Validates each Layer head set in a RepositoryView against the Step DAG.
@@ -89,42 +44,6 @@ pub fn validate_repository_view(
         validate_heads(graph, head_set.step_ids())?;
     }
     Ok(())
-}
-
-fn checked_heads(graph: &StepDag, heads: &[StepId]) -> Result<Vec<StepId>, ScmGraphError> {
-    let mut sorted = BTreeSet::new();
-    for head in heads {
-        if !graph.contains(head) {
-            return Err(ScmGraphError::MissingStep {
-                step_id: head.clone(),
-                referenced_id: head.clone(),
-            });
-        }
-        if !sorted.insert(head.clone()) {
-            return Err(ScmGraphError::DuplicateHead(head.clone()));
-        }
-    }
-    Ok(sorted.into_iter().collect())
-}
-
-fn normalize_checked(
-    graph: &StepDag,
-    sorted: Vec<StepId>,
-) -> Result<NormalizedHeads, ScmGraphError> {
-    let mut result = Vec::new();
-    for candidate in &sorted {
-        let mut redundant = false;
-        for other in &sorted {
-            if candidate != other && graph.is_ancestor(candidate, other)? {
-                redundant = true;
-                break;
-            }
-        }
-        if !redundant {
-            result.push(candidate.clone());
-        }
-    }
-    Ok(NormalizedHeads { heads: result })
 }
 
 #[cfg(test)]
@@ -158,7 +77,9 @@ mod tests {
             validate_heads(&graph, &[missing]),
             Err(ScmGraphError::MissingStep { .. })
         ));
-        let error = validate_heads(&graph, &[root.id().clone(), child.id().clone()]).unwrap_err();
-        assert_eq!(error.code(), "layer_heads_not_antichain");
+        assert!(matches!(
+            validate_heads(&graph, &[root.id().clone(), child.id().clone()]),
+            Err(ScmGraphError::LayerHeadsNotAntichain { .. })
+        ));
     }
 }

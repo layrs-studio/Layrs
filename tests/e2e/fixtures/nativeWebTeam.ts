@@ -54,7 +54,7 @@ async function acknowledgeSecret(page: Page, title: string) {
   expect(await page.content()).not.toContain(secret);
 }
 
-/** Instance accounts list (replaces the former "Comptes et automatisations" panel). */
+/** Instance accounts list. */
 export async function webInstanceAccounts(page: Page) {
   await openHash(page, "/admin/accounts");
   const accounts = page.getByRole("list", { name: "Comptes de l’instance" });

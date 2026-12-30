@@ -1,79 +1,17 @@
 //! Real PostgreSQL/runtime-role/CAS coverage of the UI navigation contracts:
 //! authorized Space catalog, capability hints and `whoami` administration flag.
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
+#[path = "support/installation.rs"]
+mod installation;
+use axum::http::StatusCode;
+use installation::{Account, Installation, api::Api, new_space};
 use layrs_core::scm::SpaceId;
-use layrs_server::{
-    collaboration::{self, CollaborationHttpState},
-    config::ServerConfig,
-    identity::{BootstrapRequest, Credentials, PgIdentity, random_secret},
-    installation,
-    v3::{ProductionV3Facade, V3HttpLimits, V3HttpState},
-};
+use layrs_server::identity::random_secret;
 use layrs_store_server::v3::*;
 use serde_json::{Value, json};
-use sqlx::{
-    Executor,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
-use std::{collections::BTreeMap, str::FromStr, sync::Arc};
-use tower::ServiceExt;
-
-async fn call(router: &Router, method: &str, path: &str, token: &str, body: Value) -> Response {
-    let mut request = Request::builder().method(method).uri(path);
-    if !token.is_empty() {
-        request = request.header("authorization", format!("Bearer {token}"));
-    }
-    let response = router
-        .clone()
-        .oneshot(
-            request
-                .header("content-type", "application/json")
-                .body(Body::from(if body.is_null() {
-                    String::new()
-                } else {
-                    body.to_string()
-                }))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let cache = response
-        .headers()
-        .get("cache-control")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    Response {
-        status,
-        cache,
-        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    }
-}
-
-struct Response {
-    status: StatusCode,
-    cache: Option<String>,
-    body: Value,
-}
-
-async fn ok(router: &Router, method: &str, path: &str, token: &str, body: Value) -> Value {
-    let response = call(router, method, path, token, body).await;
-    assert!(
-        response.status.is_success(),
-        "{method} {path}: {} {}",
-        response.status,
-        response.body
-    );
-    response.body
-}
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Follows every cursor and returns the visible Space names in server order.
-async fn catalog_names(router: &Router, token: &str, limit: u16) -> Vec<String> {
+async fn catalog_names(api: &Api, limit: u16) -> Vec<String> {
     let mut names = vec![];
     let mut cursor: Option<String> = None;
     for _ in 0..32 {
@@ -81,9 +19,9 @@ async fn catalog_names(router: &Router, token: &str, limit: u16) -> Vec<String> 
             Some(cursor) => format!("/v3/spaces?limit={limit}&cursor={cursor}"),
             None => format!("/v3/spaces?limit={limit}"),
         };
-        let page = call(router, "GET", &path, token, Value::Null).await;
+        let page = api.get(&path).await;
         assert_eq!(page.status, StatusCode::OK, "{}", page.body);
-        assert_eq!(page.cache.as_deref(), Some("no-store"));
+        assert_eq!(page.headers["cache-control"], "no-store");
         // No totals or hidden counts: exactly these members.
         let mut keys: Vec<_> = page.body.as_object().unwrap().keys().cloned().collect();
         keys.sort();
@@ -135,165 +73,27 @@ fn flags(capabilities: &Value) -> BTreeMap<String, bool> {
 #[tokio::test]
 #[ignore = "requires explicit isolated LAYRS_TEST_DATABASE_URL"]
 async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_checks() {
-    let options =
-        PgConnectOptions::from_str(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let database = format!("layrs_catalog_{suffix}");
-    admin
-        .execute(format!("CREATE DATABASE {database}").as_str())
-        .await
-        .unwrap();
-    let maintenance = PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options.clone().database(&database))
-        .await
-        .unwrap();
-    let root = std::env::temp_dir().join(&database);
-    std::fs::create_dir(&root).unwrap();
-    let config = ServerConfig::parse(&BTreeMap::from([
-        ("LAYRS_PUBLIC_URL".into(), "https://catalog.example".into()),
-        ("LAYRS_DATABASE_URL".into(), "postgres://unused".into()),
-        ("LAYRS_CAS_ROOT".into(), root.display().to_string()),
-        ("LAYRS_DEPLOYMENT_ID".into(), "deployment:catalog".into()),
-        ("LAYRS_STORE_ID".into(), "store:catalog".into()),
-        ("LAYRS_SIGNING_KEY".into(), random_secret()),
-        ("LAYRS_BOOTSTRAP_SECRET".into(), random_secret()),
-    ]))
-    .unwrap();
-    installation::initialize(&maintenance, &config)
-        .await
-        .unwrap();
-    let writer: String =
-        sqlx::query_scalar("SELECT writer_role_name FROM schema_metadata WHERE singleton_id=1")
-            .fetch_one(&maintenance)
-            .await
-            .unwrap();
-    let runtime = format!("catalog_runtime_{suffix}");
-    let password = random_secret();
-    admin
-        .execute(format!("CREATE ROLE {runtime} LOGIN PASSWORD '{password}'").as_str())
-        .await
-        .unwrap();
-    admin
-        .execute(format!("GRANT {writer} TO {runtime}").as_str())
-        .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(
-            options
-                .database(&database)
-                .username(&runtime)
-                .password(&password),
-        )
-        .await
-        .unwrap();
-    let identity = Arc::new(
-        PgIdentity::new(
-            pool.clone(),
-            config.deployment_id.clone(),
-            config.public_url.as_str().into(),
-        )
-        .await
-        .unwrap(),
-    );
-    let alice = identity
-        .bootstrap(BootstrapRequest {
-            secret: config.bootstrap_secret.clone().unwrap(),
-            login: "alice@example.com".into(),
-            password: "Alice catalog password 2026".into(),
-            display_name: "Alice".into(),
-        })
-        .await
-        .unwrap();
-    let cas = Arc::new(CatalogedFsCas::new(
-        config.store_id.clone(),
-        FsServerCas::open(&root, CasLimits::default())
-            .await
-            .unwrap(),
-    ));
-    let repo = PgV3Repository::new(
-        pool.clone(),
-        cas.clone(),
-        CapabilityCodec::new(&config.signing_key).unwrap(),
-        Arc::new(PgPolicyAuthorizer::new(pool.clone(), cas)),
-    );
-    let facade = ProductionV3Facade::new(
-        repo.clone(),
-        identity.clone(),
-        EventCursorCodec::new(&config.signing_key).unwrap(),
-        config.public_url.clone(),
-    );
-    let router =
-        layrs_server::v3::router(V3HttpState::new(Arc::new(facade), V3HttpLimits::default()))
-            .merge(identity.as_ref().clone().router())
-            .merge(collaboration::router(CollaborationHttpState::new(
-                repo.clone(),
-                identity.clone(),
-            )));
-    let mut sessions = vec![];
-    for (login, name) in [
-        ("bob@example.com", "Bob"),
-        ("carol@example.com", "Carol"),
-        ("dave@example.com", "Dave"),
-    ] {
-        ok(
-            &router,
-            "POST",
-            "/v3/auth/accounts",
-            &alice.access_token,
-            json!({"login":login,"password":"Catalog member password 2026","displayName":name}),
-        )
-        .await;
-        sessions.push(
-            identity
-                .login(Credentials {
-                    login: login.into(),
-                    password: "Catalog member password 2026".into(),
-                })
-                .await
-                .unwrap(),
-        );
-    }
-    let (bob, carol, dave) = (&sessions[0], &sessions[1], &sessions[2]);
+    let server = Installation::new("catalog", &[]).await;
+    let (pool, maintenance) = (&server.pool, &server.maintenance);
+    let repo = server.repository().await;
+    let router = server.router(&repo);
+    let alice = Account::new(&router, server.bootstrap().await);
+    let bob = server.account(&alice, "Bob").await;
+    let carol = server.account(&alice, "Carol").await;
+    let dave = server.account(&alice, "Dave").await;
 
     // whoami: display name, kind and the shared instance-administrator rule.
-    let me = ok(
-        &router,
-        "GET",
-        "/v3/auth/whoami",
-        &alice.access_token,
-        Value::Null,
-    )
-    .await;
+    let me = alice.get("/v3/auth/whoami").await.ok();
     assert_eq!(me["display_name"], "Alice");
     assert_eq!(me["kind"], "bootstrap_admin");
     assert_eq!(me["instance_administrator"], true);
-    let me = ok(
-        &router,
-        "GET",
-        "/v3/auth/whoami",
-        &bob.access_token,
-        Value::Null,
-    )
-    .await;
+    let me = bob.get("/v3/auth/whoami").await.ok();
     assert_eq!(me["kind"], "account");
     assert_eq!(me["instance_administrator"], false);
 
     let provision = |context: PrincipalContext, workspace: &str, slug: &str, name: &str| {
         let repo = repo.clone();
-        let request = ProvisionSpaceRequest {
-            context_id: None,
-            workspace_slug: workspace.into(),
-            space_slug: slug.into(),
-            name: name.into(),
-            initial_layer: None,
-        };
+        let request = new_space(workspace, slug, name);
         async move {
             repo.provision_space(&context, &request)
                 .await
@@ -301,12 +101,8 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
                 .space_id
         }
     };
-    let alice_context = load_principal_context(&pool, &alice.principal_id)
-        .await
-        .unwrap();
-    let bob_context = load_principal_context(&pool, &bob.principal_id)
-        .await
-        .unwrap();
+    let alice_context = server.principal(&alice.principal_id).await;
+    let bob_context = server.principal(&bob.principal_id).await;
     let zeta = provision(alice_context.clone(), "acme", "zeta", "Zeta site").await;
     let alpha = provision(alice_context.clone(), "acme", "alpha", "Alpha app").await;
     let beta = provision(alice_context.clone(), "acme", "beta", "beta docs").await;
@@ -316,35 +112,26 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
 
     // Direct grant: Bob becomes a member of Alpha only (and thus of the acme
     // Workspace, which must not reveal its other Spaces).
-    ok(
-        &router,
-        "POST",
-        &format!("/v3/spaces/{alpha}/members"),
-        &alice.access_token,
-        json!({"principalId":bob.principal_id,"role":"member"}),
-    )
-    .await;
+    alice
+        .post(
+            &format!("/v3/spaces/{alpha}/members"),
+            json!({"principalId":bob.principal_id,"role":"member"}),
+        )
+        .await
+        .ok();
     // Team grant: Carol holds a plain Workspace membership (explicit fixture,
     // as Teams never create one) and reaches beta docs through a Team only.
     sqlx::query("INSERT INTO workspace_memberships(workspace_id,principal_id,role,state) SELECT workspace_id,$2,'member','active' FROM spaces WHERE space_id=$1")
         .bind(beta.as_str())
         .bind(carol.principal_id.as_str())
-        .execute(&maintenance)
+        .execute(maintenance)
         .await
         .unwrap();
-    assert!(
-        catalog_names(&router, &carol.access_token, 10)
-            .await
-            .is_empty()
-    );
-    let team = ok(
-        &router,
-        "POST",
-        &format!("/v3/spaces/{beta}/teams"),
-        &alice.access_token,
-        json!({"idempotencyKey":"catalog-team-create-0001","expectedVersion":0,"name":"Docs","role":"member","memberPrincipalIds":[carol.principal_id]}),
-    )
-    .await;
+    assert!(catalog_names(&carol, 10).await.is_empty());
+    let team = alice
+        .post(&format!("/v3/spaces/{beta}/teams"), json!({"idempotencyKey":"catalog-team-create-0001","expectedVersion":0,"name":"Docs","role":"member","memberPrincipalIds":[carol.principal_id]}))
+        .await
+        .ok();
     let team_id = team["team"]["teamId"].as_str().unwrap().to_owned();
 
     // Owner: every acme Space, sorted by case-folded name then id, never the
@@ -357,19 +144,12 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     expected.extend(["beta docs", "Hidden lab", "Zeta site"]);
     for limit in [1, 2, 5, 100] {
         assert_eq!(
-            catalog_names(&router, &alice.access_token, limit).await,
+            catalog_names(&alice, limit).await,
             expected,
             "limit {limit}"
         );
     }
-    let first = ok(
-        &router,
-        "GET",
-        "/v3/spaces?limit=2",
-        &alice.access_token,
-        Value::Null,
-    )
-    .await;
+    let first = alice.get("/v3/spaces?limit=2").await.ok();
     let entry = &first["spaces"][0];
     assert!(
         entry["workspace"]["slug"]
@@ -384,23 +164,13 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         Value::Null,
         "no event was accepted yet"
     );
-    let default_page = ok(
-        &router,
-        "GET",
-        "/v3/spaces",
-        &alice.access_token,
-        Value::Null,
-    )
-    .await;
+    let default_page = alice.get("/v3/spaces").await.ok();
     assert_eq!(default_page["spaces"].as_array().unwrap().len(), 5);
     assert_eq!(default_page["hasMore"], false);
 
     // Direct access, access through a Team, no access.
-    assert_eq!(
-        catalog_names(&router, &bob.access_token, 1).await,
-        ["Alpha app", "Bob notes"]
-    );
-    let bob_page = ok(&router, "GET", "/v3/spaces", &bob.access_token, Value::Null).await;
+    assert_eq!(catalog_names(&bob, 1).await, ["Alpha app", "Bob notes"]);
+    let bob_page = bob.get("/v3/spaces").await.ok();
     let roles: Vec<_> = bob_page["spaces"]
         .as_array()
         .unwrap()
@@ -414,39 +184,20 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
             (json!(notes), json!("member"))
         ]
     );
-    assert_eq!(
-        catalog_names(&router, &carol.access_token, 1).await,
-        ["beta docs"]
-    );
-    let carol_page = ok(
-        &router,
-        "GET",
-        "/v3/spaces?limit=1",
-        &carol.access_token,
-        Value::Null,
-    )
-    .await;
+    assert_eq!(catalog_names(&carol, 1).await, ["beta docs"]);
+    let carol_page = carol.get("/v3/spaces?limit=1").await.ok();
     assert_eq!(
         carol_page["hasMore"], false,
         "hidden acme Spaces are not hinted"
     );
-    assert!(
-        catalog_names(&router, &dave.access_token, 3)
-            .await
-            .is_empty()
-    );
+    assert!(catalog_names(&dave, 3).await.is_empty());
 
     // Cursors: opaque, bound to their principal and listing, bounded limits.
     let cursor = first["nextCursor"].as_str().unwrap();
     assert!(!cursor.contains("beta"));
-    let reused = call(
-        &router,
-        "GET",
-        &format!("/v3/spaces?limit=2&cursor={cursor}"),
-        &bob.access_token,
-        Value::Null,
-    )
-    .await;
+    let reused = bob
+        .get(&format!("/v3/spaces?limit=2&cursor={cursor}"))
+        .await;
     assert_eq!(reused.status, StatusCode::BAD_REQUEST);
     assert_eq!(reused.body["error"]["code"], "invalid_cursor");
     let mut tampered = cursor.to_owned();
@@ -460,7 +211,7 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
             "A".repeat(SEALED_CURSOR_MAX_CHARS + 4)
         ),
     ] {
-        let refused = call(&router, "GET", &path, &alice.access_token, Value::Null).await;
+        let refused = alice.get(&path).await;
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
         assert_eq!(refused.body["error"]["code"], "invalid_cursor", "{path}");
     }
@@ -470,32 +221,28 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         ("/v3/spaces?limit=many", "invalid_descriptor"),
         ("/v3/spaces?offset=2", "invalid_descriptor"),
     ] {
-        let refused = call(&router, "GET", path, &alice.access_token, Value::Null).await;
+        let refused = alice.get(path).await;
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
         assert_eq!(refused.body["error"]["code"], code, "{path}");
     }
     assert_eq!(
-        call(&router, "GET", "/v3/spaces", "", Value::Null)
-            .await
-            .status,
+        Api::anonymous(&router).get("/v3/spaces").await.status,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        call(&router, "GET", "/v3/spaces", &random_secret(), Value::Null)
+        alice
+            .with_token(&random_secret())
+            .get("/v3/spaces")
             .await
             .status,
         StatusCode::FORBIDDEN
     );
 
     // Capabilities: owner, direct member, Team member, outsider.
-    let owner = ok(
-        &router,
-        "GET",
-        &format!("/v3/spaces/{alpha}/capabilities"),
-        &alice.access_token,
-        Value::Null,
-    )
-    .await;
+    let owner = alice
+        .get(&format!("/v3/spaces/{alpha}/capabilities"))
+        .await
+        .ok();
     assert_eq!(owner["schemaVersion"], "layrs.space-capabilities.v1");
     assert_eq!(owner["spaceId"], json!(alpha));
     assert_eq!(owner["access"], "full");
@@ -519,17 +266,10 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
                 | "runProofs"
         )
     };
-    for (token, space) in [(&bob.access_token, &alpha), (&carol.access_token, &beta)] {
-        let response = call(
-            &router,
-            "GET",
-            &format!("/v3/spaces/{space}/capabilities"),
-            token,
-            Value::Null,
-        )
-        .await;
+    for (api, space) in [(&bob, &alpha), (&carol, &beta)] {
+        let response = api.get(&format!("/v3/spaces/{space}/capabilities")).await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
-        assert_eq!(response.cache.as_deref(), Some("no-store"));
+        assert_eq!(response.headers["cache-control"], "no-store");
         assert_eq!(flags(&response.body).len(), owner_flags.len());
         for (name, value) in flags(&response.body) {
             assert_eq!(value, member_expected(&name), "member {name}");
@@ -537,42 +277,21 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     }
     // Hints never exceed the guarded endpoints: a member is refused team
     // management, exactly as `manageTeams=false` announced.
-    assert_eq!(
-        call(
-            &router,
-            "GET",
-            &format!("/v3/spaces/{alpha}/teams/eligible-members"),
-            &bob.access_token,
-            Value::Null
-        )
+    bob.get(&format!("/v3/spaces/{alpha}/teams/eligible-members"))
         .await
-        .status,
-        StatusCode::FORBIDDEN
-    );
+        .expect(StatusCode::FORBIDDEN);
     let missing = SpaceId::parse(format!("space:{}", "0".repeat(64))).unwrap();
-    let absent = call(
-        &router,
-        "GET",
-        &format!("/v3/spaces/{missing}/capabilities"),
-        &dave.access_token,
-        Value::Null,
-    )
-    .await;
-    assert_eq!(absent.status, StatusCode::NOT_FOUND);
-    for (token, space) in [
-        (&dave.access_token, &alpha),
-        (&bob.access_token, &hidden),
-        (&carol.access_token, &zeta),
-        (&alice.access_token, &notes),
-    ] {
-        let refused = call(
-            &router,
-            "GET",
-            &format!("/v3/spaces/{space}/capabilities"),
-            token,
-            Value::Null,
-        )
+    let absent = dave
+        .get(&format!("/v3/spaces/{missing}/capabilities"))
         .await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    for (api, space) in [
+        (&dave, &alpha),
+        (&bob, &hidden),
+        (&carol, &zeta),
+        (&alice, &notes),
+    ] {
+        let refused = api.get(&format!("/v3/spaces/{space}/capabilities")).await;
         assert_eq!(refused.status, absent.status, "{space}");
         assert_eq!(refused.body, absent.body, "no existence oracle for {space}");
     }
@@ -582,35 +301,22 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     let restricted_repo = PgV3Repository::new(
         pool.clone(),
         repo.cas().clone(),
-        CapabilityCodec::new(&config.signing_key).unwrap(),
+        CapabilityCodec::new(&server.config.signing_key).unwrap(),
         Arc::new(Restricting {
             inner: PgPolicyAuthorizer::new(pool.clone(), repo.cas().clone()),
             principal: bob.principal_id.clone(),
         }),
     );
-    let restricted = collaboration::router(CollaborationHttpState::new(
-        restricted_repo,
-        identity.clone(),
-    ));
-    let limited = ok(
-        &restricted,
-        "GET",
-        "/v3/spaces",
-        &bob.access_token,
-        Value::Null,
-    )
-    .await;
+    let restricted = server.collaboration(&restricted_repo);
+    let limited = bob.on(&restricted).get("/v3/spaces").await.ok();
     assert_eq!(limited["spaces"][0]["spaceId"], json!(alpha));
     assert_eq!(limited["spaces"][0]["access"], "limited");
     assert_eq!(limited["spaces"][0]["lastActivityAt"], Value::Null);
-    let limited = ok(
-        &restricted,
-        "GET",
-        &format!("/v3/spaces/{alpha}/capabilities"),
-        &bob.access_token,
-        Value::Null,
-    )
-    .await;
+    let limited = bob
+        .on(&restricted)
+        .get(&format!("/v3/spaces/{alpha}/capabilities"))
+        .await
+        .ok();
     assert_eq!(limited["access"], "limited");
     assert_eq!(flags(&limited).len(), owner_flags.len());
     for (name, value) in flags(&limited) {
@@ -626,122 +332,51 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         assert_eq!(value, scoped, "limited {name}");
     }
     assert_eq!(
-        ok(
-            &restricted,
-            "GET",
-            "/v3/spaces",
-            &alice.access_token,
-            Value::Null
-        )
-        .await["spaces"][0]["access"],
+        alice.on(&restricted).get("/v3/spaces").await.ok()["spaces"][0]["access"],
         "full"
     );
 
     // Revocation between list and open: the listed Space no longer opens,
     // disappears from the next page and loses its capability summary at once.
-    let listed = ok(
-        &router,
-        "GET",
-        "/v3/spaces?limit=1",
-        &bob.access_token,
-        Value::Null,
-    )
-    .await;
+    let listed = bob.get("/v3/spaces?limit=1").await.ok();
     assert_eq!(listed["spaces"][0]["spaceId"], json!(alpha));
     let bootstrap = format!("/v3/spaces/{alpha}/bootstrap");
-    assert_eq!(
-        call(&router, "GET", &bootstrap, &bob.access_token, Value::Null)
-            .await
-            .status,
-        StatusCode::OK
-    );
-    ok(
-        &router,
-        "POST",
-        &format!("/v3/spaces/{alpha}/members"),
-        &alice.access_token,
-        json!({"principalId":bob.principal_id,"role":"revoked"}),
-    )
-    .await;
-    assert_ne!(
-        call(&router, "GET", &bootstrap, &bob.access_token, Value::Null)
-            .await
-            .status,
-        StatusCode::OK
-    );
-    assert_eq!(
-        call(
-            &router,
-            "GET",
-            &format!("/v3/spaces/{alpha}/capabilities"),
-            &bob.access_token,
-            Value::Null
+    bob.get(&bootstrap).await.expect(StatusCode::OK);
+    alice
+        .post(
+            &format!("/v3/spaces/{alpha}/members"),
+            json!({"principalId":bob.principal_id,"role":"revoked"}),
         )
         .await
-        .status,
-        StatusCode::NOT_FOUND
-    );
-    let resumed = ok(
-        &router,
-        "GET",
-        &format!(
+        .ok();
+    assert_ne!(bob.get(&bootstrap).await.status, StatusCode::OK);
+    bob.get(&format!("/v3/spaces/{alpha}/capabilities"))
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    let resumed = bob
+        .get(&format!(
             "/v3/spaces?limit=1&cursor={}",
             listed["nextCursor"].as_str().unwrap()
-        ),
-        &bob.access_token,
-        Value::Null,
-    )
-    .await;
+        ))
+        .await
+        .ok();
     assert_eq!(resumed["spaces"][0]["name"], "Bob notes");
-    assert_eq!(
-        catalog_names(&router, &bob.access_token, 5).await,
-        ["Bob notes"]
-    );
+    assert_eq!(catalog_names(&bob, 5).await, ["Bob notes"]);
 
     // Removing the only Team grant hides the Space the same way.
-    ok(
-        &router,
-        "PUT",
-        &format!("/v3/spaces/{beta}/teams/{team_id}"),
-        &alice.access_token,
-        json!({"idempotencyKey":"catalog-team-empty-0001","expectedVersion":1,"name":"Docs","role":"member","memberPrincipalIds":[]}),
-    )
-    .await;
-    assert!(
-        catalog_names(&router, &carol.access_token, 10)
-            .await
-            .is_empty()
-    );
-    assert_eq!(
-        call(
-            &router,
-            "GET",
-            &format!("/v3/spaces/{beta}/capabilities"),
-            &carol.access_token,
-            Value::Null
-        )
+    alice
+        .put(&format!("/v3/spaces/{beta}/teams/{team_id}"), json!({"idempotencyKey":"catalog-team-empty-0001","expectedVersion":1,"name":"Docs","role":"member","memberPrincipalIds":[]}))
         .await
-        .status,
-        StatusCode::NOT_FOUND
-    );
+        .ok();
+    assert!(catalog_names(&carol, 10).await.is_empty());
+    carol
+        .get(&format!("/v3/spaces/{beta}/capabilities"))
+        .await
+        .expect(StatusCode::NOT_FOUND);
 
     // Bounded scan: a hidden stretch longer than one request's evaluation
     // budget yields an empty page with a sealed cursor that still progresses.
-    ok(
-        &router,
-        "POST",
-        "/v3/auth/accounts",
-        &alice.access_token,
-        json!({"login":"erin@example.com","password":"Catalog member password 2026","displayName":"Erin"}),
-    )
-    .await;
-    let erin = identity
-        .login(Credentials {
-            login: "erin@example.com".into(),
-            password: "Catalog member password 2026".into(),
-        })
-        .await
-        .unwrap();
+    let erin = server.account(&alice, "Erin").await;
     for index in 0..260 {
         provision(
             alice_context.clone(),
@@ -752,34 +387,22 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         .await;
     }
     let visible = provision(alice_context.clone(), "bulk", "visible", "Zz visible").await;
-    ok(
-        &router,
-        "POST",
-        &format!("/v3/spaces/{visible}/members"),
-        &alice.access_token,
-        json!({"principalId":erin.principal_id,"role":"member"}),
-    )
-    .await;
-    let scanned = ok(
-        &router,
-        "GET",
-        "/v3/spaces?limit=5",
-        &erin.access_token,
-        Value::Null,
-    )
-    .await;
+    alice
+        .post(
+            &format!("/v3/spaces/{visible}/members"),
+            json!({"principalId":erin.principal_id,"role":"member"}),
+        )
+        .await
+        .ok();
+    let scanned = erin.get("/v3/spaces?limit=5").await.ok();
     assert_eq!(scanned["spaces"], json!([]));
     assert_eq!(scanned["hasMore"], true);
     let cursor = scanned["nextCursor"].as_str().unwrap();
     assert!(!cursor.to_ascii_lowercase().contains("bulk"));
-    let found = ok(
-        &router,
-        "GET",
-        &format!("/v3/spaces?limit=5&cursor={cursor}"),
-        &erin.access_token,
-        Value::Null,
-    )
-    .await;
+    let found = erin
+        .get(&format!("/v3/spaces?limit=5&cursor={cursor}"))
+        .await
+        .ok();
     assert_eq!(found["spaces"][0]["name"], "Zz visible");
     assert_eq!(found["hasMore"], false);
 
@@ -788,36 +411,21 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     sqlx::query("UPDATE workspace_memberships SET state='suspended' WHERE principal_id=$1 AND workspace_id=(SELECT workspace_id FROM spaces WHERE space_id=$2)")
         .bind(alice.principal_id.as_str())
         .bind(alpha.as_str())
-        .execute(&maintenance)
+        .execute(maintenance)
         .await
         .unwrap();
     assert_eq!(
-        call(
-            &router,
-            "GET",
-            "/v3/spaces",
-            &alice.access_token,
-            Value::Null
-        )
-        .await
-        .status,
+        alice.get("/v3/spaces").await.status,
         StatusCode::FORBIDDEN,
         "a suspended sole company membership hides its catalog"
     );
 
     // Company members may create their own projects, while auditors cannot.
     // Retrying the same request returns the same ready project.
-    let bob_workspaces = ok(
-        &router,
-        "GET",
-        "/v3/workspaces",
-        &bob.access_token,
-        Value::Null,
-    )
-    .await;
-    assert_eq!(bob_workspaces["canCreateOrganisation"], false);
+    let bob_contexts = bob.get("/v3/contexts").await.ok();
+    assert_eq!(bob_contexts["canCreateOrganisation"], false);
     assert!(
-        bob_workspaces["workspaces"]
+        bob_contexts["contexts"]
             .as_array()
             .unwrap()
             .iter()
@@ -828,171 +436,92 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     );
     let acme_id: String = sqlx::query_scalar("SELECT workspace_id FROM spaces WHERE space_id=$1")
         .bind(alpha.as_str())
-        .fetch_one(&maintenance)
+        .fetch_one(maintenance)
         .await
         .unwrap();
     let existing_request =
-        json!({"workspaceId":acme_id,"spaceSlug":"web-created","name":"Web created"});
+        json!({"contextId":acme_id,"spaceSlug":"web-created","name":"Web created"});
     sqlx::query(
         "UPDATE workspace_memberships SET role='auditor' WHERE workspace_id=$1 AND principal_id=$2",
     )
     .bind(&acme_id)
     .bind(bob.principal_id.as_str())
-    .execute(&maintenance)
+    .execute(maintenance)
     .await
     .unwrap();
-    assert_eq!(
-        call(
-            &router,
-            "POST",
-            "/v3/projects",
-            &bob.access_token,
-            existing_request.clone()
-        )
+    bob.post("/v3/projects", existing_request.clone())
         .await
-        .status,
-        StatusCode::FORBIDDEN
-    );
+        .expect(StatusCode::FORBIDDEN);
     sqlx::query(
         "UPDATE workspace_memberships SET role='member' WHERE workspace_id=$1 AND principal_id=$2",
     )
     .bind(&acme_id)
     .bind(bob.principal_id.as_str())
-    .execute(&maintenance)
+    .execute(maintenance)
     .await
     .unwrap();
-    let listed = ok(
-        &router,
-        "GET",
-        "/v3/workspaces",
-        &bob.access_token,
-        Value::Null,
-    )
-    .await;
+    let listed = bob.get("/v3/contexts").await.ok();
     assert!(
-        listed["workspaces"]
+        listed["contexts"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["workspaceId"] == acme_id && item["role"] == "member")
+            .any(|item| item["id"] == acme_id
+                && item["role"] == "member"
+                && item["canCreateProject"] == true)
     );
-    let created = ok(
-        &router,
-        "POST",
-        "/v3/projects",
-        &bob.access_token,
-        existing_request.clone(),
-    )
-    .await;
+    let created = bob
+        .post("/v3/projects", existing_request.clone())
+        .await
+        .ok();
     assert_eq!(
-        ok(
-            &router,
-            "POST",
-            "/v3/projects",
-            &bob.access_token,
-            existing_request
-        )
-        .await,
+        bob.post("/v3/projects", existing_request).await.ok(),
         created
     );
     assert_eq!(
-        ok(
-            &router,
-            "GET",
-            &format!(
-                "/v3/spaces/{}/bootstrap",
-                created["spaceId"].as_str().unwrap()
-            ),
-            &bob.access_token,
-            Value::Null
-        )
-        .await["spaceId"],
+        bob.get(&format!(
+            "/v3/spaces/{}/bootstrap",
+            created["spaceId"].as_str().unwrap()
+        ))
+        .await
+        .ok()["spaceId"],
         created["spaceId"]
     );
-    assert_eq!(
-        call(
-            &router,
-            "POST",
-            "/v3/projects",
-            &bob.access_token,
-            json!({"workspaceId":acme_id,"spaceSlug":"web-created","name":"Different"})
-        )
-        .await
-        .status,
-        StatusCode::BAD_REQUEST
-    );
+    bob.post(
+        "/v3/projects",
+        json!({"contextId":acme_id,"spaceSlug":"web-created","name":"Different"}),
+    )
+    .await
+    .expect(StatusCode::BAD_REQUEST);
     sqlx::query("UPDATE workspace_memberships SET state='suspended' WHERE workspace_id=$1 AND principal_id=$2")
-        .bind(&acme_id).bind(bob.principal_id.as_str()).execute(&maintenance).await.unwrap();
-    assert_eq!(
-        call(
-            &router,
-            "POST",
-            "/v3/projects",
-            &bob.access_token,
-            json!({"workspaceId":acme_id,"spaceSlug":"blocked","name":"Blocked"})
-        )
-        .await
-        .status,
-        StatusCode::FORBIDDEN
-    );
+        .bind(&acme_id).bind(bob.principal_id.as_str()).execute(maintenance).await.unwrap();
+    bob.post(
+        "/v3/projects",
+        json!({"contextId":acme_id,"spaceSlug":"blocked","name":"Blocked"}),
+    )
+    .await
+    .expect(StatusCode::FORBIDDEN);
     let new_organisation = json!({"workspaceSlug":"erin-web","workspaceName":"Erin Web","spaceSlug":"first","name":"First project"});
     assert_eq!(
-        call(
-            &router,
-            "POST",
-            "/v3/projects",
-            &erin.access_token,
-            new_organisation
-        )
-        .await
-        .status,
+        erin.post("/v3/projects", new_organisation).await.status,
         StatusCode::BAD_REQUEST,
         "inline organisation creation is disabled"
     );
     let first_request = json!({"spaceSlug":"first","name":"First project"});
-    let first = ok(
-        &router,
-        "POST",
-        "/v3/projects",
-        &erin.access_token,
-        first_request.clone(),
-    )
-    .await;
+    let first = erin.post("/v3/projects", first_request.clone()).await.ok();
+    assert_eq!(erin.post("/v3/projects", first_request).await.ok(), first);
+    erin.post("/v3/projects", json!({"workspaceSlug":"erin-web","workspaceName":"Other name","spaceSlug":"second","name":"Second project"})).await.expect(StatusCode::BAD_REQUEST);
     assert_eq!(
-        ok(
-            &router,
-            "POST",
-            "/v3/projects",
-            &erin.access_token,
-            first_request
-        )
-        .await,
-        first
-    );
-    assert_eq!(call(&router, "POST", "/v3/projects", &erin.access_token, json!({"workspaceSlug":"erin-web","workspaceName":"Other name","spaceSlug":"second","name":"Second project"})).await.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        ok(
-            &router,
-            "GET",
-            &format!(
-                "/v3/spaces/{}/bootstrap",
-                first["spaceId"].as_str().unwrap()
-            ),
-            &erin.access_token,
-            Value::Null
-        )
-        .await["spaceId"],
+        erin.get(&format!(
+            "/v3/spaces/{}/bootstrap",
+            first["spaceId"].as_str().unwrap()
+        ))
+        .await
+        .ok()["spaceId"],
         first["spaceId"]
     );
 
-    let lens_catalog = ok(
-        &router,
-        "GET",
-        "/v3/lenses/catalog",
-        &erin.access_token,
-        Value::Null,
-    )
-    .await;
+    let lens_catalog = erin.get("/v3/lenses/catalog").await.ok();
     let items = lens_catalog
         .as_array()
         .or_else(|| lens_catalog["items"].as_array())
@@ -1007,39 +536,26 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         .expect("installed text Lens");
     let lens_id = text_lens["pin"]["lensId"].as_str().unwrap();
     let configured_request = json!({
-        "workspaceId": first["workspaceId"], "spaceSlug":"with-text", "name":"With Text",
+        "contextId": first["workspaceId"], "spaceSlug":"with-text", "name":"With Text",
         "lensConfiguration":{"pins":[text_lens["pin"].clone()],"associations":[{"extension":".txt","lensId":lens_id}]}
     });
-    let configured = ok(
-        &router,
-        "POST",
-        "/v3/projects",
-        &erin.access_token,
-        configured_request.clone(),
-    )
-    .await;
+    let configured = erin
+        .post("/v3/projects", configured_request.clone())
+        .await
+        .ok();
     assert_eq!(
-        ok(
-            &router,
-            "POST",
-            "/v3/projects",
-            &erin.access_token,
-            configured_request.clone()
-        )
-        .await,
+        erin.post("/v3/projects", configured_request.clone())
+            .await
+            .ok(),
         configured
     );
-    let pinned = ok(
-        &router,
-        "GET",
-        &format!(
+    let pinned = erin
+        .get(&format!(
             "/v3/spaces/{}/lenses",
             configured["spaceId"].as_str().unwrap()
-        ),
-        &erin.access_token,
-        Value::Null,
-    )
-    .await;
+        ))
+        .await
+        .ok();
     assert_eq!(pinned["revision"], 1);
     assert_eq!(pinned["pins"], json!([text_lens["pin"].clone()]));
     assert_eq!(
@@ -1047,21 +563,12 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         configured_request["lensConfiguration"]["associations"]
     );
     let different_config = json!({
-        "workspaceId": first["workspaceId"], "spaceSlug":"with-text", "name":"With Text",
+        "contextId": first["workspaceId"], "spaceSlug":"with-text", "name":"With Text",
         "lensConfiguration":{"pins":[],"associations":[]}
     });
-    assert_eq!(
-        call(
-            &router,
-            "POST",
-            "/v3/projects",
-            &erin.access_token,
-            different_config
-        )
+    erin.post("/v3/projects", different_config)
         .await
-        .status,
-        StatusCode::BAD_REQUEST
-    );
+        .expect(StatusCode::BAD_REQUEST);
 
     let project = configured["spaceId"].as_str().unwrap();
     let text_pin = text_lens["pin"].clone();
@@ -1072,9 +579,7 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         text_pin["digest"].as_str().unwrap()
     );
     let typed_text_pin: layrs_lens_sdk::LensPin = serde_json::from_value(text_pin.clone()).unwrap();
-    let erin_context = load_principal_context(&pool, &erin.principal_id)
-        .await
-        .unwrap();
+    let erin_context = server.principal(&erin.principal_id).await;
     let direct_packet = PgCollaborationStore::new(repo.clone())
         .fetch_lens_packet(
             &erin_context,
@@ -1088,39 +593,16 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         direct_packet.err()
     );
     assert_eq!(
-        ok(&router, "GET", &artifact, &erin.access_token, Value::Null).await["manifest"]["id"],
+        erin.get(&artifact).await.ok()["manifest"]["id"],
         text_pin["lensId"]
     );
-    assert_eq!(
-        call(&router, "GET", &artifact, &bob.access_token, Value::Null)
-            .await
-            .status,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        call(
-            &router,
-            "GET",
-            "/v3/lenses",
-            &erin.access_token,
-            Value::Null
-        )
-        .await
-        .status,
-        StatusCode::FORBIDDEN
-    );
+    bob.get(&artifact).await.expect(StatusCode::NOT_FOUND);
+    erin.get("/v3/lenses").await.expect(StatusCode::FORBIDDEN);
     assert!(
         text_lens.get("usageCount").is_none(),
         "public catalog must not reveal other projects' usage"
     );
-    let admin_lenses = ok(
-        &router,
-        "GET",
-        "/v3/lenses",
-        &alice.access_token,
-        Value::Null,
-    )
-    .await;
+    let admin_lenses = alice.get("/v3/lenses").await.ok();
     assert_eq!(admin_lenses["errors"], json!([]));
     assert!(
         admin_lenses["items"]
@@ -1135,64 +617,43 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
     ))
     .unwrap();
     example["approveUnsigned"] = json!(false);
-    assert_eq!(
-        call(
-            &router,
-            "POST",
-            "/v3/lenses",
-            &alice.access_token,
-            example.clone()
-        )
+    alice
+        .post("/v3/lenses", example.clone())
         .await
-        .status,
-        StatusCode::BAD_REQUEST
-    );
+        .expect(StatusCode::BAD_REQUEST);
     example["approveUnsigned"] = json!(true);
-    let installed = ok(&router, "POST", "/v3/lenses", &alice.access_token, example).await;
+    let installed = alice.post("/v3/lenses", example).await.ok();
     assert_eq!(installed["state"], "active");
     assert_eq!(installed["source"], "installed");
 
     let config_path = format!("/v3/spaces/{project}/lenses");
-    let updated = ok(
-        &router,
-        "PUT",
+    let updated = erin
+        .put(
+            &config_path,
+            json!({
+                "expectedRevision":1,"pins":[text_pin.clone(),installed["pin"].clone()],
+                "associations":[{"extension":".txt","lensId":lens_id}]
+            }),
+        )
+        .await
+        .ok();
+    assert_eq!(updated["revision"], 2);
+    erin.put(
         &config_path,
-        &erin.access_token,
         json!({
-            "expectedRevision":1,"pins":[text_pin.clone(),installed["pin"].clone()],
-            "associations":[{"extension":".txt","lensId":lens_id}]
+            "expectedRevision":1,"pins":[],"associations":[]
         }),
     )
-    .await;
-    assert_eq!(updated["revision"], 2);
-    assert_eq!(
-        call(
-            &router,
-            "PUT",
-            &config_path,
-            &erin.access_token,
-            json!({
-                "expectedRevision":1,"pins":[],"associations":[]
-            })
-        )
-        .await
-        .status,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        call(
-            &router,
-            "PUT",
-            &config_path,
-            &bob.access_token,
-            json!({
-                "expectedRevision":2,"pins":[],"associations":[]
-            })
-        )
-        .await
-        .status,
-        StatusCode::FORBIDDEN
-    );
+    .await
+    .expect(StatusCode::CONFLICT);
+    bob.put(
+        &config_path,
+        json!({
+            "expectedRevision":2,"pins":[],"associations":[]
+        }),
+    )
+    .await
+    .expect(StatusCode::FORBIDDEN);
 
     let state_path = format!(
         "/v3/lenses/{}/{}/{}",
@@ -1200,145 +661,100 @@ async fn catalog_lists_only_openable_spaces_and_capabilities_follow_handler_chec
         text_pin["version"].as_str().unwrap(),
         text_pin["digest"].as_str().unwrap()
     );
-    let retired = ok(
-        &router,
-        "POST",
-        &format!("{state_path}/retire"),
-        &alice.access_token,
-        Value::Null,
-    )
-    .await;
+    let retired = alice
+        .post(&format!("{state_path}/retire"), Value::Null)
+        .await
+        .ok();
     assert_eq!(retired["state"], "retired");
     assert_eq!(
-        ok(&router, "GET", &artifact, &erin.access_token, Value::Null).await["manifest"]["id"],
+        erin.get(&artifact).await.ok()["manifest"]["id"],
         text_pin["lensId"]
     );
     assert!(
-        ok(
-            &router,
-            "GET",
-            &config_path,
-            &erin.access_token,
-            Value::Null
-        )
-        .await["availableCatalog"]
+        erin.get(&config_path).await.ok()["availableCatalog"]
             .as_array()
             .unwrap()
             .iter()
             .any(|item| item["pin"] == text_pin && item["available"] == true)
     );
-    let revoked = ok(
-        &router,
-        "POST",
-        &format!("{state_path}/revoke"),
-        &alice.access_token,
-        Value::Null,
-    )
-    .await;
+    let revoked = alice
+        .post(&format!("{state_path}/revoke"), Value::Null)
+        .await
+        .ok();
     assert_eq!(revoked["state"], "revoked");
-    assert_eq!(
-        call(&router, "GET", &artifact, &erin.access_token, Value::Null)
-            .await
-            .status,
-        StatusCode::NOT_FOUND
-    );
+    erin.get(&artifact).await.expect(StatusCode::NOT_FOUND);
     assert!(
-        ok(
-            &router,
-            "GET",
-            &config_path,
-            &erin.access_token,
-            Value::Null
-        )
-        .await["availableCatalog"]
+        erin.get(&config_path).await.ok()["availableCatalog"]
             .as_array()
             .unwrap()
             .iter()
             .any(|item| item["pin"] == text_pin && item["available"] == false)
     );
-    let unpinned = ok(
-        &router,
-        "PUT",
-        &config_path,
-        &erin.access_token,
-        json!({
-            "expectedRevision":2,"pins":[installed["pin"].clone()],"associations":[]
-        }),
-    )
-    .await;
+    let unpinned = erin
+        .put(
+            &config_path,
+            json!({
+                "expectedRevision":2,"pins":[installed["pin"].clone()],"associations":[]
+            }),
+        )
+        .await
+        .ok();
     assert_eq!(unpinned["revision"], 3);
     let historical: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM layrs_collaboration.space_lens_history WHERE space_id=$1 AND lens_id=$2 AND version=$3 AND digest=$4)")
         .bind(project).bind(text_pin["lensId"].as_str().unwrap()).bind(text_pin["version"].as_str().unwrap()).bind(text_pin["digest"].as_str().unwrap())
-        .fetch_one(&pool).await.unwrap();
+        .fetch_one(pool).await.unwrap();
     assert!(historical, "removed pin keeps its authorization history");
-    assert_eq!(
-        call(
-            &router,
-            "PUT",
-            &config_path,
-            &erin.access_token,
-            json!({
-                "expectedRevision":3,"pins":[text_pin],"associations":[]
-            })
-        )
-        .await
-        .status,
-        StatusCode::BAD_REQUEST
-    );
+    erin.put(
+        &config_path,
+        json!({
+            "expectedRevision":3,"pins":[text_pin],"associations":[]
+        }),
+    )
+    .await
+    .expect(StatusCode::BAD_REQUEST);
 
-    // A pre-catalogue client may only submit its old built-in execution pin
-    // while this project has no explicit configuration. An empty configuration
-    // is a decision to disable lenses, not an invitation to use legacy pins.
-    let legacy_space = SpaceId::parse(first["spaceId"].as_str().unwrap()).unwrap();
+    // The Lenses built into a client may only run while this project has no
+    // explicit configuration. An empty configuration is a decision to disable
+    // lenses, not an invitation to use the built-in ones.
+    let unconfigured_space = SpaceId::parse(first["spaceId"].as_str().unwrap()).unwrap();
     let configured_space = SpaceId::parse(configured["spaceId"].as_str().unwrap()).unwrap();
-    assert!(repo.validate_legacy_execution(&legacy_space).await.is_ok());
     assert!(
-        repo.validate_legacy_execution(&configured_space)
+        repo.validate_builtin_execution(&unconfigured_space)
+            .await
+            .is_ok()
+    );
+    assert!(
+        repo.validate_builtin_execution(&configured_space)
             .await
             .is_err()
     );
-    let empty = ok(
-        &router,
-        "PUT",
-        &format!("/v3/spaces/{legacy_space}/lenses"),
-        &erin.access_token,
-        json!({"expectedRevision":0,"pins":[],"associations":[]}),
-    )
-    .await;
+    let empty = erin
+        .put(
+            &format!("/v3/spaces/{unconfigured_space}/lenses"),
+            json!({"expectedRevision":0,"pins":[],"associations":[]}),
+        )
+        .await
+        .ok();
     assert_eq!(empty["pins"], json!([]));
-    assert!(repo.validate_legacy_execution(&legacy_space).await.is_err());
+    assert!(
+        repo.validate_builtin_execution(&unconfigured_space)
+            .await
+            .is_err()
+    );
     // The prepare observation above was valid. Commit must observe the new
     // explicit configuration under the same Space lock used by configuration.
     let mut admission = pool.begin().await.unwrap();
     sqlx::query("SELECT space_id FROM spaces WHERE space_id=$1 FOR UPDATE")
-        .bind(legacy_space.as_str())
+        .bind(unconfigured_space.as_str())
         .fetch_one(&mut *admission)
         .await
         .unwrap();
     assert!(
-        repo.validate_legacy_execution_in(&mut admission, &legacy_space)
+        repo.validate_builtin_execution_in(&mut admission, &unconfigured_space)
             .await
             .is_err()
     );
     admission.rollback().await.unwrap();
 
-    drop(router);
-    drop(repo);
-    drop(identity);
-    pool.close().await;
-    maintenance.close().await;
-    admin
-        .execute(format!("DROP DATABASE {database}").as_str())
-        .await
-        .unwrap();
-    admin
-        .execute(format!("DROP ROLE {runtime}").as_str())
-        .await
-        .unwrap();
-    admin
-        .execute(format!("DROP ROLE {writer}").as_str())
-        .await
-        .unwrap();
-    admin.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    server.close().await;
 }

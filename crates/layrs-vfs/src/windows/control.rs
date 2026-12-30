@@ -27,13 +27,12 @@ fn read_guarded(root: &fs::RootGuard) -> Result<(Vec<u8>, ControlGuard)> {
     if !exact {
         return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
     }
-    // A directory guard owns DELETE access, so an initial shareREAD open would
-    // fail with a sharing error before reporting the legacy FILE/DIRECTORY type
-    // mismatch. This compatible metadata observation grants no file capability.
+    // Report a wrong file type before the exclusive open below could fail with
+    // a sharing error. This metadata observation grants no file capability.
     {
         let observed = fs::open(
             &root.root.join(".layrs"),
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            fs::ALL_SHARING,
             FILE_READ_ATTRIBUTES,
         )?;
         let attrs = fs::attributes(&observed)?;
@@ -104,24 +103,14 @@ pub fn read_control_file(root: &Path) -> Result<(Vec<u8>, ControlFileIdentity)> 
 }
 
 impl Session {
-    /// The old one-step API cannot durably bind a partially published file.
-    /// Use publish_control_file_recoverable with a private staging directory.
-    pub fn publish_control_file(&mut self, _bytes: &[u8]) -> Result<ControlFileIdentity> {
-        self.registration.require_legacy()?;
-        Err(Error::Unsupported(
-            "control publication requires private staging and a durable identity hook",
-        ))
-    }
-
     pub fn attach_control_file(&mut self, expected: &ControlFileIdentity) -> Result<()> {
-        self.registration.require_legacy()?;
         self.verify_registration()?;
         self.reject_control_catalog_collision()?;
         let (_, guard) = read_guarded(&self.root)?;
         if &guard.identity != expected {
             return Err(Error::IdentityMismatch);
         }
-        self.control = super::AttachedControl::File(guard);
+        self.control = Some(guard);
         Ok(())
     }
 
@@ -142,7 +131,25 @@ impl Session {
         Ok(())
     }
 
+    /// Whether `file` is the attached `.layrs` file. An entry of that name with
+    /// another identity is an error, never ordinary content.
     pub(super) fn is_control(&self, path: &str, file: &File) -> Result<bool> {
-        self.control.matches_entry(path, file)
+        let Some(control) = self.control.as_ref().filter(|_| path == ".layrs") else {
+            return Ok(false);
+        };
+        let current = fs::identity(file)?;
+        let guarded = fs::identity(&control.file)?;
+        if fs::attributes(file)?.FileAttributes
+            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            != 0
+            || current.dwVolumeSerialNumber != control.identity.volume
+            || fs::index(&current) != control.identity.file_index
+            || fs::index(&guarded) != control.identity.file_index
+            || current.nNumberOfLinks != 1
+            || fs::size(&current) != control.identity.size as u64
+        {
+            return Err(Error::IdentityMismatch);
+        }
+        Ok(true)
     }
 }

@@ -103,8 +103,9 @@ publie rien automatiquement : capturer/publier reste un choix explicite.
 ## Réception, révocation et migration
 
 Pour conserver des modifications locales pendant une avance distante, capturer
-puis préparer une fusion. Les textes compatibles sont réunis automatiquement.
-Les conflits exigent un choix par chemin : `base`, `local`, `remote` ou `delete`.
+puis préparer une fusion. Un fichier modifié d'un seul côté suit ce côté. Un
+fichier modifié des deux côtés est un conflit, même si les lignes diffèrent, et
+exige un choix par chemin : `base`, `local`, `remote` ou `delete`.
 Le fichier de choix est `{}` quand aucun conflit ne subsiste.
 
 ```text
@@ -146,7 +147,8 @@ layrs remote migrate-partial layer:IDENTIFIANT nouveau-dossier-vide --endpoint h
 
 La migration crée un dossier distinct ; le checkout complet d'origine conserve
 toutes ses Operations et son historique. Elle ne convertit pas les anciens objets
-en structures incomplètes. Le nouveau format3 est refusé par les lecteurs format2.
+en structures incomplètes. Un checkout partiel a son propre format de Store, que les
+commandes d'un checkout complet refusent.
 Garder la source jusqu'à vérification du nouveau dossier et des sauvegardes.
 
 ## Périmètre
@@ -169,6 +171,7 @@ rédigés sous des droits plus larges peuvent être masqués. Les logs CI bruts 
 sont pas exposés aux membres restreints. Les protections de Layer restent actives.
 La CLI `remote scoped-review COMMANDE.json` expose les mêmes actions.
 
-Le serveur doit avoir appliqué les migrations17–19. L'ouverture en écriture migre
-atomiquement le schéma SQLite3/4 vers5 ; les anciens lecteurs refusent ce schéma.
+Le serveur doit avoir appliqué les migrations 17 à 19. Un checkout partiel d'une
+version antérieure de Layrs est refusé sans aucune modification : publier son
+travail avec le Layrs qui l'a créé, puis créer un nouveau checkout partiel.
 Les formats de Store complet et partiel restent distincts.

@@ -4,6 +4,7 @@ import { createServer, request } from 'node:https';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { createHash, X509Certificate } from 'node:crypto';
 import { extname, resolve, sep } from 'node:path';
+import { gzipSync } from 'node:zlib';
 
 export async function nativeUiProxy(fixture, directory) {
   const root = await realpath(directory);
@@ -35,9 +36,14 @@ export async function nativeUiProxy(fixture, directory) {
       const resolved = await realpath(path);
       if (!resolved.startsWith(root + sep) || !(await stat(resolved)).isFile()) { outgoing.writeHead(404).end(); return; }
       const type = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }[extname(resolved)] || 'application/octet-stream';
-      outgoing.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store',
+      // Same rule as deploy/selfhost/Caddyfile.
+      const hashed = /^\/assets\/[^/]+-[\w-]{8}\.\w+$/.test(url.pathname);
+      const gzip = hashed && type.startsWith('text/') && /\bgzip\b/.test(incoming.headers['accept-encoding'] ?? '');
+      const body = await readFile(resolved);
+      outgoing.writeHead(200, { 'Content-Type': type, 'Cache-Control': hashed ? 'public, max-age=31536000, immutable' : 'no-store',
+        ...(hashed ? { Vary: 'Accept-Encoding' } : {}), ...(gzip ? { 'Content-Encoding': 'gzip' } : {}),
         'Content-Security-Policy': "default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" });
-      outgoing.end(incoming.method === 'HEAD' ? undefined : await readFile(resolved));
+      outgoing.end(incoming.method === 'HEAD' ? undefined : gzip ? gzipSync(body) : body);
     } catch { if (!outgoing.headersSent) outgoing.writeHead(404); outgoing.end(); }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });

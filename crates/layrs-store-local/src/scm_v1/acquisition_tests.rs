@@ -51,7 +51,7 @@ fn assert_caller_policy<T, E: std::fmt::Display>(
 
 #[test]
 fn public_read_and_repository_callers_keep_ordinary_and_short_policies_distinct() {
-    use super::super::NativeScmRepository;
+    use super::super::{NativeScmRepository, repository::JournalPermit};
     use layrs_store::scm::{CanonicalObject, ScmRepository, TransactionId, WriteBatch};
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -93,8 +93,20 @@ fn public_read_and_repository_callers_keep_ordinary_and_short_policies_distinct(
     });
     assert_eq!(guard_calls.get(), 0);
     assert_caller_policy("repository acceptance", 5, || {
-        NativeScmRepository::for_materialization(&root, "recovery:probe", "owner:probe")
-            .apply_batch(&batch)
+        let lease = crate::scm_v1::RecoveryLease {
+            recovery_id: crate::scm_v1::RecoveryId::parse("recovery:probe").unwrap(),
+            owner: "owner:probe".into(),
+            generation: 1,
+            expires_at_ms: 1,
+        };
+        let permit = JournalPermit {
+            lease: &lease,
+            batch: batch.request_digest(),
+            clock: &|| unreachable!("the Store is never taken"),
+        };
+        NativeScmRepository::new(&root).apply_journaled_batch(&permit, None, &batch, &[], |_| {
+            unreachable!("no external chunks")
+        })
     });
     assert_caller_policy("repository acceptance", 5, || {
         NativeScmRepository::new(&root)
@@ -173,7 +185,7 @@ fn timeout_preserves_stage_budget_elapsed_attempts_and_exact_contention() {
 #[test]
 fn exact_contention_retries_the_acquisition_then_returns_its_success() {
     let mut calls = 0;
-    let value = acquire("transient test read", Duration::from_millis(200), || {
+    let value = acquire("transient test read", SHORT_WAIT, || {
         calls += 1;
         match calls {
             1 => Err(NativeStoreError::Lock(crate::StoreError::LockBusy(
@@ -229,17 +241,22 @@ fn existing_store_root_and_metadata_binding_refusals_are_not_retried() {
         std::env::temp_dir().join(format!("layrs-acquisition-{}-{nonce}", std::process::id()));
     let id = layrs_core::scm::StoreId::parse(format!("store:acquisition-{nonce}")).unwrap();
     drop(super::super::init(&root, id).unwrap());
+    let identity = |path: &Path| {
+        let directory = crate::secure_fs::PinnedDirectory::open(path);
+        directory.unwrap().identity_token()
+    };
+    let (store_identity, metadata_identity) = (identity(&root), identity(&root.join("metadata")));
     for metadata in [false, true] {
         let mut calls = 0;
         let error = acquire("bound read refusal", ORDINARY_WAIT, || {
             calls += 1;
             let store = super::super::open(&root)?;
-            if metadata {
-                store.with_metadata_identity("fs:v1:wrong")
+            let bound = if metadata {
+                store.with_identities(&store_identity, "fs:v1:wrong")
             } else {
-                store.with_filesystem_identity("fs:v1:wrong")
-            }
-            .map_err(NativeStoreError::Io)
+                store.with_identities("fs:v1:wrong", &metadata_identity)
+            };
+            bound.map_err(NativeStoreError::Io)
         })
         .unwrap_err();
         assert_eq!(calls, 1);

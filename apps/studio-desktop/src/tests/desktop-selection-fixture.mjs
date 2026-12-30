@@ -27,7 +27,7 @@ export async function installDesktop(page, scenario = {}) {
         ] },
       };
     };
-    const status = root => ({ state: state(root), needsRepair: root === second && scenario.interrupted && !repaired, changes: [], operations: [state(root).operation], markers: [], releases: [] });
+    const status = root => ({ state: state(root), needsRepair: root === second && scenario.interrupted && !repaired, changes: [], canUndo: false, canRedo: false, markers: [], releases: [] });
     const describe = root => ({ path: root, worktreeId: state(root).worktree.worktreeId, state: state(root) });
     const projection = {
       generation: 4, digest: "a".repeat(64), snapshot: {
@@ -42,7 +42,7 @@ export async function installDesktop(page, scenario = {}) {
     };
     let selection = { kind: "selected", paths: ["chosen.txt", "unsupported"], subtrees: [] };
     const identity = { storeId: "store:test", worktreeId: "worktree:partial", spaceId: "space:test", origin, principalId: "principal:test" };
-    let imported = Boolean(scenario.offline?.imported), converted = false, captured = false, conversionInterrupted = false, databasesRecovered = false, initializationResumed = false, rootReplaced = false;
+    let imported = Boolean(scenario.offline?.imported), converted = false, captured = false, conversionInterrupted = false, databasesRecovered = false, rootReplaced = false;
     const offlinePreparations = [];
     if (scenario.offline?.mixedPreparations) {
       for (let i = 0; i < 1088; i++) offlinePreparations.push({ id: `preparation:${i}`, status: i >= 1024 ? "released" : i % 2 ? "acquiring" : "ready", request: { version: { kind: "generation", worktreeId: identity.worktreeId, generation: projection.generation, digest: projection.digest }, other: null, paths: ["chosen.txt"], operation: "read" } });
@@ -51,7 +51,7 @@ export async function installDesktop(page, scenario = {}) {
     const currentIdentity = root => root === second && converted ? { ...identity, storeId: "store:family", worktreeId: "worktree:copy" } : identity;
     const inspection = root => {
       const shared = scenario.offline?.shared !== false || root === second && converted;
-      const recovery = [...(databasesRecovered ? scenario.offline?.remainingRecovery ?? (scenario.offline?.recovery ?? []).filter(r => !["familyRollback", "worktreeRollback"].includes(r)) : scenario.offline?.recovery ?? [])].filter(r => !initializationResumed || r !== "initializing");
+      const recovery = [...(databasesRecovered ? scenario.offline?.remainingRecovery ?? (scenario.offline?.recovery ?? []).filter(r => !["familyRollback", "worktreeRollback"].includes(r)) : scenario.offline?.recovery ?? [])];
       if (scenario.offline?.pendingJournal && !resumed && !recovery.includes("filesystemOperation")) recovery.push("filesystemOperation");
       const binding = { identity: currentIdentity(root), checkoutIdentity: rootReplaced ? "native-checkout:replacement" : "native-checkout:fixture", markerDigest: hash(rootReplaced ? "9" : "8"), databaseIdentity: rootReplaced ? "native-database:replacement" : "native-database:fixture", familyMarkerDigest: shared ? hash(rootReplaced ? "6" : "7") : null };
       if (scenario.offline?.invalidBinding) binding.markerDigest = "8".repeat(64);
@@ -114,7 +114,7 @@ export async function installDesktop(page, scenario = {}) {
       }
       if (command === "native_projection" && scenario.offline) {
         const recoveryRequest = request.action === "offline" ? request.request : request;
-        if (["recoverDatabases", "resumeInitialization", "cancelSharedReservation", "resumeInstallation", "resumeNamespace", "resumeRefresh", "resumeRestore", "resumeRebase"].includes(recoveryRequest.action) && JSON.stringify(recoveryRequest.expected) !== JSON.stringify(inspection(args.root).binding)) throw new Error("recovery binding changed before mutation");
+        if (["recoverDatabases", "cancelSharedReservation", "resumeInstallation", "resumeNamespace", "resumeRefresh", "resumeRestore", "resumeRebase"].includes(recoveryRequest.action) && JSON.stringify(recoveryRequest.expected) !== JSON.stringify(inspection(args.root).binding)) throw new Error("recovery binding changed before mutation");
         if (request.action === scenario.offline.pendingJournal) { resumed = true; window.__recoveryMutationCount++; return { projection }; }
         if (request.action === "history") return { captures: [{ ...patch(args.root), projectionGeneration: 2, projectionDigest: "b".repeat(64) }] };
         if (request.action === "capture") { captured = true; imported = false; return patch(args.root); }
@@ -148,13 +148,6 @@ export async function installDesktop(page, scenario = {}) {
           const result = recoveryReply(args.root);
           if (scenario.offline.wrongDatabaseIdentity) { result.identity = { ...result.identity, worktreeId: "worktree:foreign" }; result.binding.identity = result.identity; }
           return copy(result);
-        }
-        if (action.action === "resumeInitialization") {
-          const { recovery } = inspection(args.root);
-          if (recovery.length !== 1 || recovery[0] !== "initializing") throw new Error("initialization refuses other recovery needs");
-          initializationResumed = true;
-          window.__recoveryMutationCount++;
-          return copy(recoveryReply(args.root));
         }
         if (action.action === "abandonConversion") {
           if (scenario.offline.recoveryRefusal === action.action || converted) throw new Error("accepted destination cannot be abandoned");

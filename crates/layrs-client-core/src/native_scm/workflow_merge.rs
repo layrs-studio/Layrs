@@ -1,11 +1,11 @@
-use super::{NativeClientError, NativeMergePreview, NativeWorkspace, Result};
+use super::{
+    references::layer_heads, restore::retry_stale, NativeAcceptedMerge, NativeClientError,
+    NativeMergePreview, NativeWorkspace, Result, WorkspaceState,
+};
 use layrs_core::scm::*;
 use layrs_store::scm::{ScmReader, StoreObjectId};
 use layrs_store_local::scm_v1::NativeScmReader;
-use layrs_weave::{
-    graph_merge::GraphMergeLimits,
-    reconciliation::{FailureAction, FileMergeLimits, FileMergePolicy},
-};
+use layrs_weave::{graph_merge::GraphMergeLimits, reconciliation::FileMergePolicy};
 use std::collections::BTreeSet;
 
 impl NativeWorkspace {
@@ -47,18 +47,12 @@ impl NativeWorkspace {
             );
         }
         let state = self.state()?;
-        let heads = state
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer)
-            .ok_or(NativeClientError::Missing("Layer"))?;
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let input = super::merge::load_objects(
             &reader,
             state.space.id(),
-            heads.step_ids().to_vec(),
+            layer_heads(&state, layer)?.to_vec(),
             super::merge::TreeScope::Heads,
             GraphMergeLimits::default(),
         )?;
@@ -67,19 +61,15 @@ impl NativeWorkspace {
                 .as_str()
                 .ok_or(NativeClientError::Missing("variant File ID"))?,
         )?;
-        // Conflict term Files are loaded eagerly (verified) by the loader.
-        let bytes = input
-            .objects
-            .files
-            .get(&file)
-            .ok_or(NativeClientError::Missing("variant bytes"))?;
-        let text = if bytes.len() <= 1024 * 1024 && !bytes.contains(&0) {
-            std::str::from_utf8(bytes).ok()
+        let length = input.files.length(&file)?;
+        let text = if length <= 1024 * 1024 {
+            let text = String::from_utf8(input.files.read(&file)?).ok();
+            text.filter(|text| !text.contains('\0'))
         } else {
             None
         };
         Ok(
-            serde_json::json!({"conflictId":conflict,"termId":term,"path":path,"value":value,"byteLength":bytes.len(),"text":text}),
+            serde_json::json!({"conflictId":conflict,"termId":term,"path":path,"value":value,"byteLength":length,"text":text}),
         )
     }
     /// Bounded text comparison; omitted binary/large/structural content is never
@@ -139,10 +129,10 @@ impl NativeWorkspace {
     pub fn prepare_named_weave(&self, source: &str, target: &str) -> Result<NativeMergePreview> {
         self.named_weave(source, target, Some(true))
     }
-    /// As `prepare_named_weave` without capturing this folder (a Room merge,
-    /// council s10, Q2: git's merge). Its working changes are neither
-    /// recorded nor required clean; `accept_merge` writes only the paths the
-    /// result changes, each proven to hold its base content first.
+    /// As `prepare_named_weave` without capturing this folder, for a Room
+    /// merge. As in git, its working changes are neither recorded nor required
+    /// clean; `accept_merge` writes only the paths the result changes, each
+    /// proven to hold its base content first.
     pub fn prepare_named_weave_without_capture(
         &self,
         source: &str,
@@ -150,12 +140,30 @@ impl NativeWorkspace {
     ) -> Result<NativeMergePreview> {
         self.named_weave(source, target, None)
     }
+    /// Merges as `prepare_named_weave_without_capture` prepares it, unless it
+    /// conflicts. Prepared again, as a fast-forward is, when the target or the
+    /// Store moved before it was accepted.
+    pub fn merge_named_without_capture(
+        &self,
+        source: &str,
+        target: &str,
+    ) -> Result<(NativeMergePreview, Option<NativeAcceptedMerge>)> {
+        retry_stale(|| {
+            let span = layrs_store_local::perf::span("room.merge.weave_prepare");
+            let plan = self.prepare_named_weave_without_capture(source, target)?;
+            drop(span);
+            let _span = layrs_store_local::perf::span("room.merge.weave_accept");
+            let clean = plan.plan().conflicts().is_empty();
+            let accepted = clean.then(|| self.accept_merge(&plan)).transpose()?;
+            Ok((plan, accepted))
+        })
+    }
     /// Read-only preview; pending edits must be captured explicitly first.
     pub fn preview_named_weave(&self, source: &str, target: &str) -> Result<NativeMergePreview> {
         self.named_weave(source, target, Some(false))
     }
     /// `capture`: Some(true) captures first, Some(false) requires a clean
-    /// folder, None trusts a capture the caller just made.
+    /// folder, None does neither.
     fn named_weave(
         &self,
         source: &str,
@@ -235,47 +243,42 @@ impl NativeWorkspace {
         } else {
             None
         };
-        match capture {
+        let named = |state: &WorkspaceState| {
+            let heads = if source.starts_with("blake3:")
+                || source.starts_with("@marker:")
+                || source.starts_with("@release:")
+            {
+                vec![self.resolve_step_name(source)?.step_id]
+            } else {
+                layer_heads(state, &Self::layer_named_in(state, source)?)?.to_vec()
+            };
+            Ok::<_, NativeClientError>((Self::layer_named_in(state, target)?, heads))
+        };
+        let after_capture = match capture {
             Some(true) => {
-                self.capture_with_reason(CaptureReason::BeforeOperation)?;
+                let (_, named) = self.capture_to_make(CaptureReason::BeforeOperation, named)?;
+                Some(named)
             }
             Some(false) if self.is_dirty()? => {
                 return Err(NativeClientError::InvalidState(
                     "capture pending edits before requesting a read-only preview",
                 ));
             }
-            _ => {}
-        }
-        // The structural preview only reads the Store: one held session
-        // (council s4, Q2). A Lens host may run for long: it reads in
-        // sessions of its own, as before, so writers never wait on it.
+            _ => None,
+        };
+        // The structural preview only reads the Store: one held session. A
+        // Lens host may run for long: it reads in sessions of its own, so
+        // writers never wait on it.
         let _session = if host.is_none() {
             Some(super::restore::HeldSessionGuard::hold(self)?)
         } else {
             None
         };
-        let target = self.layer_named(target)?;
-        let source_heads = if source.starts_with("blake3:")
-            || source.starts_with("@marker:")
-            || source.starts_with("@release:")
-        {
-            vec![self.resolve_step_name(source)?.step_id]
-        } else {
-            let source = self.layer_named(source)?;
-            self.state()?
-                .view
-                .layer_heads()
-                .iter()
-                .find(|h| h.layer_id() == &source)
-                .ok_or(NativeClientError::Missing("source Layer heads"))?
-                .step_ids()
-                .to_vec()
+        let (target, source_heads) = match after_capture {
+            Some(named) => named,
+            None => named(&self.state()?)?,
         };
-        let policy = FileMergePolicy {
-            unsupported: FailureAction::StructuralFallback,
-            quota: FailureAction::Reject,
-            limits: FileMergeLimits::default(),
-        };
+        let policy = FileMergePolicy::default();
         match host {
             Some(host) => self.preview_sandboxed_merge(
                 &source_heads,
@@ -292,15 +295,11 @@ impl NativeWorkspace {
             ),
         }
     }
-    /// Bounded immutable conflict documents rooted in the selected Layer.
+    /// The conflict documents of the selected Layer, as many as one merge may
+    /// make: each is resolved by the ids found here.
     pub fn layer_conflicts(&self, layer: &LayerId) -> Result<Vec<serde_json::Value>> {
         let state = self.state()?;
-        let heads = state
-            .view
-            .layer_heads()
-            .iter()
-            .find(|h| h.layer_id() == layer)
-            .ok_or(NativeClientError::Missing("Layer heads"))?;
+        let heads = layer_heads(&state, layer)?;
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let admitted = |id: &StoreObjectId| -> Result<()> {
@@ -315,7 +314,8 @@ impl NativeWorkspace {
         let mut result = vec![];
         let mut bytes = 0usize;
         let mut entries = 0usize;
-        for head in heads.step_ids() {
+        let most = GraphMergeLimits::default();
+        for head in heads {
             admitted(&StoreObjectId::Step(head.clone()))?;
             pending.push((
                 reader
@@ -327,10 +327,7 @@ impl NativeWorkspace {
             ));
         }
         while let Some((id, depth)) = pending.pop() {
-            if depth > 128
-                || visited.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES
-                || entries > layrs_core::scm::MAX_CHECKOUT_ENTRIES
-            {
+            if depth > 128 || visited.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
                 return Err(NativeClientError::InvalidState("conflict traversal limit"));
             }
             if !visited.insert(id.clone()) {
@@ -355,8 +352,10 @@ impl NativeWorkspace {
                             .get_conflict(conflict_id)?
                             .ok_or(NativeClientError::Missing("Conflict"))?;
                         bytes = bytes.saturating_add(conflict.canonical_json().len());
-                        if bytes > 4 * 1024 * 1024 || conflicts.len() > 1000 {
-                            return Err(NativeClientError::InvalidState("conflict display limit"));
+                        if bytes > most.max_output_bytes || conflicts.len() > most.max_paths {
+                            return Err(NativeClientError::InvalidState(
+                                "this Layer holds more conflicts than one merge may make",
+                            ));
                         }
                         result.push(serde_json::json!({"conflictId":conflict_id,"document":serde_json::from_slice::<serde_json::Value>(conflict.canonical_json()).map_err(|_|NativeClientError::InvalidState("invalid Conflict JSON"))?}));
                     }

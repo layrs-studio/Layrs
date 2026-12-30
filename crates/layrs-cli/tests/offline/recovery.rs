@@ -10,7 +10,7 @@ fn releasing_an_acquiring_preparation_cancels_its_reservation_without_touching_f
         paths: vec![RepoPath::parse("a.bin").unwrap()],
         operation: OfflineOperation::Read,
     };
-    let preparation = store.begin_preparation(&request).unwrap();
+    let preparation = store.begin_preparation_at_generation(1, &request).unwrap();
     assert_eq!(preparation.status, "acquiring");
     let family = store.shared_family().unwrap().unwrap();
     assert!(family.usage().unwrap().reserved_bytes > 0);
@@ -80,7 +80,7 @@ fn release_generation_preserves_active_and_captured_content_through_eviction() {
     let capture = store.capture_patch(1).unwrap();
     let mut next = store.state().unwrap().snapshot;
     next.observed_authorization_epoch += 1;
-    store.compare_and_swap(1, &next).unwrap();
+    store.advance_generation(&next).unwrap();
     // Old generation claims can retire after exact current/capture-base subsets
     // are protected. A retained dependency no longer blocks the entire release.
     let released = f.run(&["partial", "offline", "release-generation", "1"], true);

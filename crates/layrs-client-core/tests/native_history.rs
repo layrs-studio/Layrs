@@ -1,6 +1,8 @@
+mod temp_dir;
+
 use layrs_client_core::native_scm::*;
-use std::{fs, path::PathBuf};
-struct Checkout(PathBuf);
+use std::fs;
+use temp_dir::TempDir;
 
 fn append_observation(workspace: &NativeWorkspace, step: layrs_core::scm::StepId, when: &str) {
     append_observation_as(workspace, step, when, None).unwrap();
@@ -41,7 +43,7 @@ fn append_observation_as(
 #[test]
 fn explicit_local_identity_is_persisted_and_captured_without_changing_step_identity() {
     use layrs_core::scm::{ActorId, DeviceId, Timestamp};
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     let workspace = NativeWorkspace::initialize(&dir.0, "Identities").unwrap();
     assert!(workspace.local_identity().unwrap().is_none());
     let alice = LocalIdentity {
@@ -64,6 +66,8 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
             workspace.worktree_id(),
             SnapshotLimits::default(),
             stamp.clone(),
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
         )
         .unwrap()
     else {
@@ -73,7 +77,13 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
     workspace.configure_identity(bob.clone()).unwrap();
     let CapturePlan::Change(prepared_bob) = workspace
         .client()
-        .prepare_disk_capture(workspace.worktree_id(), SnapshotLimits::default(), stamp)
+        .prepare_disk_capture(
+            workspace.worktree_id(),
+            SnapshotLimits::default(),
+            stamp,
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
+        )
         .unwrap()
     else {
         panic!("changed")
@@ -99,7 +109,7 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
         until: None,
     };
     let page = workspace
-        .step_history_filtered("@layer:main", None, 100, None, &filter)
+        .step_history("@layer:main", None, 100, None, &filter)
         .unwrap();
     assert_eq!(page.steps.len(), 1);
     assert_eq!(page.observations[&accepted_step].len(), 2);
@@ -109,7 +119,7 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
         ..filter
     };
     assert!(workspace
-        .step_history_filtered("@layer:main", None, 100, None, &paired)
+        .step_history("@layer:main", None, 100, None, &paired)
         .unwrap()
         .steps
         .is_empty());
@@ -128,7 +138,7 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
     );
     assert_eq!(
         workspace
-            .operation_history_filtered(
+            .operation_history(
                 None,
                 100,
                 "",
@@ -144,26 +154,10 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
         1
     );
 }
-impl Checkout {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("layrs-history-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Checkout {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("preserved {}", self.0.display());
-        } else {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
 
 #[test]
 fn history_pages_keep_the_same_immutable_root_during_new_captures() {
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     fs::write(dir.0.join("a"), "0").unwrap();
     let workspace = NativeWorkspace::initialize(&dir.0, "Paged").unwrap();
     for n in 1..=4 {
@@ -171,13 +165,17 @@ fn history_pages_keep_the_same_immutable_root_during_new_captures() {
         workspace.capture().unwrap();
     }
     let expected = workspace.operations(100).unwrap();
-    let first = workspace.operation_history(None, 2, "").unwrap();
+    let first = workspace
+        .operation_history(None, 2, "", &Default::default())
+        .unwrap();
     let mut ids: Vec<_> = first.operations.iter().map(|o| o.id().clone()).collect();
     fs::write(dir.0.join("a"), "later").unwrap();
     workspace.capture().unwrap();
     let mut cursor = first.next;
     while let Some(next) = cursor {
-        let page = workspace.operation_history(Some(&next), 2, "").unwrap();
+        let page = workspace
+            .operation_history(Some(&next), 2, "", &Default::default())
+            .unwrap();
         assert_eq!(page.anchor, first.anchor);
         ids.extend(page.operations.into_iter().map(|o| o.id().clone()));
         cursor = page.next;
@@ -188,18 +186,20 @@ fn history_pages_keep_the_same_immutable_root_during_new_captures() {
     );
     assert_eq!(
         workspace
-            .operation_history(None, 500, "capture worktree")
+            .operation_history(None, 500, "capture worktree", &Default::default())
             .unwrap()
             .operations
             .len(),
         5
     );
-    assert!(workspace.operation_history(None, 0, "").is_err());
+    assert!(workspace
+        .operation_history(None, 0, "", &Default::default())
+        .is_err());
 }
 
 #[test]
 fn exact_path_history_and_step_pages_never_infer_renames() {
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     fs::write(dir.0.join("a"), "zero").unwrap();
     let workspace = NativeWorkspace::initialize(&dir.0, "Paths").unwrap();
     let baseline = workspace.create_marker("baseline", "").unwrap();
@@ -208,23 +208,35 @@ fn exact_path_history_and_step_pages_never_infer_renames() {
     fs::write(dir.0.join("a"), "one").unwrap();
     workspace.capture().unwrap();
     let first = workspace
-        .step_history("@layer:main", None, 1, Some("a"))
+        .step_history("@layer:main", None, 1, Some("a"), &Default::default())
         .unwrap();
     assert_eq!(first.steps.len(), 1);
     fs::rename(dir.0.join("a"), dir.0.join("renamed")).unwrap();
     workspace.capture().unwrap();
     let next = workspace
-        .step_history("@layer:main", first.next.as_ref(), 1, Some("a"))
+        .step_history(
+            "@layer:main",
+            first.next.as_ref(),
+            1,
+            Some("a"),
+            &Default::default(),
+        )
         .unwrap();
     assert_eq!(next.anchor, first.anchor);
     assert_eq!(next.steps[0].id(), baseline.target_step_id());
     assert!(next.next.is_none());
     assert!(workspace
-        .step_history("@layer:main", first.next.as_ref(), 1, Some("b"))
+        .step_history(
+            "@layer:main",
+            first.next.as_ref(),
+            1,
+            Some("b"),
+            &Default::default()
+        )
         .is_err());
     assert_eq!(
         workspace
-            .step_history("@layer:main", None, 100, Some("a"))
+            .step_history("@layer:main", None, 100, Some("a"), &Default::default())
             .unwrap()
             .steps
             .len(),
@@ -232,7 +244,13 @@ fn exact_path_history_and_step_pages_never_infer_renames() {
     );
     assert_eq!(
         workspace
-            .step_history("@layer:main", None, 100, Some("renamed"))
+            .step_history(
+                "@layer:main",
+                None,
+                100,
+                Some("renamed"),
+                &Default::default()
+            )
             .unwrap()
             .steps
             .len(),
@@ -253,22 +271,29 @@ fn exact_path_history_and_step_pages_never_infer_renames() {
 fn automatic_capture_records_its_reason_outside_step_identity() {
     use layrs_core::scm::CaptureReason;
     use layrs_store::scm::EntityRecord;
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     let workspace = NativeWorkspace::initialize(&dir.0, "Reasons").unwrap();
     fs::write(dir.0.join("a"), "idle").unwrap();
     let stamp = MutationStamp::fresh().unwrap();
     let automatic = workspace
         .client()
-        .prepare_disk_capture_with_reason(
+        .prepare_disk_capture(
             workspace.worktree_id(),
             SnapshotLimits::default(),
             stamp.clone(),
             CaptureReason::AutomaticIdle,
+            false,
         )
         .unwrap();
     let manual = workspace
         .client()
-        .prepare_disk_capture(workspace.worktree_id(), SnapshotLimits::default(), stamp)
+        .prepare_disk_capture(
+            workspace.worktree_id(),
+            SnapshotLimits::default(),
+            stamp,
+            layrs_core::scm::CaptureReason::ManualSnapshot,
+            false,
+        )
         .unwrap();
     let (CapturePlan::Change(automatic), CapturePlan::Change(manual)) = (automatic, manual) else {
         panic!("changes expected")
@@ -282,7 +307,7 @@ fn automatic_capture_records_its_reason_outside_step_identity() {
 #[test]
 fn operation_periods_compare_instants_and_pin_all_filters_in_cursors() {
     use layrs_core::scm::{ActorId, Timestamp};
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     let workspace = NativeWorkspace::initialize(&dir.0, "Periods").unwrap();
     for hour in 0..3 {
         fs::write(dir.0.join("a"), hour.to_string()).unwrap();
@@ -290,7 +315,13 @@ fn operation_periods_compare_instants_and_pin_all_filters_in_cursors() {
         stamp.timestamp = Timestamp::parse(format!("2020-01-01T0{hour}:00:00Z")).unwrap();
         let CapturePlan::Change(change) = workspace
             .client()
-            .prepare_disk_capture(workspace.worktree_id(), SnapshotLimits::default(), stamp)
+            .prepare_disk_capture(
+                workspace.worktree_id(),
+                SnapshotLimits::default(),
+                stamp,
+                layrs_core::scm::CaptureReason::ManualSnapshot,
+                false,
+            )
             .unwrap()
         else {
             panic!("changed")
@@ -302,16 +333,14 @@ fn operation_periods_compare_instants_and_pin_all_filters_in_cursors() {
         since: Some(Timestamp::parse("2020-01-01T02:00:00+02:00").unwrap()),
         until: Some(Timestamp::parse("2019-12-31T21:00:00-05:00").unwrap()),
     };
-    let first = workspace
-        .operation_history_filtered(None, 1, "", &filter)
-        .unwrap();
+    let first = workspace.operation_history(None, 1, "", &filter).unwrap();
     assert_eq!(
         first.operations[0].created_at().as_str(),
         "2020-01-01T02:00:00Z"
     );
     let cursor = first.next.unwrap();
     let remaining = workspace
-        .operation_history_filtered(Some(&cursor), 100, "", &filter)
+        .operation_history(Some(&cursor), 100, "", &filter)
         .unwrap();
     assert_eq!(remaining.operations.len(), 2);
     assert!(remaining.next.is_none());
@@ -324,14 +353,14 @@ fn operation_periods_compare_instants_and_pin_all_filters_in_cursors() {
         ..filter.clone()
     };
     assert!(workspace
-        .operation_history_filtered(Some(&cursor), 10, "", &changed)
+        .operation_history(Some(&cursor), 10, "", &changed)
         .is_err());
     let actor = OperationHistoryFilter {
         actor: Some(ActorId::parse("actor:missing").unwrap()),
         ..filter.clone()
     };
     assert!(workspace
-        .operation_history_filtered(None, 10, "", &actor)
+        .operation_history(None, 10, "", &actor)
         .unwrap()
         .operations
         .is_empty());
@@ -341,14 +370,14 @@ fn operation_periods_compare_instants_and_pin_all_filters_in_cursors() {
         actor: None,
     };
     assert!(workspace
-        .operation_history_filtered(None, 10, "", &inverted)
+        .operation_history(None, 10, "", &inverted)
         .is_err());
 }
 
 #[test]
 fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() {
     use layrs_core::scm::{ActorId, Timestamp};
-    let dir = Checkout::new();
+    let dir = TempDir::new("history");
     let workspace = NativeWorkspace::initialize(&dir.0, "Observations").unwrap();
     for hour in 0..3 {
         fs::write(dir.0.join("a"), hour.to_string()).unwrap();
@@ -356,7 +385,13 @@ fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() 
         stamp.timestamp = Timestamp::parse(format!("2020-01-01T0{hour}:00:00Z")).unwrap();
         let CapturePlan::Change(change) = workspace
             .client()
-            .prepare_disk_capture(workspace.worktree_id(), SnapshotLimits::default(), stamp)
+            .prepare_disk_capture(
+                workspace.worktree_id(),
+                SnapshotLimits::default(),
+                stamp,
+                layrs_core::scm::CaptureReason::ManualSnapshot,
+                false,
+            )
             .unwrap()
         else {
             panic!("change")
@@ -369,16 +404,16 @@ fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() 
         until: Some(Timestamp::parse("2019-12-31T21:00:00-05:00").unwrap()),
     };
     let expected = workspace
-        .step_history_filtered("@layer:main", None, 100, None, &filter)
+        .step_history("@layer:main", None, 100, None, &filter)
         .unwrap();
     assert_eq!(expected.steps.len(), 3);
     let first = workspace
-        .step_history_filtered("@layer:main", None, 1, None, &filter)
+        .step_history("@layer:main", None, 1, None, &filter)
         .unwrap();
     let next_step = expected.steps[1].id().clone();
     append_observation(&workspace, next_step.clone(), "2020-01-01T00:30:00Z");
     let initial = workspace
-        .step_history("@layer:main", None, 100, None)
+        .step_history("@layer:main", None, 100, None, &Default::default())
         .unwrap()
         .steps
         .last()
@@ -391,7 +426,7 @@ fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() 
     fs::write(dir.0.join("a"), "new capture").unwrap();
     workspace.capture().unwrap();
     let page = workspace
-        .step_history_filtered("@layer:main", first.next.as_ref(), 100, None, &filter)
+        .step_history("@layer:main", first.next.as_ref(), 100, None, &filter)
         .unwrap();
     assert_eq!(page.steps, expected.steps[1..]);
     assert_eq!(
@@ -400,14 +435,14 @@ fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() 
     );
     assert_eq!(page.observation_snapshot, first.observation_snapshot);
     let fresh = workspace
-        .step_history_filtered("@layer:main", None, 100, None, &filter)
+        .step_history("@layer:main", None, 100, None, &filter)
         .unwrap();
     assert_eq!(fresh.observations[&next_step].len(), 2);
     assert_eq!(fresh.steps.len(), 4);
     // A fresh rebuild from a newly opened workspace gives identical results.
     let reopened = NativeWorkspace::open(&dir.0).unwrap();
     let rebuilt = reopened
-        .step_history_filtered("@layer:main", None, 100, None, &filter)
+        .step_history("@layer:main", None, 100, None, &filter)
         .unwrap();
     assert_eq!(fresh.observation_snapshot, rebuilt.observation_snapshot);
     assert_eq!(fresh.observations, rebuilt.observations);
@@ -415,19 +450,19 @@ fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() 
     let original_snapshot = cursor.observation_snapshot.clone();
     cursor.observation_snapshot.space_id = layrs_core::scm::SpaceId::parse("space:other").unwrap();
     assert!(workspace
-        .step_history_filtered("@layer:main", Some(&cursor), 100, None, &filter)
+        .step_history("@layer:main", Some(&cursor), 100, None, &filter)
         .is_err());
     cursor.observation_snapshot = original_snapshot;
     cursor.observation_snapshot.digest = "0".repeat(64);
     assert!(workspace
-        .step_history_filtered("@layer:main", Some(&cursor), 100, None, &filter)
+        .step_history("@layer:main", Some(&cursor), 100, None, &filter)
         .is_err());
     let missing = StepHistoryFilter {
         actor: Some(ActorId::parse("actor:missing").unwrap()),
         ..filter.clone()
     };
     assert!(workspace
-        .step_history_filtered("@layer:main", None, 100, None, &missing)
+        .step_history("@layer:main", None, 100, None, &missing)
         .unwrap()
         .steps
         .is_empty());
@@ -436,7 +471,7 @@ fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() 
         ..filter.clone()
     };
     assert!(workspace
-        .step_history_filtered("@layer:main", Some(&cursor), 100, None, &changed)
+        .step_history("@layer:main", Some(&cursor), 100, None, &changed)
         .is_err());
     let inverted = StepHistoryFilter {
         since: filter.until,
@@ -444,6 +479,6 @@ fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() 
         actor: None,
     };
     assert!(workspace
-        .step_history_filtered("@layer:main", None, 100, None, &inverted)
+        .step_history("@layer:main", None, 100, None, &inverted)
         .is_err());
 }

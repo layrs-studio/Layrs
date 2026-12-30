@@ -2,10 +2,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::Path;
 
-use crate::{
-    LensManifest, LensReconcileInput, LensReconcileResult, LensReconcileSide, ResolutionMethod,
-    ResolutionScope,
-};
+use crate::{LensReconcileInput, LensReconcileSide, ResolutionMethod, ResolutionScope};
 
 pub const LENS_CONTRACT_VERSION: &str = "layrs.lens.v1";
 pub const LENS_BUNDLE_FORMAT: &str = "layrslens.v1";
@@ -30,93 +27,7 @@ pub struct LensPin {
     pub digest: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct VerifiedLensReconcileExecution {
-    manifest: LensManifest,
-    pin: LensPin,
-    implementation_digest: String,
-}
-
-#[derive(Debug)]
-pub struct LoadedLensReconcileImplementation {
-    implementation: Box<[u8]>,
-    execution: VerifiedLensReconcileExecution,
-}
-
-impl LoadedLensReconcileImplementation {
-    pub fn try_load(
-        manifest: &LensManifest,
-        implementation_bytes: impl AsRef<[u8]>,
-    ) -> Result<Self, crate::LensContractValidationError> {
-        manifest.validate()?;
-        let implementation = implementation_bytes.as_ref().to_vec().into_boxed_slice();
-        let implementation_digest = crate::sha256_digest(&implementation);
-        let pin = manifest.try_pin()?.ok_or_else(|| {
-            crate::LensContractValidationError::new(format!(
-                "executed Lens manifest {} is not pinned",
-                manifest.id
-            ))
-        })?;
-        let expected = manifest
-            .bundle
-            .as_ref()
-            .and_then(|bundle| bundle.entrypoints.reconcile.as_ref())
-            .map(|entrypoint| entrypoint.digest.as_str())
-            .or(manifest.digest.as_deref())
-            .ok_or_else(|| {
-                crate::LensContractValidationError::new(format!(
-                    "Lens manifest {} has no reconcile implementation digest",
-                    manifest.id
-                ))
-            })?;
-        if implementation_digest != expected {
-            return Err(crate::LensContractValidationError::new(
-                "executed Lens implementation digest does not match the validated manifest",
-            ));
-        }
-        Ok(Self {
-            implementation,
-            execution: VerifiedLensReconcileExecution {
-                manifest: manifest.clone(),
-                pin,
-                implementation_digest,
-            },
-        })
-    }
-
-    pub fn implementation_bytes(&self) -> &[u8] {
-        &self.implementation
-    }
-
-    pub const fn execution(&self) -> &VerifiedLensReconcileExecution {
-        &self.execution
-    }
-}
-
-impl VerifiedLensReconcileExecution {
-    pub const fn manifest(&self) -> &LensManifest {
-        &self.manifest
-    }
-
-    pub fn pin(&self) -> &LensPin {
-        &self.pin
-    }
-
-    pub fn implementation_digest(&self) -> &str {
-        &self.implementation_digest
-    }
-}
-
 impl LensPin {
-    pub fn new(
-        lens_id: impl Into<String>,
-        version: impl Into<String>,
-        digest: impl Into<String>,
-    ) -> Self {
-        Self::try_new(lens_id, version, digest)
-            .expect("Lens pin id, version, and digest must be valid")
-    }
-
     pub fn try_new(
         lens_id: impl Into<String>,
         version: impl Into<String>,
@@ -194,26 +105,6 @@ pub struct WasiLensEntrypoint {
     pub resources: LensResourceQuotas,
 }
 
-impl WasiLensEntrypoint {
-    pub fn new(
-        path: impl Into<String>,
-        export: impl Into<String>,
-        digest: impl Into<String>,
-        resources: LensResourceQuotas,
-    ) -> Self {
-        let digest = digest.into();
-        crate::validate_sha256_digest(&digest)
-            .expect("WASI Lens entrypoint digest must be a valid sha256 digest");
-        Self {
-            runtime: WasiEntrypointRuntime::Wasi,
-            path: path.into(),
-            export: export.into(),
-            digest,
-            resources,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EsmLensEntrypoint {
@@ -226,26 +117,6 @@ pub struct EsmLensEntrypoint {
     )]
     pub digest: String,
     pub resources: LensResourceQuotas,
-}
-
-impl EsmLensEntrypoint {
-    pub fn new(
-        path: impl Into<String>,
-        export: impl Into<String>,
-        digest: impl Into<String>,
-        resources: LensResourceQuotas,
-    ) -> Self {
-        let digest = digest.into();
-        crate::validate_sha256_digest(&digest)
-            .expect("ESM Lens entrypoint digest must be a valid sha256 digest");
-        Self {
-            runtime: EsmEntrypointRuntime::Esm,
-            path: path.into(),
-            export: export.into(),
-            digest,
-            resources,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -279,96 +150,6 @@ pub struct LensBundleContract {
     pub entrypoints: LensBundleEntrypoints,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<LensSignatureMetadata>,
-}
-
-impl LensBundleContract {
-    pub fn new(entrypoints: LensBundleEntrypoints) -> Self {
-        Self {
-            format: LENS_BUNDLE_FORMAT.to_string(),
-            entrypoints,
-            signature: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LensWindowRange {
-    pub start: u64,
-    pub end_exclusive: u64,
-    pub total: u64,
-}
-
-impl LensWindowRange {
-    pub const fn new(start: u64, end_exclusive: u64, total: u64) -> Self {
-        Self {
-            start,
-            end_exclusive,
-            total,
-        }
-    }
-
-    pub const fn is_valid(self) -> bool {
-        self.start <= self.end_exclusive && self.end_exclusive <= self.total
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LensPreviewWindowUnit {
-    Bytes,
-    Lines,
-    Items,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LensPreviewWindow {
-    pub contract_version: String,
-    pub lens: LensPin,
-    pub artifact_id: String,
-    pub unit: LensPreviewWindowUnit,
-    pub window: LensWindowRange,
-}
-
-impl LensPreviewWindow {
-    pub fn new(
-        lens: LensPin,
-        artifact_id: impl Into<String>,
-        unit: LensPreviewWindowUnit,
-        window: LensWindowRange,
-    ) -> Self {
-        Self {
-            contract_version: LENS_CONTRACT_VERSION.to_string(),
-            lens,
-            artifact_id: artifact_id.into(),
-            unit,
-            window,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LensDiffWindow {
-    pub contract_version: String,
-    pub lens: LensPin,
-    pub path: String,
-    pub lines: LensWindowRange,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub columns: Option<LensWindowRange>,
-}
-
-impl LensDiffWindow {
-    pub fn new(lens: LensPin, path: impl Into<String>, lines: LensWindowRange) -> Self {
-        Self {
-            contract_version: LENS_CONTRACT_VERSION.to_string(),
-            lens,
-            path: path.into(),
-            lines,
-            columns: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,11 +237,6 @@ impl LensReconcileRequest {
         }
     }
 
-    pub fn as_execution_input(&self) -> LensReconcileInput<'_> {
-        self.try_as_execution_input()
-            .expect("Lens reconcile request must be valid")
-    }
-
     pub fn try_as_execution_input(
         &self,
     ) -> Result<LensReconcileInput<'_>, crate::LensContractValidationError> {
@@ -474,65 +250,6 @@ impl LensReconcileRequest {
             ours_label: &self.labels.existing,
             theirs_label: &self.labels.incoming,
         })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LensReconcileResponse {
-    pub contract_version: String,
-    pub lens: LensPin,
-    pub result: LensReconcileResult,
-}
-
-impl LensReconcileResponse {
-    pub fn for_execution(
-        execution: &VerifiedLensReconcileExecution,
-        requested_lens: &LensPin,
-        result: LensReconcileResult,
-    ) -> Self {
-        Self::try_for_execution(execution, requested_lens, result)
-            .expect("Lens reconcile response requires a valid pin and result")
-    }
-
-    pub fn try_for_execution(
-        execution: &VerifiedLensReconcileExecution,
-        requested_lens: &LensPin,
-        result: LensReconcileResult,
-    ) -> Result<Self, crate::LensContractValidationError> {
-        requested_lens.validate()?;
-        execution.manifest.validate()?;
-        let executed_lens = execution.pin.clone();
-        if &executed_lens != requested_lens {
-            return Err(crate::LensContractValidationError::new(
-                "requested Lens pin does not match the executed Lens manifest",
-            ));
-        }
-        result.validate()?;
-        Ok(Self {
-            contract_version: LENS_CONTRACT_VERSION.to_string(),
-            lens: executed_lens,
-            result,
-        })
-    }
-
-    pub fn validate_for_manifest(
-        &self,
-        manifest: &LensManifest,
-    ) -> Result<(), crate::LensContractValidationError> {
-        manifest.validate()?;
-        let expected = manifest.try_pin()?.ok_or_else(|| {
-            crate::LensContractValidationError::new(format!(
-                "executed Lens manifest {} is not pinned",
-                manifest.id
-            ))
-        })?;
-        if self.contract_version != LENS_CONTRACT_VERSION || self.lens != expected {
-            return Err(crate::LensContractValidationError::new(
-                "Lens reconcile response pin does not match the executed Lens manifest",
-            ));
-        }
-        self.result.validate()
     }
 }
 

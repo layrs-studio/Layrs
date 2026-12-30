@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Database, Gauge, HardDrive, RefreshCw } from "lucide-react";
 import { Button } from "../components/Button";
 import { Badge, Banner, Card, Loading } from "../components/Feedback";
@@ -20,8 +20,6 @@ const resources: Record<string, string> = {
   global_cas_objects: "Objets de l’instance",
   space_cas_bytes: "Stockage logique du projet",
   space_cas_objects: "Objets du projet",
-  cas_volume_used: "Occupation du disque de stockage",
-  database_bytes: "Base PostgreSQL",
   postgres_database: "Base PostgreSQL",
   cas_volume_unavailable: "Disque de stockage occupé ou indisponible",
 };
@@ -60,25 +58,20 @@ function checkedStorage(value: unknown): StorageReport {
 function useRead<T>(scope: string, read: () => Promise<T>, context: string) {
   const task = useTask(scope);
   const [value, setValue] = useState<T | null>(null);
-  const load = useCallback(
-    () =>
-      task.run("load", async (live) => {
-        const next = await read();
-        if (live()) setValue(next);
-      }, context),
-    [task, read, context],
-  );
-  const initialLoad = useRef(load);
-  initialLoad.current = load;
+  const load = () =>
+    task.run("load", async (live) => {
+      const next = await read();
+      if (live()) setValue(next);
+    }, context);
   useEffect(() => {
-    void initialLoad.current();
+    void load();
   }, [scope]);
   return { task, value, load };
 }
 
-/** P21 · Stockage: logical budgets, reservations, disk and database, kept apart. */
+/** Stockage: logical budgets, reservations, disk and database, kept apart. */
 export function StoragePanel({ scope, administration }: { scope: string; administration: TeamTransport }) {
-  const read = useCallback(async () => checkedStorage(await administration<unknown>({ action: "storageBudget", space: null })), [administration]);
+  const read = async () => checkedStorage(await administration<unknown>({ action: "storageBudget", space: null }));
   const { task, value, load } = useRead(scope, read, "Le stockage n’a pas pu être lu.");
   return (
     <div className="team-panel team-panel--narrow">
@@ -156,9 +149,9 @@ export function StoragePanel({ scope, administration }: { scope: string; adminis
   );
 }
 
-/** P21 · État du serveur: counters of the current process, not a history. */
+/** État du serveur: counters of the current process, not a history. */
 export function ServerStatusPanel({ scope, administration }: { scope: string; administration: TeamTransport }) {
-  const read = useCallback(async () => nativeMetrics(await administration<unknown>({ action: "metrics" })), [administration]);
+  const read = async () => nativeMetrics(await administration<unknown>({ action: "metrics" }));
   const { task, value, load } = useRead<NativeMetrics>(scope, read, "Les métriques n’ont pas pu être lues.");
   const average = value && value.http.completed > 0 ? (value.http.headersLatencyMicrosecondsTotal / value.http.completed / 1000).toFixed(2).replace(".", ",") : null;
   return (

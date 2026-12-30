@@ -1,21 +1,64 @@
 //! Bounded native V3 HTTP synchronization. Bearer secrets never enter the Store.
 //! Network work holds no native Store capability; acceptance uses exact local CAS.
+
+mod accept;
+mod binding;
+mod catalog;
+mod chunk_spool;
+mod closure;
+mod control;
+mod destination;
+mod download;
+mod download_refresh;
+mod download_resume;
+mod file;
+mod graph;
+pub(crate) mod lenses;
+mod observations;
+mod overlap;
+mod policy;
+mod projection;
+mod projection_clone;
+mod projection_directory;
+mod projection_migrate;
+mod projection_namespace;
+mod projection_offline;
+mod projection_publish;
+mod projection_rebase;
+mod projection_receive;
+mod projection_restore;
+mod projection_stream;
+mod publication;
+mod publish;
+mod receive;
+mod rename_validation;
+mod scoped_review;
+mod source;
+#[cfg(test)]
+mod test_server;
+#[cfg(test)]
+mod tests;
+mod transaction;
+mod unchanged;
+
 use super::{prepare, *};
+use binding::*;
+use graph::GraphObjects;
 use layrs_core::scm::*;
-use layrs_graph::scm::{normalize_heads, StepDag};
 use layrs_store::scm::{
     CanonicalConflict, CanonicalObject, CanonicalProduct, EntityRecord, FileAvailability,
-    OperationHeadsCas, RepositoryViewCas, ScmReader, StoreMutation, StoreObjectId,
-    WorktreeActiveOperationCas, WriteBatch,
+    ScmReader, StoreObjectId, WriteBatch,
 };
 use layrs_store_local::scm_v1::checkout::{CheckoutContent, CheckoutEntry};
 use layrs_store_local::scm_v1::{self, NativeScmReader};
 use layrs_sync::v3::*;
+use layrs_weave::graph_merge::{ConflictReferences, PlannedConflict};
 use reqwest::{
     blocking::{Client, Response},
-    Url,
+    Certificate, Url,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use source::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
@@ -24,12 +67,26 @@ use std::{
     time::Duration,
 };
 
-const MAX_OBJECT: u64 = 64 * 1024 * 1024;
-mod projection_rebase;
+pub use destination::CloneDestination;
+pub use policy::{
+    NativeInlinePolicyRules, NativePolicyPreview, NativePolicyReplacement, NativePolicyRulesEntry,
+    NativePolicyRulesSnapshot,
+};
+pub use projection_directory::NativeProjectionDirectoryPreview;
+pub use projection_migrate::ProjectionMigrationOutcome;
+pub use projection_namespace::{
+    NativeProjectionNamespaceMutation, NativeProjectionNamespacePreview,
+};
+pub use projection_publish::{ProjectionPublicationOutcome, ProjectionPublicationReceipt};
 pub use projection_rebase::{
     NativeProjectionRebasePreview, ProjectionHistoricalSelection, ProjectionMergeChoice,
     ProjectionMergeFile,
 };
+pub use projection_restore::NativeProjectionRestorePreview;
+pub use projection_stream::ScopedProjectionPublicationOutcome;
+pub use scoped_review::ScopedReviewCommand;
+
+const MAX_OBJECT: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL: usize = 256 * 1024 * 1024;
 /// Files stream one chunk at a time and are unbounded (ADR 0027); only their
 /// chunk count is bounded, like a manifest object's size.
@@ -48,11 +105,19 @@ pub enum NativeRemoteError {
     Json(serde_json::Error),
     Invalid(&'static str),
     Http(u16),
-    Service { status: u16, code: String },
+    Service {
+        status: u16,
+        code: String,
+    },
     Transport,
     LockUnavailable,
     Cancelled,
     PublicationPending,
+    /// An object this Store holds, and that a receive needs, cannot be read.
+    UnreadableObject {
+        object: ObjectId,
+        cause: Box<NativeRemoteError>,
+    },
 }
 impl std::fmt::Display for NativeRemoteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,6 +135,12 @@ impl std::fmt::Display for NativeRemoteError {
                 f.write_str("remote transport failed; pending publication remains retryable")
             }
             Self::LockUnavailable => f.write_str("native remote lock is unavailable before dispatch"),
+            Self::UnreadableObject { object, cause } => write!(
+                f,
+                "this project's own copy of object {object} cannot be read ({cause}); nothing was \
+                 received or changed. Run `layrs doctor`: if it reports damage, clone the project \
+                 again in another folder and copy your unpublished files there"
+            ),
         }
     }
 }
@@ -80,7 +151,7 @@ impl NativeRemoteError {
             Self::ContentRestricted => "content_access_restricted",
             Self::Cancelled => "remote_transfer_cancelled",
             Self::PublicationPending => "publication_pending",
-            Self::Local(_) => "native_local_error",
+            Self::Local(error) => error.code(),
             Self::Io(_) => "native_remote_journal_io",
             Self::Json(_) => "invalid_remote_json",
             Self::Invalid(_) => "invalid_native_remote_state",
@@ -90,6 +161,7 @@ impl NativeRemoteError {
             Self::Http(_) => "remote_http_error",
             Self::Transport => "remote_transport_failed",
             Self::LockUnavailable => "remote_lock_unavailable",
+            Self::UnreadableObject { .. } => "local_object_unreadable",
         }
     }
 }
@@ -132,9 +204,13 @@ impl From<reqwest::Error> for NativeRemoteError {
 /// Synchronous facade for CLI/Desktop workers. Do not call from a Tokio task.
 pub struct NativeRemote {
     http: Client,
+    ca: Option<Certificate>,
     origin: Url,
     token: String,
     transfer: Option<NativeTransferControl>,
+    /// How long `http` waits for a silent server, and an ordinary request for
+    /// its whole answer.
+    transfer_timeout: Duration,
     download_cache: Option<std::path::PathBuf>,
 }
 /// Secret-bearing result intentionally has no Debug/Serialize implementation.
@@ -172,19 +248,6 @@ pub struct ReceiveReport {
     pub divergent: bool,
     pub materialized: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Binding {
-    origin: String,
-    space_id: SpaceId,
-    client_id: ClientId,
-    clone_pending: bool,
-    #[serde(default)]
-    observed: Option<SpaceBootstrap>,
-    pending: Option<SyncTransactionRequest>,
-    last_receipt: Option<SyncTransactionReceipt>,
-}
-
 impl NativeRemote {
     pub fn new(origin: &str, token: &str) -> RemoteResult<Self> {
         Self::build(origin, token, None)
@@ -267,23 +330,6 @@ impl NativeRemote {
         validate_session(&session)?;
         Ok(NativeDevicePoll::Authorized(session))
     }
-    pub fn login(
-        origin: &str,
-        login: &str,
-        password: &str,
-        ca: Option<&[u8]>,
-    ) -> RemoteResult<NativeRemoteSession> {
-        let remote = Self::build(origin, "login-pending", ca)?;
-        let session: NativeRemoteSession = json(
-            remote
-                .http
-                .post(remote.url("v3/auth/login")?)
-                .json(&serde_json::json!({"login":login,"password":password}))
-                .send()?,
-        )?;
-        validate_session(&session)?;
-        Ok(session)
-    }
     fn build(origin: &str, token: &str, ca: Option<&[u8]>) -> RemoteResult<Self> {
         let origin =
             Url::parse(origin).map_err(|_| NativeRemoteError::Invalid("invalid remote URL"))?;
@@ -307,23 +353,31 @@ impl NativeRemote {
         {
             return Err(NativeRemoteError::Invalid("invalid bearer token"));
         }
-        let mut builder = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120));
-        if let Some(ca) = ca {
-            if ca.len() > 1024 * 1024 {
-                return Err(NativeRemoteError::Invalid("CA PEM exceeds 1 MiB"));
-            }
-            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(ca)?);
+        if ca.is_some_and(|ca| ca.len() > 1024 * 1024) {
+            return Err(NativeRemoteError::Invalid("CA PEM exceeds 1 MiB"));
         }
-        let http = builder.build()?;
+        let ca = ca.map(Certificate::from_pem).transpose()?;
+        let transfer_timeout = Duration::from_secs(120);
         Ok(Self {
-            http,
+            http: http_client(ca.as_ref(), transfer_timeout)?,
+            ca,
             origin,
             token: token.into(),
             transfer: None,
+            transfer_timeout,
             download_cache: None,
+        })
+    }
+    /// The same server and session, with another timeout.
+    fn with_timeout(&self, timeout: Duration) -> RemoteResult<Self> {
+        Ok(Self {
+            http: http_client(self.ca.as_ref(), timeout)?,
+            ca: self.ca.clone(),
+            origin: self.origin.clone(),
+            token: self.token.clone(),
+            transfer: self.transfer.clone(),
+            transfer_timeout: timeout,
+            download_cache: self.download_cache.clone(),
         })
     }
     fn url(&self, path: &str) -> RemoteResult<Url> {
@@ -357,7 +411,7 @@ impl NativeRemote {
                 .post(self.url(path)?)
                 .bearer_auth(&self.token)
                 .json(body)
-                .timeout(self.transfer_timeout())
+                .timeout(self.transfer_timeout)
                 .send()
                 .map_err(NativeRemoteError::from)
                 .and_then(json),
@@ -369,7 +423,7 @@ impl NativeRemote {
             self.http
                 .get(self.url(path)?)
                 .bearer_auth(&self.token)
-                .timeout(self.transfer_timeout())
+                .timeout(self.transfer_timeout)
                 .send()
                 .map_err(NativeRemoteError::from)
                 .and_then(json),
@@ -412,26 +466,26 @@ impl NativeRemote {
         space: &SpaceId,
         step: &StepId,
     ) -> RemoteResult<Vec<CheckoutEntry>> {
-        let mut bootstrap = self.bootstrap(space)?;
-        bootstrap.graph_root_step_ids = vec![step.clone()];
-        bootstrap.markers.clear();
-        bootstrap.releases.clear();
-        bootstrap.product_roots.clear();
-        let binding = Binding {
-            origin: self.origin.to_string(),
-            space_id: space.clone(),
-            client_id: ClientId::parse(format!("client:{}", uuid::Uuid::new_v4())).expect("UUID"),
-            clone_pending: false,
-            observed: None,
-            pending: None,
-            last_receipt: None,
-        };
-        let graph = self.download_graph(&binding, &bootstrap)?;
+        let bootstrap = self.bootstrap(space)?;
+        let binding = Binding::new(self, space, None);
+        let graph = self.download_step(&binding, &bootstrap, step)?;
         graph.validate_runner_namespace(step)?;
         graph.entries(step)
     }
 }
 
+/// The timeout of the client bounds each wait for the server; the one of a
+/// request would bound its whole answer.
+fn http_client(ca: Option<&Certificate>, timeout: Duration) -> RemoteResult<Client> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout);
+    if let Some(ca) = ca {
+        builder = builder.add_root_certificate(ca.clone());
+    }
+    Ok(builder.build()?)
+}
 fn checked(response: Response) -> RemoteResult<Response> {
     if response.status().is_success() {
         Ok(response)
@@ -449,15 +503,28 @@ fn checked(response: Response) -> RemoteResult<Response> {
 fn service_error_code(bytes: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let code = value.get("error")?.get("code")?.as_str()?;
-    if code.is_empty()
-        || code.len() > 96
-        || !code
+    is_plain(code, 1..=96, b"_-").then(|| code.into())
+}
+/// Whether `value` is `prefix`, then the 64 lowercase hexadecimal digits of a digest.
+pub(super) fn is_digest(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|digits| {
+        digits.len() == 64
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+/// Whether `value` stands as it is in a path or a query: ASCII letters, digits
+/// and `marks`.
+pub(super) fn is_plain(
+    value: &str,
+    lengths: std::ops::RangeInclusive<usize>,
+    marks: &[u8],
+) -> bool {
+    lengths.contains(&value.len())
+        && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return None;
-    }
-    Some(code.into())
+            .all(|b| b.is_ascii_alphanumeric() || marks.contains(&b))
 }
 fn validate_session(session: &NativeRemoteSession) -> RemoteResult<()> {
     if session.token_type != "Bearer"
@@ -469,20 +536,6 @@ fn validate_session(session: &NativeRemoteSession) -> RemoteResult<()> {
         return Err(NativeRemoteError::Invalid("invalid authentication session"));
     }
     Ok(())
-}
-fn projection_dirty(workspace: &NativeWorkspace, state: &WorkspaceState) -> RemoteResult<bool> {
-    if workspace.needs_repair()? {
-        return Err(NativeRemoteError::Local(NativeClientError::NeedsRepair));
-    }
-    let (_, snapshot) =
-        workspace.capture_projection_streaming(state, super::restore_projection::limits())?;
-    let expected = state
-        .view
-        .worktrees()
-        .iter()
-        .find(|w| w.worktree_id() == workspace.worktree_id())
-        .and_then(|w| w.materialized_tree_id());
-    Ok(expected != Some(snapshot.root_tree_id()))
 }
 fn validate_fetch_descriptors(plan: &FetchPlanResponse, claim: &FetchClaim) -> RemoteResult<()> {
     match claim {
@@ -547,43 +600,9 @@ fn json<T: DeserializeOwned>(response: Response) -> RemoteResult<T> {
 fn new_request_id() -> RequestId {
     RequestId::parse(format!("request:{}", uuid::Uuid::new_v4())).expect("UUID")
 }
-fn graph_error(_: layrs_graph::scm::ScmGraphError) -> NativeRemoteError {
-    NativeRemoteError::Invalid("invalid or incomplete Step DAG")
-}
-fn bounded_file(path: &Path, max: u64) -> RemoteResult<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(NativeRemoteError::Invalid("journal exceeds limit"));
-    }
-    Ok(bytes)
-}
-fn remote_lock(workspace: &NativeWorkspace) -> RemoteResult<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(workspace.store_root().join("native-remote.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&file)?;
-    Ok(file)
-}
-fn save_binding(workspace: &NativeWorkspace, binding: &Binding) -> RemoteResult<()> {
-    let path = workspace.store_root().join("native-remote.json");
-    let temp = workspace
-        .store_root()
-        .join(format!("native-remote-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)?;
-    file.write_all(&serde_json::to_vec(binding)?)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(temp, path)?;
-    #[cfg(unix)]
-    File::open(workspace.store_root())?.sync_all()?;
-    Ok(())
+fn union<T: Ord + Clone>(ours: &[T], theirs: &[T]) -> Vec<T> {
+    let all: BTreeSet<_> = ours.iter().chain(theirs).cloned().collect();
+    all.into_iter().collect()
 }
 fn encode(object: &CanonicalObject) -> RemoteResult<(ObjectKind, Vec<u8>)> {
     refuse_whole(object)?;
@@ -600,8 +619,19 @@ fn encode(object: &CanonicalObject) -> RemoteResult<(ObjectKind, Vec<u8>)> {
         CanonicalObject::Conflict(o) => (ObjectKind::Conflict, o.canonical_json().to_vec()),
     })
 }
-/// The wire carries v1 files only (council s13 Q5, s16 r2): a `whole` chunk
-/// or manifest never leaves or enters through it, whatever a peer sends.
+/// An object that travels as its canonical bytes.
+fn identity_descriptor(kind: ObjectKind, id: &str, length: u64) -> RemoteResult<ObjectDescriptor> {
+    Ok(ObjectDescriptor {
+        kind,
+        object_id: ObjectId::parse(id)?,
+        canonical_byte_len: length,
+        encoded_byte_len: length,
+        compression: Compression::Identity,
+    })
+}
+/// `whole` is the Store's own form of a small file: servers name chunks in the
+/// chunk domain, so such a chunk or manifest never leaves or enters through
+/// the wire, whatever a peer sends.
 fn refuse_whole(object: &CanonicalObject) -> RemoteResult<()> {
     let whole = match object {
         CanonicalObject::ChunkRaw(chunk) => chunk.is_whole(),
@@ -648,49 +678,10 @@ fn decode(kind: ObjectKind, bytes: &[u8]) -> RemoteResult<CanonicalObject> {
     Ok(object)
 }
 
-mod catalog;
-mod destination;
-pub use destination::CloneDestination;
-mod chunk_spool;
-mod file;
-mod graph;
-pub(crate) mod lenses;
-mod observations;
-mod path_patch;
-mod projection;
-mod provider_observation;
-pub use provider_observation::{
-    ObservedProviderTransitionScope, ProviderTransitionDescriptor,
-    ProviderTransitionObservationRequest, ProviderTransitionObservationStrategy,
-    ProviderTransitionSourceAnchor,
-};
-mod projection_namespace;
-pub use projection_namespace::{
-    NativeProjectionNamespaceMutation, NativeProjectionNamespacePreview,
-};
-mod projection_clone;
-mod projection_directory;
-mod projection_migrate;
-mod projection_offline;
-mod projection_publish;
-mod projection_stream;
-pub use projection_directory::NativeProjectionDirectoryPreview;
-mod scoped_review;
-pub use projection_stream::ScopedProjectionPublicationOutcome;
-pub use scoped_review::ScopedReviewCommand;
-mod projection_receive;
-mod projection_restore;
-use graph::GraphObjects;
-pub use projection_migrate::ProjectionMigrationOutcome;
-pub use projection_publish::ProjectionPublicationOutcome;
-pub use projection_restore::NativeProjectionRestorePreview;
-
-fn conflict_references(
-    conflict: &CanonicalConflict,
-) -> RemoteResult<(Vec<StepId>, Vec<TreeEntryTarget>)> {
-    let parsed =
-        layrs_weave::graph_merge::PlannedConflict::from_canonical_bytes(conflict.canonical_json())
-            .map_err(|_| NativeRemoteError::Invalid("invalid structural Conflict"))?;
+/// What `conflict`, sent by a server or read in the Store, names.
+fn conflict_references(conflict: &CanonicalConflict) -> RemoteResult<ConflictReferences> {
+    let parsed = PlannedConflict::from_canonical_bytes(conflict.canonical_json())
+        .map_err(|_| NativeRemoteError::Invalid("invalid structural Conflict"))?;
     let document = parsed.document();
     if !document["lensPin"].is_null() {
         // Historical conflicts remain readable after a project unpins a Lens.
@@ -707,65 +698,7 @@ fn conflict_references(
             ));
         }
     }
-    let mut origins = BTreeSet::new();
-    let mut targets = Vec::new();
-    for role in ["bases", "sides"] {
-        for term in document[role].as_array().expect("validated terms") {
-            origins.insert(StepId::parse(
-                term["provenance"]["stepId"]
-                    .as_str()
-                    .expect("validated provenance"),
-            )?);
-            for placed in term["values"].as_array().expect("validated placements") {
-                let value = &placed["value"];
-                let kind = value["kind"].as_str().expect("validated kind");
-                if kind == "absent" {
-                    continue;
-                }
-                let id = value["objectId"].as_str().expect("validated object");
-                targets.push(match kind {
-                    "file" => TreeEntryTarget::file(FileId::parse(id)?),
-                    "tree" => TreeEntryTarget::tree(TreeId::parse(id)?),
-                    "symlink" => TreeEntryTarget::symlink(SymlinkId::parse(id)?),
-                    _ => return Err(NativeRemoteError::Invalid("unsupported Conflict term")),
-                });
-            }
-        }
-    }
-    for file in parsed
-        .payload_file_ids()
-        .map_err(|_| NativeRemoteError::Invalid("invalid Conflict payload"))?
-    {
-        let target = TreeEntryTarget::file(file);
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-    }
-    Ok((origins.into_iter().collect(), targets))
+    parsed
+        .references()
+        .map_err(|_| NativeRemoteError::Invalid("invalid Conflict terms"))
 }
-
-#[cfg(test)]
-#[path = "remote/tests.rs"]
-mod tests;
-
-mod control;
-#[path = "remote/download.rs"]
-mod download;
-mod download_refresh;
-mod download_resume;
-#[path = "remote/publish.rs"]
-mod publish;
-#[path = "remote/receive.rs"]
-mod receive;
-#[path = "remote/rename_validation.rs"]
-mod rename_validation;
-mod unchanged;
-
-mod policy;
-mod policy_journal;
-#[path = "remote/publication.rs"]
-mod publication;
-pub use policy::{
-    NativeInlinePolicyRules, NativePolicyPreview, NativePolicyReplacement, NativePolicyRulesEntry,
-    NativePolicyRulesSnapshot,
-};

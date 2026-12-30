@@ -18,14 +18,14 @@ fn corrupt() -> V3StoreError {
     V3StoreError::CorruptObject("policy management provenance".into())
 }
 
-/// Caller holds the Space lock. Never infer a managed root from equivalent rules.
+/// `tx` holds the Space lock, or one snapshot. Never infer a managed root from equivalent rules.
 pub(crate) async fn state(
     repository: &PgV3Repository,
     tx: &mut Transaction<'_, Postgres>,
     space: &SpaceId,
     current: &ObjectId,
 ) -> V3StoreResult<PolicyManagementState> {
-    let rows = sqlx::query("SELECT authorization_epoch,policy_set_id FROM policy_root_history WHERE space_id=$1 ORDER BY authorization_epoch DESC LIMIT 1001").bind(space.as_str()).fetch_all(&mut **tx).await.map_err(pg_error)?;
+    let rows = sqlx::query("SELECT authorization_epoch,policy_set_id FROM policy_root_history WHERE space_id=$1 ORDER BY authorization_epoch DESC LIMIT 1001").bind(space.as_str()).fetch_all(&mut **tx).await?;
     for (index, row) in rows.iter().enumerate() {
         if index == 1000 {
             return Err(V3StoreError::LimitExceeded {
@@ -35,7 +35,7 @@ pub(crate) async fn state(
         }
         let epoch: i64 = row.get("authorization_epoch");
         let id: String = row.get("policy_set_id");
-        let changes = sqlx::query("SELECT transaction_id,receipt_canonical_jcs,receipt_digest FROM sync_transactions WHERE space_id=$1 AND resulting_authorization_epoch=$2 AND authorization_epoch<>resulting_authorization_epoch LIMIT 2").bind(space.as_str()).bind(epoch).fetch_all(&mut **tx).await.map_err(pg_error)?;
+        let changes = sqlx::query("SELECT transaction_id,receipt_canonical_jcs,receipt_digest FROM sync_transactions WHERE space_id=$1 AND resulting_authorization_epoch=$2 AND authorization_epoch<>resulting_authorization_epoch LIMIT 2").bind(space.as_str()).bind(epoch).fetch_all(&mut **tx).await?;
         if changes.len() > 1 {
             return Err(corrupt());
         }
@@ -72,7 +72,7 @@ pub(crate) async fn state(
             if !receipt.event_ids.contains(event_id) {
                 return Err(corrupt());
             }
-            let event: Option<String> = sqlx::query_scalar("SELECT payload_canonical_jcs FROM space_events WHERE space_id=$1 AND event_id=$2 AND transaction_id=$3 AND event_kind='policy.root_changed'").bind(space.as_str()).bind(event_id.as_str()).bind(receipt.transaction_id.as_str()).fetch_optional(&mut **tx).await.map_err(pg_error)?;
+            let event: Option<String> = sqlx::query_scalar("SELECT payload_canonical_jcs FROM space_events WHERE space_id=$1 AND event_id=$2 AND transaction_id=$3 AND event_kind='policy.root_changed'").bind(space.as_str()).bind(event_id.as_str()).bind(receipt.transaction_id.as_str()).fetch_optional(&mut **tx).await?;
             let bytes = event.ok_or_else(corrupt)?;
             let event: SpaceEvent = serde_json::from_str(&bytes).map_err(|_| corrupt())?;
             if serde_jcs::to_string(&event).map_err(|_| corrupt())? != bytes {
@@ -92,12 +92,12 @@ pub(crate) async fn state(
             continue;
         }
         // A change event without its receipt is never reclassified as a managed transition.
-        let orphan: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM space_events WHERE space_id=$1 AND event_kind='policy.root_changed' AND (payload_canonical_jcs::jsonb->'payload'->>'newAuthorizationEpoch')=$2)").bind(space.as_str()).bind(epoch.to_string()).fetch_one(&mut **tx).await.map_err(pg_error)?;
+        let orphan: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM space_events WHERE space_id=$1 AND event_kind='policy.root_changed' AND (payload_canonical_jcs::jsonb->'payload'->>'newAuthorizationEpoch')=$2)").bind(space.as_str()).bind(epoch.to_string()).fetch_one(&mut **tx).await?;
         if orphan {
             return Err(corrupt());
         }
         let managed = ObjectId::parse(id).map_err(|_| corrupt())?;
-        let descriptor = load_space_descriptor(repository.pool(), space, &managed).await?;
+        let descriptor = load_space_descriptor(&mut **tx, space, &managed).await?;
         if descriptor.kind != layrs_sync::v3::ObjectKind::PolicySet {
             return Err(corrupt());
         }

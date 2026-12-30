@@ -1,88 +1,18 @@
-//! Real pg_dump exported-snapshot/CAS/pg_restore exercise, using the fixture's Docker PG.
-use layrs_server::{
-    backup::{self, BackupResult, PgBackupTools},
-    config::ServerConfig,
-};
+//! Backup and restoration with `pg_dump` and `pg_restore`.
+use crate::installation::{Database, Installation, repository};
+use layrs_server::{backup, config::ServerConfig};
 use layrs_sync::v3::ObjectKind;
-use sqlx::{
-    PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
-use std::{
-    fs::File,
-    path::Path,
-    process::{Command, Stdio},
-    str::FromStr,
-    sync::Arc,
-};
+use sqlx::PgPool;
 
-struct DockerPgTools;
-impl DockerPgTools {
-    fn command(&self, url: &str, program: &str) -> BackupResult<Command> {
-        let options = PgConnectOptions::from_str(url)?;
-        let mut command = Command::new("docker");
-        if let Ok(config) = std::env::var("LAYRS_TEST_DOCKER_CONFIG") {
-            command.args(["--config", &config]);
-        }
-        if let Ok(host) = std::env::var("LAYRS_TEST_DOCKER_HOST") {
-            command.args(["-H", &host]);
-        }
-        command.args([
-            "exec",
-            "-i",
-            "-e",
-            "PGUSER=postgres",
-            "-e",
-            &format!(
-                "PGDATABASE={}",
-                options.get_database().ok_or("missing test database")?
-            ),
-            &std::env::var("LAYRS_TEST_PG_CONTAINER")?,
-            program,
-        ]);
-        Ok(command)
-    }
-}
-impl PgBackupTools for DockerPgTools {
-    fn dump(&self, url: &str, snapshot: &str, path: &Path) -> BackupResult<()> {
-        let output = File::create_new(path)?;
-        let status = self
-            .command(url, "pg_dump")?
-            .args(["--format=custom", "--no-owner", "--snapshot", snapshot])
-            .stdin(Stdio::null())
-            .stdout(output)
-            .stderr(Stdio::inherit())
-            .status()?;
-        if !status.success() {
-            return Err("container pg_dump failed".into());
-        }
-        Ok(())
-    }
-    fn restore(&self, url: &str, path: &Path) -> BackupResult<()> {
-        let status = self
-            .command(url, "pg_restore")?
-            .args([
-                "--no-owner",
-                "--exit-on-error",
-                "--single-transaction",
-                "--dbname",
-                "",
-            ])
-            .stdin(File::open(path)?)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .status()?;
-        if !status.success() {
-            return Err("container pg_restore failed".into());
-        }
-        Ok(())
-    }
-}
-fn config_for(original: &ServerConfig, url: String, root: std::path::PathBuf) -> ServerConfig {
+/// The same installation, reached through the database of `pool`.
+fn config_for(original: &ServerConfig, pool: &PgPool, root: std::path::PathBuf) -> ServerConfig {
+    let mut database_url =
+        url::Url::parse(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
+    database_url.set_path(pool.connect_options().get_database().unwrap());
     ServerConfig {
         addr: original.addr,
         public_url: original.public_url.clone(),
-        database_url: url,
+        database_url: database_url.into(),
         cas_root: root,
         deployment_id: original.deployment_id.clone(),
         store_id: original.store_id.clone(),
@@ -94,18 +24,25 @@ fn config_for(original: &ServerConfig, url: String, root: std::path::PathBuf) ->
     }
 }
 
-pub async fn run(source: &PgPool, admin: &PgPool, config: &ServerConfig, source_db: &str) {
+pub async fn run(server: &Installation) {
     let started = std::time::Instant::now();
-    let mut url = url::Url::parse(&std::env::var("LAYRS_TEST_DATABASE_URL").unwrap()).unwrap();
-    url.set_path(source_db);
-    let source_config = config_for(config, url.to_string(), config.cas_root.clone());
+    let (source, config) = (&server.maintenance, &server.config);
+    let source_config = config_for(config, source, config.cas_root.clone());
     let archive =
         std::env::temp_dir().join(format!("layrs_backup_{}", uuid::Uuid::new_v4().simple()));
-    let tools: Arc<dyn PgBackupTools> = Arc::new(DockerPgTools);
     let backup_started = std::time::Instant::now();
-    let manifest = backup::create_backup(source, &source_config, &archive, tools.clone())
+    // A publication on its way does not stop the backup.
+    let mut publication = source.begin().await.unwrap();
+    sqlx::query("UPDATE spaces SET next_event_sequence=next_event_sequence")
+        .execute(&mut *publication)
         .await
         .unwrap();
+    let manifest = backup::create_backup(source, &source_config, &archive);
+    let manifest = tokio::time::timeout(std::time::Duration::from_secs(60), manifest)
+        .await
+        .expect("the backup waits for a publication")
+        .unwrap();
+    publication.rollback().await.unwrap();
     let backup_ms = backup_started.elapsed().as_millis();
     assert!(
         manifest.objects.len() > 10,
@@ -163,22 +100,12 @@ pub async fn run(source: &PgPool, admin: &PgPool, config: &ServerConfig, source_
     );
     std::fs::write(archive.join("manifest.json"), &original_manifest).unwrap();
     backup::verify_backup(&archive).await.unwrap();
-    let target_db = format!("layrs_restore_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {target_db}"))
-        .execute(admin)
-        .await
-        .unwrap();
-    url.set_path(&target_db);
-    let options = PgConnectOptions::from_str(url.as_str()).unwrap();
-    let target = PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options)
-        .await
-        .unwrap();
-    let target_root = std::env::temp_dir().join(&target_db);
-    let target_config = config_for(config, url.to_string(), target_root.clone());
+    let target_db = Database::create("restore").await;
+    let target = target_db.connect(4).await;
+    let target_root = std::env::temp_dir().join(&target_db.name);
+    let target_config = config_for(config, &target, target_root.clone());
     let restore_started = std::time::Instant::now();
-    backup::restore_backup(&target, &target_config, &archive, tools)
+    backup::restore_backup(&target, &target_config, &archive)
         .await
         .unwrap();
     let restore_ms = restore_started.elapsed().as_millis();
@@ -328,24 +255,13 @@ pub async fn run(source: &PgPool, admin: &PgPool, config: &ServerConfig, source_
     let restored_chunk = target_root.join("objects/chunk").join(&hex[..2]).join(hex);
     assert_eq!(std::fs::read(restored_chunk).unwrap(), original);
     assert!(
-        backup::restore_backup(&target, &target_config, &archive, Arc::new(DockerPgTools))
+        backup::restore_backup(&target, &target_config, &archive)
             .await
             .is_err(),
         "restoration refuses nonempty target"
     );
     target.close().await;
-    // SQLx background connection shutdown can lag close() under concurrent
-    // suites. This database was generated by this drill, never supplied by users.
-    assert!(
-        target_db.starts_with("layrs_restore_test_")
-            && target_db
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    );
-    sqlx::query(&format!("DROP DATABASE {target_db} WITH (FORCE)"))
-        .execute(admin)
-        .await
-        .unwrap();
+    target_db.drop().await;
     let temp = std::env::temp_dir();
     assert!(target_root.starts_with(&temp) && archive.starts_with(&temp));
     std::fs::remove_dir_all(target_root).unwrap();
@@ -384,19 +300,12 @@ async fn team_authorizations(
 ) {
     use layrs_core::scm::{ActorId, ObjectId, SpaceId};
     use layrs_store_server::v3::{
-        AuthorizationCheck, AuthorizationTarget, CasLimits, CatalogedFsCas, FsServerCas,
-        PgPolicyAuthorizer, PolicyAuthorizer, PrincipalContext, V3Action,
+        AuthorizationCheck, AuthorizationTarget, PrincipalContext, V3Action,
     };
     use layrs_sync::v3::PrincipalId;
     let mut decisions = Vec::new();
     for (pool, config) in [(source, source_config), (target, target_config)] {
-        let cas = Arc::new(CatalogedFsCas::new(
-            config.store_id.clone(),
-            FsServerCas::open(&config.cas_root, CasLimits::default())
-                .await
-                .unwrap(),
-        ));
-        let authorizer = PgPolicyAuthorizer::new(pool.clone(), cas);
+        let repository = repository(pool, config).await;
         let mut current = Vec::new();
         for (_, space, member) in members {
             let (actor,deployment,subject):(String,String,String)=sqlx::query_as("SELECT actor_id,deployment_id,subject_digest FROM principals WHERE principal_id=$1").bind(member).fetch_one(pool).await.unwrap();
@@ -425,7 +334,14 @@ async fn team_authorizations(
                     policy_set_id: ObjectId::parse(&policy).unwrap(),
                     authorization_epoch: epoch as u64,
                 };
-                current.push(authorizer.authorize(&check).await.unwrap().allowed);
+                current.push(
+                    repository
+                        .authorizer()
+                        .authorize(&check)
+                        .await
+                        .unwrap()
+                        .allowed,
+                );
             }
         }
         decisions.push(current);
@@ -446,10 +362,7 @@ async fn restored_observation_pages(
     target_config: &ServerConfig,
 ) {
     use layrs_core::scm::{ActorId, SpaceId, StepId};
-    use layrs_store_server::v3::{
-        CapabilityCodec, CasLimits, CatalogedFsCas, EventCursorCodec, FsServerCas,
-        PgBootstrapStore, PgPolicyAuthorizer, PgV3Repository, PrincipalContext, StepHistoryRequest,
-    };
+    use layrs_store_server::v3::{PrincipalContext, StepHistoryRequest, load_authority};
     use layrs_sync::v3::PrincipalId;
     let candidate:Option<(String,String,String,String,String,String)>=sqlx::query_as("SELECT o.space_id,o.step_id,p.principal_id,p.actor_id,p.deployment_id,p.subject_digest FROM layrs_collaboration.published_step_observations o JOIN spaces s ON s.space_id=o.space_id JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.state='active' AND m.role='owner' JOIN principals p ON p.principal_id=m.principal_id AND p.status='active' ORDER BY (o.provenance='client_assertion') DESC,o.space_id,o.ordinal DESC LIMIT 1").fetch_optional(source).await.unwrap();
     let Some((space, step, principal, actor, deployment, subject)) = candidate else {
@@ -468,25 +381,8 @@ async fn restored_observation_pages(
     let mut pages = Vec::new();
     let mut continuation = None;
     for (pool, config) in [(source, source_config), (target, target_config)] {
-        let cas = Arc::new(CatalogedFsCas::new(
-            config.store_id.clone(),
-            FsServerCas::open(&config.cas_root, CasLimits::default())
-                .await
-                .unwrap(),
-        ));
-        let repository = PgV3Repository::new(
-            pool.clone(),
-            cas.clone(),
-            CapabilityCodec::new(&config.signing_key).unwrap(),
-            Arc::new(PgPolicyAuthorizer::new(pool.clone(), cas)),
-        );
-        let authority = PgBootstrapStore::new(
-            repository.clone(),
-            EventCursorCodec::new(&config.signing_key).unwrap(),
-        )
-        .load_authority(&space)
-        .await
-        .unwrap();
+        let repository = repository(pool, config).await;
+        let authority = load_authority(repository.pool(), &space).await.unwrap();
         let page = repository
             .step_history(
                 &principal,
@@ -560,10 +456,7 @@ async fn restored_policy_management(
     target_config: &ServerConfig,
 ) {
     use layrs_core::scm::{ActorId, SpaceId};
-    use layrs_store_server::v3::{
-        CapabilityCodec, CasLimits, CatalogedFsCas, FsServerCas, PgCollaborationStore,
-        PgPolicyAuthorizer, PgV3Repository, PrincipalContext,
-    };
+    use layrs_store_server::v3::{PgCollaborationStore, PrincipalContext};
     use layrs_sync::v3::PrincipalId;
     let rows: Vec<(String,String,String,String,String)> = sqlx::query_as("SELECT DISTINCT t.space_id,p.principal_id,p.actor_id,p.deployment_id,p.subject_digest FROM sync_transactions t JOIN spaces s ON s.space_id=t.space_id JOIN workspace_memberships m ON m.workspace_id=s.workspace_id AND m.state='active' AND m.role='owner' JOIN principals p ON p.principal_id=m.principal_id AND p.status='active' WHERE t.resulting_authorization_epoch<>t.authorization_epoch ORDER BY t.space_id").fetch_all(source).await.unwrap();
     if rows.is_empty() {
@@ -571,19 +464,7 @@ async fn restored_policy_management(
     }
     let mut reconstructed = Vec::new();
     for (pool, config) in [(source, source_config), (target, target_config)] {
-        let cas = Arc::new(CatalogedFsCas::new(
-            config.store_id.clone(),
-            FsServerCas::open(&config.cas_root, CasLimits::default())
-                .await
-                .unwrap(),
-        ));
-        let repo = PgV3Repository::new(
-            pool.clone(),
-            cas.clone(),
-            CapabilityCodec::new(&config.signing_key).unwrap(),
-            Arc::new(PgPolicyAuthorizer::new(pool.clone(), cas)),
-        );
-        let service = PgCollaborationStore::new(repo);
+        let service = PgCollaborationStore::new(repository(pool, config).await);
         let mut states = Vec::new();
         for (space, principal, actor, deployment, subject) in &rows {
             let principal = PrincipalContext::new(

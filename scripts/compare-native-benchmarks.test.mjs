@@ -124,7 +124,7 @@ test('real CLI returns 0/1/2, bounded inputs and original reports remain intact'
 });
 
 test('existing paused TLS artifact is refused instead of being interpreted as a fast run', () => {
-  const path = new URL('../docs/plans/pme/measurements/T8-tls-volumes-leases-2026-09-20.json', import.meta.url);
+  const path = new URL('./fixtures/paused-tls-volumes.json', import.meta.url);
   const paused = JSON.parse(readFileSync(path, 'utf8'));
   assert.throws(() => compareReports(paused, paused, thresholds()));
 });
