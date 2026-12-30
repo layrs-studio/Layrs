@@ -46,7 +46,9 @@ pub fn absolute(path: &Path) -> io::Result<PathBuf> {
     let mut found = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         if part == Component::ParentDir {
-            found = fs::canonicalize(&found)?;
+            let named =
+                |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", found.display()));
+            found = fs::canonicalize(&found).map_err(named)?;
             found.pop();
         } else {
             found.push(part);

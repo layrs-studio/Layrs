@@ -66,9 +66,9 @@ particulier une par agent :
   voit n'est effacé sans avoir été conservé dans le Store. La réponse donne le
   dernier Step : le Layer cible de la fusion y mène, ou celui de la Room si
   rien n'a été fusionné. Si la Room n'est plus dans son dossier (supprimé,
-  déplacé ou remplacé à la main), `--force` la ferme sur son dernier Step capturé et laisse
-  ce qui se trouve à cet endroit. Une réécriture qui
-  garde exactement taille et dates n'est vue, comme dans git, que par
+  déplacé ou remplacé à la main), `--force` la ferme sur son dernier Step
+  capturé et laisse ce qui se trouve à cet endroit. Une réécriture qui garde
+  exactement taille et dates n'est vue, comme dans git, que par
   `room drop --full` (voir « Garde-fous » et « Limites assumées »).
   `--full` ne change que la vérification du contenu capturé : il ne lève
   pas le filtrage de `.layrsignore`. Or le `drop` efface tout le dossier :

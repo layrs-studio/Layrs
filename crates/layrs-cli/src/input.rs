@@ -34,12 +34,12 @@ pub(crate) fn optional<'a, T, E: Display>(
 }
 
 /// A folder or file named on the command line, as an absolute path.
-pub fn absolute(path: &Path) -> Result<PathBuf, CliError> {
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf, CliError> {
     layrs_store_local::absolute(path).map_err(error)
 }
 
 /// `absolute`, for a request that carries text.
-pub fn absolute_text(path: &Path) -> Result<String, CliError> {
+pub(crate) fn absolute_text(path: &Path) -> Result<String, CliError> {
     let path = absolute(path)?.into_os_string().into_string();
     path.map_err(|_| CliError::usage("the path must be UTF-8"))
 }

@@ -54,7 +54,7 @@ impl RoomRecord {
             Ok(_) if self.kind == RoomKind::Virtual => false,
             Ok(_) => match read_locator(root) {
                 Ok(found) => self.worktree_id.as_deref() != Some(found.worktree_id.as_str()),
-                Err(e) => e.kind() == InvalidData,
+                Err(e) => matches!(e.kind(), InvalidData | NotFound | NotADirectory),
             },
             Err(e) => matches!(e.kind(), NotFound | NotADirectory),
         }
@@ -248,7 +248,7 @@ impl NativeWorkspace {
     ) -> Result<(NativeWorkspace, NativeStoreOpen, WorkspaceState)> {
         if room.is_gone() {
             return Err(NativeClientError::Missing(
-                "Room at its path: its folder was moved, replaced or deleted (`layrs room drop NAME --force` lets the Room go)",
+                "Room at its path: its folder was moved, replaced or deleted (`room drop` with `--force` lets the Room go)",
             ));
         }
         let (workspace, session, state) = NativeWorkspace::open_session(&room.path)?;

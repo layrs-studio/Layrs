@@ -513,6 +513,16 @@ fn room_commands_refuse_another_project_at_the_rooms_path() {
     fs::create_dir_all(room.join("src")).unwrap();
     fs::copy(moved.join(".layrs"), room.join(".layrs")).unwrap();
     assert_eq!(gone(), true);
+    // Nor is a folder with a `.layrs` that names none.
+    fs::write(room.join(".layrs"), b"").unwrap();
+    assert_eq!(gone(), true);
+    // Nor is another Room, moved there.
+    fs::remove_dir_all(&room).unwrap();
+    let other = fixture.room_dir("other");
+    run(&project, &["room", "new", "other", "--dir", &other], true);
+    fs::rename(&other, &room).unwrap();
+    assert_eq!(gone(), true);
+    run(&project, &["room", "drop", "other", "--force"], true);
     fs::remove_file(room.join(".layrs")).unwrap();
     for file in ["src/a.txt", "src/b.txt", "readme.txt"] {
         fs::copy(project.join(file), room.join(file)).unwrap();

@@ -286,7 +286,8 @@ fn read_locator_file(
     if bytes.len() as u64 > MAX_LOCATOR_BYTES {
         return Err(invalid("Worktree locator too large"));
     }
-    let locator: WorktreeLocator = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let locator: WorktreeLocator = serde_json::from_slice(&bytes)
+        .map_err(|e| invalid(&format!("no Worktree locator: {e}")))?;
     if locator.schema != LOCATOR_SCHEMA
         || !locator.checkout_root.is_absolute()
         || locator.filesystem_identity != directory.identity_token()
