@@ -180,26 +180,33 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
 }
 
 #[test]
-fn duplicate_values_are_explicit_ambiguities_and_never_matched_by_path_order() {
+fn equal_files_are_never_matched_by_path_order() {
     let mut objects = MergeObjects::default();
     let base = snapshot(&mut objects, &[("a", b"x"), ("copy", b"x")], &[]);
-    let left = snapshot(
-        &mut objects,
-        &[("b", b"x"), ("copy", b"x")],
-        std::slice::from_ref(&base),
+    let origin = std::slice::from_ref(&base);
+    let mut conflicts = |left: &[(&str, &[u8])], right: &[(&str, &[u8])]| {
+        let sides = [left, right].map(|files| snapshot(&mut objects, files, origin));
+        rename_conflicts(&objects, &base, &sides, GraphMergeLimits::default()).unwrap()
+    };
+    let (left_a, left_both) = (
+        [("b", &b"x"[..]), ("copy", b"x")],
+        [("b", &b"x"[..]), ("c", b"x")],
     );
-    let right = snapshot(
-        &mut objects,
-        &[("a", b"y"), ("copy", b"x")],
-        std::slice::from_ref(&base),
-    );
-    let conflicts =
-        rename_conflicts(&objects, &base, &[left, right], GraphMergeLimits::default()).unwrap();
-    assert_eq!(conflicts.len(), 1);
-    assert_eq!(
-        roles(&conflicts[0]),
-        [("a", "source"), ("b", "destination"), ("copy", "source")]
-    );
+    let changed_a = [("a", &b"y"[..]), ("copy", b"x")];
+    let found = conflicts(&left_both, &changed_a);
+    let [source, destination] = ["source", "destination"];
+    let expected = [
+        ("a", source),
+        ("b", destination),
+        ("c", destination),
+        ("copy", source),
+    ];
+    assert_eq!(found.iter().map(roles).collect::<Vec<_>>(), [expected]);
+    // One that stays in place has not moved: it is not in the conflict.
+    let found = conflicts(&left_a, &changed_a);
+    let expected = [("a", source), ("b", destination)];
+    assert_eq!(found.iter().map(roles).collect::<Vec<_>>(), [expected]);
+    assert_eq!(conflicts(&left_a, &[("a", b"x"), ("copy", b"y")]), []);
 }
 
 #[test]

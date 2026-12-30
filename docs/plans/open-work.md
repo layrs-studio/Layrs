@@ -62,9 +62,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
   sans compression.
-- Quand un fichier déplacé a le même contenu que d'autres restés en place (des
-  `__init__.py` vides), un conflit sur l'un les prend tous. Après deux ancêtres
-  communs, un fichier égal que l'autre côté ajoute suffit à faire ce conflit.
+- Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
+  un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par
   exemple des milliers de fichiers vides déplacés d'un côté, l'un d'eux modifié de
   l'autre.

@@ -151,7 +151,7 @@ fn sides_that_resolved_a_conflict_of_moved_files_apart_are_still_merged() {
 /// A folder that one side alone changed holds its part of the Conflict too.
 #[test]
 fn a_file_moved_to_another_folder_and_changed_is_resolved_by_either_side() {
-    for from in ["a/same", "b/same"] {
+    for sources in [&["a/same"][..], &["a/same", "b/same"]] {
         let mut history = History::default();
         let start = [
             ("a/one", "1"),
@@ -160,8 +160,10 @@ fn a_file_moved_to_another_folder_and_changed_is_resolved_by_either_side() {
             ("b/two", "2"),
         ];
         let start = history.start(&start);
-        let moved = history.write(&start, from, None);
-        let moved = history.write(&moved, "b/new", Some("text"));
+        let mut moved = history.write(&start, "b/new", Some("text"));
+        for source in sources {
+            moved = history.write(&moved, source, None);
+        }
         let changed = history.write(&start, "a/same", Some("changed"));
         let merged = history.merge(&moved, &changed);
         let conflict = history.0.conflicts.values().next().unwrap();

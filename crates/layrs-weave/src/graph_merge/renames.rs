@@ -251,25 +251,24 @@ impl Movements {
     }
 
     /// Joins the paths of every value that `side` moved. Equal values are not
-    /// told apart: all their paths in the base may be the source.
+    /// told apart: all those that it left may be the source.
     fn add(&mut self, before: &BTreeMap<Identity, Vec<RepoPath>>, side: &Inventory) {
         let after = occurrences(side);
         for (value, originals) in before {
-            if originals.iter().all(|path| side.contains_key(path)) {
-                continue;
-            }
-            let added = after.get(value).into_iter().flatten();
+            let gone = originals.iter().filter(|path| !side.contains_key(path));
+            let gone: Vec<_> = gone.collect();
             let base = &self.base.entries;
+            let added = after.get(value).into_iter().flatten();
             let added: Vec<_> = added.filter(|path| !base.contains_key(*path)).collect();
-            if added.is_empty() {
+            if gone.is_empty() || added.is_empty() {
                 continue;
             }
-            self.sources.extend(originals.iter().cloned());
+            self.sources.extend(gone.iter().copied().cloned());
             self.destinations.extend(added.iter().copied().cloned());
             // A star connects the component in linear space, including repeated
             // originals. Shared destinations unite competing value identities.
-            for path in originals.iter().chain(added) {
-                self.join(&originals[0], path);
+            for path in gone.iter().chain(&added) {
+                self.join(gone[0], path);
             }
         }
     }
