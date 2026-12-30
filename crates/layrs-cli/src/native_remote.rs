@@ -315,8 +315,13 @@ fn human_answer(data: &Value) -> Result<String, CliError> {
             "Received. Both sides moved: join the heads, then publish.\n{joins}"
         ));
     }
-    if data["status"] == "cloned" && data["conflicted"] == true {
-        return Ok("cloned\nIts conflicts are not resolved, and the folder is empty until they are: see `layrs weave conflicts` there".into());
+    if data["conflicted"] == true {
+        return Ok(if data["status"] == "cloned" {
+            "cloned\nIts conflicts are not resolved, and the folder is empty until they are: see `layrs weave conflicts` there"
+        } else {
+            "Received. The Layer has conflicts, and the folder keeps its files until they are resolved: see `layrs weave conflicts`"
+        }
+        .into());
     }
     let Some(status) = data["status"].as_str() else {
         return serde_json::to_string_pretty(data).map_err(error);

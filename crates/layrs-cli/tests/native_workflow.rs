@@ -580,21 +580,34 @@ fn a_command_that_conflicts_says_so_and_where_to_see_it() {
     assert!(said(&["status"]).contains("Working tree clean"));
 
     // The Layer that the conflict lands on need not be the active one.
-    checkout.run(&["layer", "create", "my side"]);
-    fs::write(&file, lines("third")).unwrap();
-    checkout.run(&["step"]);
-    checkout.run(&["layer", "use", "my side"]);
-    fs::write(&file, lines("other")).unwrap();
-    checkout.run(&["step"]);
-    checkout.run(&["layer", "use", "main"]);
-    let woven = said(&["weave", "main", "--target", "my side"]);
-    assert!(
-        woven.contains("`layrs weave conflicts --layer \"my side\"`"),
-        "{woven}"
-    );
-    assert_eq!(said(&["weave", "conflicts"]).trim(), "None.");
-    let listed = said(&["weave", "conflicts", "--layer", "my side"]);
-    assert!(listed.starts_with("list.txt  "), "{listed}");
+    // A shell runs nothing of its name when the command is copied.
+    for (name, edit) in [("my side", "third"), ("my `side`", "fourth")] {
+        let created = checkout.run(&["layer", "create", name]);
+        fs::write(&file, lines(edit)).unwrap();
+        checkout.run(&["step"]);
+        checkout.run(&["layer", "use", name]);
+        fs::write(&file, lines("other")).unwrap();
+        checkout.run(&["step"]);
+        checkout.run(&["layer", "use", "main"]);
+        let woven = said(&["weave", "main", "--target", name]);
+        let label = match name {
+            "my side" => "\"my side\"",
+            _ => created["layer"]["layerId"].as_str().unwrap(),
+        };
+        let see = format!("`layrs weave conflicts --layer {label}`");
+        assert!(woven.contains(&see), "{woven}");
+        assert_eq!(said(&["weave", "conflicts"]).trim(), "None.");
+        let listed = said(&["weave", "conflicts", "--layer", name]);
+        assert!(listed.starts_with("list.txt  "), "{listed}");
+    }
+
+    // The edits that an undo takes away come back as it says.
+    fs::write(&file, "edited").unwrap();
+    let undone = said(&["undo"]);
+    assert!(undone.contains("`layrs redo` brings them back"), "{undone}");
+    assert_ne!(fs::read_to_string(&file).unwrap(), "edited");
+    checkout.run(&["redo"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
 }
 
 #[test]

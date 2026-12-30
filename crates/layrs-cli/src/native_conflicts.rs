@@ -80,7 +80,7 @@ pub(super) fn resolve_file(
 }
 
 /// Shows a resolution, or accepts it.
-pub(super) fn resolved(
+fn resolved(
     workspace: &NativeWorkspace,
     plan: &NativeResolutionPreview,
     preview: bool,
@@ -90,8 +90,15 @@ pub(super) fn resolved(
         let bundle = plan.bundle();
         return Ok(json!({"resultStep":bundle.step,"conflicts":bundle.conflicts}));
     }
+    accept(workspace, plan)
+}
+
+pub(super) fn accept(
+    workspace: &NativeWorkspace,
+    plan: &NativeResolutionPreview,
+) -> Result<Value, CliError> {
     let accepted = workspace.accept_conflict_resolution(plan).map_err(error)?;
-    Ok(json!({"resolution":accepted}))
+    Ok(json!({"resolution":accepted,"layer":plan.target_label()}))
 }
 
 /// What a command that may leave or show conflicts says.
@@ -102,7 +109,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
         let conflicts = count(&data["conflicts"]);
         format!("Proposed Step: {step}\n{conflicts} conflict(s).")
     };
-    let (step, conflicts, layer) = match command {
+    let (step, conflicts) = match command {
         CliCommand::Conflicts { .. } => {
             let conflicts = data["conflicts"].as_array().into_iter().flatten();
             let conflicts: Vec<_> = conflicts.map(listed).collect();
@@ -129,21 +136,19 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 text(&data["expectedOperation"])
             ));
         }
-        CliCommand::Weave { target: layer, .. } => (
-            &data["weave"]["stepId"],
-            count(&data["weave"]["conflictIds"]),
-            Some(layer),
-        ),
-        CliCommand::ResolveTerm { layer, .. }
-        | CliCommand::ResolveFile { layer, .. }
-        | CliCommand::ResolveBlock { layer, .. } => {
+        CliCommand::Weave { .. } => {
+            let weave = &data["weave"];
+            (&weave["stepId"], count(&weave["conflictIds"]))
+        }
+        CliCommand::ResolveTerm { .. }
+        | CliCommand::ResolveFile { .. }
+        | CliCommand::ResolveBlock { .. } => {
             let resolution = &data["resolution"];
-            let conflicts = count(&resolution["conflictIds"]);
-            (&resolution["stepId"], conflicts, Some(layer))
+            (&resolution["stepId"], count(&resolution["conflictIds"]))
         }
         CliCommand::Rewrite { .. } => {
             let conflicts = data["rewrite"]["conflictCount"].as_u64();
-            (&data["stepId"], conflicts.unwrap_or(0), None)
+            (&data["stepId"], conflicts.unwrap_or(0))
         }
         _ => return None,
     };
@@ -151,6 +156,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
     if conflicts == 0 {
         return Some(format!("Done. {step}"));
     }
+    let layer = data["layer"].as_str();
     let layer = layer.map_or_else(String::new, |layer| format!(" --layer {}", quoted(layer)));
     Some(format!(
         "{conflicts} conflict(s) in Step {step}. The files stay as they were until the last one is resolved: see them with `layrs weave conflicts{layer}`, or go back with `layrs undo`."

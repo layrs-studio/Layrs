@@ -142,8 +142,8 @@ export function describeSuccess(action: string, reply: OperationReply): Notice {
   if (reply.conflicted)
     return {
       tone: "warning",
-      title: "Projet récupéré. Ses conflits ne sont pas résolus.",
-      body: "Le dossier reste vide jusqu’à leur résolution.",
+      title: reply.received ? "Réception terminée. Des conflits restent à résoudre." : "Projet récupéré. Ses conflits ne sont pas résolus.",
+      body: reply.received ? "Le dossier garde ses fichiers jusqu’à leur résolution." : "Le dossier reste vide jusqu’à leur résolution.",
     };
   return {
     tone: "success",

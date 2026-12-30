@@ -36,8 +36,8 @@ async function everydayProject(run, name) {
   const original = path.join(temporary, "original");
   const copy = path.join(temporary, "copy");
   for (const folder of [original, copy]) await mkdir(folder);
-  const save = async (space, file) => {
-    await writeFile(path.join(space, file), file);
+  const save = async (space, file, content = file) => {
+    await writeFile(path.join(space, file), content);
     await run(["step"], { space, local: true });
   };
   const publish = async (space, steps, ...how) => {
@@ -85,6 +85,19 @@ async function everydayProject(run, name) {
   await run(["publish"], { space: copy, expectFailure: true });
   await run(["publish-candidates"], { space: copy });
   ensure((await publish(copy, 0, "--integrate")).length === 2, "An integration before a receive lost a head");
+  // Both edit the same file: the conflict that one publishes reaches the other, which is told.
+  await run(["receive"], { space: original });
+  await run(["weave", "main", "--target", "main"], { space: original, local: true });
+  await publish(original, 1);
+  await receive(copy, "later.txt");
+  await save(copy, "first.txt", "theirs");
+  await publish(copy, 1);
+  await save(original, "first.txt", "ours");
+  await run(["receive"], { space: original });
+  await run(["weave", "main", "--target", "main"], { space: original, local: true });
+  await publish(original, 2);
+  ensure((await run(["receive"], { space: copy })).conflicted, "A receive hid the conflict it brought");
+  ensure(await readFile(path.join(copy, "first.txt"), "utf8") === "theirs", "A conflict changed the files of the folder");
 }
 
 async function main() {

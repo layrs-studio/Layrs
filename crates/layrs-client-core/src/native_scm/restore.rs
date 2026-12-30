@@ -33,6 +33,15 @@ pub(super) struct Transition<'a> {
     pub rewrite_map: Vec<RewriteTarget>,
 }
 
+/// What an undo, a redo or a restored View did.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredView {
+    pub operation_id: OperationId,
+    /// The Step that took the edits of the folder first, if it had any.
+    pub captured_step_id: Option<StepId>,
+}
+
 impl NativeWorkspace {
     pub fn recover(&self) -> Result<usize> {
         self.recover_with_faults(&NoMaterializationFaults)
@@ -49,7 +58,7 @@ impl NativeWorkspace {
 
     /// Goes back to before the last work that shows. An undo is not such work:
     /// the next one goes further back.
-    pub fn undo(&self) -> Result<OperationId> {
+    pub fn undo(&self) -> Result<RestoredView> {
         let target = self.undo_targets()?.undo;
         let target = target.ok_or(NativeClientError::InvalidState(
             "no earlier Operation to go back to",
@@ -58,7 +67,7 @@ impl NativeWorkspace {
     }
 
     /// Goes to `target`, or back to before the last undo not redone yet.
-    pub fn redo(&self, target: Option<&OperationId>) -> Result<OperationId> {
+    pub fn redo(&self, target: Option<&OperationId>) -> Result<RestoredView> {
         let target = match target {
             Some(target) => Some(target.clone()),
             None => self.undo_targets()?.redo,
@@ -73,7 +82,7 @@ impl NativeWorkspace {
         &self,
         target: &OperationId,
         kind: OperationKind,
-    ) -> Result<OperationId> {
+    ) -> Result<RestoredView> {
         if !matches!(
             kind,
             OperationKind::Undo | OperationKind::Redo | OperationKind::Restore
@@ -84,7 +93,7 @@ impl NativeWorkspace {
         }
         let initial = self.state()?;
         let current = own_worktree(&initial)?;
-        if current.status() == WorktreeStatus::Conflicted {
+        let captured_step_id = if current.status() == WorktreeStatus::Conflicted {
             // Edits cannot be captured on a conflict. They stay in the folder
             // when it goes back to the Step whose files it holds, as after the
             // undo of that conflict; no other Step may replace them.
@@ -96,11 +105,18 @@ impl NativeWorkspace {
                     return Err(NativeClientError::InvalidState(EDITS_ON_A_CONFLICT));
                 }
             }
+            None
         } else {
-            self.capture_with_reason(CaptureReason::BeforeOperation)?;
-        }
+            match self.capture_with_reason(CaptureReason::BeforeOperation)? {
+                CapturePlan::Change(change) => Some(change.step_id().clone()),
+                CapturePlan::Unchanged { .. } => None,
+            }
+        };
         let source = self.state()?;
-        self.restore_operation_from_state(&source, target, kind)
+        Ok(RestoredView {
+            operation_id: self.restore_operation_from_state(&source, target, kind)?,
+            captured_step_id,
+        })
     }
 
     pub(super) fn restore_operation_from_state(

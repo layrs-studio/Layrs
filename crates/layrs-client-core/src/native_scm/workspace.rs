@@ -54,8 +54,8 @@ impl WorkspaceState {
         own.is_some_and(|own| own.status() == WorktreeStatus::Conflicted)
     }
 
-    /// What names `layer` to a command: its name, or its ID when another Layer
-    /// has the same name.
+    /// What names `layer` in a command to copy: its name, or its ID when
+    /// another Layer has the same name or a shell may read it otherwise.
     pub fn layer_label<'s>(&'s self, layer: &'s LayerId) -> &'s str {
         let mut layers = self.layers.iter();
         let name = layers.find(|other| other.id() == layer).map(Layer::name);
@@ -63,7 +63,14 @@ impl WorkspaceState {
             .layers
             .iter()
             .filter(|other| Some(other.name()) == name);
-        name.filter(|_| same.count() == 1).unwrap_or(layer.as_str())
+        let plain = |name: &&str| {
+            name.starts_with(char::is_alphanumeric)
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " /_.-".contains(c))
+        };
+        name.filter(|name| same.count() == 1 && plain(name))
+            .unwrap_or(layer.as_str())
     }
 
     /// The Layers with several heads, which a Weave joins, as commands name them.

@@ -71,6 +71,6 @@ pub(super) fn execute(
             json!({"expectedOperation":plan.expected_state().operation.id(),"expectedStep":plan.bundle().step.id(),"conflicts":plan.bundle().conflicts}),
         )
     } else {
-        Ok(json!({"resolution":workspace.accept_conflict_resolution(&plan).map_err(error)?}))
+        conflicts::accept(workspace, &plan)
     }
 }

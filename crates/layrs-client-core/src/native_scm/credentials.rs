@@ -294,13 +294,12 @@ fn cloned(workspace: &NativeWorkspace) -> Answer {
     Ok(json!({"status":"cloned","conflicted":state.conflicted(),"state":state}))
 }
 
-/// What a receive did, with the Layers it left with several heads.
+/// What a receive did, and what it left to do.
 fn received(workspace: &NativeWorkspace, report: &ReceiveReport) -> Answer {
+    let state = workspace.state()?;
     let mut received = json!(report);
-    if report.divergent {
-        received["divergentLayers"] = json!(workspace.state()?.divergent_layers());
-    }
-    Ok(received)
+    received["divergentLayers"] = json!(state.divergent_layers());
+    Ok(json!({"received":received,"conflicted":state.conflicted()}))
 }
 
 fn dispatch(root: &Path, request: NativeRemoteRequest, secrets: &impl SecretStore) -> Answer {
@@ -685,13 +684,15 @@ impl<S: SecretStore> Session<'_, S> {
             Receive => {
                 let workspace = checkout()?;
                 let report = remote.receive(&workspace)?;
-                Ok(json!({"received":received(&workspace, &report)?}))
+                received(&workspace, &report)
             }
             ReceiveCancellable { transfer_id } => {
                 let transfer = self.register(&transfer_id)?;
                 let workspace = checkout()?;
                 let report = remote.receive_cancellable(&workspace, &transfer.control)?;
-                Ok(json!({"transferId":transfer_id,"received":received(&workspace, &report)?}))
+                let mut answer = received(&workspace, &report)?;
+                answer["transferId"] = json!(transfer_id);
+                Ok(answer)
             }
             PreviewChoose {
                 layer,

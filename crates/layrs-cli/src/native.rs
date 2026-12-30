@@ -426,10 +426,10 @@ fn execute(
             preview,
             expected,
         } => restore_view(workspace, operation, *preview, expected.as_deref())?,
-        CliCommand::Undo => json!({"operationId":workspace.undo().map_err(error)?}),
+        CliCommand::Undo => json!(workspace.undo().map_err(error)?),
         CliCommand::Redo { operation } => {
             let id = optional(operation, OperationId::parse)?;
-            json!({"operationId":workspace.redo(id.as_ref()).map_err(error)?})
+            json!(workspace.redo(id.as_ref()).map_err(error)?)
         }
         CliCommand::Recover => json!({"recovered":workspace.recover().map_err(error)?}),
         CliCommand::Markers => json!({"markers":workspace.markers().map_err(error)?}),
@@ -476,7 +476,8 @@ fn weave(
         let merge = workspace
             .prepare_named_weave(source, target)
             .map_err(error)?;
-        return Ok(json!({"weave":workspace.accept_merge(&merge).map_err(error)?}));
+        let accepted = workspace.accept_merge(&merge).map_err(error)?;
+        return Ok(json!({"weave":accepted,"layer":merge.target_label()}));
     }
     let merge = workspace
         .preview_named_weave(source, target)
@@ -532,13 +533,12 @@ fn restore_view(
         let view = execute_workspace(state.worktree.checkout_root(), action).map_err(error)?;
         return Ok(json!({ "preview": view }));
     }
-    let restored = match expected {
-        Some(expected) => {
-            let guard = serde_json::from_str(expectation(expected)?).map_err(error)?;
-            workspace.restore_operation_guarded(&target, &guard)
-        }
-        None => workspace.restore_operation(&target, OperationKind::Restore),
+    let Some(expected) = expected else {
+        let restored = workspace.restore_operation(&target, OperationKind::Restore);
+        return Ok(json!(restored.map_err(error)?));
     };
+    let guard = serde_json::from_str(expectation(expected)?).map_err(error)?;
+    let restored = workspace.restore_operation_guarded(&target, &guard);
     Ok(json!({"operationId":restored.map_err(error)?}))
 }
 
@@ -705,6 +705,20 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
             data["status"].as_str().unwrap_or("Captured"),
             data["stepId"].as_str().unwrap_or("")
         ),
+        CliCommand::Undo | CliCommand::Redo { .. } | CliCommand::RestoreView { .. } => {
+            let done = format!("Done. {}", data["operationId"].as_str().unwrap_or(""));
+            let back = if matches!(command, CliCommand::Undo) {
+                "redo"
+            } else {
+                "undo"
+            };
+            match data["capturedStepId"].as_str() {
+                Some(step) => format!(
+                    "{done}\nThe edits of the folder were captured first, as Step {step}: `layrs {back}` brings them back"
+                ),
+                None => done,
+            }
+        }
         CliCommand::Layers => rows(data, "layers", &["name", "layerId"]),
         CliCommand::LayerCreate { name } => format!("Layer {name} created."),
         CliCommand::Markers => rows(data, "markers", &["name", "markerId", "targetStepId"]),

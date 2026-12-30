@@ -27,14 +27,11 @@ pub(crate) fn divergent(layers: &Value) -> Option<String> {
     (!joins.is_empty()).then(|| joins.join("\n"))
 }
 
-/// `name` as an argument of a command to copy.
-pub(crate) fn quoted(name: &str) -> String {
-    if name
-        .chars()
-        .all(|c| c.is_alphanumeric() || "/_.:-".contains(c))
-    {
-        name.to_owned()
+/// `label` (`WorkspaceState::layer_label`) as an argument of a command to copy.
+pub(crate) fn quoted(label: &str) -> String {
+    if label.contains(' ') {
+        format!("\"{label}\"")
     } else {
-        format!("\"{name}\"")
+        label.to_owned()
     }
 }

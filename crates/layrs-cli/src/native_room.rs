@@ -605,9 +605,9 @@ fn merge_target(
     project: &WorkspaceState,
     room: &RoomRecord,
     into: Option<&str>,
-) -> Result<String, CliError> {
+) -> Result<LayerId, CliError> {
     if let Some(layer) = into {
-        return Ok(layer.to_owned());
+        return NativeWorkspace::layer_named_in(project, layer).map_err(error);
     }
     let source = room
         .source_layer_id
@@ -617,7 +617,7 @@ fn merge_target(
         .layers
         .iter()
         .find(|layer| layer.id().as_str() == source)
-        .map(|layer| layer.name().to_owned())
+        .map(|layer| layer.id().clone())
         .ok_or_else(|| CliError::runtime("the Room's source Layer is no longer visible"))
 }
 
@@ -656,18 +656,17 @@ fn merge(
     preview: bool,
     capture: bool,
 ) -> Result<Rendered, CliError> {
-    let target = merge_target(project_state, room, into)?;
-    let head = step_to_merge(cli, project, room, capture)?;
     // Layer names and ids are those discovery read: the Room's capture
     // changes only its own Layer's head. An unknown target refuses here.
-    let target_id = NativeWorkspace::layer_named_in(project_state, &target).map_err(error)?;
+    let target_id = merge_target(project_state, room, into)?;
+    let head = step_to_merge(cli, project, room, capture)?;
     let _turn = (!preview)
         .then(|| project.lock_merges())
         .transpose()
         .map_err(error)?;
     let merge = RoomMerge {
         project,
-        target,
+        target: project_state.layer_label(&target_id).to_owned(),
         target_id,
         head,
         captured: capture,
@@ -823,25 +822,27 @@ impl RoomMerge<'_> {
         let dirty = preview
             .then(|| self.project.is_dirty().map_err(error))
             .transpose()?;
-        let target_conflicts = self.project.layer_conflicts(&self.target_id);
-        let human = if !target_conflicts.map_err(error)?.is_empty() {
-            format!(
-                "{target} has conflicts to resolve first: see `layrs weave conflicts --layer {}`; nothing was merged",
-                quoted(target),
-            )
-        } else if !conflicts.is_empty() {
+        let target_conflicts = || self.project.layer_conflicts(&self.target_id);
+        let human = if conflicts.is_empty() {
+            let files = match dirty {
+                Some(true) => {
+                    "; the project folder has working changes: the merge refuses if they touch a path it writes"
+                }
+                _ => "",
+            };
+            format!("Room {name} merges cleanly into {target}{files}")
+        } else if target_conflicts().map_err(error)?.is_empty() {
             format!(
                 "Room {name} conflicts with {target} on {} path(s); nothing was merged. In the project folder, `layrs weave {} --target {}` records the conflict to resolve.",
                 conflicts.len(),
                 self.head,
                 quoted(target),
             )
-        } else if dirty == Some(true) {
-            format!(
-                "Room {name} merges cleanly into {target}; the project folder has working changes: the merge refuses if they touch a path it writes"
-            )
         } else {
-            format!("Room {name} merges cleanly into {target}")
+            format!(
+                "{target} has conflicts to resolve first: see `layrs weave conflicts --layer {}`; nothing was merged",
+                quoted(target),
+            )
         };
         let data = json!({ "merged": false, "conflicts": conflicts, "projectDirty": dirty });
         Ok(self.rendered(room, human, data))

@@ -38,6 +38,10 @@ impl NativeMergePreview {
     pub fn expected_state(&self) -> &WorkspaceState {
         &self.state
     }
+    /// The Layer it goes to, as a command takes it.
+    pub fn target_label(&self) -> &str {
+        self.state.layer_label(&self.target_layer)
+    }
     pub fn plan(&self) -> &GraphMergePlan {
         &self.plan
     }
@@ -52,6 +56,10 @@ pub struct NativeResolutionPreview {
 impl NativeResolutionPreview {
     pub fn expected_state(&self) -> &WorkspaceState {
         &self.state
+    }
+    /// The Layer it goes to, as a command takes it.
+    pub fn target_label(&self) -> &str {
+        self.state.layer_label(&self.target_layer)
     }
     pub fn bundle(&self) -> &InstallationBundle {
         &self.bundle

@@ -40,6 +40,7 @@ mod rewrite;
 pub use rewrite::{NativeRewriteKind, NativeRewritePlan, NativeRewriteSummary};
 mod references;
 mod restore;
+pub use restore::RestoredView;
 mod restore_preview;
 mod restore_projection;
 pub use restore_preview::{NativeRestorePreview, RestoreCollision, RestoreExpectation};

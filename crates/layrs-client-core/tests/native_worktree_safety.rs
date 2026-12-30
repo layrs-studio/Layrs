@@ -182,7 +182,8 @@ fn staged_reservation_survives_source_restoring_an_older_view() {
         .is_err());
     let restore = primary
         .restore_operation(&initial, OperationKind::Restore)
-        .unwrap();
+        .unwrap()
+        .operation_id;
     assert_eq!(
         primary.state().unwrap().operation.parent_operation_ids(),
         &[source]
