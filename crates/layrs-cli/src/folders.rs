@@ -9,7 +9,23 @@ use layrs_client_core::native_scm::{
 };
 use layrs_core::scm::{LayerId, StepId};
 use layrs_store_local::scm_v1::NativeStoreOpen;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// A folder made for a command, taken away again if the command leaves it empty.
+pub(crate) struct NewFolder(PathBuf);
+
+impl NewFolder {
+    pub fn make(path: &Path) -> Result<Self, CliError> {
+        std::fs::create_dir_all(path).map_err(error)?;
+        Ok(Self(path.to_owned()))
+    }
+}
+
+impl Drop for NewFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
 
 /// A working folder, with the state that opening it read. It reads on in the
 /// session that opened it, for which every writer of the Store waits: to be

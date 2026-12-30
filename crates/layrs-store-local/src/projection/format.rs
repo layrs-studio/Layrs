@@ -6,6 +6,7 @@ mod recovery;
 use crate::{
     layout::{open_read_no_follow, sync_directory},
     lock::StoreLock,
+    scm_v1::PARTIAL_SCHEMA,
     secure_fs::PinnedDirectory,
 };
 pub(super) use family::create as create_shared;
@@ -76,7 +77,7 @@ impl Marker {
         layrs_core::scm::canonical_json(self).map_err(invalid)
     }
     pub(super) fn validate(&self) -> Result<()> {
-        if self.schema_version != "layrs.projection-store-format.v1"
+        if self.schema_version != PARTIAL_SCHEMA
             || self.magic != "LAYRS_NATIVE_STORE"
             || !matches!(
                 (
@@ -174,7 +175,7 @@ pub(super) fn create_selected(
     )
     .map_err(invalid)?;
     let marker = Marker {
-        schema_version: "layrs.projection-store-format.v1".into(),
+        schema_version: PARTIAL_SCHEMA.into(),
         magic: "LAYRS_NATIVE_STORE".into(),
         format_version: 3,
         min_reader_version: 3,

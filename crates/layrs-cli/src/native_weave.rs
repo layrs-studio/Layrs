@@ -123,6 +123,7 @@ fn usual_target(here: &Here, room: &RoomRecord) -> Result<LayerId, CliError> {
     )))
 }
 
+#[derive(Default)]
 struct Source {
     /// In a sentence.
     name: String,
@@ -207,19 +208,13 @@ impl Source {
                     layer: Some(layer),
                     steps,
                     unread: room.and_then(unread),
-                    captured: false,
-                    stopped: None,
-                    room: None,
+                    ..Self::default()
                 }
             }
             Named::Step(step) => Self {
                 name: format!("Step {step}"),
-                layer: None,
                 steps: vec![step],
-                unread: None,
-                captured: false,
-                stopped: None,
-                room: None,
+                ..Self::default()
             },
         })
     }
@@ -487,16 +482,19 @@ impl Merge<'_> {
         }
         let layer = self.source.layer.as_ref();
         let place = layer.map(|layer| (layer, self.here.folder_of(layer)));
-        let first = match place {
+        let why = match place {
             Some((layer, Ok(elsewhere))) => {
-                self.to_resolve(layer, elsewhere.as_ref().unwrap_or(&self.here.folder))
+                let folder = elsewhere.as_ref().unwrap_or(&self.here.folder);
+                return Ok(self.nothing_merged(room, &self.to_resolve(layer, folder), &brought));
             }
-            // A Step, or a folder that cannot be opened.
-            _ => format!(
-                "{} has conflicts to resolve first ({rule})",
-                self.source.name
-            ),
+            // Its folder is gone, say: what to do about it.
+            Some((_, Err(failed))) => failed.message,
+            None => rule,
         };
+        let first = format!(
+            "{} has conflicts to resolve first ({why})",
+            self.source.name
+        );
         Ok(self.nothing_merged(room, &first, &brought))
     }
 

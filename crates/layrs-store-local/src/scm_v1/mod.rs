@@ -67,6 +67,7 @@ pub use fsck::{
     ProjectionAction, ProjectionRebuildPlan, fsck, fsck_existing,
 };
 
+pub(crate) use format::PARTIAL_SCHEMA;
 pub use format::{
     FORMAT_MAGIC, FORMAT_SCHEMA, FORMAT_VERSION, FormatMarker, FormatState, INTERRUPTED_CREATION,
     NativeStoreError, NativeStoreInspection, abandon_creation, init, inspect, open, open_audit,

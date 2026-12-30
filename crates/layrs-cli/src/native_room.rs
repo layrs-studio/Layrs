@@ -3,7 +3,7 @@
 use crate::{
     args::{Cli, RoomCommand, RoomLocationAction},
     error::{CliError, error},
-    folders::{Folder, Here, in_room, room_at},
+    folders::{Folder, Here, NewFolder, in_room, room_at},
     input::absolute,
     render::Rendered,
 };
@@ -278,7 +278,7 @@ fn new(
             path.display()
         )));
     }
-    prepare_empty_folder(&path)?;
+    let _new_folder = prepare_empty_folder(&path)?;
     workspace.check_worktree_root(&path).map_err(error)?;
     let path_text = path
         .to_str()
@@ -1412,21 +1412,16 @@ fn free_room_folder(parent: &Path, name: &str) -> PathBuf {
         .unwrap_or(first)
 }
 
-/// A Room never adopts an existing non-empty folder.
-fn prepare_empty_folder(path: &PathBuf) -> Result<(), CliError> {
-    match std::fs::read_dir(path) {
-        Ok(mut entries) => {
-            if entries.next().is_some() {
-                return Err(CliError::usage(format!(
-                    "Room folder {} already exists and is not empty",
-                    path.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path).map_err(error)
-        }
+/// Makes `path`, unless it is an empty folder already: a Room never adopts any
+/// other.
+fn prepare_empty_folder(path: &Path) -> Result<Option<NewFolder>, CliError> {
+    match std::fs::read_dir(path).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => Ok(None),
+        Ok(false) => Err(CliError::usage(format!(
+            "Room folder {} already exists and is not empty",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NewFolder::make(path).map(Some),
         Err(e) => Err(error(e)),
     }
 }

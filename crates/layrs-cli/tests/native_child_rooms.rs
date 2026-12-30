@@ -160,6 +160,8 @@ fn a_conflict_with_the_parent_is_resolved_in_the_room() {
     assert_eq!(run(&tom, &["status"], true)["conflicted"], false);
 
     let brought = conflicted(&mut layrs(&tom, &["merge", "room/lea"]));
+    let stopped = conflicted(&mut layrs(&lea, &["merge", "tom"]));
+    assert_eq!(stopped["conflicts"], brought["conflicts"]);
     keep(&tom, &brought, &own);
     assert_eq!(run(&tom, &["weave"], true)["merged"], true);
     assert_eq!(read(&lea, "a.txt").unwrap(), "tom\n");

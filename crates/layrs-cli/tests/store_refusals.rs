@@ -54,6 +54,17 @@ fn a_store_of_another_format_says_so_from_its_rooms_too() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_store_behind_a_link_says_what_to_do() {
+    let (root, project, _) = project_with_a_room("linked");
+    let (store, elsewhere) = (project.join(".layrs"), root.join("elsewhere"));
+    fs::rename(&store, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
+    let said = said(&project, &["status"]);
+    assert!(said.contains("is a link: put the folder"), "{said}");
+}
+
 #[test]
 fn partial_commands_say_that_a_project_is_complete() {
     let (_root, project, room) = project_with_a_room("not-partial");

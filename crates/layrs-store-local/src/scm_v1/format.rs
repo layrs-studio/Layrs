@@ -23,8 +23,10 @@ use crate::secure_fs::PinnedDirectory;
 
 pub const FORMAT_MAGIC: &str = "LAYRS_NATIVE_STORE";
 pub const FORMAT_SCHEMA: &str = "layrs.store-format.v1";
-/// The one complete-Store format this Layrs creates and reads. Projection
-/// Stores of partial checkouts share the magic, with versions of their own.
+/// That of the projection Stores of partial checkouts, which share the magic,
+/// with versions of their own.
+pub(crate) const PARTIAL_SCHEMA: &str = "layrs.projection-store-format.v1";
+/// The one complete-Store format this Layrs creates and reads.
 pub const FORMAT_VERSION: u32 = 8;
 pub const MAX_FORMAT_BYTES: u64 = 64 * 1024;
 
@@ -102,7 +104,10 @@ pub enum NativeStoreInspection {
         layout: NativeStoreLayout,
         marker: FormatMarker,
     },
-    /// A Store of another format, a projection Store included.
+    /// The Store of a partial checkout, which has a format of its own.
+    Partial {
+        layout: NativeStoreLayout,
+    },
     OtherFormat {
         layout: NativeStoreLayout,
         found_version: u64,
@@ -123,6 +128,7 @@ impl NativeStoreInspection {
             Self::AbsentOrEmpty { layout }
             | Self::NativeReady { layout, .. }
             | Self::NativeInitializing { layout, .. }
+            | Self::Partial { layout }
             | Self::OtherFormat { layout, .. }
             | Self::InvalidNative { layout, .. }
             | Self::Unrecognized { layout } => layout,
@@ -135,6 +141,9 @@ impl NativeStoreInspection {
             Self::AbsentOrEmpty { .. } => "there is no Layrs Store here".into(),
             Self::NativeReady { .. } => "a Layrs Store already exists here".into(),
             Self::NativeInitializing { .. } => INTERRUPTED_CREATION.into(),
+            Self::Partial { .. } => "this folder is a partial checkout: its commands are those of \
+                                     `layrs partial` and `layrs remote`"
+                .into(),
             Self::OtherFormat { found_version, .. } => other_format_message(*found_version),
             Self::InvalidNative { reason, .. } => {
                 format!("the format marker of this Layrs Store is invalid: {reason}")
@@ -584,6 +593,9 @@ fn inspect_marker_uncached(
             });
         }
     };
+    if probe["schemaVersion"] == PARTIAL_SCHEMA {
+        return Ok(NativeStoreInspection::Partial { layout });
+    }
     let magic = probe.get("magic").and_then(serde_json::Value::as_str);
     let version = probe
         .get("formatVersion")

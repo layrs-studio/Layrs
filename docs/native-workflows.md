@@ -98,7 +98,7 @@ Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`.
 ```text
 layrs weave essai --into main --preview
 layrs weave essai --into main
-layrs weave conflicts --json
+layrs weave conflicts --layer main --json
 layrs resolve-term CONFLICT_ID TERM_ID --layer main --preview
 layrs resolve-term CONFLICT_ID TERM_ID --layer main
 layrs resolve-file CONFLICT_ID CHEMIN_DU_FICHIER_FINAL --layer main --preview

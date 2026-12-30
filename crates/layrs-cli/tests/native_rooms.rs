@@ -872,6 +872,7 @@ fn room_names_and_folders_are_validated() {
     let message = refused["message"].as_str().unwrap();
     assert!(message.contains("layrs room drop a"), "{message}");
     run(&project, &new("b", "src/b"), false);
+    assert!(!project.join("src/b").exists());
     assert_eq!(run(&project, &["layers"], true), layers);
     assert_eq!(run(&project, &["status"], true)["dirty"], true);
 }

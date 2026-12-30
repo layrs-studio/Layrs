@@ -68,7 +68,8 @@ particulier une par agent :
   fusion, d'un `replay` ou d'un `revert`. Rien à fusionner : une phrase et 0.
 - **Un conflit à résoudre arrête les fusions suivantes** vers la même Layer, la
   même fusion redemandée comprise, qu'un dossier suive cette Layer ou non : elle
-  n'est faite qu'une fois résolue.
+  n'est faite qu'une fois résolue. Une Room arrêtée sur un conflit n'est pas
+  fusionnée non plus (code 3). Une Layer sans dossier l'est, avec ses conflits.
 - **Ce qui est fusionné.** `room drop` laisse partir une Room sans `--force` quand
   la Layer de son parent tient son dernier Step, ou quand la Room a été
   fusionnée ailleurs et que ce travail y est encore.
