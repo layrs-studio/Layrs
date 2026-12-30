@@ -1,5 +1,6 @@
 //! Explicit local restore artifacts. Digest computation and mutation stay in the Store.
-use super::{absolute, error};
+use super::error;
+use crate::input::absolute;
 use crate::{error::CliError, input::read_bounded, render::Rendered};
 use layrs_core::scm::ObjectId;
 use layrs_store_local::projection::{CapturedFile, RestorePreview};

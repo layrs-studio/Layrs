@@ -39,10 +39,26 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+/// `path` as an absolute one without any `..`, which `std::path::absolute`
+/// leaves there on Linux. As for the system, one after a link leaves what the
+/// link leads to.
+pub fn absolute(path: &Path) -> io::Result<PathBuf> {
+    let mut found = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == Component::ParentDir {
+            found = fs::canonicalize(&found)?;
+            found.pop();
+        } else {
+            found.push(part);
+        }
+    }
+    Ok(found)
+}
+
 /// `std::fs::create_dir_all`, once each new folder has its name for good. A link
 /// on the way is refused.
 pub fn create_dir_all_durable(path: &Path) -> io::Result<()> {
-    let path = absolute_lexical(path)?;
+    let path = absolute(path)?;
     let mut missing = Vec::new();
     let mut cursor = path.as_path();
     loop {
@@ -81,30 +97,6 @@ pub fn create_dir_all_durable(path: &Path) -> io::Result<()> {
         sync_directory(parent)?;
     }
     Ok(())
-}
-
-fn absolute_lexical(path: &Path) -> io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("path escapes its filesystem root: {}", path.display()),
-                    ));
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    Ok(normalized)
 }
 
 pub(crate) fn open_read_no_follow(path: &Path) -> io::Result<File> {

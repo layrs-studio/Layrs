@@ -21,7 +21,7 @@ impl Cli {
     /// Where the command runs: `--space`, else the current folder.
     pub(crate) fn root(&self) -> Result<PathBuf, crate::error::CliError> {
         match &self.globals.space {
-            Some(space) => Ok(space.clone()),
+            Some(space) => crate::input::absolute(space),
             None => std::env::current_dir().map_err(crate::error::error),
         }
     }

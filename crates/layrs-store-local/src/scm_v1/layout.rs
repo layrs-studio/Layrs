@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use rusqlite::Connection;
 
 use super::sqlite::{self, ScmSchemaError};
 use crate::layout::{
-    create_dir_all_durable, create_new_file_no_follow, open_read_no_follow,
+    absolute, create_dir_all_durable, create_new_file_no_follow, open_read_no_follow,
     reject_reparse_components, sync_directory,
 };
 use crate::lock::StoreLock;
@@ -60,7 +60,7 @@ pub(crate) fn remember_ready_boundaries_validated(root: &Path) {
 
 impl NativeStoreLayout {
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
-        let root = absolute_lexical(root.as_ref())?;
+        let root = absolute(root.as_ref())?;
         if root.file_name().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -576,37 +576,4 @@ fn ensure_regular_file_durable(path: &Path, parent: &Path) -> io::Result<()> {
         }
         Err(error) => Err(error),
     }
-}
-
-fn absolute_lexical(path: &Path) -> io::Result<PathBuf> {
-    if path.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "native store root must not be empty",
-        ));
-    }
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "native store path escapes filesystem root: {}",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    Ok(normalized)
 }

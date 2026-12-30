@@ -897,6 +897,35 @@ fn run_in(root: &Path, config: &Path, args: &[&str], success: bool) -> Value {
 }
 
 #[test]
+fn a_folder_may_be_named_from_the_current_one() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let room = ["room", "new", "a", "--physical", "--dir", "../rooms/a"];
+    let room = run(&project, &room, true);
+    let dir = Path::new(room["room"]["path"].as_str().unwrap());
+    assert_eq!(dir, Path::new(&fixture.room_dir("a")));
+    let status = run(
+        &project.join("src"),
+        &["--space", "../../rooms/a", "status"],
+        true,
+    );
+    assert_eq!(status["dirty"], false);
+    fs::create_dir(fixture.0.join("other")).unwrap();
+    let other = run(&project, &["init", "Other", "--path", "../other"], true);
+    let other = Path::new(other["path"].as_str().unwrap());
+    assert_eq!(other, fixture.0.join("other"));
+    // As for the system, `..` after a link leaves what the link leads to.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../project/src", fixture.0.join("rooms/link")).unwrap();
+        let space = ["--space", "../rooms/link/..", "status"];
+        let status = run(&project, &space, true);
+        let root = status["state"]["worktree"]["checkoutRoot"].as_str();
+        assert_eq!(root, project.to_str());
+    }
+}
+
+#[test]
 fn room_location_is_chosen_per_project_then_per_user_then_default() {
     let fixture = Fixture::new();
     let project = init(&fixture);
@@ -911,7 +940,7 @@ fn room_location_is_chosen_per_project_then_per_user_then_default() {
     let set = run_in(
         &project,
         &config,
-        &["room", "location", "set", mine.to_str().unwrap()],
+        &["room", "location", "set", "../my-rooms"],
         true,
     );
     assert_eq!(source(&set), "project");

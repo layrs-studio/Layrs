@@ -1,6 +1,7 @@
 use crate::{
     args::WorktreeCommand,
     error::{CliError, error},
+    input::absolute,
     render::Rendered,
 };
 use layrs_client_core::native_scm::{NativeWorkspace, WorkspaceAction, execute_workspace};
@@ -8,9 +9,8 @@ use std::path::Path;
 
 pub(super) fn run(root: &Path, command: &WorktreeCommand) -> Result<Rendered, CliError> {
     let path_text = |path: &Path| {
-        path.to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| CliError::usage("Worktree path must be UTF-8"))
+        let path = absolute(path)?.into_os_string().into_string();
+        path.map_err(|_| CliError::usage("Worktree path must be UTF-8"))
     };
     let action = match command {
         WorktreeCommand::List => WorkspaceAction::ListWorktrees,
@@ -27,9 +27,8 @@ pub(super) fn run(root: &Path, command: &WorktreeCommand) -> Result<Rendered, Cl
     let source = if matches!(command, WorktreeCommand::Resume) {
         // An interrupted creation may not yet be registered, so discovery
         // cannot open it. The static resume API validates the durable intent.
-        let absolute = std::path::absolute(root).map_err(error)?;
-        let mut selected = absolute.clone();
-        'ancestors: for directory in absolute.ancestors() {
+        let mut selected = root.to_path_buf();
+        'ancestors: for directory in root.ancestors() {
             for marker in [".layrs", ".layrs.reservation"] {
                 match std::fs::symlink_metadata(directory.join(marker)) {
                     Ok(_) => {

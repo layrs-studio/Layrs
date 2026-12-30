@@ -3,6 +3,7 @@
 use crate::{
     args::{Cli, RoomCommand, RoomLocationAction},
     error::{CliError, error},
+    input::absolute,
     render::{Rendered, quoted},
 };
 use layrs_client_core::native_scm::{
@@ -31,7 +32,6 @@ struct Context {
 
 fn context(cli: &Cli) -> Result<Context, CliError> {
     let start = cli.root()?;
-    let start = std::path::absolute(&start).map_err(error)?;
     // A discovery's opening session is kept for the project only (see
     // `Context::project_session`); only the state it read is kept otherwise.
     let discover = |root: &Path| NativeWorkspace::discover_session(root).map_err(error);
@@ -348,7 +348,7 @@ fn new(
         .and_then(|own| own.active_layer_id())
         .map(|layer| layer.as_str().to_owned());
     let path = match dir {
-        Some(dir) => std::path::absolute(dir).map_err(error)?,
+        Some(dir) => absolute(dir)?,
         None => free_room_folder(
             &workspace
                 .rooms_location(state.space.name(), state.space.id().as_str())

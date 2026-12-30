@@ -90,7 +90,6 @@ pub(super) fn maintain(store_root: &Path) -> Result<Rendered, CliError> {
 /// Discovery uses audit validation: a durable maintenance journal fences
 /// normal Store admission until this explicit resume command finishes.
 pub(super) fn compact(start: &Path, resume: bool) -> Result<Rendered, CliError> {
-    let start = std::path::absolute(start).map_err(super::error)?;
     let mut checkout = None;
     for ancestor in start.ancestors() {
         match std::fs::symlink_metadata(ancestor.join(".layrs")) {

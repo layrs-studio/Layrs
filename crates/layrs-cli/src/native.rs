@@ -1,7 +1,7 @@
 use crate::{
     args::{Cli, CliCommand},
     error::{CliError, error},
-    input::optional,
+    input::{absolute, optional},
     render::{Rendered, divergent},
 };
 use layrs_client_core::native_scm::{
@@ -71,7 +71,8 @@ fn run_in_folder(cli: &Cli, command: &CliCommand) -> Option<Result<Rendered, Cli
         Err(e) => return Some(Err(e)),
     };
     if let CliCommand::Init { name, path } = command {
-        return Some(init(path.as_ref().unwrap_or(&root), name));
+        let root = path.as_deref().map_or(Ok(root), absolute);
+        return Some(root.and_then(|root| init(&root, name)));
     }
     if let Err(error) = crate::native_vfs::refuse_ordinary_workspace(&root) {
         return Some(Err(error));

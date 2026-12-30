@@ -31,7 +31,7 @@ fn selected_clone_keeps_exact_paths_separate_from_history_filter() {
         "b.txt",
     ])
     .unwrap();
-    assert_eq!(prepared.root, PathBuf::from("checkout"));
+    assert_eq!(prepared.root, std::path::absolute("checkout").unwrap());
     assert_eq!(
         serde_json::to_value(prepared.action).unwrap(),
         json!({

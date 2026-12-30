@@ -1,7 +1,7 @@
 use crate::{
     args::Cli,
     error::{CliError, error},
-    input::read_bounded,
+    input::{absolute, read_bounded},
     render::{Rendered, divergent},
 };
 use layrs_client_core::native_scm::{
@@ -91,7 +91,7 @@ fn prepare(cli: &Cli, arguments: &[String]) -> Result<PreparedRequest, CliError>
     let options = take_options(&mut args, selection, expected_generation)?;
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
     if let ["clone", _, path] | ["clone-partial", _, _, path] = words.as_slice() {
-        root = PathBuf::from(path);
+        root = absolute(path.as_ref())?;
     }
     Ok(PreparedRequest {
         root,

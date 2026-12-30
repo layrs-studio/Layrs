@@ -127,7 +127,7 @@ fn write_setting(path: &Path, parent: Option<&Path>) -> Result<Option<PathBuf>> 
             Err(error) => Err(error.into()),
         };
     };
-    let parent = std::path::absolute(parent)?;
+    let parent = layrs_store_local::absolute(parent)?;
     let text = parent
         .to_str()
         .ok_or(NativeClientError::InvalidState(

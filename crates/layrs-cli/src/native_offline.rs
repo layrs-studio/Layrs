@@ -5,6 +5,7 @@ use crate::{
         offline::{OfflineRequest, RemoteOfflineCommand},
     },
     error::{CliError, error},
+    input::absolute,
     render::Rendered,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -285,10 +286,6 @@ fn write_read_result(mut data: Value, output: &Path, max_bytes: u32) -> Result<R
         human: format!("Wrote {} bytes to {}", bytes.len(), output.display()),
         data,
     })
-}
-
-fn absolute(path: &Path) -> Result<PathBuf, CliError> {
-    std::path::absolute(path).map_err(error)
 }
 
 #[cfg(test)]

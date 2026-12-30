@@ -55,5 +55,5 @@ pub(crate) fn in_parallel<I: Sync, T: Send, E: Send>(
 }
 
 pub use error::{StoreError, StoreResult};
-pub use layout::create_dir_all_durable;
+pub use layout::{absolute, create_dir_all_durable};
 pub use lock::SessionMode;
