@@ -217,6 +217,20 @@ pub fn read_locator(root: &Path) -> io::Result<WorktreeLocator> {
     read_locator_named(root, ".layrs")
 }
 
+/// Takes back the locator of `creation`, which was not registered: not that of
+/// another folder which took its place.
+pub fn remove_locator(creation: &WorktreeCreation) -> io::Result<()> {
+    let directory = PinnedDirectory::open(Path::new(creation.worktree.checkout_root()))?;
+    let locator = {
+        let file = directory.open_file(".layrs".as_ref())?;
+        read_locator_file(&directory, &file, ".layrs")?
+    };
+    if &locator.worktree_id != creation.worktree.id() {
+        return Err(invalid("another folder took the place of this one"));
+    }
+    directory.unlink_file(".layrs".as_ref())
+}
+
 /// Explicit recovery accepts only a complete, identity-bound staged intent.
 /// A colliding final marker is never replaced, even if it is malformed.
 pub fn resume_locator(root: &Path) -> io::Result<WorktreeLocator> {

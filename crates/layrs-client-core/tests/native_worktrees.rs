@@ -448,6 +448,33 @@ impl WorktreeCreationFaults for StopAfterLocator {
         Err(io::Error::other("reservation interrupted"))
     }
 }
+/// A creation that gives up takes its locator back, not that of a folder which took
+/// its place meanwhile.
+#[test]
+fn a_locator_is_taken_back_only_from_its_own_folder() {
+    let fixture = Fixture::new();
+    let primary = fixture.primary();
+    let state = own(&primary);
+    let roots = ["one", "two"].map(|name| fixture.directory(name));
+    let [one, two] = roots.each_ref().map(|root| {
+        let stopped = primary.create_worktree_with_creation_faults(
+            root,
+            state.active_layer_id().unwrap(),
+            state.base_step_id().unwrap(),
+            &scm_v1::materialize::NoMaterializationFaults,
+            &StopAfterLocator,
+        );
+        assert!(stopped.is_err());
+        scm_v1::worktrees::read_locator(root).unwrap().creation
+    });
+    fs::rename(&roots[0], roots[0].with_extension("aside")).unwrap();
+    fs::rename(&roots[1], &roots[0]).unwrap();
+    assert!(scm_v1::worktrees::remove_locator(&one).is_err());
+    fs::rename(&roots[0], &roots[1]).unwrap();
+    scm_v1::worktrees::remove_locator(&two).unwrap();
+    assert!(!roots[1].join(".layrs").exists());
+}
+
 #[test]
 fn reservation_before_registration_resumes_exact_identity_and_base() {
     let fixture = Fixture::new();

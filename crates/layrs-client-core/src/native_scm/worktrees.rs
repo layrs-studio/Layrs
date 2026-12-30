@@ -235,7 +235,7 @@ impl NativeWorkspace {
         let registered = retry_stale(|| Self::register_reserved_worktree(&locator, &lease));
         if registered.is_err() && matches!(self.is_registered(worktree.id()), Ok(false)) {
             // The folder is empty again: the same command can be run again.
-            let _ = std::fs::remove_file(root.join(".layrs"));
+            let _ = scm_v1::worktrees::remove_locator(&creation);
         }
         registered?;
         creation_faults.after_registration()?;
