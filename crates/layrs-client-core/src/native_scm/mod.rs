@@ -54,6 +54,7 @@ mod transfer_control;
 pub use transfer_control::{NativeTransferCancelStatus, NativeTransferControl};
 mod selection;
 mod snapshot;
+mod undo;
 mod vfs_source;
 mod workspace;
 pub use vfs_source::{VerifiedVfsSnapshot, VerifiedVfsSnapshotBinding};

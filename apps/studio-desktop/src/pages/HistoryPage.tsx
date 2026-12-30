@@ -17,7 +17,7 @@ import {
   useLocation,
   useStableCallback,
 } from "@layrs/ui";
-import { useWorkspace, type Operation } from "../app/workspace";
+import { useWorkspace } from "../app/workspace";
 import { shortStep } from "../merge/model";
 import { nativeWorkspace } from "../tauri";
 import { LimitedHistory } from "./limited/LimitedHistory";
@@ -35,17 +35,6 @@ function dayBound(day: string, end: boolean) {
   if (!day) return null;
   const date = new Date(`${day}T${end ? "23:59:59.999" : "00:00:00"}`);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
-}
-
-/** Whether an undo was not redone yet, in `operations` from the last to the first. */
-function canRedo(operations: Operation[]) {
-  let redone = 0;
-  for (const { kind } of operations) {
-    if (kind === "redo") redone++;
-    else if (kind !== "undo") return false;
-    else if (redone-- === 0) return true;
-  }
-  return false;
 }
 
 export function HistoryPage() {
@@ -69,14 +58,14 @@ function CompleteHistory() {
           <>
             <Button
               icon={<Undo2 aria-hidden size={16} />}
-              disabledReason={locked ? "Opération en cours" : (data?.operations.length ?? 0) < 2 ? "Rien à annuler." : undefined}
+              disabledReason={locked ? "Opération en cours" : !data?.canUndo ? "Rien à annuler." : undefined}
               onClick={() => void workspace.run({ action: "undo" }, "Annulation…")}
             >
               Annuler
             </Button>
             <Button
               icon={<Redo2 aria-hidden size={16} />}
-              disabledReason={locked ? "Opération en cours" : !canRedo(data?.operations ?? []) ? "Rien à rétablir." : undefined}
+              disabledReason={locked ? "Opération en cours" : !data?.canRedo ? "Rien à rétablir." : undefined}
               onClick={() => void workspace.run({ action: "redo", operation: null }, "Rétablissement…")}
             >
               Rétablir

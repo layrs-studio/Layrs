@@ -51,7 +51,8 @@ export type Snapshot = {
   };
   needsRepair: boolean;
   changes: FileChange[] | null;
-  operations: Operation[];
+  canUndo: boolean;
+  canRedo: boolean;
   markers: NamedPoint[];
   releases: NamedPoint[];
 };

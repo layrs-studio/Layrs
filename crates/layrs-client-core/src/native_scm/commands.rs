@@ -475,10 +475,10 @@ fn status(workspace: &NativeWorkspace, known: Option<String>) -> Result<Value> {
     } else {
         workspace.changed_folder(true)?
     };
-    let operations = workspace.operations(200)?;
+    let targets = workspace.undo_targets()?;
     let markers = workspace.markers()?;
     let releases = workspace.releases()?;
-    let mut answer = json!({"state":state,"needsRepair":needs_repair,"changes":null,"operations":operations,"markers":markers,"releases":releases});
+    let mut answer = json!({"state":state,"needsRepair":needs_repair,"changes":null,"canUndo":targets.undo.is_some(),"canRedo":targets.redo.is_some(),"markers":markers,"releases":releases});
     let digest = known
         .is_some()
         .then(|| status_digest(&answer, changed.as_ref()))

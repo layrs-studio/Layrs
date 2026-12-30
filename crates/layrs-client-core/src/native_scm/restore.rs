@@ -33,17 +33,6 @@ pub(super) struct Transition<'a> {
     pub rewrite_map: Vec<RewriteTarget>,
 }
 
-fn operation_before(reader: &NativeScmReader<'_>, operation: &Operation) -> Result<Operation> {
-    let [before] = operation.parent_operation_ids() else {
-        return Err(NativeClientError::InvalidState(
-            "no earlier Operation to go back to",
-        ));
-    };
-    reader
-        .get_operation(before)?
-        .ok_or(NativeClientError::Missing("earlier Operation"))
-}
-
 impl NativeWorkspace {
     pub fn recover(&self) -> Result<usize> {
         self.recover_with_faults(&NoMaterializationFaults)
@@ -61,61 +50,23 @@ impl NativeWorkspace {
     /// Goes back to before the last work that shows. An undo is not such work:
     /// the next one goes further back.
     pub fn undo(&self) -> Result<OperationId> {
-        let target = self.before_last_work(self.state()?.operation)?;
+        let target = self.undo_targets()?.undo;
+        let target = target.ok_or(NativeClientError::InvalidState(
+            "no earlier Operation to go back to",
+        ))?;
         self.restore_operation(&target, OperationKind::Undo)
     }
 
     /// Goes to `target`, or back to before the last undo not redone yet.
     pub fn redo(&self, target: Option<&OperationId>) -> Result<OperationId> {
         let target = match target {
-            Some(target) => target.clone(),
-            None => self.before_last_undo(self.state()?.operation)?,
+            Some(target) => Some(target.clone()),
+            None => self.undo_targets()?.redo,
         };
+        let target = target.ok_or(NativeClientError::InvalidState(
+            "nothing to redo since the last work; name an Operation",
+        ))?;
         self.restore_operation(&target, OperationKind::Redo)
-    }
-
-    fn before_last_work(&self, mut operation: Operation) -> Result<OperationId> {
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let shown = operation.resulting_view_id().clone();
-        loop {
-            let before = operation_before(&reader, &operation)?;
-            let is_work = match operation.kind() {
-                OperationKind::Undo => false,
-                // After new work, a redo replaces that work.
-                OperationKind::Redo => {
-                    !matches!(before.kind(), OperationKind::Undo | OperationKind::Redo)
-                }
-                _ => true,
-            };
-            if is_work
-                && operation.resulting_view_id() == &shown
-                && before.resulting_view_id() != &shown
-            {
-                return Ok(before.id().clone());
-            }
-            operation = before;
-        }
-    }
-
-    fn before_last_undo(&self, mut operation: Operation) -> Result<OperationId> {
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let mut redone = 0;
-        loop {
-            match operation.kind() {
-                OperationKind::Undo if redone == 0 => break,
-                OperationKind::Undo => redone -= 1,
-                OperationKind::Redo => redone += 1,
-                _ => {
-                    return Err(NativeClientError::InvalidState(
-                        "nothing to redo since the last work; name an Operation",
-                    ))
-                }
-            }
-            operation = operation_before(&reader, &operation)?;
-        }
-        Ok(operation_before(&reader, &operation)?.id().clone())
     }
 
     pub fn restore_operation(

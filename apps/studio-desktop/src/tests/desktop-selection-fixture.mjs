@@ -27,7 +27,7 @@ export async function installDesktop(page, scenario = {}) {
         ] },
       };
     };
-    const status = root => ({ state: state(root), needsRepair: root === second && scenario.interrupted && !repaired, changes: [], operations: [state(root).operation], markers: [], releases: [] });
+    const status = root => ({ state: state(root), needsRepair: root === second && scenario.interrupted && !repaired, changes: [], canUndo: false, canRedo: false, markers: [], releases: [] });
     const describe = root => ({ path: root, worktreeId: state(root).worktree.worktreeId, state: state(root) });
     const projection = {
       generation: 4, digest: "a".repeat(64), snapshot: {
