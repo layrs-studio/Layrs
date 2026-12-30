@@ -4,7 +4,7 @@
 //! deletes or rewrites a Store it does not support.
 
 mod acquisition;
-pub use acquisition::{open_for_read_with_retry, open_for_registration_with_retry};
+pub use acquisition::open_for_read_with_retry;
 mod admission;
 pub mod cas;
 pub mod change_index;

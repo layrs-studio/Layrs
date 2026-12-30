@@ -31,7 +31,7 @@ impl<'a> BoundStore<'a> {
     }
 
     pub fn open(&self) -> io::Result<NativeStoreOpen> {
-        self.bind(open(self.root).map_err(error)?)
+        self.bind(open_for_read_with_retry(self.root).map_err(error)?)
     }
 
     /// `store`, opened by the caller, bound to these directories.
@@ -43,7 +43,8 @@ impl<'a> BoundStore<'a> {
     }
 
     pub fn open_exclusive(&self) -> io::Result<NativeStoreExclusive> {
-        open_exclusive(self.root).map_err(error)?.with_identities(
+        let store = acquisition::open_exclusive_with_retry(self.root).map_err(error)?;
+        store.with_identities(
             &self.directory.identity_token(),
             &self.metadata.identity_token(),
         )
@@ -52,12 +53,10 @@ impl<'a> BoundStore<'a> {
     /// A repository, which opens the Store by itself, bound to these
     /// directories.
     pub fn repository(&self) -> NativeScmRepository {
-        NativeScmRepository::new(self.root)
-            .with_short_acquisition()
-            .with_identities(
-                &self.directory.identity_token(),
-                &self.metadata.identity_token(),
-            )
+        NativeScmRepository::new(self.root).with_identities(
+            &self.directory.identity_token(),
+            &self.metadata.identity_token(),
+        )
     }
 }
 
@@ -91,25 +90,33 @@ pub(super) fn lock_checkout(
     match fs2::FileExt::try_lock_exclusive(file.file()) {
         Err(failure) if failure.raw_os_error() == held_elsewhere => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "another command is writing this folder: run this one again once it ends",
+            "another command is still writing this folder: run this one again once it ends",
         )),
         locked => locked.map(|()| file),
     }
 }
+
+/// How long a command waits for the write of another one to its folder, which
+/// lasts minutes when the folder is very large.
+const WRITER_WAIT: Duration = Duration::from_secs(600);
 
 /// Waits for the end of the write that another process makes to the folder of
 /// `target`; answers whether there was one. The caller holds no session of the
 /// Store: that write needs it alone to end.
 pub fn await_writer(target: &CheckoutTarget<'_>) -> io::Result<bool> {
     let store = BoundStore::pin(target)?;
-    match lock_checkout(&store.metadata, target.worktree_id) {
-        Err(failure) if failure.kind() == io::ErrorKind::WouldBlock => {
-            let _span = crate::perf::span("materialize.await_writer");
-            let name = checkout_lock_name(target.worktree_id);
-            let file = store.metadata.open_file(name.as_ref())?;
-            fs2::FileExt::lock_exclusive(file.file())?;
-            Ok(true)
+    let started = Instant::now();
+    let mut waited = false;
+    loop {
+        match lock_checkout(&store.metadata, target.worktree_id) {
+            Err(failure)
+                if failure.kind() == io::ErrorKind::WouldBlock
+                    && started.elapsed() < WRITER_WAIT =>
+            {
+                waited = true;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            lock => return lock.map(|_| waited),
         }
-        lock => lock.map(|_| false),
     }
 }

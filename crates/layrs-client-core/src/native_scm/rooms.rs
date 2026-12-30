@@ -73,6 +73,11 @@ impl RoomRecord {
         self.source_layer_id.as_ref() == Some(&parent.layer_id)
     }
 
+    /// Whether it merges into `other`: made from it, or merged there last.
+    pub fn goes_to(&self, other: &RoomRecord) -> bool {
+        self.is_from(other) || self.merged_layer_id.as_ref() == Some(&other.layer_id)
+    }
+
     /// Its Step last merged, if that was into `layer`.
     pub fn merged_into(&self, layer: &LayerId) -> Option<&StepId> {
         let there = self.merged_layer_id.as_ref() == Some(layer);

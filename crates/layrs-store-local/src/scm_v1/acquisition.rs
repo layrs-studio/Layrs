@@ -1,18 +1,20 @@
 //! Bounded Store acquisition only. No prepared batch is retried by this module.
-use super::{NativeStoreError, NativeStoreOpen};
+use super::{NativeStoreError, NativeStoreExclusive, NativeStoreOpen};
 use std::{
     fmt, io,
     path::Path,
     time::{Duration, Instant},
 };
 
+/// How long a command waits for the others.
 pub(super) const ORDINARY_WAIT: Duration = Duration::from_secs(60);
+/// A maintenance pass gives way sooner: another one comes.
 pub(super) const SHORT_WAIT: Duration = Duration::from_secs(5);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(2);
 
-/// `ORDINARY_WAIT`, a repository's budget to take the Store. Debug builds
-/// can shorten it (`LAYRS_TEST_ACQUISITION_MS`): a test of a write refused
-/// while another session holds the Store need not wait a minute.
+/// `ORDINARY_WAIT`, a command's budget to take the Store. Debug builds can
+/// shorten it (`LAYRS_TEST_ACQUISITION_MS`): a test of a write refused while
+/// another session holds the Store need not wait a minute.
 pub(super) fn ordinary_wait() -> Duration {
     #[cfg(debug_assertions)]
     {
@@ -37,18 +39,14 @@ const MAX_BACKOFF: Duration = Duration::from_millis(50);
 pub fn open_for_read_with_retry(
     root: impl AsRef<Path>,
 ) -> Result<NativeStoreOpen, NativeStoreError> {
-    acquire("ordinary Store read", ORDINARY_WAIT, || {
-        super::open(root.as_ref())
-    })
+    acquire("Store read", ordinary_wait(), || super::open(root.as_ref()))
 }
 
-/// Registration already holds the namespace gate, so its read must retain the
-/// fixed short acquisition budget. Expected bindings remain the caller's check.
-pub fn open_for_registration_with_retry(
-    root: impl AsRef<Path>,
-) -> Result<NativeStoreOpen, NativeStoreError> {
-    acquire("registration Store read", SHORT_WAIT, || {
-        super::open(root.as_ref())
+pub(super) fn open_exclusive_with_retry(
+    root: &Path,
+) -> Result<NativeStoreExclusive, NativeStoreError> {
+    acquire("Store write", ordinary_wait(), || {
+        super::open_exclusive(root)
     })
 }
 
@@ -65,10 +63,11 @@ impl fmt::Display for AcquisitionTimeout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Store acquisition timed out at {}; budget={}ms, elapsed={}ms, attempts={}: {}",
+            "other commands have kept the project busy for {} seconds: run this one again \
+             ({}, budget={}ms, attempts={}: {})",
+            self.elapsed.as_secs(),
             self.stage,
             self.budget.as_millis(),
-            self.elapsed.as_millis(),
             self.attempts,
             self.contention
         )

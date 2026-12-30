@@ -276,11 +276,15 @@ fn a_command_waits_for_the_write_that_another_makes_to_its_folder() {
         ("step", |w, _| {
             assert!(matches!(w.capture(), Ok(CapturePlan::Unchanged { .. })));
         }),
-        ("layer create", |w, _| drop(w.create_layer("side").unwrap())),
-        ("restore", |w, first| {
-            drop(w.restore_step(first, None).unwrap())
+        ("layer create", |w, _| {
+            w.create_layer("side").unwrap();
         }),
-        ("layer use", |w, _| drop(w.switch_layer("side").unwrap())),
+        ("restore", |w, first| {
+            w.restore_step(first, None).unwrap();
+        }),
+        ("layer use", |w, _| {
+            w.switch_layer("side").unwrap();
+        }),
     ];
     for (name, command) in commands {
         fs::write(root.join("file"), name).unwrap();

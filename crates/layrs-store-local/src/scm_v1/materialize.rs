@@ -7,10 +7,7 @@
 //! - `direct`: a fast-forward replaces files as git does, without a journal;
 //! - `replace`: any other write moves the originals into a durable backup, and
 //!   keeps a journal from which `recover` puts them back.
-use super::repository::{
-    self, BatchSession, JournalPermit, open_exclusive_retry as open_exclusive,
-    open_read_retry as open,
-};
+use super::repository::{self, BatchSession, JournalPermit};
 use super::{
     checkout::{CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader},
     layout::REPAIR_BACKUPS_DIR_NAME as BACKUPS,
@@ -27,6 +24,7 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 
 mod attempt;

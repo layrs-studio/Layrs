@@ -117,7 +117,7 @@ pub fn retire_worktree(
     metadata_identity: &str,
     id: &WorktreeId,
 ) -> io::Result<()> {
-    let store = super::repository::open_exclusive_retry(store_root)
+    let store = super::acquisition::open_exclusive_with_retry(store_root)
         .map_err(io::Error::other)?
         .with_identities(store_identity, metadata_identity)?;
     let metadata = store.layout().metadata_dir().to_path_buf();
@@ -142,7 +142,7 @@ pub fn write_locator_bound_metadata(
     faults: &dyn LocatorPublicationFaults,
 ) -> io::Result<()> {
     let worktree = &creation.worktree;
-    let capability = super::repository::open_read_retry(store_root)
+    let capability = super::open_for_read_with_retry(store_root)
         .map_err(io::Error::other)?
         .with_identities(store_identity, metadata_identity)?;
     if capability.store_id() != worktree.store_id() {

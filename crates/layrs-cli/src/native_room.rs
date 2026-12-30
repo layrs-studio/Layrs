@@ -188,8 +188,11 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             let project = &project.as_ref().unwrap_or(&here.folder).workspace;
             project.release_session();
             let _lock = project.lock_room(&room.name).map_err(error)?;
+            // No Room is made from it meanwhile either, and none merges into it.
+            let is_met = here.rooms.iter().any(|other| other.goes_to(&room));
+            let turn = is_met.then(|| project.lock_merges());
+            let _turn = turn.transpose().map_err(error)?;
             let room = project.room(&room.name).map_err(error)?;
-            // No Room is made from it meanwhile either.
             let rooms = project.rooms().map_err(error)?;
             let above = room.source_layer_id.clone();
             let above = above.map(|layer| (here.layer_label(&layer), layer));
@@ -698,16 +701,8 @@ fn let_go(
     forget_worktree_caches(project, room);
     let (mut human, mut moved) = (String::new(), Vec::new());
     let is_dropped = |layer: &Option<LayerId>| layer.as_ref() == Some(&room.layer_id);
-    let others = family
-        .rooms
-        .iter()
-        .filter(|other| is_dropped(&other.source_layer_id) || is_dropped(&other.merged_layer_id));
-    let others: Vec<_> = others.collect();
-    // No merge replaces their records meanwhile.
-    let turn = (!others.is_empty()).then(|| project.lock_merges());
-    let _turn = turn.transpose().map_err(error)?;
     let above_layer = family.above.as_ref().map(|(_, layer)| layer.clone());
-    for other in others {
+    for other in family.rooms.iter().filter(|other| other.goes_to(room)) {
         let mut other = match project.room(&other.name) {
             Ok(other) => other,
             // Dropped meanwhile.

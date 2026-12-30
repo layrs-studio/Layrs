@@ -20,9 +20,8 @@ pub(super) fn budget_for_test(stage: &'static str, budget: Duration) -> Duration
     })
 }
 
-fn assert_caller_policy<T, E: std::fmt::Display>(
+fn assert_waits_a_minute<T, E: std::fmt::Display>(
     stage: &'static str,
-    seconds: u64,
     call: impl FnOnce() -> std::result::Result<T, E>,
 ) {
     struct Reset;
@@ -42,16 +41,16 @@ fn assert_caller_policy<T, E: std::fmt::Display>(
     POLICY_PROBE.with(|probe| {
         assert_eq!(
             probe.borrow().as_ref().unwrap(),
-            &[(stage, Duration::from_secs(seconds))],
+            &[(stage, Duration::from_secs(60))],
         )
     });
-    assert!(error.contains("Store acquisition timed out"), "{error}");
+    assert!(error.contains("kept the project busy"), "{error}");
     assert!(error.contains("incompatible process-local lock"), "{error}");
 }
 
 #[test]
-fn public_read_and_repository_callers_keep_ordinary_and_short_policies_distinct() {
-    use super::super::{NativeScmRepository, repository::JournalPermit};
+fn every_command_waits_a_minute_for_the_store() {
+    use super::super::NativeScmRepository;
     use layrs_store::scm::{CanonicalObject, ScmRepository, TransactionId, WriteBatch};
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -75,50 +74,19 @@ fn public_read_and_repository_callers_keep_ordinary_and_short_policies_distinct(
         vec![],
     )
     .unwrap();
-    assert_caller_policy("ordinary Store read", 60, || {
-        open_for_read_with_retry(&root)
-    });
-    assert_caller_policy("registration Store read", 5, || {
-        open_for_registration_with_retry(&root)
-    });
-    assert_caller_policy("repository acceptance", 60, || {
+    assert_waits_a_minute("Store read", || open_for_read_with_retry(&root));
+    assert_waits_a_minute("Store write", || open_exclusive_with_retry(&root));
+    assert_waits_a_minute("Store write", || {
         NativeScmRepository::new(&root).apply_batch(&batch)
     });
     let guard_calls = Cell::new(0);
-    assert_caller_policy("repository acceptance", 5, || {
+    assert_waits_a_minute("Store write", || {
         NativeScmRepository::new(&root).apply_batch_guarded(&batch, || {
             guard_calls.set(guard_calls.get() + 1);
             Ok(())
         })
     });
     assert_eq!(guard_calls.get(), 0);
-    assert_caller_policy("repository acceptance", 5, || {
-        let lease = crate::scm_v1::RecoveryLease {
-            recovery_id: crate::scm_v1::RecoveryId::parse("recovery:probe").unwrap(),
-            owner: "owner:probe".into(),
-            generation: 1,
-            expires_at_ms: 1,
-        };
-        let permit = JournalPermit {
-            lease: &lease,
-            batch: batch.request_digest(),
-            clock: &|| unreachable!("the Store is never taken"),
-        };
-        NativeScmRepository::new(&root).apply_journaled_batch(&permit, None, &batch, &[], |_| {
-            unreachable!("no external chunks")
-        })
-    });
-    assert_caller_policy("repository acceptance", 5, || {
-        NativeScmRepository::new(&root)
-            .with_short_acquisition()
-            .apply_batch(&batch)
-    });
-    assert_caller_policy("short repository read", 5, || {
-        super::super::repository::open_read_retry(&root)
-    });
-    assert_caller_policy("short repository write", 5, || {
-        super::super::repository::open_exclusive_retry(&root)
-    });
     drop(held);
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     std::fs::remove_dir_all(root).unwrap();
@@ -173,7 +141,6 @@ fn timeout_preserves_stage_budget_elapsed_attempts_and_exact_contention() {
         for field in [
             "bounded test acceptance",
             "budget=35ms",
-            "elapsed=",
             "attempts=",
             "layrs.lock",
         ] {

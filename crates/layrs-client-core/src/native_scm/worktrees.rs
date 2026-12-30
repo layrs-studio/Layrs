@@ -308,7 +308,7 @@ impl NativeWorkspace {
             ));
         }
         let gate = lease.registration_gate()?;
-        let store = client.open_store_for_registration()?;
+        let store = client.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let source = reader
             .get_worktree(&intent.source_worktree_id)?
