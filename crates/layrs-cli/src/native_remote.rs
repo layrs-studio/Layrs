@@ -238,9 +238,12 @@ fn execute(prepared: PreparedRequest) -> Result<Rendered, CliError> {
 /// What to say when the server did not apply a mutation.
 fn refusal(action: &Action) -> Option<&'static str> {
     match action {
-        Action::Publish { .. } | Action::PublishCandidates => Some(
+        Action::Publish { integrate: false } => Some(
             "Remote publication was refused. Receive first, or keep both sides with `--integrate`; then check permissions and gates.",
         ),
+        Action::Publish { .. } | Action::PublishCandidates => {
+            Some("Remote publication was refused. Receive first; then check permissions and gates.")
+        }
         Action::ApplyChoose { .. } => Some(
             "Remote choose was refused. Check permissions and gates; recreate the preview if the remote View changed.",
         ),

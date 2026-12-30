@@ -109,7 +109,7 @@ pub fn resolve_conflicts(
     let root = resolution.tree(parent_step.root_tree_id(), "", 0)?;
     if resolution.applied.len() != choices.len() {
         return Err(invalid(
-            "choice names a conflict not reached by this resolution",
+            "the Layer has no such conflict: it may be resolved already",
         ));
     }
     let step = Step::new(vec![parent.clone()], root).map_err(invalid)?;

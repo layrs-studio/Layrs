@@ -567,7 +567,9 @@ fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
         &["room", "merge", "agent", "--into", "side"],
         true,
     );
+    let odd = "l'accueil";
     assert_eq!(side["merged"], true, "{side}");
+    run(&project, &["layer", "create", odd], true);
     run(
         &project,
         &["room", "merge", "agent", "--into", "missing"],
@@ -580,7 +582,12 @@ fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
     );
     assert_eq!(main["merged"], true, "{main}");
     assert_eq!(fs::read(project.join("new.txt")).unwrap(), b"new\n");
-    for target in ["main", "side"] {
+    let named = run(&project, &["room", "merge", "agent", "--into", odd], true);
+    assert_eq!(
+        (&named["merged"], &named["target"]),
+        (&true.into(), &odd.into())
+    );
+    for target in ["main", "side", odd] {
         let again = run(
             &project,
             &["room", "merge", "agent", "--into", target],

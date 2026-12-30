@@ -722,6 +722,10 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
         }
         CliCommand::Layers => rows(data, "layers", &["name", "layerId"]),
         CliCommand::LayerCreate { name } => format!("Layer {name} created."),
+        CliCommand::MarkerCreate { name } => {
+            let id = data["marker"]["markerId"].as_str().unwrap_or("");
+            format!("Marker {name} created: {id}")
+        }
         CliCommand::Markers => rows(data, "markers", &["name", "markerId", "targetStepId"]),
         CliCommand::Releases => rows(data, "releases", &["version", "targetStepId"]),
         CliCommand::Timeline { .. } => rows(data, "operations", &["summary", "operationId"]),
@@ -758,13 +762,10 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
                 output
             }
         }
-        _ => format!(
-            "Done. {}",
-            data.get("operationId")
-                .or_else(|| data.get("stepId"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-        ),
+        _ => match data["operationId"].as_str().or(data["stepId"].as_str()) {
+            Some(id) => format!("Done. {id}"),
+            None => "Done.".into(),
+        },
     }
 }
 /// A line for each of `data[key]`, with its `columns`.

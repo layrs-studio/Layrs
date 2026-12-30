@@ -666,7 +666,8 @@ fn merge(
         .map_err(error)?;
     let merge = RoomMerge {
         project,
-        target: project_state.layer_label(&target_id).to_owned(),
+        target: project_state.layer_name(&target_id).to_owned(),
+        label: quoted(project_state.layer_label(&target_id)),
         target_id,
         head,
         captured: capture,
@@ -692,6 +693,8 @@ struct RoomMerge<'a> {
     project: &'a NativeWorkspace,
     target: String,
     target_id: LayerId,
+    /// `target` as a command to copy takes it.
+    label: String,
     head: StepId,
     /// `head` holds the Room's files as they are now.
     captured: bool,
@@ -789,12 +792,12 @@ impl RoomMerge<'_> {
     /// captured: its working changes are carried, unrecorded; acceptance writes
     /// only the paths the result changes, each proven to hold its base content.
     fn weave(&self, room: &mut RoomRecord, preview: bool) -> Result<Rendered, CliError> {
-        let (project, head) = (self.project, self.head.as_str());
+        let (project, head, target) = (self.project, self.head.as_str(), self.target_id.as_str());
         let (plan, accepted) = if preview {
-            let plan = project.prepare_named_weave_without_capture(head, &self.target);
+            let plan = project.prepare_named_weave_without_capture(head, target);
             (plan.map_err(error)?, None)
         } else {
-            let merged = project.merge_named_without_capture(head, &self.target);
+            let merged = project.merge_named_without_capture(head, target);
             merged.map_err(error)?
         };
         let Some(accepted) = accepted else {
@@ -817,12 +820,11 @@ impl RoomMerge<'_> {
         preview: bool,
         conflicts: &[Value],
     ) -> Result<Rendered, CliError> {
-        let (name, target) = (&room.name, &self.target);
+        let (name, target, label) = (&room.name, &self.target, &self.label);
         // The folder is not captured: say so when it has working changes.
         let dirty = preview
             .then(|| self.project.is_dirty().map_err(error))
             .transpose()?;
-        let target_conflicts = || self.project.layer_conflicts(&self.target_id);
         let human = if conflicts.is_empty() {
             let files = match dirty {
                 Some(true) => {
@@ -831,17 +833,20 @@ impl RoomMerge<'_> {
                 _ => "",
             };
             format!("Room {name} merges cleanly into {target}{files}")
-        } else if target_conflicts().map_err(error)?.is_empty() {
+        } else if self
+            .project
+            .layer_conflicts(&self.target_id)
+            .map_err(error)?
+            .is_empty()
+        {
             format!(
-                "Room {name} conflicts with {target} on {} path(s); nothing was merged. In the project folder, `layrs weave {} --target {}` records the conflict to resolve.",
+                "Room {name} conflicts with {target} on {} path(s); nothing was merged. In the project folder, `layrs weave {} --target {label}` records the conflict to resolve.",
                 conflicts.len(),
                 self.head,
-                quoted(target),
             )
         } else {
             format!(
-                "{target} has conflicts to resolve first: see `layrs weave conflicts --layer {}`; nothing was merged",
-                quoted(target),
+                "{target} has conflicts to resolve first: see `layrs weave conflicts --layer {label}`; nothing was merged"
             )
         };
         let data = json!({ "merged": false, "conflicts": conflicts, "projectDirty": dirty });
@@ -1004,7 +1009,7 @@ fn keep_on_layer(
     } else {
         ""
     };
-    Ok(format!("{on} Layer {}{files}", state.layer_label(&layer)))
+    Ok(format!("{on} Layer {}{files}", state.layer_name(&layer)))
 }
 
 /// A drop that stopped part way left the folder gone from its path. Finishes it

@@ -76,7 +76,7 @@ async function everydayProject(run, name) {
   await save(original, "ours.txt");
   await mkdir(path.join(original, "empty"));
   const { received } = await run(["receive"], { space: path.join(original, "empty") });
-  ensure(received.divergent && received.divergentLayers.join() === "main", "A receive hid that both sides moved");
+  ensure(received.divergent && received.divergentLayers.map(layer => layer.label).join() === "main", "A receive hid that both sides moved");
   ensure((await publish(original, 1, "--integrate")).length === 2, "An integration after a receive lost a head");
   await run(["weave", theirs, "--target", "main"], { space: original, local: true });
   ensure((await publish(original, 1)).length === 1, "A merge did not join the two heads");

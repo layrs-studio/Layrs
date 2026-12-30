@@ -16,12 +16,11 @@ pub fn error_json(message: &str) -> String {
 
 /// How to join the heads of `layers`, those that have several.
 pub(crate) fn divergent(layers: &Value) -> Option<String> {
-    let names = layers.as_array().into_iter().flatten();
-    let joins = names.filter_map(Value::as_str).map(|name| {
-        let quoted = quoted(name);
-        format!(
-            "Layer {name} has several heads: `layrs weave {quoted} --target {quoted}` joins them"
-        )
+    let layers = layers.as_array().into_iter().flatten();
+    let joins = layers.map(|layer| {
+        let name = layer["name"].as_str().unwrap_or("");
+        let label = quoted(layer["label"].as_str().unwrap_or(""));
+        format!("Layer {name} has several heads: `layrs weave {label} --target {label}` joins them")
     });
     let joins: Vec<_> = joins.collect();
     (!joins.is_empty()).then(|| joins.join("\n"))

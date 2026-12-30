@@ -47,6 +47,13 @@ pub struct WorkspaceState {
     pub layers: Vec<Layer>,
 }
 
+/// A Layer as `layer_name` and `layer_label` name it.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct NamedLayer<'s> {
+    pub name: &'s str,
+    pub label: &'s str,
+}
+
 impl WorkspaceState {
     /// Whether the folder waits for conflicts to be resolved.
     pub fn conflicted(&self) -> bool {
@@ -54,31 +61,35 @@ impl WorkspaceState {
         own.is_some_and(|own| own.status() == WorktreeStatus::Conflicted)
     }
 
+    /// What names `layer` in a sentence.
+    pub fn layer_name<'s>(&'s self, layer: &'s LayerId) -> &'s str {
+        let mut layers = self.layers.iter();
+        let found = layers.find(|other| other.id() == layer);
+        found.map_or(layer.as_str(), Layer::name)
+    }
+
     /// What names `layer` in a command to copy: its name, or its ID when
     /// another Layer has the same name or a shell may read it otherwise.
     pub fn layer_label<'s>(&'s self, layer: &'s LayerId) -> &'s str {
-        let mut layers = self.layers.iter();
-        let name = layers.find(|other| other.id() == layer).map(Layer::name);
-        let same = self
-            .layers
-            .iter()
-            .filter(|other| Some(other.name()) == name);
-        let plain = |name: &&str| {
-            name.starts_with(char::is_alphanumeric)
-                && name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || " /_.-".contains(c))
-        };
-        name.filter(|name| same.count() == 1 && plain(name))
-            .unwrap_or(layer.as_str())
+        let name = self.layer_name(layer);
+        let plain = |c: char| c.is_alphanumeric() || " /_.-".contains(c);
+        let same = self.layers.iter().filter(|other| other.name() == name);
+        if name.starts_with(char::is_alphanumeric) && name.chars().all(plain) && same.count() == 1 {
+            name
+        } else {
+            layer.as_str()
+        }
     }
 
-    /// The Layers with several heads, which a Weave joins, as commands name them.
-    pub fn divergent_layers(&self) -> Vec<&str> {
+    /// The Layers with several heads, which a Weave joins.
+    pub fn divergent_layers(&self) -> Vec<NamedLayer<'_>> {
         let heads = self.view.layer_heads().iter();
         let divergent = heads.filter(|heads| heads.step_ids().len() > 1);
         divergent
-            .map(|heads| self.layer_label(heads.layer_id()))
+            .map(|heads| NamedLayer {
+                name: self.layer_name(heads.layer_id()),
+                label: self.layer_label(heads.layer_id()),
+            })
             .collect()
     }
 }
