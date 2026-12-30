@@ -3,15 +3,16 @@
 use crate::{
     args::{Cli, RoomCommand, RoomLocationAction},
     error::{CliError, error},
-    folders::{Folder, Here, room_at},
+    folders::{Folder, Here, in_room, room_at},
     input::absolute,
     render::Rendered,
 };
 use layrs_client_core::native_scm::{
-    NativeClientError, NativeWorkspace, RoomKind, RoomRecord, RoomsLocationSource, WorkspaceState,
-    room_layer_name, set_user_rooms_location, user_rooms_location, user_rooms_location_file,
+    CapturePlan, NativeClientError, NativeWorkspace, RoomKind, RoomRecord, RoomsLocationSource,
+    WorkspaceState, room_layer_name, room_on, set_user_rooms_location, user_rooms_location,
+    user_rooms_location_file,
 };
-use layrs_core::scm::{LayerHeadSet, LayerId, StepId, WorktreeId};
+use layrs_core::scm::{LayerId, StepId, WorktreeId};
 #[cfg(unix)]
 use layrs_store_local::empty_folder;
 use serde_json::{Value, json};
@@ -175,20 +176,24 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             // lock: a concurrent drop has finished or not started.
             let room = selected(&here, name.as_ref())?;
             let project = here.project()?;
-            let project = project.map_or(here.folder.workspace, |folder| folder.workspace);
+            let project = &project.as_ref().unwrap_or(&here.folder).workspace;
             project.release_session();
             let _lock = project.lock_room(&room.name).map_err(error)?;
             let room = project.room(&room.name).map_err(error)?;
             // No Room is made from it meanwhile either.
             let rooms = project.rooms().map_err(error)?;
-            drop_room(cli, &project, &rooms, room, *force, *full, *discard_ignored)
+            let above = room.source_layer_id.clone();
+            let above = above.map(|layer| (here.layer_label(&layer), layer));
+            let family = Family { rooms, above };
+            drop_room(cli, project, &family, room, *force, *full, *discard_ignored)
         }
     }
 }
 
 fn list(rooms: &[RoomRecord]) -> Rendered {
     let listed = rooms.iter().map(|room| {
-        let (gone, parent) = (room.is_gone(), room.parent(rooms));
+        let (gone, parent) = (room.is_gone(), room.source_layer_id.as_ref());
+        let parent = parent.and_then(|parent| room_on(rooms, parent));
         let parent = parent.map(|parent| parent.name.as_str());
         let of = parent.map_or_else(String::new, |parent| format!("  (from {parent})"));
         let line = format!(
@@ -274,8 +279,12 @@ fn new(
     let base_step_id = own_base_step(&workspace.state().map_err(error)?)?;
     let virtual_room = !physical && cfg!(windows);
     let (kind, worktree_id, ticket) = if virtual_room {
-        let data =
-            crate::native_vfs::create_room_host(cli, &path, layer.id().as_str(), &base_step_id)?;
+        let data = crate::native_vfs::create_room_host(
+            cli,
+            &path,
+            layer.id().as_str(),
+            base_step_id.as_str(),
+        )?;
         (
             RoomKind::Virtual,
             data["ticket"]["worktreeId"].as_str().map(str::to_owned),
@@ -284,9 +293,8 @@ fn new(
     } else {
         // Physical Rooms keep a change index (ADR 0025): the files written
         // here are recognised by later captures without being reopened.
-        let step = StepId::parse(base_step_id.clone()).map_err(error)?;
         let created = workspace
-            .create_room_worktree(&path, layer.id(), &step)
+            .create_room_worktree(&path, layer.id(), &base_step_id)
             .map_err(error)?;
         (
             RoomKind::Physical,
@@ -298,14 +306,15 @@ fn new(
         name: name.to_owned(),
         kind,
         path: path_text.clone(),
-        layer_id: layer.id().as_str().to_owned(),
+        layer_id: layer.id().clone(),
         layer_name: layer_name.clone(),
-        source_layer_id: here.layer().map(|layer| layer.to_string()),
+        source_layer_id: here.layer(),
         base_step_id,
         worktree_id,
         ticket,
         created_at: unix_millis(),
         merged_step_id: None,
+        merged_layer_id: None,
     };
     workspace.record_room(&record).map_err(error)?;
     let from = parent.map_or_else(String::new, |parent| format!(", from Room {parent}"));
@@ -340,16 +349,14 @@ fn free_layer_name(here: &Here, name: &str) -> Result<String, CliError> {
         .ok_or_else(|| CliError::usage("no free Layer name for this Room"))
 }
 
-fn own_base_step(state: &WorkspaceState) -> Result<String, CliError> {
-    state
-        .view
-        .worktree(state.worktree.id())
-        .and_then(|own| own.base_step_id())
-        .map(|step| step.as_str().to_owned())
+fn own_base_step(state: &WorkspaceState) -> Result<StepId, CliError> {
+    let own = state.own_worktree();
+    own.and_then(|own| own.base_step_id())
+        .cloned()
         .ok_or_else(|| CliError::runtime("folder has no base Step"))
 }
 
-pub(crate) fn worktree_of(room: &RoomRecord) -> Result<WorktreeId, CliError> {
+fn worktree_of(room: &RoomRecord) -> Result<WorktreeId, CliError> {
     let id = room.worktree_id.clone();
     let id = id.ok_or_else(|| CliError::runtime("the Room has no Worktree yet"))?;
     WorktreeId::parse(id).map_err(error)
@@ -358,6 +365,15 @@ pub(crate) fn worktree_of(room: &RoomRecord) -> Result<WorktreeId, CliError> {
 /// The Room's last Step, as the Store recorded it.
 fn last_step(project: &NativeWorkspace, room: &RoomRecord) -> Result<StepId, CliError> {
     project.last_step(&worktree_of(room)?).map_err(error)
+}
+
+/// The same, only if it stands for all of the Room's captured work.
+pub(crate) fn step_to_merge(
+    project: &NativeWorkspace,
+    room: &RoomRecord,
+) -> Result<StepId, CliError> {
+    let step = project.room_step(room, &worktree_of(room)?);
+    step.map_err(in_room(room))
 }
 
 /// Sends a command to a virtual Room's VFS host, starting the host first
@@ -473,7 +489,11 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
 }
 
 /// Captures the Room's current files as a Step of its Layer.
-fn step(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result<Value, CliError> {
+pub(crate) fn step(
+    cli: &Cli,
+    project: &NativeWorkspace,
+    room: &mut RoomRecord,
+) -> Result<Value, CliError> {
     match room.kind {
         #[cfg(windows)]
         RoomKind::Virtual => {
@@ -502,42 +522,29 @@ fn step(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result<V
         }
         RoomKind::Physical => {
             let _ = cli;
-            let (room_workspace, session, state) = project.open_room(room).map_err(error)?;
-            let plan = room_workspace.capture_in(session, state).map_err(error)?;
-            let (changed, step_id) = match &plan {
-                layrs_client_core::native_scm::CapturePlan::Unchanged { step_id } => {
-                    (false, step_id.as_str().to_owned())
-                }
-                layrs_client_core::native_scm::CapturePlan::Change(change) => {
-                    (true, change.step_id().as_str().to_owned())
-                }
+            let (room_workspace, session, state) =
+                project.open_room(room).map_err(in_room(room))?;
+            let plan = room_workspace.capture_in(session, state);
+            let plan = plan.map_err(in_room(room))?;
+            let (changed, step) = match &plan {
+                CapturePlan::Unchanged { step_id } => (false, step_id),
+                CapturePlan::Change(change) => (true, change.step_id()),
             };
-            Ok(json!({ "changed": changed, "stepId": step_id }))
+            Ok(json!({ "changed": changed, "stepId": step }))
         }
     }
-}
-
-/// Captures the Room's files, and answers the Step that holds them.
-pub(crate) fn captured_step(
-    cli: &Cli,
-    project: &NativeWorkspace,
-    room: &mut RoomRecord,
-) -> Result<StepId, CliError> {
-    let captured = step(cli, project, room)?;
-    let step = captured["stepId"].as_str();
-    StepId::parse(step.unwrap_or_default()).map_err(error)
 }
 
 fn drop_room(
     cli: &Cli,
     project: &NativeWorkspace,
-    rooms: &[RoomRecord],
+    family: &Family,
     mut room: RoomRecord,
     force: bool,
     full: bool,
     discard_ignored: bool,
 ) -> Result<Rendered, CliError> {
-    if let Some(finished) = finish_interrupted_drop(project, rooms, &room, discard_ignored)? {
+    if let Some(finished) = finish_interrupted_drop(project, family, &room, discard_ignored)? {
         return Ok(finished);
     }
     // Whatever the folder holds is captured first: dropping never loses work
@@ -553,12 +560,14 @@ fn drop_room(
         capture_before_drop(cli, project, &mut room, full)?
     };
     drop(span);
-    let settled = head.as_str() == room.base_step_id
-        || project
-            .is_kept_without(&room, rooms, &head)
-            .map_err(error)?;
+    let above_keeps_it = family.above_keeps(project, &head).map_err(error)?;
+    // So does the Layer it was last merged into, whichever that is.
+    let settled = match &room.merged_layer_id {
+        Some(layer) if !above_keeps_it => project.keeps(layer, &head).map_err(error)?,
+        _ => above_keeps_it,
+    };
     if !force {
-        refuse_to_leave(project, rooms, &room, &head, settled)?;
+        refuse_to_leave(project, family, &room, &head, settled)?;
     }
     // The whole folder goes, but its capture skips what `.layrsignore` (or
     // `.git`) keeps out: such files would be lost, `--force` included,
@@ -567,7 +576,7 @@ fn drop_room(
     if !discard_ignored {
         refuse_ignored(&room, &outside, &room.path)?;
     }
-    let kept = if settled {
+    let kept = if above_keeps_it {
         "nothing was left to merge".into()
     } else {
         keep_on_layer(project, &room, &head)?
@@ -583,7 +592,7 @@ fn drop_room(
         }
     };
     let _span = layrs_store_local::perf::span("room.drop.retire");
-    let children = let_go(project, rooms, &room, &head).map_err(|e| {
+    let children = let_go(project, family, &room, &head).map_err(|e| {
         error(format!(
             "Room {} was dropped but its record stays ({e}): run `layrs room drop {}` again to finish",
             room.name, room.name
@@ -598,25 +607,49 @@ fn drop_room(
     })
 }
 
+/// The Rooms around one to drop.
+struct Family {
+    rooms: Vec<RoomRecord>,
+    /// The name and the Layer of its parent, where its work goes, and that of the
+    /// Rooms made from it once it is dropped.
+    above: Option<(String, LayerId)>,
+}
+
+impl Family {
+    /// The Rooms made from `room`.
+    fn children<'r>(&'r self, room: &'r RoomRecord) -> impl Iterator<Item = &'r RoomRecord> {
+        self.rooms.iter().filter(|child| child.is_from(room))
+    }
+
+    fn above_keeps(
+        &self,
+        project: &NativeWorkspace,
+        step: &StepId,
+    ) -> Result<bool, NativeClientError> {
+        let keeps = |(_, layer): &(_, LayerId)| project.keeps(layer, step);
+        self.above.as_ref().map_or(Ok(false), keeps)
+    }
+}
+
 /// Refuses to drop a Room with work to merge, or with Rooms made from it.
 fn refuse_to_leave(
     project: &NativeWorkspace,
-    rooms: &[RoomRecord],
+    family: &Family,
     room: &RoomRecord,
     head: &StepId,
     settled: bool,
 ) -> Result<(), CliError> {
-    let names: Vec<_> = children(rooms, room).map(|child| &*child.name).collect();
+    let children = family.children(room);
+    let names: Vec<_> = children.map(|child| &*child.name).collect();
     if settled && names.is_empty() {
         return Ok(());
     }
     let (name, names) = (&room.name, names.join(", "));
-    let children = match (names.is_empty(), room.source_layer_id.as_deref()) {
+    let children = match (names.is_empty(), &family.above) {
         (true, _) => String::new(),
         (false, None) => format!(" The Rooms made from it ({names}) then have no parent."),
-        (false, Some(parent)) => {
-            let parent = layer_name(project, rooms, parent)?;
-            format!(" The Rooms made from it ({names}) then go to {parent}.")
+        (false, Some((name, _))) => {
+            format!(" The Rooms made from it ({names}) then go to {name}.")
         }
     };
     if settled {
@@ -624,132 +657,108 @@ fn refuse_to_leave(
             "Room {name} has Rooms made from it. Merge and drop them first, or drop it anyway with --force.{children}"
         )));
     }
-    let into = room.parent(rooms);
-    let into = into.map_or_else(String::new, |parent| {
-        format!(" --into {}", parent.layer_name)
-    });
-    let merge = format!("`layrs weave {}{into}`", room.layer_name);
-    let why = if room.merged_step_id.as_deref() == Some(head.as_str()) {
-        format!(
-            "was merged, but no Layer holds its work now (undone or squashed since). To merge it again, {merge}; else"
-        )
-    } else {
-        format!("has work not merged yet. Merge it with {merge}, or")
+    let into = family.above.as_ref().map_or("LAYER", |(above, _)| above);
+    let merge = format!("`layrs weave {} --into {into}`", room.layer_name);
+    let merged = room.merged_step_id.as_ref() == Some(head);
+    let why = match &room.merged_layer_id {
+        Some(layer) if merged => {
+            let state = project.state().map_err(error)?;
+            let into = room_on(&family.rooms, layer);
+            let into = into.map_or(state.layer_name(layer), |room| &room.layer_name);
+            format!(
+                "was merged into {into}, which does not hold its work now (undone or squashed since). To merge it again, {merge}; else"
+            )
+        }
+        _ => format!("has work not merged yet. Merge it with {merge}, or"),
     };
     Err(CliError::usage(format!(
         "Room {name} {why} drop it anyway with --force: its last Step, {head}, stays in the history.{children}"
     )))
 }
 
-/// The Rooms made from `room`.
-fn children<'r>(
-    rooms: &'r [RoomRecord],
-    room: &'r RoomRecord,
-) -> impl Iterator<Item = &'r RoomRecord> {
-    let from_it = |child: &&RoomRecord| child.source_layer_id.as_ref() == Some(&room.layer_id);
-    rooms.iter().filter(from_it)
-}
-
-fn layer_name(
-    project: &NativeWorkspace,
-    rooms: &[RoomRecord],
-    layer: &str,
-) -> Result<String, CliError> {
-    if let Some(room) = rooms.iter().find(|room| room.layer_id == layer) {
-        return Ok(room.layer_name.clone());
-    }
-    let layer = LayerId::parse(layer.to_owned()).map_err(error)?;
-    Ok(project
-        .state()
-        .map_err(error)?
-        .layer_name(&layer)
-        .to_owned())
-}
-
 /// Forgets a Room, dropped at `head` and out of its folder. The Rooms made from it
-/// go to the parent above; the answer names each, and the unmerged work of the
-/// dropped Room that it holds.
+/// go to the parent above; the answer names each, and the last Step that it shares
+/// with the dropped one if that parent does not have it. A merge into the dropped
+/// Room counts for that parent if it has the work, and else is to be made again.
 fn let_go(
     project: &NativeWorkspace,
-    rooms: &[RoomRecord],
+    family: &Family,
     room: &RoomRecord,
     head: &StepId,
 ) -> Result<Rendered, CliError> {
     forget_worktree_caches(project, room);
-    let mut answer = Rendered {
-        human: String::new(),
-        data: json!([]),
-    };
-    let mut moved = Vec::new();
-    if children(rooms, room).next().is_some() {
-        // No merge replaces their records meanwhile.
-        let _turn = project.lock_merges().map_err(error)?;
-        let above = room.source_layer_id.as_deref();
-        let above = above
-            .map(|layer| layer_name(project, rooms, layer))
-            .transpose()?;
-        let kept = steps_above(project, rooms, room)?;
-        let holds = |steps: &[StepId], step: &StepId| -> Result<bool, CliError> {
-            for held in steps {
-                if project.shared_steps(held, step).map_err(error)? == [step.clone()] {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+    let (mut human, mut moved) = (String::new(), Vec::new());
+    let is_dropped = |layer: &Option<LayerId>| layer.as_ref() == Some(&room.layer_id);
+    let others = family
+        .rooms
+        .iter()
+        .filter(|other| is_dropped(&other.source_layer_id) || is_dropped(&other.merged_layer_id));
+    let others: Vec<_> = others.collect();
+    // No merge replaces their records meanwhile.
+    let turn = (!others.is_empty()).then(|| project.lock_merges());
+    let _turn = turn.transpose().map_err(error)?;
+    let above_layer = family.above.as_ref().map(|(_, layer)| layer.clone());
+    for other in others {
+        let mut other = match project.room(&other.name) {
+            Ok(other) => other,
+            // Dropped meanwhile.
+            Err(NativeClientError::Missing(_)) => continue,
+            Err(e) => return Err(error(e)),
         };
-        for child in children(rooms, room) {
-            let mut child = match project.room(&child.name) {
-                Ok(child) => child,
-                // Dropped meanwhile.
-                Err(NativeClientError::Missing(_)) => continue,
-                Err(e) => return Err(error(e)),
-            };
-            child.source_layer_id = room.source_layer_id.clone();
-            let mut unmerged = None;
-            let shared = project.shared_steps(&last_step(project, &child)?, head);
-            for step in shared.map_err(error)? {
-                if !holds(&kept, &step)? {
-                    // The next merge finds it there, unless the Room began on
-                    // more of such work already.
-                    let base = StepId::parse(child.base_step_id.clone()).map_err(error)?;
-                    if holds(std::slice::from_ref(&step), &base)? {
-                        child.base_step_id = step.to_string();
-                    }
-                    unmerged = Some(step);
-                }
-            }
-            project.update_room(&child).map_err(error)?;
-            let name = &child.name;
-            answer.human += &match (&above, &unmerged) {
+        if is_dropped(&other.source_layer_id) {
+            let unmerged = move_up(project, family, &mut other, head)?;
+            let name = &other.name;
+            human += &match (&family.above, &unmerged) {
                 (None, _) => format!("\nRoom {name} has no parent now"),
-                (Some(above), None) => format!("\nRoom {name} now goes to {above}"),
-                (Some(above), Some(step)) => format!(
-                    "\nRoom {name} now goes to {above}, and holds work of Room {} that {above} does not have (up to Step {step}): merging it brings that work too",
+                (Some((above, _)), None) => format!("\nRoom {name} now goes to {above}"),
+                (Some((above, _)), Some(step)) => format!(
+                    "\nRoom {name} now goes to {above}, which does not have the work it shares with Room {} (up to Step {step}): merging it brings that work too",
                     room.name
                 ),
             };
             moved.push(json!({ "name": name, "unmergedStepId": unmerged }));
+            other.source_layer_id.clone_from(&above_layer);
         }
+        if is_dropped(&other.merged_layer_id) {
+            let kept = match &other.merged_step_id {
+                Some(step) => family.above_keeps(project, step).map_err(error)?,
+                None => false,
+            };
+            other.merged_layer_id = above_layer.clone().filter(|_| kept);
+            other.merged_step_id = other.merged_step_id.filter(|_| kept);
+        }
+        project.update_room(&other).map_err(error)?;
     }
-    answer.data = json!(moved);
     project.forget_room(room).map_err(error)?;
-    Ok(answer)
+    Ok(Rendered {
+        human,
+        data: json!(moved),
+    })
 }
 
-/// The Steps that the parent of `room` stands on.
-fn steps_above(
+/// Readies `child` for the parent above the Room dropped at `head`. Answers the
+/// last Step that it shares with that Room, if the parent does not have it.
+fn move_up(
     project: &NativeWorkspace,
-    rooms: &[RoomRecord],
-    room: &RoomRecord,
-) -> Result<Vec<StepId>, CliError> {
-    if let Some(parent) = room.parent(rooms) {
-        return Ok(vec![last_step(project, parent)?]);
+    family: &Family,
+    child: &mut RoomRecord,
+    head: &StepId,
+) -> Result<Option<StepId>, CliError> {
+    let (base, last) = (child.base_step_id.clone(), last_step(project, child)?);
+    let mut unmerged = None;
+    for step in project.shared_steps(&last, head).map_err(error)? {
+        if family.above_keeps(project, &step).map_err(error)? {
+            continue;
+        }
+        // The next merge says what the Room began on, that work included. Not
+        // the work that the Room itself brought there.
+        let began_before = project.is_held(&base, std::slice::from_ref(&step));
+        if child.merged_step_id.as_ref() != Some(&step) && began_before.map_err(error)? {
+            child.base_step_id = step.clone();
+        }
+        unmerged = Some(step);
     }
-    let state = project.state().map_err(error)?;
-    let mut layers = state.view.layer_heads().iter();
-    let parent =
-        layers.find(|heads| Some(heads.layer_id().as_str()) == room.source_layer_id.as_deref());
-    Ok(parent.map_or_else(Vec::new, |heads| heads.step_ids().to_vec()))
+    Ok(unmerged)
 }
 
 /// What is left of a Room without its folder.
@@ -768,38 +777,47 @@ fn step_without_folder(
     )))
 }
 
-/// Moves the Room's Layer in the project, which saw it only as the Room began,
-/// to `head`, the Room's last Step: with the folder gone, nothing else leads
-/// there. Answers where that Step is.
+/// Moves the Room's Layer in the project, which saw it only as the Room began, to
+/// the Room's last Step, `head`: with the folder gone, nothing else leads there.
+/// Answers where that Step is.
 fn keep_on_layer(
     project: &NativeWorkspace,
     room: &RoomRecord,
     head: &StepId,
 ) -> Result<String, CliError> {
-    let layer = LayerId::parse(room.layer_id.clone()).map_err(error)?;
-    let view = project.state().map_err(error)?.view;
-    let mut layers = view.layer_heads().iter();
-    let seen = layers.find(|heads| heads.layer_id() == &layer);
-    let moved = match seen.map(LayerHeadSet::step_ids) {
-        // The project went back to before it made the Room.
-        None => project.show_layer(&layer, head).map(|()| false),
-        Some(_) if project.is_held(head, Some(&layer)).map_err(error)? => Ok(false),
-        Some([seen]) => project.fast_forward_layer(&layer, seen, head),
-        Some(_) => Err(NativeClientError::NeedsIntegration),
+    let layer = &room.layer_id;
+    // Without its folder, a Room may have ended on another Layer, with an older
+    // version: its own then keeps the work done there.
+    let mut own = vec![];
+    if room.is_gone() {
+        own = (project.heads_seen_by(&worktree_of(room)?, layer)).map_err(error)?;
+    }
+    let last = match &own[..] {
+        [own] => own,
+        _ => head,
     };
-    let (on, updated) = match moved {
-        Ok(updated) => ("on", updated),
-        // The Room worked on another line than its own Layer.
-        Err(NativeClientError::NeedsIntegration) => ("not on", false),
-        Err(e) => return Err(error(e)),
+    let view = project.state().map_err(error)?.view;
+    let moved = match view.heads_of(layer) {
+        // The project went back to before it made the Room.
+        [] => project.show_layer(layer, last).map(|()| false),
+        seen if project.is_held(last, seen).map_err(error)? => Ok(false),
+        [seen] => project.fast_forward_layer(layer, seen, last),
+        _ => Err(NativeClientError::NeedsIntegration),
+    };
+    let updated = match moved {
+        // The project took that Layer along another line.
+        Err(NativeClientError::NeedsIntegration) => false,
+        moved => moved.map_err(error)?,
     };
     let state = project.state().map_err(error)?;
+    let held = project.is_held(head, state.view.heads_of(layer));
+    let on = if held.map_err(error)? { "on" } else { "not on" };
     let files = if updated {
         "; project files updated"
     } else {
         ""
     };
-    Ok(format!("{on} Layer {}{files}", state.layer_name(&layer)))
+    Ok(format!("{on} Layer {}{files}", state.layer_name(layer)))
 }
 
 /// A drop that stopped part way left the folder gone from its path. Finishes it
@@ -807,7 +825,7 @@ fn keep_on_layer(
 /// dropped as usual.
 fn finish_interrupted_drop(
     project: &NativeWorkspace,
-    rooms: &[RoomRecord],
+    family: &Family,
     room: &RoomRecord,
     discard_ignored: bool,
 ) -> Result<Option<Rendered>, CliError> {
@@ -841,7 +859,7 @@ fn finish_interrupted_drop(
         Some((aside, identity)) => purge_aside(aside, identity)?,
         None => None,
     };
-    let children = let_go(project, rooms, room, &head)?;
+    let children = let_go(project, family, room, &head)?;
     Ok(Some(Rendered {
         human: format!(
             "Room {} dropped (an interrupted drop finished); its last Step is {head}{}",
@@ -1358,7 +1376,7 @@ fn capture_before_drop(
         }
         RoomKind::Physical => {
             let _ = cli;
-            let (workspace, session, state) = project.open_room(room).map_err(error)?;
+            let (workspace, session, state) = project.open_room(room).map_err(in_room(room))?;
             let identity = state.worktree.filesystem_identity().to_owned();
             let reason = layrs_core::scm::CaptureReason::BeforeOperation;
             if full {
@@ -1367,10 +1385,10 @@ fn capture_before_drop(
             } else {
                 workspace.capture_before_deletion(reason, session, state)
             }
-            .map_err(error)?;
+            .map_err(in_room(room))?;
             // What the capture kept out is listed by the drop, once the
             // folder is set aside.
-            Ok((last_step(project, room)?, Some(identity), Vec::new()))
+            Ok((step_to_merge(project, room)?, Some(identity), Vec::new()))
         }
     }
 }

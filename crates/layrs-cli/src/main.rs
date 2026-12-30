@@ -1,6 +1,6 @@
-use layrs_cli::args::{Cli, CliCommand, parse_args, usage};
-use layrs_cli::error::{CliError, ExitCode};
-use layrs_cli::render::{self, Rendered};
+use layrs_cli::args::{CliCommand, parse_args, usage};
+use layrs_cli::error::ExitCode;
+use layrs_cli::render;
 use layrs_client_core::native_scm::{
     MAINTENANCE_COMMAND, run_detached_maintenance, start_due_maintenance,
 };
@@ -43,7 +43,7 @@ fn main() {
     }
     let json = cli.globals.json;
     let run_span = layrs_store_local::perf::span("cli.run");
-    let result = run(&cli);
+    let result = layrs_cli::native::run(&cli);
     drop(run_span);
     let code = match result {
         Ok(rendered) => {
@@ -101,18 +101,4 @@ fn exit_code(command: &CliCommand, data: &serde_json::Value) -> ExitCode {
     } else {
         ExitCode::Success
     }
-}
-
-fn run(cli: &Cli) -> Result<Rendered, CliError> {
-    if cli.command == CliCommand::Help {
-        return Ok(Rendered {
-            human: usage().to_string(),
-            data: serde_json::json!({ "usage": usage() }),
-        });
-    }
-    layrs_cli::native::try_run(cli).unwrap_or_else(|| {
-        Err(CliError::runtime(
-            "No Layrs project found here. Run `layrs init NAME` to create one.",
-        ))
-    })
 }

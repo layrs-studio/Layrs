@@ -231,7 +231,9 @@ impl NativeWorkspace {
                 NativeMergePlan::Merge(plan) => plan,
             };
             if !plan.plan().conflicts().is_empty() {
-                if !record_conflicts {
+                // Those that the target has already are resolved first.
+                let target_heads = plan.plan().target_heads();
+                if !record_conflicts || !self.conflicts_at(target_heads)?.is_empty() {
                     return Ok(NativeMerge::Conflicts(plan, None));
                 }
                 let own = own_worktree(plan.expected_state())?;
@@ -325,7 +327,7 @@ impl NativeWorkspace {
         self.conflicts_at(layer_heads(&self.state()?, layer)?)
     }
     /// The conflict documents that `steps` hold.
-    fn conflicts_at(&self, steps: &[StepId]) -> Result<Vec<serde_json::Value>> {
+    pub fn conflicts_at(&self, steps: &[StepId]) -> Result<Vec<serde_json::Value>> {
         let state = self.state()?;
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;

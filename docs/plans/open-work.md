@@ -61,6 +61,9 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Une commande refuse au lieu d'attendre quand une autre écrit le même dossier :
   un `room new` pendant qu'une fusion de plus de 64 fichiers s'écrit.
 - Rien ne se fusionne dans une Room virtuelle : seul son hôte écrit ses fichiers.
+- Une fusion vers une Layer dont le dossier a été supprimé à la main part de ce
+  que le projet en voit. Le travail capturé là-bas depuis reste à part :
+  `layrs weave LAYER --into LAYER`, dans le projet, l'y ramène.
 - Un clone partiel demande ses fichiers un par un.
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et

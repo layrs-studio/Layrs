@@ -55,10 +55,15 @@ pub struct NamedLayer<'s> {
 }
 
 impl WorkspaceState {
+    /// What the folder stands on.
+    pub fn own_worktree(&self) -> Option<&WorktreeViewState> {
+        self.view.worktree(self.worktree.id())
+    }
+
     /// Whether the folder waits for conflicts to be resolved.
     pub fn conflicted(&self) -> bool {
-        let own = self.view.worktree(self.worktree.id());
-        own.is_some_and(|own| own.status() == WorktreeStatus::Conflicted)
+        self.own_worktree()
+            .is_some_and(|own| own.status() == WorktreeStatus::Conflicted)
     }
 
     /// What names `layer` in a sentence.

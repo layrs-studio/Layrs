@@ -82,7 +82,9 @@ fn physical_room_new_step_merge_drop_and_recreate() {
     let read = || serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
     let recorded = read();
     let mut stale = recorded.clone();
-    stale.as_object_mut().unwrap().remove("mergedStepId");
+    for key in ["mergedStepId", "mergedLayerId"] {
+        stale.as_object_mut().unwrap().remove(key).unwrap();
+    }
     let lose = || fs::write(&record, serde_json::to_vec(&stale).unwrap()).unwrap();
     lose();
     run(&project, &["room", "merge", "agent-a", "--preview"], true);
@@ -118,7 +120,10 @@ fn physical_room_new_step_merge_drop_and_recreate() {
     run(&project, &["undo"], true);
     let refused = run(&project, &["room", "drop", "agent-a"], false);
     let message = refused["message"].as_str().unwrap();
-    assert!(message.contains("no Layer holds its work now"), "{message}");
+    assert!(
+        message.contains("merged into main, which does not hold"),
+        "{message}"
+    );
     let dropped = run(&project, &["room", "drop", "agent-a", "--force"], true);
     assert_eq!(dropped["unmergedKept"], true);
     let woven = ["weave", "room/agent-a-2", "--into", "main"];
@@ -548,30 +553,28 @@ fn room_commands_refuse_another_project_at_the_rooms_path() {
     assert_eq!(fs::read(moved.join("src/a.txt")).unwrap(), b"a\n");
 }
 
-/// A fast-forward needs the target's head as an ancestor: a Room switched
-/// to another Layer holds a Step of another line, and its merge is a Weave
+/// A fast-forward needs the target's head as an ancestor: a Room that went back
+/// from the Step it merged holds one of another line, and its merge is a Weave
 /// that keeps the target's own work.
 #[test]
 fn room_merge_weaves_a_step_that_does_not_descend_from_the_target() {
     let fixture = Fixture::new();
     let project = init(&fixture);
-    run(&project, &["layer", "create", "side"], true);
-    fs::write(project.join("keep.txt"), b"kept on main\n").unwrap();
-    run(&project, &["step"], true);
     let dir = fixture.room_dir("agent");
     let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
     let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
-    run(&room, &["layer", "use", "side"], true);
-    fs::write(room.join("agent.txt"), b"agent\n").unwrap();
-    run(&room, &["room", "step"], true);
+    fs::write(room.join("first.txt"), b"first\n").unwrap();
+    run(&room, &["step"], true);
+    let merged = run(&project, &["room", "merge", "agent"], true);
+    assert_eq!(merged["fastForward"], true, "{merged}");
+    run(&room, &["undo"], true);
+    fs::write(room.join("second.txt"), b"second\n").unwrap();
+    run(&room, &["step"], true);
     let merged = run(&project, &["room", "merge", "agent"], true);
     assert_eq!(merged["merged"], true, "{merged}");
     assert!(merged["fastForward"].is_null(), "{merged}");
-    assert_eq!(
-        fs::read(project.join("keep.txt")).unwrap(),
-        b"kept on main\n"
-    );
-    assert_eq!(fs::read(project.join("agent.txt")).unwrap(), b"agent\n");
+    assert_eq!(fs::read(project.join("first.txt")).unwrap(), b"first\n");
+    assert_eq!(fs::read(project.join("second.txt")).unwrap(), b"second\n");
 }
 
 /// Each destination is decided by its own head: a merge into one Layer

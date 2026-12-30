@@ -5,11 +5,11 @@ use crate::{
     error::{CliError, error},
     folders::{Folder, Here},
     native_room::{self, first_paths},
-    render::{Rendered, quoted},
+    render::Rendered,
 };
 use layrs_client_core::native_scm::{
     NativeAcceptedMerge, NativeClientError, NativeMerge, NativeMergePlan, NativeMergePreview,
-    RoomRecord,
+    RoomRecord, room_on,
 };
 use layrs_core::scm::{LayerId, StepId};
 use layrs_store_local::perf;
@@ -27,10 +27,21 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
     // folder is found.
     layrs_store_local::scm_v1::request_catalog_warmup();
     let span = perf::span("weave.here");
-    let here = Here::find(&cli.root()?)?;
+    let root = cli.root()?;
+    let mut here = Here::find(&root)?;
     drop(span);
+    // One merge at a time, until its end: after a wait, what was read is old.
+    let _turn = if asked.preview {
+        None
+    } else {
+        let (turn, waited) = here.folder.workspace.lock_merges().map_err(error)?;
+        if waited {
+            here = Here::find(&root)?;
+        }
+        Some(turn)
+    };
     let (named, target) = named(&here, asked)?;
-    let source = Source::read(cli, &here, named, asked.capture)?;
+    let source = Source::read(cli, &here, named, &target, asked.capture)?;
     let elsewhere = here.folder_of(&target)?;
     if elsewhere.is_some() {
         here.folder.workspace.release_session();
@@ -41,7 +52,6 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
         here: &here,
         target,
         source,
-        captured: asked.capture,
     };
     let done = if asked.preview {
         merge.preview()
@@ -55,10 +65,7 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
 /// What to merge, and the Layer it goes to. Unless told otherwise, a Room goes to
 /// its parent, and all else comes here.
 fn named(here: &Here, asked: &Weave) -> Result<(Named, LayerId), CliError> {
-    let of_a_room = |layer: &LayerId| {
-        let mut rooms = here.rooms.iter();
-        rooms.find(|room| room.layer_id == layer.as_str())
-    };
+    let of_a_room = |layer: &LayerId| room_on(&here.rooms, layer);
     let named = match &asked.source {
         None => Named::Room(here.room.clone().ok_or_else(|| {
             CliError::usage("Say what to merge, `layrs weave ROOM`, or run this in a Room")
@@ -81,13 +88,9 @@ fn named(here: &Here, asked: &Weave) -> Result<(Named, LayerId), CliError> {
         // Its parent's work, or the heads of its own Layer: nothing that a Room
         // brought to another.
         Named::Room(room)
-            if into.is_some_and(|into| {
-                into.layer_id == room.layer_id
-                    || into.source_layer_id.as_ref() == Some(&room.layer_id)
-            }) =>
+            if into.is_some_and(|into| into.layer_id == room.layer_id || into.is_from(&room)) =>
         {
-            let layer = LayerId::parse(room.layer_id).map_err(error)?;
-            (Named::Layer(layer), target)
+            (Named::Layer(room.layer_id), target)
         }
         named => (named, target),
     })
@@ -107,13 +110,11 @@ fn usual_target(here: &Here, room: &RoomRecord) -> Result<LayerId, CliError> {
             "Room {name} has no parent: say where its work goes with `--into LAYER`"
         )));
     };
-    let parent = LayerId::parse(parent).map_err(error)?;
     let own = own_layer(here)?;
     if here.is(room) || own == parent {
         return Ok(parent);
     }
-    let made_here = here.room.as_ref();
-    if made_here.is_some_and(|own| own.source_layer_id.as_ref() == Some(&room.layer_id)) {
+    if here.room.as_ref().is_some_and(|own| own.is_from(room)) {
         return Ok(own);
     }
     let (parent, own) = (here.layer_label(&parent), here.layer_label(&own));
@@ -130,52 +131,66 @@ struct Source {
     steps: Vec<StepId>,
     /// The Room whose work it is, which records its last merge.
     room: Option<RoomRecord>,
+    /// The Room whose files were not read: whether it has edits is not known.
+    unread: Option<String>,
+    /// Whether its files were captured first, in a new Step.
+    captured: bool,
 }
 
 impl Source {
     /// The last captured Step of a Room, as git merges the last commit of a
     /// branch: its files are not read, and edits it has not captured stay in it.
     /// `capture` captures them first.
-    fn read(cli: &Cli, here: &Here, named: Named, capture: bool) -> Result<Self, CliError> {
+    fn read(
+        cli: &Cli,
+        here: &Here,
+        named: Named,
+        target: &LayerId,
+        capture: bool,
+    ) -> Result<Self, CliError> {
         let _span = perf::span("weave.source");
         if capture && !matches!(named, Named::Room(_)) {
             return Err(CliError::usage(
-                "--capture captures the Room to merge: this merges no Room",
+                "--capture is for a Room that is merged: capture this work with `layrs step` in its own folder",
             ));
         }
         let workspace = &here.folder.workspace;
+        let unread = |room: &RoomRecord| (!capture && !room.is_gone()).then(|| room.name.clone());
         Ok(match named {
             Named::Room(mut room) => {
-                let step = if capture {
+                let mut captured = false;
+                if capture {
                     workspace.release_session();
-                    native_room::captured_step(cli, workspace, &mut room)?
-                } else {
-                    let worktree = native_room::worktree_of(&room)?;
-                    let step = workspace.worktree_base_step(&worktree);
-                    step.map_err(|e| error(format!("Room {}: {e}", room.name)))?
-                };
+                    let step = native_room::step(cli, workspace, &mut room)?;
+                    captured = step["changed"] == true;
+                }
                 Self {
+                    captured,
                     name: format!("Room {}", room.name),
                     argument: room.layer_name.clone(),
-                    steps: vec![step],
+                    steps: vec![native_room::step_to_merge(workspace, &room)?],
+                    unread: unread(&room),
                     room: Some(room),
                 }
             }
             Named::Layer(layer) => {
-                // This folder may have received a later one from the server.
-                let elsewhere = here.folder_of(&layer)?;
-                let folders = elsewhere.iter().chain([&here.folder]);
-                let heads = folders.flat_map(|folder| folder.heads(&layer)).cloned();
-                let steps = workspace.latest_steps(heads.collect()).map_err(error)?;
+                let project = here.project()?;
+                let there = project.as_ref().map(|project| project.heads(&layer));
+                let there = there.unwrap_or_default();
+                let steps = workspace.latest_heads(&layer, there);
+                let steps = steps.map_err(error)?;
                 let argument = here.layer_label(&layer);
                 if steps.is_empty() {
                     let missing = format!("Layer {argument} is not visible from here");
                     return Err(CliError::runtime(missing));
                 }
+                let room = room_on(&here.rooms, &layer).filter(|_| layer != *target);
                 Self {
                     name: format!("Layer {argument}"),
                     argument,
                     steps,
+                    unread: room.and_then(unread),
+                    captured: false,
                     room: None,
                 }
             }
@@ -183,6 +198,8 @@ impl Source {
                 name: format!("Step {step}"),
                 argument: step.to_string(),
                 steps: vec![step],
+                unread: None,
+                captured: false,
                 room: None,
             },
         })
@@ -198,8 +215,6 @@ struct Merge<'a> {
     elsewhere: bool,
     target: LayerId,
     source: Source,
-    /// The Steps hold the files of the Room as they are now.
-    captured: bool,
 }
 
 impl Merge<'_> {
@@ -222,7 +237,6 @@ impl Merge<'_> {
 
     fn make(&self) -> Result<Rendered, CliError> {
         let (workspace, step) = (&self.folder.workspace, &self.source.steps[0]);
-        let _turn = workspace.lock_merges().map_err(error)?;
         // As the merge before this one left it.
         let room = self.source.room.as_ref();
         let room = room.map(|room| workspace.room(&room.name)).transpose();
@@ -256,13 +270,20 @@ impl Merge<'_> {
         self.record(room.as_mut())?;
         let files = match (materialized, self.elsewhere) {
             (true, false) => "files updated".to_owned(),
-            (true, true) => format!("files updated in {}", self.folder.root().display()),
-            (false, _) => "only the Layer moved, as no folder is on it".to_owned(),
+            (true, true) => format!(
+                "files updated in {}, where `layrs undo` takes it back",
+                self.folder.root().display()
+            ),
+            (false, false) => "only the Layer moved, as no folder is on it".to_owned(),
+            (false, true) => format!(
+                "only the Layer moved, as no folder is on it: `layrs undo` in {} takes it back",
+                self.folder.root().display()
+            ),
         };
         let human = format!(
             "{} merged into {} ({how}){}; {files}",
             self.source.name,
-            self.target_name(),
+            self.target_label(),
             self.brings(inherited.as_ref()),
         );
         data["merged"] = json!(true);
@@ -278,14 +299,14 @@ impl Merge<'_> {
     fn fast_forward(&self, room: &mut RoomRecord) -> Result<bool, NativeClientError> {
         let (workspace, step) = (&self.folder.workspace, &self.source.steps[0]);
         let _span = perf::span("weave.fast_forward_attempt");
-        let expected = room.merged_step_id.as_ref().unwrap_or(&room.base_step_id);
-        let expected = StepId::parse(expected.clone())?;
+        let expected = room.merged_into(&self.target);
+        let expected = expected.unwrap_or(&room.base_step_id).clone();
+        if self.folder.heads(&self.target) != std::slice::from_ref(&expected) {
+            return Err(NativeClientError::NeedsIntegration);
+        }
         // The Room's record after a fast-forward is written and synced
         // meanwhile; it replaces the old one only once the merge succeeded.
-        let merged = RoomRecord {
-            merged_step_id: Some(step.to_string()),
-            ..room.clone()
-        };
+        let merged = self.recorded(room);
         let (attempt, staged) = std::thread::scope(|scope| {
             let staged = scope.spawn(|| workspace.stage_room_update(&merged));
             let attempt = workspace.fast_forward_layer(&self.target, &expected, step);
@@ -326,7 +347,7 @@ impl Merge<'_> {
         let human = format!(
             "{} merges cleanly into {}{}{files}",
             self.source.name,
-            self.target_name(),
+            self.target_label(),
             self.brings(inherited.as_ref()),
         );
         let data = json!({
@@ -339,13 +360,14 @@ impl Merge<'_> {
         Ok(self.rendered(room, human, data))
     }
 
-    fn target_name(&self) -> &str {
-        self.folder.state.layer_name(&self.target)
+    /// The target in a sentence, and in a command to copy.
+    fn target_label(&self) -> String {
+        self.here.layer_label(&self.target)
     }
 
     fn holds(&self, step: &StepId) -> Result<bool, CliError> {
-        let held = self.folder.workspace.is_held(step, Some(&self.target));
-        held.map_err(error)
+        let heads = self.folder.heads(&self.target);
+        self.folder.workspace.is_held(step, heads).map_err(error)
     }
 
     /// The Layer holds the Step already: it is its head, or the Room merged or
@@ -356,7 +378,7 @@ impl Merge<'_> {
             return Ok(false);
         };
         let recorded =
-            room.is_some_and(|room| step.as_str() == room.base_step_id || is_recorded(room, step));
+            room.is_some_and(|room| *step == room.base_step_id || self.is_recorded(room));
         let at_head = self.folder.heads(&self.target) == [step.clone()];
         Ok((recorded || at_head) && self.holds(step)?)
     }
@@ -364,51 +386,92 @@ impl Merge<'_> {
     /// The Step that the Room began on, if the Layer does not hold it: the
     /// unmerged work of a parent that was dropped, say.
     fn inherited(&self, room: Option<&RoomRecord>) -> Result<Option<StepId>, CliError> {
-        let base = room.map(|room| StepId::parse(room.base_step_id.clone()));
-        let Some(base) = base.transpose().map_err(error)? else {
+        let Some(base) = room.map(|room| &room.base_step_id) else {
             return Ok(None);
         };
-        Ok((!self.holds(&base)?).then_some(base))
+        Ok((!self.holds(base)?).then(|| base.clone()))
     }
 
+    /// What a clean merge does besides, in its sentence.
     fn brings(&self, inherited: Option<&StepId>) -> String {
-        inherited.map_or_else(String::new, |step| {
-            format!(
-                ", with the work it began on (Step {step}), which {} does not have",
-                self.target_name()
-            )
-        })
+        let mut brings = inherited.map_or_else(String::new, |step| {
+            let target = self.target_label();
+            format!(", with the work it began on (Step {step}), new to {target}")
+        });
+        let folder = self.folder;
+        if folder.active_layer() == Some(&self.target) && folder.state.conflicted() {
+            brings += ", which resolves the conflicts there";
+        }
+        brings
+    }
+
+    fn is_recorded(&self, room: &RoomRecord) -> bool {
+        room.merged_into(&self.target) == Some(&self.source.steps[0])
+    }
+
+    /// `room`, once merged.
+    fn recorded(&self, room: &RoomRecord) -> RoomRecord {
+        RoomRecord {
+            merged_step_id: Some(self.source.steps[0].clone()),
+            merged_layer_id: Some(self.target.clone()),
+            ..room.clone()
+        }
     }
 
     /// Records the merge in the Room, unless it knows it.
     fn record(&self, room: Option<&mut RoomRecord>) -> Result<(), CliError> {
-        let step = &self.source.steps[0];
-        let Some(room) = room.filter(|room| !is_recorded(room, step)) else {
+        let Some(room) = room.filter(|room| !self.is_recorded(room)) else {
             return Ok(());
         };
-        room.merged_step_id = Some(step.to_string());
+        *room = self.recorded(room);
         let recorded = self.folder.workspace.update_room(room);
         recorded.map_err(|e| error(format!("recording the merge in Room {}: {e}", room.name)))
     }
 
     /// `making` the merge records one that the Room does not know: it was
-    /// interrupted, or made another way.
+    /// interrupted, or made another way. One that left conflicts to resolve is
+    /// not made yet.
     fn nothing_new(
         &self,
         mut room: Option<RoomRecord>,
         making: bool,
     ) -> Result<Rendered, CliError> {
+        if let Some(refused) = self.unresolved(&room)? {
+            return Ok(refused);
+        }
         if making {
-            let step = self.source.steps[0].as_str();
-            self.record(room.as_mut().filter(|room| step != room.base_step_id))?;
+            let step = &self.source.steps[0];
+            self.record(room.as_mut().filter(|room| *step != room.base_step_id))?;
         }
         let human = format!(
             "Nothing to merge: {} has all of {}",
-            self.target_name(),
+            self.target_label(),
             self.source.name
         );
         let data = json!({ "merged": false, "conflicts": [] });
         Ok(self.rendered(room, human, data))
+    }
+
+    /// The answer to any merge into a Layer that has conflicts to resolve first.
+    fn unresolved(&self, room: &Option<RoomRecord>) -> Result<Option<Rendered>, CliError> {
+        let (folder, target) = (self.folder, &self.target);
+        let state = folder.workspace.state().map_err(error)?;
+        if folder.active_layer() == Some(target) && !state.conflicted() {
+            return Ok(None);
+        }
+        let conflicts = folder.workspace.layer_conflicts(target).map_err(error)?;
+        if conflicts.is_empty() {
+            return Ok(None);
+        }
+        let into = self.target_label();
+        let human = format!(
+            "Nothing was merged: {into} has conflicts to resolve first, see `layrs weave conflicts --layer {into}` in {}",
+            folder.root().display()
+        );
+        let conflicts = conflicts.iter().map(|conflict| &conflict["document"]);
+        let conflicts: Vec<_> = conflicts.collect();
+        let data = json!({ "merged": false, "conflicts": conflicts });
+        Ok(Some(self.rendered(room.clone(), human, data)))
     }
 
     /// A merge that conflicts: `recorded` in this folder, or written nowhere.
@@ -419,8 +482,11 @@ impl Merge<'_> {
         recorded: Option<NativeAcceptedMerge>,
         preview: bool,
     ) -> Result<Rendered, CliError> {
-        let state = &self.folder.state;
-        let label = quoted(state.layer_label(&self.target));
+        if recorded.is_none() {
+            if let Some(refused) = self.unresolved(&room)? {
+                return Ok(refused);
+            }
+        }
         let conflicts: Vec<_> = plan.plan().conflicts().values().collect();
         let mut paths = Vec::new();
         for conflict in &conflicts {
@@ -428,26 +494,45 @@ impl Merge<'_> {
             let places = places.into_iter().flatten();
             paths.extend(places.filter_map(|place| place["path"].as_str().map(str::to_owned)));
         }
-        let (source, target) = (&self.source, self.target_name());
-        let what = format!("{} conflict(s) in {}", conflicts.len(), first_paths(&paths));
-        let unresolved = || self.folder.workspace.layer_conflicts(&self.target);
-        let see = format!("`layrs weave conflicts --layer {label}`");
+        let (source, target) = (&self.source, self.target_label());
+        let mut what = format!("{} conflict(s) in {}", conflicts.len(), first_paths(&paths));
+        let brought = self.folder.workspace.conflicts_at(&source.steps);
+        if !brought.map_err(error)?.is_empty() {
+            what += &format!(
+                " (some come from {}, which has conflicts to resolve)",
+                source.name
+            );
+        }
         let human = if let Some(accepted) = &recorded {
             let step = &accepted.step_id;
+            let files = if self.folder.active_layer() == Some(&self.target) {
+                " The files stay as they were until the last one is resolved."
+            } else {
+                ""
+            };
+            let captured = match plan.plan().target_heads() {
+                [edits] if self.folder.heads(&self.target) != std::slice::from_ref(edits) => {
+                    format!(" The edits of this folder were captured first, in Step {edits}.")
+                }
+                _ => String::new(),
+            };
             format!(
-                "{} merged into {target} with {what}, kept in Step {step}. The files stay as they were until the last one is resolved: see them with {see}, or go back with `layrs undo`.",
+                "{} merged into {target} with {what}, kept in Step {step}.{captured}{files} See them with `layrs weave conflicts --layer {target}`, or go back with `layrs undo`.",
                 source.name
             )
-        } else if !unresolved().map_err(error)?.is_empty() {
-            format!(
-                "Nothing was merged: {target} has conflicts to resolve first, see {see} in {}",
-                self.folder.root().display()
-            )
         } else {
-            let own = room.as_ref().is_some_and(|room| self.here.is(room));
-            let next = if self.elsewhere && own && self.here.writable().is_ok() {
+            let leaves = self.elsewhere && self.here.writable().is_ok();
+            let own = room.as_ref().filter(|room| leaves && self.here.is(room));
+            let next = if let Some(own) = own {
+                // Only the work of its parent comes here unasked.
+                let from_parent = own.source_layer_id.as_ref() == Some(&self.target);
+                let into = if from_parent {
+                    String::new()
+                } else {
+                    format!(" --into {}", own.layer_name)
+                };
                 format!(
-                    "Bring {target} here first with `layrs merge {label}`, resolve, then merge again."
+                    "Bring {target} here first with `layrs merge {target}{into}`, resolve, then merge again."
                 )
             } else {
                 let place = if self.elsewhere {
@@ -456,7 +541,7 @@ impl Merge<'_> {
                     String::new()
                 };
                 let argument = &source.argument;
-                format!("{place}`layrs weave {argument} --into {label}` records them, to resolve.")
+                format!("{place}`layrs weave {argument} --into {target}` records them, to resolve.")
             };
             let nothing = if preview { "" } else { " Nothing was merged." };
             format!(
@@ -472,27 +557,26 @@ impl Merge<'_> {
         Ok(self.rendered(room, human, data))
     }
 
-    /// What happened, with the keys that every merge answers. Edits not captured
-    /// are named whenever the files of the Room were not read, if they are still
-    /// there: whether it has any is not known.
+    /// What happened, with the keys that every merge answers.
     fn rendered(&self, room: Option<RoomRecord>, mut human: String, mut data: Value) -> Rendered {
+        let clean = data["conflicts"] == json!([]);
+        if let Some(name) = self.source.unread.as_ref().filter(|_| clean) {
+            let capture = if room.is_some() {
+                ", or `--capture`"
+            } else {
+                ""
+            };
+            human += &format!(
+                "\nEdits not captured in Room {name}, if any, are not merged (`layrs step` there{capture})"
+            );
+        }
         if let Some(room) = room {
-            if !self.captured && !room.is_gone() {
-                human += &format!(
-                    "\nedits not captured in Room {} are not merged (`layrs step` there, or `--capture`)",
-                    room.name
-                );
-            }
             data["room"] = json!(room);
         }
-        data["target"] = json!(self.target_name());
+        data["target"] = json!(self.folder.state.layer_name(&self.target));
         data["folder"] = json!(self.folder.root());
         data["sourceHeads"] = json!(self.source.steps);
-        data["captured"] = json!(self.captured);
+        data["captured"] = json!(self.source.captured);
         Rendered { human, data }
     }
-}
-
-fn is_recorded(room: &RoomRecord, step: &StepId) -> bool {
-    room.merged_step_id.as_deref() == Some(step.as_str())
 }

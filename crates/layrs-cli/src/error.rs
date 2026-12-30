@@ -1,3 +1,4 @@
+use layrs_client_core::native_scm::NativeClientError;
 use std::io;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,16 @@ impl CliError {
 /// A failure of the engine or the system, in its own words.
 pub(crate) fn error(e: impl std::fmt::Display) -> CliError {
     CliError::runtime(e.to_string())
+}
+
+/// A failure to find the project of a folder.
+pub(crate) fn not_found(e: NativeClientError) -> CliError {
+    match e {
+        NativeClientError::Missing("checkout .layrs directory") => {
+            CliError::runtime("No Layrs project found here. Run `layrs init NAME` to create one.")
+        }
+        e => error(e),
+    }
 }
 
 impl std::fmt::Display for CliError {

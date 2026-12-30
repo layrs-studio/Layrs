@@ -32,6 +32,21 @@ impl Family {
         run(parent, &new, true);
         folder
     }
+
+    /// The folder of a new Layer, side, which is no Room.
+    fn side(&self) -> PathBuf {
+        run(&self.project, &["layer", "create", "side"], true);
+        self.on_side("side")
+    }
+
+    /// A new folder on the Layer side.
+    fn on_side(&self, name: &str) -> PathBuf {
+        let folder = self.root.directory(name);
+        let open = ["worktree", "create", text(&folder), "--layer", "side"];
+        let open = [&open[..], &["--step", "@layer:side"]].concat();
+        run(&self.project, &open, true);
+        folder
+    }
 }
 
 fn write(folder: &Path, file: &str, text: &str) {
@@ -176,6 +191,37 @@ fn a_room_resolves_the_conflict_that_the_project_stands_on() {
     assert_eq!(read(&family.project, "a.txt").unwrap(), "main\n");
 }
 
+/// Asked again, a merge that left a conflict is still not made, nor is another,
+/// whether or not a folder is on the Layer.
+#[test]
+fn a_merge_that_waits_for_its_conflict_is_not_made() {
+    for layer in ["main", "side"] {
+        let family = Family::new();
+        let tom = family.room(&family.project, "tom");
+        let zoe = family.room(&family.project, "zoe");
+        step(&zoe, "zoe.txt", "zoe\n");
+        step(&family.project, "a.txt", "main\n");
+        step(&tom, "a.txt", "tom\n");
+        run(&family.project, &["layer", "create", "side"], true);
+        run(&family.project, &["layer", "use", layer], true);
+        let merge = ["merge", "tom", "--into", "main"];
+        let left = conflicted(&mut layrs(&family.project, &merge));
+        for (folder, args) in [
+            (&family.project, &merge[..]),
+            (&family.project, &[&merge[..], &["--preview"]].concat()),
+            (&tom, &["weave"]),
+            (&family.project, &["merge", "zoe", "--into", "main"]),
+        ] {
+            let again = conflicted(&mut layrs(folder, args));
+            assert_eq!(again["conflicts"], left["conflicts"]);
+            assert_eq!(again["merged"], false);
+        }
+        let refused = run(&tom, &["room", "drop"], false);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("not merged yet"), "{message}");
+    }
+}
+
 #[test]
 fn a_room_brings_the_work_of_its_parent_and_of_the_project() {
     let family = Family::new();
@@ -215,9 +261,11 @@ fn a_room_named_from_another_folder_goes_where_it_is_told() {
 
     // A Layer of the same name: neither is guessed.
     run(&family.project, &["layer", "create", "tom"], true);
-    let refused = run(&family.project, &["merge", "tom"], false);
-    let message = refused["message"].as_str().unwrap();
-    assert!(message.contains("Several Rooms or Layers"), "{message}");
+    for folder in [&family.project, &tom] {
+        let refused = run(folder, &["merge", "tom"], false);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("Several Rooms or Layers"), "{message}");
+    }
     run(
         &family.project,
         &["merge", "room/tom", "--into", "main"],
@@ -229,11 +277,7 @@ fn a_room_named_from_another_folder_goes_where_it_is_told() {
 #[test]
 fn a_merge_updates_the_folder_that_follows_its_layer() {
     let family = Family::new();
-    run(&family.project, &["layer", "create", "side"], true);
-    let side = family.root.directory("side");
-    let open = ["worktree", "create", text(&side), "--layer", "side"];
-    let open = [&open[..], &["--step", "@layer:side"]].concat();
-    run(&family.project, &open, true);
+    let side = family.side();
     let tom = family.room(&side, "tom");
     step(&tom, "tom.txt", "tom\n");
     assert_eq!(run(&tom, &["weave"], true)["folder"], text(&side));
@@ -247,6 +291,119 @@ fn a_merge_updates_the_folder_that_follows_its_layer() {
     assert_eq!(merged["materialized"], false, "{merged}");
     run(&family.project, &["layer", "use", "side"], true);
     assert_eq!(read(&family.project, "tom.txt").unwrap(), "again\n");
+}
+
+/// Its merges and its drop go by its Layer.
+#[test]
+fn a_room_stays_on_its_layer_alone() {
+    let family = Family::new();
+    let tom = family.room(&family.project, "tom");
+    write(&tom, "tom.txt", "not captured\n");
+    let refused = |folder: &Path, args: &[&str], hint: &str| {
+        let message = run(folder, args, false)["message"].take();
+        assert!(message.as_str().unwrap().contains(hint), "{message}");
+    };
+    refused(&tom, &["layer", "use", "main"], "layrs merge LAYER");
+    assert_eq!(run(&tom, &["status"], true)["dirty"], true);
+
+    let hint = "layrs merge room/tom";
+    refused(&family.project, &["layer", "use", "room/tom"], hint);
+    let other = family.root.directory("other");
+    let open = ["worktree", "create", text(&other), "--layer", "room/tom"];
+    let open = [&open[..], &["--step", "@layer:room/tom"]].concat();
+    refused(&family.project, &open, hint);
+    run(&family.project, &["room", "drop", "tom", "--force"], true);
+    run(&family.project, &["layer", "use", "room/tom"], true);
+    assert_eq!(read(&family.project, "tom.txt").unwrap(), "not captured\n");
+}
+
+/// The Room tom, that an older version let go to `main`, and its last Step there.
+fn on_another_layer(family: &Family) -> (PathBuf, Value) {
+    let tom = family.room(&family.project, "tom");
+    step(&tom, "tom.txt", "on its Layer\n");
+    let record = family.project.join(".layrs/rooms/tom.json");
+    let aside = family.root.join("tom.json");
+    fs::rename(&record, &aside).unwrap();
+    run(&tom, &["layer", "use", "main"], true);
+    fs::rename(&aside, &record).unwrap();
+    let last = step(&tom, "main.txt", "on main\n");
+    (tom, last)
+}
+
+#[test]
+fn a_room_left_on_another_layer_comes_back_with_all_of_its_work() {
+    let family = Family::new();
+    let (tom, _) = on_another_layer(&family);
+
+    // No other folder is on `main`: the Room is not to answer for it.
+    run(&family.project, &["layer", "create", "side"], true);
+    run(&family.project, &["layer", "use", "side"], true);
+    let drop = ["room", "drop", "tom"];
+    for (folder, args) in [(&tom, &["weave"][..]), (&family.project, &drop)] {
+        let refused = run(folder, args, false);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("not on its own Layer"), "{message}");
+    }
+    run(&family.project, &["layer", "use", "main"], true);
+    run(&tom, &["layer", "use", "room/tom"], true);
+    run(&tom, &["merge", "main"], true);
+    run(&tom, &["weave"], true);
+    assert_eq!(run(&family.project, &drop, true)["unmergedKept"], false);
+    for file in ["tom.txt", "main.txt"] {
+        assert!(read(&family.project, file).is_some(), "{file}");
+    }
+}
+
+#[test]
+fn a_room_left_on_another_layer_without_its_folder_is_dropped_by_force() {
+    let family = Family::new();
+    let (tom, last) = on_another_layer(&family);
+    let drop = ["room", "drop", "tom", "--force"];
+    run(&family.project, &drop, false);
+    fs::remove_dir_all(&tom).unwrap();
+    run(&family.project, &drop[..3], false);
+    let dropped = run(&family.project, &drop, true);
+    assert_eq!(dropped["stepId"], last);
+    // Its own Layer keeps what it did there.
+    run(&family.project, &["merge", last.as_str().unwrap()], true);
+    run(&family.project, &["merge", "room/tom"], true);
+    for file in ["tom.txt", "main.txt"] {
+        assert!(read(&family.project, file).is_some(), "{file}");
+    }
+}
+
+/// The Store still has the work of a folder that was deleted by hand.
+#[test]
+fn a_layer_is_merged_without_the_folder_that_followed_it() {
+    let family = Family::new();
+    let side = family.side();
+    let last = step(&side, "side.txt", "side\n");
+    let tom = family.room(&side, "tom");
+    fs::remove_dir_all(&side).unwrap();
+    let merged = run(&family.project, &["weave", "side"], true);
+    assert_eq!(merged["sourceHeads"], serde_json::json!([last]));
+    assert_eq!(read(&family.project, "side.txt").unwrap(), "side\n");
+    let into = ["weave", "main", "--into", "side"];
+    assert_eq!(run(&family.project, &into, true)["materialized"], false);
+
+    step(&tom, "tom.txt", "tom\n");
+    let refused = run(&family.project, &["room", "drop", "tom"], false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("--into side"), "{message}");
+    run(&tom, &["weave"], true);
+    run(&tom, &["room", "drop"], true);
+}
+
+/// Each folder on a Layer has the Steps made in it: a merge takes them all.
+#[test]
+fn a_layer_is_merged_from_every_folder_that_follows_it() {
+    let family = Family::new();
+    let folders = [family.side(), family.on_side("other")];
+    for (folder, file) in folders.iter().zip(["one.txt", "two.txt"]) {
+        step(folder, file, "from its folder\n");
+        run(&family.project, &["weave", "side"], true);
+        assert!(read(&family.project, file).is_some(), "{file}");
+    }
 }
 
 /// The Rooms of a dropped one keep the work they took from it: the drop says so,
@@ -282,6 +439,55 @@ fn the_rooms_of_a_dropped_parent_go_to_the_one_above() {
     let merged = run(&tom, &["weave"], true);
     assert_eq!(merged["target"], "main");
     assert!(merged["inheritedStepId"].is_null(), "{merged}");
+}
+
+/// What a dropped Room keeps on its Layer is merged nowhere.
+#[test]
+fn a_room_is_not_let_go_for_what_a_dropped_one_holds() {
+    let family = Family::new();
+    let lea = family.room(&family.project, "lea");
+    step(&lea, "lea.txt", "lea\n");
+    family.room(&lea, "tom");
+    let zoe = family.room(&lea, "zoe");
+    let own = step(&zoe, "zoe.txt", "zoe\n");
+    run(&zoe, &["weave"], true);
+    let kim = family.room(&family.project, "kim");
+    step(&kim, "kim.txt", "kim\n");
+    run(&kim, &["weave", "--into", "lea"], true);
+    let ivy = family.room(&family.project, "ivy");
+    let eve = family.room(&ivy, "eve");
+    step(&eve, "eve.txt", "eve\n");
+    run(&family.project, &["layer", "create", "side"], true);
+    run(&eve, &["weave", "--into", "side"], true);
+    let drop =
+        |args: &[&str], done| run(&family.project, &[&["room", "drop"], args].concat(), done);
+    drop(&["tom", "--force"], true);
+    let refused = drop(&["lea"], false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("has work not merged yet"), "{message}");
+    let dropped = drop(&["lea", "--force"], true);
+    assert_eq!(dropped["children"][0]["unmergedStepId"], own);
+    for merged_into_it in ["zoe", "kim"] {
+        let refused = drop(&[merged_into_it], false);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("has work not merged yet"), "{message}");
+    }
+
+    // What another Layer took does not depend on the parent.
+    let ann = family.room(&ivy, "ann");
+    run(&kim, &["weave", "--into", "ann"], true);
+    run(&ann, &["weave"], true);
+    drop(&["ann"], true);
+    drop(&["kim"], true);
+    drop(&["ivy", "--force"], true);
+    drop(&["eve"], true);
+
+    // The work it began on is told, not its own.
+    let merged = run(&family.project, &["weave", "zoe"], true);
+    assert_ne!(merged["inheritedStepId"], own);
+    assert!(merged["inheritedStepId"].is_string(), "{merged}");
+    assert_eq!(read(&family.project, "zoe.txt").unwrap(), "zoe\n");
+    assert_eq!(drop(&["zoe"], true)["unmergedKept"], false);
 }
 
 /// Each waits for the one before, whichever folder it runs in.

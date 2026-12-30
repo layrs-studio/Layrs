@@ -73,14 +73,14 @@ pub(super) fn check_ready(state: &WorktreeViewState) -> Result<()> {
 }
 
 pub(super) const ON_A_CONFLICT: &str =
-    "the folder stands on a conflict: resolve it first, or go back with `layrs undo`, which keeps your edits";
+    "the folder stands on a conflict: resolve it first (see `layrs weave conflicts`), or go back with `layrs undo`, which keeps your edits";
 
 pub(super) const EDITS_ON_A_CONFLICT: &str =
     "the folder has edits beside its conflict: put them aside, or go back with `layrs undo`, which keeps them";
 
 /// The state in `source` of its own Worktree.
 pub(super) fn own_worktree(source: &WorkspaceState) -> Result<&WorktreeViewState> {
-    let own = source.view.worktree(source.worktree.id());
+    let own = source.own_worktree();
     own.ok_or(NativeClientError::Missing("Worktree state"))
 }
 

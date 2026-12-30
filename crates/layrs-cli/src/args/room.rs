@@ -213,6 +213,7 @@ mod tests {
                 &["location", "set"][..],
                 &["location", "elsewhere"],
                 &["location", "set", "--global"],
+                &["merge", "agent-a", "--preview", "--capture"],
             ] {
                 let mut words = vec![name];
                 words.extend_from_slice(bad);

@@ -521,8 +521,13 @@ fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
 fn parse_merge(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let preview = take_bool_flag(&mut args, "--preview")?;
     let capture = take_bool_flag(&mut args, "--capture")?;
+    if preview && capture {
+        return Err(CliParseError::new(
+            "--preview writes nothing, and --capture makes a Step: give one of them",
+        ));
+    }
     let into = take_string_option(&mut args, "--into")?;
-    let source = take_optional_positional(args, "ROOM", "weave")?;
+    let source = take_optional_positional(args, "ROOM, LAYER or STEP", "weave")?;
     Ok(CliCommand::Weave(Weave {
         source,
         into,

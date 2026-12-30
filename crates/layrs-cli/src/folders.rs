@@ -1,12 +1,13 @@
 //! The working folders of a Store, found from the one a command runs in.
 use crate::{
-    error::{CliError, error},
+    error::{CliError, error, not_found},
     render::quoted,
 };
 use layrs_client_core::native_scm::{
-    NativeWorkspace, RoomKind, RoomRecord, WorkspaceState, virtual_room_origin,
+    NativeClientError, NativeWorkspace, RoomKind, RoomRecord, WorkspaceState, is_folder_gone,
+    room_on, virtual_room_origin,
 };
-use layrs_core::scm::{LayerHeadSet, LayerId, StepId};
+use layrs_core::scm::{LayerId, StepId};
 use layrs_store_local::scm_v1::NativeStoreOpen;
 use std::path::Path;
 
@@ -28,7 +29,7 @@ impl Folder {
 
     fn discover(root: &Path) -> Result<Self, CliError> {
         let found = NativeWorkspace::discover_session(root);
-        found.map(Self::new).map_err(error)
+        found.map(Self::new).map_err(not_found)
     }
 
     pub fn root(&self) -> &Path {
@@ -37,15 +38,13 @@ impl Folder {
 
     /// The Layer its files follow.
     pub fn active_layer(&self) -> Option<&LayerId> {
-        let own = self.state.view.worktree(self.state.worktree.id());
+        let own = self.state.own_worktree();
         own.and_then(|own| own.active_layer_id())
     }
 
     /// The heads of `layer`, as this folder sees it.
     pub fn heads(&self, layer: &LayerId) -> &[StepId] {
-        let mut layers = self.state.view.layer_heads().iter();
-        let seen = layers.find(|heads| heads.layer_id() == layer);
-        seen.map_or(&[], LayerHeadSet::step_ids)
+        self.state.view.heads_of(layer)
     }
 
     fn sees(&self, layer: &LayerId) -> bool {
@@ -96,7 +95,7 @@ impl Here {
     /// The Layer that the work done here goes to.
     pub fn layer(&self) -> Option<LayerId> {
         match &self.room {
-            Some(room) if self.in_virtual_room => LayerId::parse(room.layer_id.clone()).ok(),
+            Some(room) if self.in_virtual_room => Some(room.layer_id.clone()),
             _ => self.folder.active_layer().cloned(),
         }
     }
@@ -119,41 +118,47 @@ impl Here {
             None => (name, false),
         };
         let mut rooms = self.rooms.iter();
-        let of_a_room = rooms.find(|room| room.layer_name == layer || room.layer_id == layer);
+        let of_a_room =
+            rooms.find(|room| room.layer_name == layer || room.layer_id.as_str() == layer);
         if let Some(room) = of_a_room {
-            return LayerId::parse(room.layer_id.clone()).map_err(error);
+            return Ok(room.layer_id.clone());
         }
         let mut rooms = self.rooms.iter().filter(|_| !exact);
         let room = rooms.find(|room| room.name == layer);
-        let room = room.map(|room| LayerId::parse(room.layer_id.clone()));
         let mut found = named_in(&self.folder.state, layer);
-        if found.is_empty() && room.is_none() {
+        if found.is_empty() {
             if let Some(project) = self.project()? {
                 found = named_in(&project.state, layer);
             }
         }
-        found.extend(room.transpose().map_err(error)?);
+        found.extend(room.map(|room| room.layer_id.clone()));
         match found.as_slice() {
             [layer] => Ok(layer.clone()),
             [] => Err(CliError::usage(format!(
                 "No Room or Layer is named {layer}: see `layrs room list` and `layrs layers`"
             ))),
             _ => Err(CliError::usage(format!(
-                "Several Rooms or Layers are named {layer}: give the ID of a Layer (`layrs layers`), or the name of a Room's Layer (`layrs room list`)"
+                "Several Rooms or Layers are named {layer}: say `@layer:{layer}`, the ID of a Layer (`layrs layers`), or the name of a Room's Layer (`layrs room list`)"
             ))),
         }
     }
 
     /// What names `layer` in a sentence, and in a command to copy.
     pub fn layer_label(&self, layer: &LayerId) -> String {
-        let mut rooms = self.rooms.iter();
-        match rooms.find(|room| room.layer_id == layer.as_str()) {
-            Some(room) => room.layer_name.clone(),
-            None => quoted(self.folder.state.layer_label(layer)),
+        if let Some(room) = room_on(&self.rooms, layer) {
+            return room.layer_name.clone();
         }
+        let made_since = !self.folder.sees(layer);
+        let project = made_since.then(|| self.project().ok().flatten()).flatten();
+        let folder = project.as_ref().unwrap_or(&self.folder);
+        let label = folder.state.layer_label(layer);
+        if self.rooms.iter().any(|room| room.name == label) {
+            return quoted(&format!("@layer:{label}"));
+        }
+        quoted(label)
     }
 
-    /// Where a change to `layer` is written, unless it is here: the folder
+    /// Where a merge into `layer` is written, unless it is here: the folder
     /// whose files follow it, or else the project, which sees every Layer that
     /// was not made in a Room.
     pub fn folder_of(&self, layer: &LayerId) -> Result<Option<Folder>, CliError> {
@@ -165,7 +170,7 @@ impl Here {
         if owner.active_layer() != Some(layer) {
             let workspace = &self.folder.workspace;
             if let Some(worktree) = workspace.worktree_on(layer).map_err(error)? {
-                let id = worktree.id().as_str();
+                let (id, root) = (worktree.id().as_str(), worktree.checkout_root());
                 let mut rooms = self.rooms.iter();
                 let room = rooms.find(|room| room.worktree_id.as_deref() == Some(id));
                 let opened = match room {
@@ -175,20 +180,24 @@ impl Here {
                             room.name
                         )));
                     }
-                    Some(room) => {
-                        let opened = workspace.open_room(room);
-                        opened.map_err(|e| error(format!("Room {}: {e}", room.name)))
-                    }
-                    None => {
-                        let opened = workspace.open_registered(id, worktree.checkout_root());
-                        opened.map_err(error)
-                    }
+                    Some(room) => Some(workspace.open_room(room).map_err(in_room(room))?),
+                    // Deleted by hand: the project answers for it.
+                    None if is_folder_gone(Path::new(root), Some(id)) => None,
+                    None => Some(workspace.open_registered(id, root).map_err(error)?),
                 };
-                return opened.map(Folder::new).map(Some);
+                if opened.is_some() {
+                    return Ok(opened.map(Folder::new));
+                }
             }
         }
         Ok(project.filter(|project| project.sees(layer) || !self.folder.sees(layer)))
     }
+}
+
+/// A failure in the folder of `room`, which it names: what it advises is to be
+/// done there.
+pub(crate) fn in_room(room: &RoomRecord) -> impl Fn(NativeClientError) -> CliError {
+    move |e| error(format!("Room {}, in {}: {e}", room.name, room.path))
 }
 
 fn named_in(state: &WorkspaceState, name: &str) -> Vec<LayerId> {

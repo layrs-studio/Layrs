@@ -8,7 +8,9 @@ use super::{
     NativeClient, NativeClientError, NativeWorkspace, Result, WorkspaceState,
 };
 use layrs_core::projection::{PathSemantics, ReservedPaths};
-use layrs_core::scm::{LayerId, StepId, Worktree, WorktreeId, WorktreeViewState};
+use layrs_core::scm::{
+    LayerId, RepositoryView, StepId, Worktree, WorktreeId, WorktreeStatus, WorktreeViewState,
+};
 use layrs_graph::scm::Ancestry;
 use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::{
@@ -38,18 +40,22 @@ pub struct RoomRecord {
     pub name: String,
     pub kind: RoomKind,
     pub path: String,
-    pub layer_id: String,
+    pub layer_id: LayerId,
     pub layer_name: String,
-    pub source_layer_id: Option<String>,
-    pub base_step_id: String,
+    pub source_layer_id: Option<LayerId>,
+    /// The Step that it began on, or the last one that it holds of a parent
+    /// dropped since.
+    pub base_step_id: StepId,
     pub worktree_id: Option<String>,
     /// VFS host ticket (virtual Rooms), used by Room commands to reach the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<serde_json::Value>,
     pub created_at: String,
-    /// Its Step last merged into another Layer.
+    /// Its Step last merged into another Layer, and that Layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merged_step_id: Option<String>,
+    pub merged_step_id: Option<StepId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_layer_id: Option<LayerId>,
 }
 
 impl RoomRecord {
@@ -57,36 +63,51 @@ impl RoomRecord {
     /// Something else may stand there: another project or Room, or a copy of
     /// this one, which is not the folder that the Store knows.
     pub fn is_gone(&self) -> bool {
-        use std::io::ErrorKind::{InvalidData, NotADirectory, NotFound};
-        let root = Path::new(&self.path);
-        match std::fs::symlink_metadata(root.join(".layrs")) {
-            Ok(store) if store.is_dir() => true,
-            Ok(_) if self.kind == RoomKind::Virtual => false,
-            Ok(_) => match read_locator(root) {
-                Ok(found) => self.worktree_id.as_deref() != Some(found.worktree_id.as_str()),
-                Err(e) => matches!(e.kind(), InvalidData | NotFound | NotADirectory),
-            },
-            Err(e) => matches!(e.kind(), NotFound | NotADirectory),
-        }
+        let id = self.worktree_id.as_deref();
+        let id = id.filter(|_| self.kind == RoomKind::Physical);
+        is_folder_gone(Path::new(&self.path), id)
     }
 
-    /// Whether it is `ancestor`, or was made from it, directly or not.
-    pub fn comes_from(&self, ancestor: &RoomRecord, rooms: &[RoomRecord]) -> bool {
-        let mut room = Some(self);
-        // A Layer comes from one that was there before: no cycle.
-        while let Some(found) = room {
-            if found.layer_id == ancestor.layer_id {
-                return true;
-            }
-            room = found.parent(rooms);
-        }
-        false
+    /// Whether it was made from `parent`.
+    pub fn is_from(&self, parent: &RoomRecord) -> bool {
+        self.source_layer_id.as_ref() == Some(&parent.layer_id)
     }
 
-    /// The Room it was made from, unless that was the project.
-    pub fn parent<'r>(&self, rooms: &'r [RoomRecord]) -> Option<&'r RoomRecord> {
-        let source = self.source_layer_id.as_deref()?;
-        rooms.iter().find(|room| room.layer_id == source)
+    /// Its Step last merged, if that was into `layer`.
+    pub fn merged_into(&self, layer: &LayerId) -> Option<&StepId> {
+        let there = self.merged_layer_id.as_ref() == Some(layer);
+        self.merged_step_id.as_ref().filter(|_| there)
+    }
+}
+
+/// The Room that works on `layer`.
+pub fn room_on<'r>(rooms: &'r [RoomRecord], layer: &LayerId) -> Option<&'r RoomRecord> {
+    rooms.iter().find(|room| room.layer_id == *layer)
+}
+
+/// Refuses `layer` to any other folder than that of the Room which works on it.
+pub(super) fn check_no_room_on(rooms: &[RoomRecord], layer: &LayerId) -> Result<()> {
+    let Some(room) = room_on(rooms, layer).filter(|room| !room.is_gone()) else {
+        return Ok(());
+    };
+    let (name, layer, path) = (&room.name, &room.layer_name, &room.path);
+    Err(NativeClientError::Refused(format!(
+        "Layer {layer} is that of Room {name}: work on it there, in {path}, or bring its work here with `layrs merge {layer}`"
+    )))
+}
+
+/// Whether the folder at `root` is not there any more: no folder of a Store,
+/// or not the one of the Worktree `id`, if it is given.
+pub fn is_folder_gone(root: &Path, id: Option<&str>) -> bool {
+    use std::io::ErrorKind::{InvalidData, NotADirectory, NotFound};
+    match (std::fs::symlink_metadata(root.join(".layrs")), id) {
+        (Ok(store), _) if store.is_dir() => true,
+        (Ok(_), None) => false,
+        (Ok(_), Some(id)) => match read_locator(root) {
+            Ok(found) => found.worktree_id.as_str() != id,
+            Err(e) => matches!(e.kind(), InvalidData | NotFound | NotADirectory),
+        },
+        (Err(e), _) => matches!(e.kind(), NotFound | NotADirectory),
     }
 }
 
@@ -281,7 +302,8 @@ impl NativeWorkspace {
             ));
         }
         let id = room.worktree_id.as_deref();
-        self.open_registered(id.unwrap_or_default(), &room.path)
+        let id = id.ok_or(NativeClientError::Missing("Worktree of the Room"))?;
+        self.open_registered(id, &room.path)
     }
 
     /// Opens the folder at `root`, only while it holds the Worktree `id` of this
@@ -303,18 +325,108 @@ impl NativeWorkspace {
         Ok((workspace, session, state))
     }
 
-    /// The Worktree, other than this one, whose files follow `layer`.
+    /// The Worktree whose files follow `layer`.
     pub fn worktree_on(&self, layer: &LayerId) -> Result<Option<Worktree>> {
-        let store = self.session_store()?;
-        for worktree in registered_worktrees(&store)? {
-            if worktree.id() != self.worktree_id()
-                && NativeClient::worktree_state_with(&store, worktree.id())?.active_layer_id()
-                    == Some(layer)
-            {
-                return Ok(Some(worktree));
+        let followed = self.followed(&*self.session_store()?, layer)?;
+        Ok(followed.map(|(worktree, _)| worktree))
+    }
+
+    /// `worktree_on`, with what that Worktree sees: this one rather than another.
+    fn followed(
+        &self,
+        store: &NativeStoreOpen,
+        layer: &LayerId,
+    ) -> Result<Option<(Worktree, RepositoryView)>> {
+        let state = self.state_with(store)?;
+        if own_worktree(&state)?.active_layer_id() == Some(layer) {
+            return Ok(Some((state.worktree, state.view)));
+        }
+        Ok(Self::following(store, layer)?.into_iter().next())
+    }
+
+    /// The Worktrees whose files follow `layer`, with what each sees: first those
+    /// whose folder is there.
+    fn following(
+        store: &NativeStoreOpen,
+        layer: &LayerId,
+    ) -> Result<Vec<(Worktree, RepositoryView)>> {
+        let mut following = Vec::new();
+        for worktree in registered_worktrees(store)? {
+            let view = NativeClient::view_of_worktree(store, worktree.id())?;
+            let state = view.worktree(worktree.id());
+            if state.and_then(WorktreeViewState::active_layer_id) == Some(layer) {
+                following.push((worktree, view));
             }
         }
-        Ok(None)
+        following.sort_by_key(|(worktree, _)| {
+            is_folder_gone(
+                Path::new(worktree.checkout_root()),
+                Some(worktree.id().as_str()),
+            )
+        });
+        Ok(following)
+    }
+
+    /// The heads of `layer` that this folder sees (it may have received later
+    /// ones), those of the folders whose files follow it, and the `others`,
+    /// without any that another one holds.
+    pub fn latest_heads(&self, layer: &LayerId, others: &[StepId]) -> Result<Vec<StepId>> {
+        let store = self.session_store()?;
+        let state = self.state_with(&store)?;
+        let own = state.view.heads_of(layer);
+        let mut heads: BTreeSet<_> = own.iter().chain(others).cloned().collect();
+        for (_, view) in Self::following(&store, layer)? {
+            heads.extend(view.heads_of(layer).iter().cloned());
+        }
+        let reader = NativeScmReader::new(&store)?;
+        let mut latest = Vec::new();
+        for step in &heads {
+            if !reader.is_held(step, heads.iter().filter(|other| *other != step))? {
+                latest.push(step.clone());
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Whether `layer` holds `step` for good, as the folder whose files follow
+    /// it sees it, or else this one. A merge that left conflicts to resolve may
+    /// still be undone: only the Step that the files stay on counts.
+    pub fn keeps(&self, layer: &LayerId, step: &StepId) -> Result<bool> {
+        let store = self.session_store()?;
+        if let Some((worktree, view)) = self.followed(&store, layer)? {
+            let (id, root) = (worktree.id(), Path::new(worktree.checkout_root()));
+            let folder = view.worktree(id);
+            let conflicted = folder.filter(|folder| folder.status() == WorktreeStatus::Conflicted);
+            let under = conflicted.map(base_step_of).transpose()?;
+            let steps = under.as_ref().map(std::slice::from_ref);
+            let held = self.is_held(step, steps.unwrap_or(view.heads_of(layer)))?;
+            // What was merged since that folder was deleted by hand is seen here.
+            if held || !is_folder_gone(root, Some(id.as_str())) {
+                return Ok(held);
+            }
+        }
+        let state = self.state_with(&store)?;
+        let heads = state.view.heads_of(layer);
+        Ok(self.is_held(step, heads)? && self.conflicts_at(heads)?.is_empty())
+    }
+
+    /// Refuses to take this folder to the Layer `name` when a Room is on one side:
+    /// the merges and the drop of a Room go by its own Layer (ADR 0025).
+    pub(super) fn check_stays_on_layer(&self, name: &str) -> Result<()> {
+        let rooms = self.rooms()?;
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        let layer = self.layer_named(name)?;
+        let id = Some(self.worktree_id().as_str());
+        let own = rooms.iter().find(|room| room.worktree_id.as_deref() == id);
+        match own {
+            None => check_no_room_on(&rooms, &layer),
+            Some(own) if own.layer_id == layer => Ok(()),
+            Some(_) => Err(NativeClientError::Refused(
+                "a Room stays on its own Layer: `layrs merge LAYER` brings the work of another one here, and `layrs room new` makes a Room for another task".into(),
+            )),
+        }
     }
 
     pub fn room(&self, name: &str) -> Result<RoomRecord> {
@@ -448,54 +560,16 @@ impl NativeWorkspace {
         base_step_of(&NativeClient::worktree_state_with(&store, id)?)
     }
 
-    /// Whether `step`, the last one of `room`, is part of what others keep: a
-    /// Layer of the project without conflicts to resolve, or another Room, the
-    /// ones made from `room` apart.
-    pub fn is_kept_without(
-        &self,
-        room: &RoomRecord,
-        rooms: &[RoomRecord],
-        step: &StepId,
-    ) -> Result<bool> {
-        let store = self.session_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let state = self.state_with(&store)?;
-        let own = own_worktree(&state)?;
-        let mut kept: Vec<_> = own.base_step_id().cloned().into_iter().collect();
-        for heads in state.view.layer_heads() {
-            let unresolved = state.conflicted() && own.active_layer_id() == Some(heads.layer_id());
-            if !unresolved && heads.layer_id().as_str() != room.layer_id {
-                kept.extend(heads.step_ids().iter().cloned());
-            }
-        }
-        if reader.is_held(step, &kept)? {
-            return Ok(true);
-        }
-        kept.clear();
-        for other in rooms {
-            if let Some(id) = &other.worktree_id {
-                if !other.comes_from(room, rooms) {
-                    let id = WorktreeId::parse(id.clone())?;
-                    kept.push(base_step_of(&NativeClient::worktree_state_with(
-                        &store, &id,
-                    )?)?);
-                }
-            }
-        }
-        Ok(reader.is_held(step, &kept)?)
+    /// The heads of `layer` that the Worktree `id` sees, whatever became of it.
+    pub fn heads_seen_by(&self, id: &WorktreeId, layer: &LayerId) -> Result<Vec<StepId>> {
+        let view = NativeClient::view_of_worktree(&*self.session_store()?, id)?;
+        Ok(view.heads_of(layer).to_vec())
     }
 
-    /// `steps` without those that another one of them holds.
-    pub fn latest_steps(&self, steps: BTreeSet<StepId>) -> Result<Vec<StepId>> {
+    /// Whether `step` is one of `heads`, or an ancestor of one.
+    pub fn is_held(&self, step: &StepId, heads: &[StepId]) -> Result<bool> {
         let store = self.session_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let mut latest = Vec::new();
-        for step in &steps {
-            if !reader.is_held(step, steps.iter().filter(|other| *other != step))? {
-                latest.push(step.clone());
-            }
-        }
-        Ok(latest)
+        Ok(NativeScmReader::new(&store)?.is_held(step, heads)?)
     }
 
     /// The last Steps that `a` and `b` have in common.
@@ -510,16 +584,23 @@ impl NativeWorkspace {
         Ancestry::read(&[a.clone(), b.clone()], parents)?.merge_bases(parents)
     }
 
-    /// The last Step of the Worktree `id`, captured or materialized: a merge
-    /// takes it without capturing the Room, as git merges a branch's
-    /// last commit. A pending recovery, or a Worktree that is not ready, refuses.
-    pub fn worktree_base_step(&self, id: &WorktreeId) -> Result<StepId> {
+    /// The last Step of `room`, captured or materialized, on its Worktree `id`: a
+    /// merge takes it without capturing the Room, as git merges a branch's last
+    /// commit. A pending recovery, a Worktree that is not ready, or a Room that an
+    /// older version moved off its own Layer, refuses.
+    pub fn room_step(&self, room: &RoomRecord, id: &WorktreeId) -> Result<StepId> {
         let store = self.session_store()?;
         if materialize::recovery_pending(&store, id)? {
             return Err(NativeClientError::NeedsRepair);
         }
         let state = NativeClient::worktree_state_with(&store, id)?;
         check_ready(&state)?;
+        if state.active_layer_id() != Some(&room.layer_id) {
+            return Err(NativeClientError::Refused(format!(
+                "the Room is not on its own Layer: `layrs layer use {}` takes it back, then `layrs merge LAYER` brings the work done on the other one",
+                room.layer_name
+            )));
+        }
         base_step_of(&state)
     }
 
@@ -562,14 +643,15 @@ impl NativeWorkspace {
 
     /// Held by a whole merge: two of them never write one folder at once. The
     /// held session is released before a wait, or the other merge could not
-    /// write.
-    pub fn lock_merges(&self) -> Result<std::fs::File> {
+    /// write. Answers whether it waited: what was read before is then old.
+    pub fn lock_merges(&self) -> Result<(std::fs::File, bool)> {
         let file = open_lock(&self.create_rooms_registry()?.join("merge.lock"))?;
-        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+        let waits = fs2::FileExt::try_lock_exclusive(&file).is_err();
+        if waits {
             self.release_session();
             fs2::FileExt::lock_exclusive(&file)?;
         }
-        Ok(file)
+        Ok((file, waits))
     }
 
     /// Deletes a retired Room Worktree's change index (a cache).
@@ -794,26 +876,30 @@ mod tests {
             std::env::temp_dir().join(format!("layrs-room-records-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let workspace = NativeWorkspace::initialize(&root, "Room records").unwrap();
+        let step = |digit: char| {
+            StepId::parse(format!("blake3:{}", digit.to_string().repeat(64))).unwrap()
+        };
         let room = |worktree: &str| RoomRecord {
             name: "agent".into(),
             kind: RoomKind::Physical,
             path: root.join("agent").to_string_lossy().into_owned(),
-            layer_id: "layer:agent".into(),
+            layer_id: LayerId::parse("layer:agent").unwrap(),
             layer_name: "room/agent".into(),
             source_layer_id: None,
-            base_step_id: "blake3:base".into(),
+            base_step_id: step('0'),
             worktree_id: Some(worktree.into()),
             ticket: None,
             created_at: worktree.into(),
             merged_step_id: None,
+            merged_layer_id: None,
         };
-        let merged = |room: &RoomRecord, step: &str| RoomRecord {
-            merged_step_id: Some(step.into()),
+        let merged = |room: &RoomRecord, digit: char| RoomRecord {
+            merged_step_id: Some(step(digit)),
             ..room.clone()
         };
         let first = room("worktree:first");
         workspace.record_room(&first).unwrap();
-        let stale = workspace.stage_room_update(&merged(&first, "a")).unwrap();
+        let stale = workspace.stage_room_update(&merged(&first, 'a')).unwrap();
         workspace.forget_room(&first).unwrap();
         assert!(stale.commit().is_err());
         assert!(
@@ -822,17 +908,17 @@ mod tests {
         );
 
         workspace.record_room(&first).unwrap();
-        let stale = workspace.stage_room_update(&merged(&first, "b")).unwrap();
+        let stale = workspace.stage_room_update(&merged(&first, 'b')).unwrap();
         workspace.forget_room(&first).unwrap();
         let second = room("worktree:second");
         workspace.record_room(&second).unwrap();
         assert!(stale.commit().is_err());
-        assert!(workspace.update_room(&merged(&first, "c")).is_err());
+        assert!(workspace.update_room(&merged(&first, 'c')).is_err());
         assert!(workspace.forget_room(&first).is_err());
         assert_eq!(workspace.room("agent").unwrap(), second);
 
-        workspace.update_room(&merged(&second, "d")).unwrap();
-        assert_eq!(workspace.room("agent").unwrap(), merged(&second, "d"));
+        workspace.update_room(&merged(&second, 'd')).unwrap();
+        assert_eq!(workspace.room("agent").unwrap(), merged(&second, 'd'));
         drop(workspace);
         let _ = std::fs::remove_dir_all(&root);
     }

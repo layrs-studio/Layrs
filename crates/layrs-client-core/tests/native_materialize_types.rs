@@ -229,7 +229,7 @@ fn recovery_itself_can_be_interrupted_and_restarted_in_both_directions() {
 }
 
 fn head(w: &NativeWorkspace) -> StepId {
-    w.worktree_base_step(w.worktree_id()).unwrap()
+    w.last_step(w.worktree_id()).unwrap()
 }
 
 /// Every file of `folder` but the Store's, by its path as the folder spells it.

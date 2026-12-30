@@ -40,7 +40,13 @@ particulier une par agent :
   `room path NOM`, `room drop NOM [--force] [--full] [--discard-ignored]`, et
   `layrs weave [ROOM] [--into LAYER] [--preview] [--capture]`, la seule commande
   de fusion (`layrs merge` et `layrs room merge` en sont d'autres noms).
-  Une Room ne change jamais de Layer : on en ouvre une autre.
+
+- **Une Room ne change jamais de Layer** : on en ouvre une autre. `layrs layer use`
+  y refuse toute Layer que la sienne, dans Desktop aussi. Aucun autre dossier ne
+  va sur la Layer d'une Room ouverte. Une Room qu'une version plus ancienne a
+  laissée sur une autre Layer revient par `layrs layer use room/NOM`, et
+  `layrs merge` y apporte ensuite le travail fait là-bas. Sans son dossier,
+  `room drop --force` donne son dernier Step, et sa Layer garde le reste.
 
 ## Fusionner entre dossiers
 
@@ -55,12 +61,22 @@ particulier une par agent :
 - **Un conflit s'enregistre dans le dossier où la commande est lancée, jamais dans
   un autre.** D'une Room vers son parent, rien n'est écrit : on apporte d'abord
   le travail du parent dans la Room, on y résout, puis on fusionne à nouveau.
+- **Deux Rooms qui ont chacune ramené `main` ne sont pas en conflit pour autant** :
+  la fusion part de tout ce qu'elles ont en commun, comme `git`
+  ([ADR 0010](0010-weaves-and-lens-reconciliation.md)).
 - **Code de sortie 3** pour un conflit, enregistré ou seulement prévu, d'une
   fusion, d'un `replay` ou d'un `revert`. Rien à fusionner : une phrase et 0.
+- **Un conflit à résoudre arrête les fusions suivantes** vers la même Layer, la
+  même fusion redemandée comprise, qu'un dossier suive cette Layer ou non : elle
+  n'est faite qu'une fois résolue.
+- **Ce qui est fusionné.** `room drop` laisse partir une Room sans `--force` quand
+  la Layer de son parent tient son dernier Step, ou quand la Room a été
+  fusionnée ailleurs et que ce travail y est encore.
 - **Supprimer un parent.** `room drop` refuse une Room dont d'autres sont issues.
   Avec `--force`, elles passent au parent du dessus. Celles qui tiennent du
-  travail non fusionné de la Room supprimée le gardent : le `drop` le dit, puis
-  la fusion qui l'apporte.
+  travail que ce parent n'a pas le gardent : le `drop` le dit, puis la fusion
+  qui l'apporte. Une Room, issue d'elle ou non, qui n'était fusionnée que dans la
+  Room supprimée est à fusionner de nouveau.
 
 ## Invariants
 
