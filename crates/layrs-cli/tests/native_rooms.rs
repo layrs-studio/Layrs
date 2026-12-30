@@ -956,6 +956,34 @@ fn a_room_asked_for_twice_at_once_is_created_once() {
     assert_eq!(folders, created);
 }
 
+/// A command that gives up says to run it again: nothing that it left stops that.
+#[test]
+fn a_room_that_waited_too_long_can_be_asked_for_again() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    let mut new = layrs(
+        &project,
+        &["room", "new", "agent", "--physical", "--dir", &dir],
+    );
+    new.env("LAYRS_TEST_ACQUISITION_MS", "100");
+    // The first creation makes the file.
+    run(
+        &project,
+        &["room", "new", "other", "--dir", &fixture.room_dir("other")],
+        true,
+    );
+    let gate = project.join(".layrs/metadata/worktree-creation-v1/namespace.lease");
+    let gate = fs::File::open(gate).unwrap();
+    fs2::FileExt::lock_exclusive(&gate).unwrap();
+    let refused = outcome(&mut new, false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.ends_with("run this one again"), "{message}");
+    assert!(!Path::new(&dir).exists());
+    drop(gate);
+    outcome(&mut new, true);
+}
+
 /// As `run`, with the user's configuration folder redirected to `config`.
 fn run_in(root: &Path, config: &Path, args: &[&str], success: bool) -> Value {
     let mut command = layrs(root, args);

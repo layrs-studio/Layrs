@@ -39,23 +39,18 @@ const MAX_BACKOFF: Duration = Duration::from_millis(50);
 pub fn open_for_read_with_retry(
     root: impl AsRef<Path>,
 ) -> Result<NativeStoreOpen, NativeStoreError> {
-    acquire("Store read", ordinary_wait(), || super::open(root.as_ref()))
+    acquire(ordinary_wait(), || super::open(root.as_ref()))
 }
 
 pub(super) fn open_exclusive_with_retry(
     root: &Path,
 ) -> Result<NativeStoreExclusive, NativeStoreError> {
-    acquire("Store write", ordinary_wait(), || {
-        super::open_exclusive(root)
-    })
+    acquire(ordinary_wait(), || super::open_exclusive(root))
 }
 
 #[derive(Debug)]
 struct AcquisitionTimeout {
-    stage: &'static str,
-    budget: Duration,
     elapsed: Duration,
-    attempts: u64,
     contention: NativeStoreError,
 }
 
@@ -63,13 +58,8 @@ impl fmt::Display for AcquisitionTimeout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "other commands have kept the project busy for {} seconds: run this one again \
-             ({}, budget={}ms, attempts={}: {})",
-            self.elapsed.as_secs(),
-            self.stage,
-            self.budget.as_millis(),
-            self.attempts,
-            self.contention
+            "other commands have kept the project busy for {} seconds: run this one again",
+            self.elapsed.as_secs()
         )
     }
 }
@@ -81,28 +71,24 @@ impl std::error::Error for AcquisitionTimeout {
 
 /// `acquire`, `None` when the Store stayed busy for the whole budget.
 pub(super) fn acquire_unless_busy<T>(
-    stage: &'static str,
     budget: Duration,
     attempt: impl FnMut() -> Result<T, NativeStoreError>,
 ) -> Result<Option<T>, NativeStoreError> {
-    match acquire(stage, budget, attempt) {
+    match acquire(budget, attempt) {
         Err(NativeStoreError::Io(error)) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
         acquired => acquired.map(Some),
     }
 }
 
 pub(super) fn acquire<T>(
-    stage: &'static str,
     budget: Duration,
     mut attempt: impl FnMut() -> Result<T, NativeStoreError>,
 ) -> Result<T, NativeStoreError> {
     #[cfg(test)]
-    let budget = tests::budget_for_test(stage, budget);
+    let budget = tests::budget_for_test(budget);
     let started = Instant::now();
-    let mut attempts = 0;
     let mut backoff = INITIAL_BACKOFF;
     loop {
-        attempts += 1;
         let contention = match attempt() {
             Ok(value) => return Ok(value),
             Err(
@@ -122,10 +108,7 @@ pub(super) fn acquire<T>(
             return Err(NativeStoreError::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 AcquisitionTimeout {
-                    stage,
-                    budget,
                     elapsed,
-                    attempts,
                     contention,
                 },
             )));

@@ -1039,6 +1039,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "ctrlc",
+ "fs2",
  "layrs-client-core",
  "layrs-core",
  "layrs-git-bridge",

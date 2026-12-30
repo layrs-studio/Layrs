@@ -1,7 +1,7 @@
 //! Creation coordination without a long-lived Store capability. The per-root
 //! lease precedes the registration gate, which in turn precedes Store IO.
 use crate::{
-    scm_v1::{acquisition::ORDINARY_WAIT, open_for_read_with_retry},
+    scm_v1::{acquisition::ordinary_wait, open_for_read_with_retry},
     secure_fs::{PinnedDirectory, PinnedFile},
 };
 use layrs_core::scm::StoreId;
@@ -152,7 +152,7 @@ fn lock_file(directory: &PinnedDirectory, name: &str) -> io::Result<PinnedFile> 
         }
         Err(error) => return Err(error),
     };
-    let deadline = Instant::now() + ORDINARY_WAIT;
+    let deadline = Instant::now() + ordinary_wait();
     loop {
         match fs2::FileExt::try_lock_exclusive(file.file()) {
             Ok(()) => break,
@@ -161,8 +161,8 @@ fn lock_file(directory: &PinnedDirectory, name: &str) -> io::Result<PinnedFile> 
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
-                            "other commands have kept the project busy for {} seconds: run this one again ({name}: {error})",
-                            ORDINARY_WAIT.as_secs()
+                            "other commands have kept the project busy for {} seconds: run this one again",
+                            ordinary_wait().as_secs()
                         ),
                     ));
                 }

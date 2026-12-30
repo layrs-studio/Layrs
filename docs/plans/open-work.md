@@ -54,9 +54,9 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   `weave` prend l'ID que le `drop` a donné.
 - Un `room new` tué entre l'enregistrement du dossier et celui de la Room laisse
   un dossier que `layrs worktree list` montre et qu'aucune Room ne peut reprendre.
-- Une commande longue (`layer use` de milliers de fichiers) refuse après huit
-  essais si d'autres enregistrent sans arrêt dans le même dossier. Une Room par
-  agent l'évite.
+- Une commande longue (`layer use` de milliers de fichiers) refuse après
+  quelques secondes si d'autres enregistrent sans arrêt dans le même dossier. Une
+  Room par agent l'évite.
 - Rien ne se fusionne dans une Room virtuelle : seul son hôte écrit ses fichiers.
 - Une fusion vers une Layer dont le dossier a été supprimé à la main part de ce
   que le projet en voit. Le travail capturé là-bas depuis reste à part :
