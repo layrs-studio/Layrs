@@ -2,6 +2,7 @@
 //! prepared once; checkout writes still pass the materializer's lock and CAS.
 use super::Result;
 use super::*;
+use crate::native_scm::worktree_operations::own_worktree;
 use layrs_core::scm::*;
 use layrs_store::scm::{CanonicalObject, EntityRecord, ScmReader};
 use layrs_store_local::scm_v1::{
@@ -199,13 +200,7 @@ impl NativeWorkspace {
                 "restore has checkout collisions; preserve these paths before retrying",
             ));
         }
-        let worktree = checked
-            .state
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == self.worktree_id())
-            .ok_or(NativeClientError::Missing("current Worktree state"))?;
+        let worktree = own_worktree(&checked.state)?;
         let operation = if allow_conflicted && worktree.status() == WorktreeStatus::Conflicted {
             if worktree.materialized_tree_id() != Some(checked.snapshot.root_tree_id()) {
                 return Err(NativeClientError::StaleCapture);

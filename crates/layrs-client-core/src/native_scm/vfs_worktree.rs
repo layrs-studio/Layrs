@@ -764,9 +764,7 @@ impl VfsWorktreeLocator {
             ));
         }
         let state = view
-            .worktrees()
-            .iter()
-            .find(|state| state.worktree_id() == worktree.id())
+            .worktree(worktree.id())
             .cloned()
             .ok_or(NativeClientError::Missing("VFS View state"))?;
         if state.active_layer_id() != Some(&self.creation.layer_id) {

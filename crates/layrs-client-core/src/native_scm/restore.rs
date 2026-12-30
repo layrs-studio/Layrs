@@ -87,12 +87,7 @@ impl NativeWorkspace {
             ));
         }
         let initial = self.state()?;
-        let current = initial
-            .view
-            .worktrees()
-            .iter()
-            .find(|w| w.worktree_id() == self.worktree_id())
-            .ok_or(NativeClientError::Missing("current Worktree state"))?;
+        let current = own_worktree(&initial)?;
         if current.status() == WorktreeStatus::Conflicted {
             // A conflicted Layer has no writable projection of its result Tree.
             // Restoring is safe only while the retained old projection is exact.
@@ -156,21 +151,18 @@ impl NativeWorkspace {
         let view = reader
             .get_repository_view(operation.resulting_view_id())?
             .ok_or(NativeClientError::Missing("target View"))?;
-        let own = |worktree: &&WorktreeViewState| worktree.worktree_id() == self.worktree_id();
         let current = state.view.worktrees();
         if view.worktrees().len() != current.len()
-            || !current
-                .iter()
-                .all(|worktree| own(&worktree) || view.worktrees().contains(worktree))
+            || !current.iter().all(|worktree| {
+                worktree.worktree_id() == self.worktree_id() || view.worktrees().contains(worktree)
+            })
         {
             return Err(NativeClientError::InvalidState(
                 "that View would affect another Worktree; restore the files of its Step instead",
             ));
         }
         let step = view
-            .worktrees()
-            .iter()
-            .find(own)
+            .worktree(self.worktree_id())
             .and_then(|worktree| worktree.base_step_id())
             .ok_or(NativeClientError::Missing("historical base Step"))?
             .clone();

@@ -191,10 +191,7 @@ fn moves_to(batch: &WriteBatch, worktree: &WorktreeId, projection: &TreeId) -> b
         .canonical_objects()
         .iter()
         .find_map(|object| match object {
-            CanonicalObject::RepositoryView(view) => view
-                .worktrees()
-                .iter()
-                .find(|state| state.worktree_id() == worktree),
+            CanonicalObject::RepositoryView(view) => view.worktree(worktree),
             _ => None,
         });
     moves && view.and_then(|state| state.materialized_tree_id()) == Some(projection)

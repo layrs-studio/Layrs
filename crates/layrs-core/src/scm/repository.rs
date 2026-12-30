@@ -557,6 +557,10 @@ impl RepositoryView {
     pub fn release_ids(&self) -> &[ReleaseId] {
         &self.release_ids
     }
+    pub fn worktree(&self, id: &WorktreeId) -> Option<&WorktreeViewState> {
+        let mut worktrees = self.worktrees.iter();
+        worktrees.find(|state| state.worktree_id() == id)
+    }
     pub fn worktrees(&self) -> &[WorktreeViewState] {
         &self.worktrees
     }
