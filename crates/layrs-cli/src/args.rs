@@ -513,7 +513,9 @@ fn parse_conflicts(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
 }
 
 fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
-    match args.first().map(String::as_str) {
+    // A Layer may have one of these names: only its merge takes `--into`.
+    let is_merge = args.iter().any(|arg| arg.starts_with("--into"));
+    match args.first().map(String::as_str).filter(|_| !is_merge) {
         Some("status" | "conflicts") => {
             args.remove(0);
             parse_conflicts(args)

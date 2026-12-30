@@ -79,6 +79,18 @@ fn parses_compact() {
     assert!(parse_args(["maintenance", "extra"]).is_err());
 }
 
+/// The command that a refused merge gives to record its conflicts.
+#[test]
+fn a_layer_named_as_a_command_of_weave_is_merged() {
+    for name in ["status", "conflicts", "abort"] {
+        let merge = parse_args(["weave", name, "--into", "main"]).unwrap();
+        let CliCommand::Weave(merge) = merge.command else {
+            panic!("{name}");
+        };
+        assert_eq!(merge.source.as_deref(), Some(name));
+    }
+}
+
 #[test]
 fn the_help_of_a_command_is_its_own_lines() {
     for asked in [
