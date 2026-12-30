@@ -575,9 +575,8 @@ impl NativeWorkspace {
         let _span = layrs_store_local::perf::span("transition.materialize");
         let Some((before, after)) = files else {
             drop(session);
-            let mut repository = self.client().repository();
-            repository
-                .apply_after_others(&batch, |repository, batch| repository.apply_batch(batch))?;
+            let mut repository = self.client().repository().following_others();
+            repository.apply_batch(&batch)?;
             return Ok(());
         };
         self.materialize_projection(before, after, &batch, fast_forward, faults, session)
@@ -790,11 +789,13 @@ pub(super) fn retry_stale<T>(attempt: impl Fn() -> Result<T>) -> Result<T> {
     retry_if(attempt, |failure| Ok(is_stale(failure)))
 }
 
-/// Those of a command that others keep overtaking: eight, and more for ten
-/// seconds.
+/// Those of a command that others keep overtaking: for ten seconds, and longer to
+/// make eight, but none after a minute.
 pub(super) fn attempts() -> impl Iterator<Item = usize> {
-    let give_up = Instant::now() + Duration::from_secs(10);
-    (0..).take_while(move |made| *made < 8 || Instant::now() < give_up)
+    let started = Instant::now();
+    (0..).take_while(move |made| {
+        started.elapsed() < Duration::from_secs(if *made < 8 { 60 } else { 10 })
+    })
 }
 
 fn retry_if<T>(
@@ -812,7 +813,8 @@ fn retry_if<T>(
     attempt()
 }
 
-/// Whether another command was writing the folder, or stopped while it did.
+/// Whether another command was writing the folder, or stopped while it did. A
+/// program that writes a file while it is read looks the same: it is read again.
 fn is_being_written(error: &NativeClientError) -> bool {
     match error {
         NativeClientError::NeedsRepair

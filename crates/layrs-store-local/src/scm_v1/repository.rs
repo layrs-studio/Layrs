@@ -1,5 +1,6 @@
 //! The native repository: each batch is applied in one exclusive Store session
 //! and one transaction, and each read opens the Store for itself.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,7 +32,7 @@ use super::write_batch::{
 };
 use super::{
     CompositeAdmissionResolver, InstallOutcome, NativeCas, NativeScmReader, NativeStoreExclusive,
-    NativeTransactionalScmReader, write_batch,
+    NativeTransactionalScmReader, rebase, write_batch,
 };
 
 mod entities;
@@ -60,6 +61,7 @@ pub struct NativeScmRepository {
     /// The identities of the Store root and of its `metadata`.
     expected_identities: Option<(String, String)>,
     expected_store_id: Option<StoreId>,
+    follows_others: bool,
 }
 
 fn wall_time_ms() -> i64 {
@@ -139,6 +141,7 @@ impl NativeScmRepository {
             cas_faults: Arc::new(NoFaults),
             expected_identities: None,
             expected_store_id: None,
+            follows_others: false,
         }
     }
 
@@ -146,6 +149,13 @@ impl NativeScmRepository {
     /// identities.
     pub fn with_identities(mut self, store: &str, metadata: &str) -> Self {
         self.expected_identities = Some((store.to_owned(), metadata.to_owned()));
+        self
+    }
+
+    /// Puts a batch that other Worktrees overtook on the references as they left
+    /// them (see `rebase`), in place of a refusal.
+    pub fn following_others(mut self) -> Self {
+        self.follows_others = true;
         self
     }
 
@@ -322,22 +332,32 @@ impl NativeScmRepository {
             validated,
             writer,
         } = session;
-        // A batch that is stale already installs nothing. A replay goes on
-        // whatever the current heads: its receipt decides.
-        let writer = Mutex::new(writer);
-        let replayed = {
-            let _span = crate::perf::span("batch.precheck");
-            let replayed = receipts::exists(&writer, batch)?;
-            if !replayed {
-                mutations::precheck(&writer, batch)?;
-            }
-            store.verify_filesystem_identity().map_err(native_backend)?;
-            replayed
-        };
-        let writer = writer.into_inner().map_err(|_| poisoned())?;
         let cas =
             NativeCasWriter::with_session_writer(&store, Arc::clone(&self.cas_faults), &writer)
                 .map_err(cas_backend)?;
+        // A batch that is stale already installs nothing. A replay goes on
+        // whatever the current heads: its receipt decides.
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(sql_backend)?;
+        let writer = Mutex::new(writer);
+        let (replayed, batch) = {
+            let _span = crate::perf::span("batch.precheck");
+            let replayed = receipts::exists(&writer, batch)?;
+            let batch = if replayed {
+                Cow::Borrowed(batch)
+            } else if self.follows_others {
+                rebase::after_others(batch, &cas, &writer)?
+            } else {
+                mutations::precheck(&writer, batch)?;
+                Cow::Borrowed(batch)
+            };
+            store.verify_filesystem_identity().map_err(native_backend)?;
+            (replayed, batch)
+        };
+        let batch = &*batch;
+        let writer = writer.into_inner().map_err(|_| poisoned())?;
+        writer.execute_batch("ROLLBACK").map_err(sql_backend)?;
         let catalog = Arc::clone(cas.catalog().map_err(cas_backend)?);
         let installed = {
             let _span = crate::perf::span("batch.cas_writer");

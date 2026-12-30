@@ -2,10 +2,11 @@
 //! and move the references that it expects. What it records comes from the
 //! state of its own Worktree alone: unless that one has moved too, the batch is
 //! prepared again on the references as the others left them.
-use super::NativeScmRepository;
+use super::{NativeCasWriter, NativeTransactionalScmReader, repository::precheck_mutations};
 use layrs_core::scm::OperationId;
 use layrs_store::scm::*;
-use std::collections::BTreeSet;
+use rusqlite::Connection;
+use std::{borrow::Cow, collections::BTreeSet, sync::Mutex};
 
 fn stale(target: &str) -> StoreError {
     let target = target.into();
@@ -38,10 +39,7 @@ pub(super) fn left_operation<'b>(
 }
 
 /// `batch` on the references that `reader` sees. Refuses as `left_operation` does.
-pub(super) fn on_current_references(
-    batch: &WriteBatch,
-    reader: &impl ScmReader,
-) -> Result<WriteBatch> {
+fn on_current_references(batch: &WriteBatch, reader: &impl ScmReader) -> Result<WriteBatch> {
     let left = left_operation(batch, reader)?;
     let again = |mutation: &StoreMutation| {
         Ok(match mutation {
@@ -81,21 +79,19 @@ pub(super) fn on_current_references(
     )
 }
 
-impl NativeScmRepository {
-    /// Applies `batch` by `attempt`, again for as long as others overtake it.
-    pub fn apply_after_others(
-        &mut self,
-        batch: &WriteBatch,
-        mut attempt: impl FnMut(&mut Self, &WriteBatch) -> Result<ApplyBatchOutcome>,
-    ) -> Result<ApplyBatchOutcome> {
-        let mut outcome = attempt(self, batch);
-        for _ in 0..8 {
-            if !matches!(outcome, Err(StoreError::CasMismatch { .. })) {
-                break;
-            }
-            let again = self.with_reader(|reader| on_current_references(batch, reader))?;
-            outcome = attempt(self, &again);
+/// `batch`, on the references as the others left them if they overtook it. Nobody
+/// moves them until the exclusive Store of `cas` is released. `writer` is in a
+/// write transaction.
+pub(super) fn after_others<'b>(
+    batch: &'b WriteBatch,
+    cas: &NativeCasWriter<'_>,
+    writer: &Mutex<Connection>,
+) -> Result<Cow<'b, WriteBatch>> {
+    match precheck_mutations(writer, batch) {
+        Err(StoreError::CasMismatch { .. }) => {
+            let reader = NativeTransactionalScmReader::new(writer, cas)?;
+            on_current_references(batch, &reader).map(Cow::Owned)
         }
-        outcome
+        checked => checked.map(|()| Cow::Borrowed(batch)),
     }
 }

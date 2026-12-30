@@ -164,17 +164,8 @@ fn validate_batch(
     let reader = NativeTransactionalScmReader::new(writer, &cas)
         .map_err(error)?
         .with_positive_evidence();
-    // A compare-and-swap failure keeps its type. The commit will prepare the
-    // batch again too, if others overtook it.
-    let again;
-    let batch = match repository::precheck_mutations(writer, write.batch) {
-        Err(StoreError::CasMismatch { .. }) => {
-            again =
-                rebase::on_current_references(write.batch, &reader).map_err(io::Error::other)?;
-            &again
-        }
-        checked => checked.map(|()| write.batch).map_err(io::Error::other)?,
-    };
+    // A compare-and-swap failure keeps its type.
+    let batch = &*rebase::after_others(write.batch, &cas, writer).map_err(io::Error::other)?;
     let worktree = reader.get_worktree(write.worktree.id()).map_err(error)?;
     let place = |worktree: &Worktree| {
         (

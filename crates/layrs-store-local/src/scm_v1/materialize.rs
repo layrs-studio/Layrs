@@ -165,11 +165,10 @@ pub fn apply_checkout(
     };
     if write.change.paths.is_empty() {
         drop(session);
-        let mut repository = write.store.repository();
-        let outcome = repository.apply_after_others(batch, |repository, batch| {
-            repository.apply_batch_with_chunks(batch, sources.chunks, &mut sources.read_chunk)
-        });
-        return outcome.map_err(io::Error::other);
+        let mut repository = write.store.repository().following_others();
+        return repository
+            .apply_batch_with_chunks(batch, sources.chunks, &mut sources.read_chunk)
+            .map_err(io::Error::other);
     }
     if write.check_folder(fast_forward.is_some())? {
         drop(session);
@@ -247,7 +246,7 @@ impl CheckoutWrite<'_> {
     fn commit(
         &self,
         lease: &RecoveryLease,
-        mut session: Option<BatchSession>,
+        session: Option<BatchSession>,
         sources: &mut CheckoutSources<'_>,
         record: impl FnOnce() + Send,
     ) -> io::Result<ApplyBatchOutcome> {
@@ -263,26 +262,18 @@ impl CheckoutWrite<'_> {
             batch: self.batch.request_digest(),
             clock: &clock,
         };
-        let mut repository = self.store.repository();
+        let mut repository = self.store.repository().following_others();
         let outcome = std::thread::scope(|scope| {
             scope.spawn(record);
-            repository.apply_after_others(self.batch, |repository, batch| {
-                repository.apply_journaled_batch(
-                    &permit,
-                    session.take(),
-                    batch,
-                    sources.chunks,
-                    &mut sources.read_chunk,
-                )
-            })
+            repository.apply_journaled_batch(
+                &permit,
+                session,
+                self.batch,
+                sources.chunks,
+                &mut sources.read_chunk,
+            )
         })
-        .map_err(|failure| match failure {
-            // The files are written: not a refusal to start again from.
-            StoreError::CasMismatch { target } => error(format!(
-                "other commands kept changing the project ({target}): run `layrs recover`"
-            )),
-            failure => io::Error::other(failure),
-        })?;
+        .map_err(io::Error::other)?;
         match outcome {
             ApplyBatchOutcome::Applied { .. } => Ok(outcome),
             // The Worktree did not move: recovery puts the old content back.
