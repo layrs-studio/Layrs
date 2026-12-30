@@ -63,16 +63,15 @@ fn read(folder: &Path, file: &str) -> Option<String> {
     fs::read_to_string(folder.join(file)).ok()
 }
 
-/// Resolves the conflict of `merge` in the folder of a Room: what the Step `kept` holds.
-fn keep(room: &Path, merge: &Value, kept: &Value) {
+/// Resolves the conflict of `merge` in the Room tom: what its Step `kept` holds.
+fn keep(tom: &Path, merge: &Value, kept: &Value) {
     let conflict = &merge["conflicts"][0];
     let mut sides = conflict["sides"].as_array().unwrap().iter();
     let side = sides.find(|side| side["provenance"]["stepId"] == *kept);
     let term = side.unwrap()["termId"].as_str().unwrap();
     let conflict = conflict["conflictId"].as_str().unwrap();
-    let layer = format!("room/{}", text(Path::new(room.file_name().unwrap())));
-    let resolve = ["resolve-term", conflict, term, "--layer", &layer];
-    run(room, &resolve, true);
+    let resolve = ["resolve-term", conflict, term, "--layer", "room/tom"];
+    run(tom, &resolve, true);
 }
 
 fn parents(folder: &Path) -> Vec<(String, Option<String>)> {
@@ -221,8 +220,11 @@ fn a_merge_that_waits_for_its_conflict_is_not_made() {
         let zoe = family.room(&family.project, "zoe");
         step(&zoe, changed, "zoe\n");
         if is_moved {
-            let [from, to] = ["a.txt", "moved.txt"].map(|file| family.project.join(file));
-            fs::rename(from, to).unwrap();
+            // Into a folder named as a file was: one path of the conflict is under another.
+            let [from, folder] = ["a.txt", "b.txt"].map(|file| family.project.join(file));
+            fs::remove_file(&folder).unwrap();
+            fs::create_dir(&folder).unwrap();
+            fs::rename(from, folder.join("a.txt")).unwrap();
             run(&family.project, &["step"], true);
         } else {
             step(&family.project, "a.txt", "main\n");
@@ -257,32 +259,6 @@ fn a_merge_that_waits_for_its_conflict_is_not_made() {
             assert!(refused.contains(&see), "{refused}");
         }
     }
-}
-
-/// A version of a conflict may hold another one, which is not in the result.
-#[test]
-fn a_merge_counts_the_conflicts_that_it_leaves() {
-    let family = Family::new();
-    let [tom, zoe] = ["tom", "zoe"].map(|name| family.room(&family.project, name));
-    let edited = step(&tom, "a.txt", "tom\n");
-    step(&zoe, "zoe.txt", "zoe\n");
-    fs::create_dir(family.project.join("folder")).unwrap();
-    let [from, to] = ["a.txt", "folder/a.txt"].map(|file| family.project.join(file));
-    fs::rename(from, to).unwrap();
-    let moved = run(&family.project, &["step"], true)["stepId"].take();
-    conflicted(&mut layrs(&family.project, &["merge", "tom"]));
-    // Each resolves it in its own way.
-    for (room, kept) in [(&tom, &edited), (&zoe, &moved)] {
-        let brought = conflicted(&mut layrs(room, &["merge", "main"]));
-        keep(room, &brought, kept);
-    }
-    step(&tom, "folder", "a file\n");
-    step(&zoe, "folder/more.txt", "more\n");
-    let merge = ["merge", "room/zoe", "--into", "room/tom"];
-    let left = conflicted(&mut layrs(&tom, &merge));
-    let listed = run(&tom, &["weave", "conflicts"], true);
-    let documents = |of: &Value| of["conflicts"].as_array().unwrap().len();
-    assert_eq!(documents(&left), documents(&listed), "{left}");
 }
 
 #[test]

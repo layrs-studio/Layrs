@@ -14,7 +14,6 @@ use layrs_client_core::native_scm::{
 use layrs_core::scm::{LayerId, StepId};
 use layrs_store_local::perf;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 /// What a merge takes, as the command line names it.
 enum Named {
@@ -469,7 +468,8 @@ impl Merge<'_> {
         }
         let first = match &self.source.layer {
             Some(layer) => {
-                let elsewhere = self.here.folder_of(layer)?;
+                // This one, if that one cannot be opened.
+                let elsewhere = self.here.folder_of(layer).unwrap_or_default();
                 self.to_resolve(layer, elsewhere.as_ref().unwrap_or(&self.here.folder))
             }
             None => format!(
@@ -528,7 +528,14 @@ impl Merge<'_> {
                 return Ok(refused);
             }
         }
-        let (conflicts, paths) = conflicts_of(plan);
+        let conflicts: Vec<_> = plan.plan().conflicts().values().collect();
+        let mut paths = Vec::new();
+        for conflict in &conflicts {
+            let places = conflict.document()["placements"].as_array();
+            let places = places.into_iter().flatten();
+            paths.extend(places.filter_map(|place| place["path"].as_str().map(str::to_owned)));
+        }
+        paths.sort_unstable();
         let (source, target) = (&self.source, self.target_label());
         let mut what = format!("{} conflict(s) in {}", conflicts.len(), first_paths(&paths));
         let brought = self.folder.workspace.conflicts_at(&source.steps);
@@ -587,6 +594,10 @@ impl Merge<'_> {
                 source.name
             )
         };
+        let conflicts: Vec<_> = conflicts
+            .iter()
+            .map(|conflict| conflict.document())
+            .collect();
         let data = json!({ "merged": false, "conflicts": conflicts, "weave": recorded });
         Ok(self.rendered(room, human, data))
     }
@@ -613,28 +624,4 @@ impl Merge<'_> {
         data["captured"] = json!(self.source.captured);
         Rendered { human, data }
     }
-}
-
-/// The conflicts of the result, and their paths. Those that only a version of
-/// another one holds, under its path, are left out.
-fn conflicts_of(plan: &NativeMergePreview) -> (Vec<&Value>, Vec<String>) {
-    let paths = |conflict: &Value| -> BTreeSet<String> {
-        let places = conflict["placements"].as_array().into_iter().flatten();
-        let paths = places.filter_map(|place| place["path"].as_str());
-        paths.map(str::to_owned).collect()
-    };
-    let conflicts = plan.plan().conflicts().values();
-    let mut conflicts: Vec<_> = conflicts.map(|conflict| conflict.document()).collect();
-    let all: BTreeSet<_> = conflicts
-        .iter()
-        .flat_map(|conflict| paths(conflict))
-        .collect();
-    let is_inside = |path: &String| {
-        let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
-        above.any(|above| all.contains(above))
-    };
-    conflicts.retain(|conflict| !paths(conflict).iter().any(is_inside));
-    let paths = conflicts.iter().flat_map(|conflict| paths(conflict));
-    let paths = paths.collect::<BTreeSet<_>>().into_iter().collect();
-    (conflicts, paths)
 }
