@@ -101,13 +101,9 @@ fn the_help_of_a_command_is_its_own_lines() {
         let CliCommand::Help { topic } = parse_args(asked.iter().copied()).unwrap().command else {
             panic!("{asked:?}");
         };
-        let told = usage_of(&topic);
+        let told = usage_of(&topic).unwrap();
         assert!(told.contains("layrs weave [ROOM]"), "{told}");
         assert!(!told.contains("layrs init"), "{told}");
     }
-    let told = usage_of(&["nothing".to_owned()]);
-    assert!(
-        told.starts_with("No command") && told.ends_with(usage()),
-        "{told}"
-    );
+    assert_eq!(usage_of(&["nothing".to_owned()]), None);
 }

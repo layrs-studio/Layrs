@@ -491,7 +491,7 @@ impl Merge<'_> {
             Some((_, Err(failed))) => failed.message,
             None => rule,
         };
-        let first = format!("{} has conflicts to resolve first: {why}", self.source.name);
+        let first = format!("{} has conflicts to resolve first. {why}", self.source.name);
         Ok(self.nothing_merged(room, &first, &brought))
     }
 

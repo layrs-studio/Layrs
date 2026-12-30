@@ -1,6 +1,9 @@
 /// What the help says of one command, named by the first words of `topic`: its
-/// own lines, else those that mention it. All of it if none does.
-pub fn usage_of(topic: &[String]) -> String {
+/// own lines, else those that mention it. All of it for no topic.
+pub fn usage_of(topic: &[String]) -> Option<String> {
+    if topic.is_empty() {
+        return Some(usage().to_owned());
+    }
     let (_, commands) = usage().split_once("Commands:\n").unwrap_or_default();
     let (commands, _) = commands.split_once("\n\n").unwrap_or_default();
     // A command starts a line; what is said of it follows, further in.
@@ -25,13 +28,10 @@ pub fn usage_of(topic: &[String]) -> String {
             found = told.iter().filter(|told| names(told)).cloned().collect();
         }
         if !found.is_empty() {
-            return format!("Usage:\n{}", found.join("\n"));
+            return Some(format!("Usage:\n{}", found.join("\n")));
         }
     }
-    if topic.is_empty() {
-        return usage().to_owned();
-    }
-    format!("No command is named `{}`.\n\n{}", topic.join(" "), usage())
+    None
 }
 
 pub fn usage() -> &'static str {

@@ -254,10 +254,14 @@ where
     let asked = args.first().is_none_or(|first| first == "help");
     if asked || args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let topic = args.into_iter().skip(usize::from(asked));
-        let topic = topic.filter(|word| !word.starts_with('-')).collect();
+        let topic = topic.filter(|word| !word.starts_with('-') && word != "help");
+        let is_room = |word: &str| matches!(word, "loom" | "worktree");
+        let topic = topic.map(|word| if is_room(&word) { "room".into() } else { word });
         return Ok(Cli {
             globals,
-            command: CliCommand::Help { topic },
+            command: CliCommand::Help {
+                topic: topic.collect(),
+            },
         });
     }
 

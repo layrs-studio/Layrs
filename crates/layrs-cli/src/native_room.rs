@@ -498,7 +498,7 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
         }
         RoomKind::Physical => {
             let _ = cli;
-            let (room_workspace, session, _) = project.open_room(room).map_err(error)?;
+            let (room_workspace, session, _) = project.open_room(room).map_err(in_room(room))?;
             drop(session);
             let dirty = room_workspace.is_dirty().map_err(error)?;
             let state = room_workspace.state().map_err(error)?;
