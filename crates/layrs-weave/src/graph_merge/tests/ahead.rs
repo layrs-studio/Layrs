@@ -143,6 +143,7 @@ fn a_plan_does_not_depend_on_the_calls_ahead_or_on_their_order() {
     assert!(in_path_order.is_sorted());
 
     let ahead = Fake::new(4, |path, _, calls, _| {
+        wait_until("a second call beside", || calls.peak.load(SeqCst) >= 2);
         if path == in_path_order[0] {
             wait_until("the calls that follow", || calls.finished.load(SeqCst) >= 4);
         }
@@ -155,7 +156,7 @@ fn a_plan_does_not_depend_on_the_calls_ahead_or_on_their_order() {
     let mut paths = ahead.paths();
     paths.sort();
     assert_eq!(paths, in_path_order);
-    assert!((2..=4).contains(&ahead.calls.peak.load(SeqCst)));
+    assert!(ahead.calls.peak.load(SeqCst) <= 4);
 }
 
 #[test]
