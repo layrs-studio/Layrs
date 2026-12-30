@@ -47,6 +47,14 @@ pub struct WorkspaceState {
     pub layers: Vec<Layer>,
 }
 
+impl WorkspaceState {
+    /// Whether the folder waits for conflicts to be resolved.
+    pub fn conflicted(&self) -> bool {
+        let own = self.view.worktree(self.worktree.id());
+        own.is_some_and(|own| own.status() == WorktreeStatus::Conflicted)
+    }
+}
+
 impl MutationStamp {
     pub fn fresh() -> Result<Self> {
         let id = uuid::Uuid::new_v4();

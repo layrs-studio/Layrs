@@ -239,7 +239,7 @@ fn execute(prepared: PreparedRequest) -> Result<Rendered, CliError> {
 fn refusal(action: &Action) -> Option<&'static str> {
     match action {
         Action::Publish { .. } | Action::PublishCandidates => Some(
-            "Remote publication was refused. Receive the current View and verify permissions, gates and heads before retrying.",
+            "Remote publication was refused. Receive first, or keep both sides with `--integrate`; then check permissions and gates.",
         ),
         Action::ApplyChoose { .. } => Some(
             "Remote choose was refused. Check permissions and gates; recreate the preview if the remote View changed.",
@@ -311,7 +311,7 @@ fn wait_for_login(
 fn human_answer(data: &Value) -> Result<String, CliError> {
     if data.get("received").is_some_and(|v| v["divergent"] == true) {
         return Ok(
-            "Received. Divergent heads preserved; integrate before editing this Layer.".into(),
+            "Received. Both sides moved: a Layer has several heads. Join them with `layrs weave LAYER --target LAYER`, then publish.".into(),
         );
     }
     let Some(status) = data["status"].as_str() else {

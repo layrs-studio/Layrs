@@ -83,7 +83,8 @@ fn main() {
 fn say(answer: &str) {
     match writeln!(std::io::stdout(), "{answer}") {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => {
-            panic!("failed printing to stdout: {error}")
+            eprintln!("The answer could not be written: {error}");
+            std::process::exit(ExitCode::Runtime.as_i32());
         }
         _ => {}
     }

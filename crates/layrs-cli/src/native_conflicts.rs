@@ -2,7 +2,7 @@
 use super::*;
 use crate::{input::read_bounded, render::quoted};
 use layrs_client_core::native_scm::{ConflictReplacement, NativeResolutionPreview};
-use layrs_core::scm::{ConflictId, LayerId, ObjectId, WorktreeStatus};
+use layrs_core::scm::{ConflictId, LayerId, ObjectId};
 use std::collections::BTreeMap;
 
 fn layer_named(workspace: &NativeWorkspace, name: &str) -> Result<LayerId, CliError> {
@@ -11,23 +11,19 @@ fn layer_named(workspace: &NativeWorkspace, name: &str) -> Result<LayerId, CliEr
 
 /// The conflicts of `layer`, or of the active one.
 pub(super) fn list(workspace: &NativeWorkspace, layer: Option<&str>) -> Result<Value, CliError> {
-    let layer = match layer {
+    let state = workspace.state().map_err(error)?;
+    let id = match layer {
         Some(name) => layer_named(workspace, name)?,
         None => {
-            let state = workspace.state().map_err(error)?;
             let own = state.view.worktree(workspace.worktree_id());
             own.and_then(|own| own.active_layer_id().cloned())
                 .ok_or_else(|| CliError::runtime("No active Layer"))?
         }
     };
-    let conflicts = workspace.layer_conflicts(&layer).map_err(error)?;
-    Ok(json!({"layerId":layer,"conflicts":conflicts}))
-}
-
-/// Whether the folder of `workspace` stands on a conflict.
-pub(super) fn stands_on_one(workspace: &NativeWorkspace, state: &WorkspaceState) -> bool {
-    let own = state.view.worktree(workspace.worktree_id());
-    own.is_some_and(|own| own.status() == WorktreeStatus::Conflicted)
+    let conflicts = workspace.layer_conflicts(&id).map_err(error)?;
+    let name = state.layers.iter().find(|layer| layer.id() == &id);
+    let name = name.map(|layer| layer.name());
+    Ok(json!({"layerId":id,"layerName":name,"conflicts":conflicts}))
 }
 
 /// One version of a conflict, or its difference from the version `against`.
@@ -117,7 +113,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 format!(
                     "{}\nKeep a version with `layrs resolve-term CONFLICT_ID TERM_ID --layer {}`.",
                     conflicts.join("\n"),
-                    text(&data["layerId"])
+                    quoted(&text(&data["layerName"]))
                 )
             });
         }

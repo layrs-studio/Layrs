@@ -10,7 +10,7 @@ use layrs_client_core::native_scm::{
     room_layer_name, set_user_rooms_location, user_rooms_location, user_rooms_location_file,
     virtual_room_origin,
 };
-use layrs_core::scm::{LayerId, StepId, WorktreeId, WorktreeStatus};
+use layrs_core::scm::{LayerId, StepId, WorktreeId};
 #[cfg(unix)]
 use layrs_store_local::empty_folder;
 use serde_json::{Value, json};
@@ -555,11 +555,9 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
             let (room_workspace, session, _) = project.open_room(room).map_err(error)?;
             drop(session);
             let dirty = room_workspace.is_dirty().map_err(error)?;
-            let view = room_workspace.state().map_err(error)?.view;
-            let own = view.worktree(room_workspace.worktree_id());
-            let own = own.ok_or_else(|| CliError::runtime("the Room has no Worktree state"))?;
-            let conflicted = own.status() == WorktreeStatus::Conflicted;
-            Ok(json!({ "stepId": own.base_step_id(), "dirty": dirty, "conflicted": conflicted }))
+            let conflicted = room_workspace.state().map_err(error)?.conflicted();
+            let step = own_base_step(&room_workspace)?;
+            Ok(json!({ "stepId": step, "dirty": dirty, "conflicted": conflicted }))
         }
     }
 }
