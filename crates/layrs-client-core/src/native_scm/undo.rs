@@ -4,10 +4,17 @@ use layrs_core::scm::{Operation, OperationId, OperationKind, WorktreeStatus};
 use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::NativeScmReader;
 
+/// The summary of the capture that a command makes before it writes the folder.
+pub(super) const CAPTURED_FIRST: &str = "Capture Worktree before an Operation";
+
 /// The Operations whose View the next undo and the next redo show again.
 pub(super) struct UndoTargets {
     pub undo: Option<OperationId>,
     pub redo: Option<OperationId>,
+}
+
+fn is_captured_first(operation: &Operation) -> bool {
+    operation.summary() == CAPTURED_FIRST
 }
 
 /// Operations as the undos and redos among them left them.
@@ -47,11 +54,14 @@ impl<'a> Timeline<'a> {
                     self.done.extend(redone.into_iter().rev().flatten());
                     return;
                 }
-                self.incomplete |= self.done.is_empty();
+                self.incomplete |= self.done.iter().copied().all(is_captured_first);
             }
             _ => {}
         }
-        self.undone.clear();
+        // A redo that is refused after such a capture can be asked again.
+        if !is_captured_first(operation) {
+            self.undone.clear();
+        }
         self.done.push(operation);
     }
 
@@ -109,14 +119,19 @@ mod tests {
     use super::*;
     use layrs_core::scm::{Metadata, RepositoryViewId, SpaceId, Timestamp};
 
-    fn operation(at: usize, kind: OperationKind, view: &RepositoryViewId) -> Operation {
+    fn operation(
+        at: usize,
+        kind: OperationKind,
+        summary: &str,
+        view: &RepositoryViewId,
+    ) -> Operation {
         Operation::new(
             OperationId::parse(format!("operation:{at}")).unwrap(),
             SpaceId::parse("space:test").unwrap(),
             vec![],
             view.clone(),
             kind,
-            "test",
+            summary,
             vec![],
             None,
             None,
@@ -127,17 +142,19 @@ mod tests {
     }
 
     /// Every short run of works (among three Views, so that some come back),
-    /// undos and redos moves along one line of Views, as in any editor.
+    /// undos and redos moves along one line of Views, as in any editor. The edits
+    /// that a command captured first take their place on it.
     #[test]
     fn undos_and_redos_move_along_one_line_of_views() {
         let views = ["a", "b", "c"]
             .map(|digit| RepositoryViewId::parse(format!("blake3:{}", digit.repeat(64))).unwrap());
         let view = |target: Option<&Operation>| target.map(|o| o.resulting_view_id().clone());
-        for run in 0..5_usize.pow(7) {
-            let mut operations = vec![operation(0, OperationKind::Initialize, &views[0])];
+        for run in 0..6_usize.pow(7) {
+            let mut operations = vec![operation(0, OperationKind::Initialize, "test", &views[0])];
             let (mut line, mut at) = (vec![&views[0]], 0);
             for place in 0..7 {
-                let step = run / 5_usize.pow(place) % 5;
+                let step = run / 6_usize.pow(place) % 6;
+                let mut summary = "test";
                 let kind = match step {
                     3 if at > 0 => {
                         at -= 1;
@@ -155,9 +172,15 @@ mod tests {
                         }
                         OperationKind::CaptureWorktree
                     }
+                    5 if !line[at..].iter().take(2).any(|view| *view == &views[2]) => {
+                        at += 1;
+                        line.insert(at, &views[2]);
+                        summary = CAPTURED_FIRST;
+                        OperationKind::CaptureWorktree
+                    }
                     _ => continue,
                 };
-                operations.push(operation(operations.len(), kind, line[at]));
+                operations.push(operation(operations.len(), kind, summary, line[at]));
             }
             let earlier = at.checked_sub(1).map(|before| line[before].clone());
             let later = line.get(at + 1).map(|view| (*view).clone());

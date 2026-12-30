@@ -619,6 +619,26 @@ fn undo_redo_append_operations_and_preserve_intervening_work() {
 }
 
 #[test]
+fn a_refused_redo_can_be_asked_again() {
+    let checkout = Checkout::new();
+    let [hello, added] = ["hello", "added"].map(|name| checkout.0.join(name));
+    fs::write(checkout.0.join(".layrsignore"), "ignored").unwrap();
+    let workspace = checkout.init();
+    fs::write(&added, "").unwrap();
+    workspace.capture().unwrap();
+    workspace.undo().unwrap();
+    fs::write(&hello, "edit").unwrap();
+    fs::create_dir(&added).unwrap();
+    fs::write(added.join("ignored"), "in the way").unwrap();
+    assert!(workspace.redo(None).is_err());
+    fs::remove_dir_all(&added).unwrap();
+    workspace.redo(None).unwrap();
+    assert!(added.is_file());
+    workspace.undo().unwrap();
+    assert_eq!(fs::read(&hello).unwrap(), b"edit");
+}
+
+#[test]
 fn native_diff_preserves_newlines_and_distinguishes_empty_from_absence() {
     let checkout = Checkout::new();
     fs::write(checkout.0.join("hello"), b"one\ntwo\n").unwrap();

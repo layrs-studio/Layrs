@@ -386,13 +386,17 @@ impl NativeClient {
         let step = Step::new(vec![base.id().clone()], snapshot.root_tree_id().clone())?;
         let next = view_on_capture(&reader, &view, &frontier, &layer, &step)?;
         let identity = layrs_store_local::scm_v1::local_identity(&store)?;
+        let summary = match reason {
+            CaptureReason::BeforeOperation => super::undo::CAPTURED_FIRST,
+            _ => "Capture Worktree",
+        };
         let operation = operation_with_identity(
             &stamp,
             worktree.space_id().clone(),
             vec![active.id().clone()],
             &next,
             OperationKind::CaptureWorktree,
-            "Capture Worktree",
+            summary,
             identity.as_ref(),
         )?;
         let observation =
