@@ -448,6 +448,11 @@ impl NativeWorkspace {
         read_record(&self.rooms_registry().join(record_name(name)))
     }
 
+    /// `room` as its record is now, refused if it is another Room of that name.
+    pub fn room_again(&self, room: &RoomRecord) -> Result<RoomRecord> {
+        same_room(&self.rooms_registry(), room)
+    }
+
     /// Records a Room; refuses to replace an existing record of that name.
     pub fn record_room(&self, record: &RoomRecord) -> Result<()> {
         validate_room_name(&record.name)?;
@@ -475,9 +480,7 @@ impl NativeWorkspace {
     ) -> Result<()> {
         let directory = self.rooms_registry();
         let _lock = lock_registry(&directory)?;
-        let path = directory.join(record_name(&room.name));
-        check_same_room(&path, room)?;
-        *room = read_record(&path)?;
+        *room = same_room(&directory, room)?;
         room.ticket = Some(ticket);
         Ok(self.stage_record(room)?.replace()?)
     }
@@ -726,10 +729,9 @@ impl NativeWorkspace {
     pub fn forget_room(&self, room: &RoomRecord) -> Result<()> {
         validate_room_name(&room.name)?;
         let directory = self.rooms_registry();
-        let record = record_name(&room.name);
         let _lock = lock_registry(&directory)?;
-        check_same_room(&directory.join(&record), room)?;
-        Ok(durable_file::remove(&directory, &record)?)
+        same_room(&directory, room)?;
+        Ok(durable_file::remove(&directory, &record_name(&room.name))?)
     }
 }
 
@@ -760,20 +762,21 @@ fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Refuses unless the record at `path` is `room` itself: the same name,
-/// Worktree, Layer and creation time (its other fields may have changed).
-fn check_same_room(path: &Path, room: &RoomRecord) -> Result<()> {
-    let current = read_record(path)?;
+/// The record of `room` in this registry. Refuses unless it is that Room: the same
+/// name, Worktree, Layer and creation time (its other fields may have changed).
+fn same_room(registry: &Path, room: &RoomRecord) -> Result<RoomRecord> {
+    let current = read_record(&registry.join(record_name(&room.name)))?;
     if current.name != room.name
         || current.worktree_id != room.worktree_id
         || current.layer_id != room.layer_id
         || current.created_at != room.created_at
     {
-        return Err(NativeClientError::InvalidState(
-            "the Room was dropped and another one of that name created meanwhile",
-        ));
+        return Err(NativeClientError::Refused(format!(
+            "Room {} was dropped and made again meanwhile: run this command again",
+            room.name
+        )));
     }
-    Ok(())
+    Ok(current)
 }
 
 /// Whether `root` still holds a virtual Room's control file.
@@ -873,10 +876,7 @@ impl StagedRoomUpdate {
     /// created again under its name keeps its own record.
     pub fn commit(self) -> Result<()> {
         let _lock = lock_registry(&self.directory)?;
-        check_same_room(
-            &self.directory.join(record_name(&self.room.name)),
-            &self.room,
-        )?;
+        same_room(&self.directory, &self.room)?;
         Ok(self.staged.replace()?)
     }
 }
@@ -947,6 +947,7 @@ mod tests {
         assert!(stale.commit().is_err());
         assert!(workspace.update_room(&merged(&first, 'c')).is_err());
         assert!(workspace.forget_room(&first).is_err());
+        assert!(workspace.room_again(&first).is_err());
         assert_eq!(workspace.room("agent").unwrap(), second);
 
         workspace.update_room(&merged(&second, 'd')).unwrap();

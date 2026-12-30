@@ -86,8 +86,8 @@ fn location(
     })
 }
 
-fn named(here: &Here, name: &str) -> Result<RoomRecord, CliError> {
-    here.folder.workspace.room(name).map_err(|e| match e {
+fn found(name: &str, room: Result<RoomRecord, NativeClientError>) -> Result<RoomRecord, CliError> {
+    room.map_err(|e| match e {
         NativeClientError::Missing(_) => CliError::usage(format!(
             "no Room is named {name}: `layrs room list` shows them"
         )),
@@ -98,7 +98,7 @@ fn named(here: &Here, name: &str) -> Result<RoomRecord, CliError> {
 /// The Room named, or the one the command runs in.
 fn selected(here: &Here, name: Option<&String>) -> Result<RoomRecord, CliError> {
     match (name, &here.room) {
-        (Some(name), _) => named(here, name),
+        (Some(name), _) => found(name, here.folder.workspace.room(name)),
         (None, Some(room)) => Ok(room.clone()),
         (None, None) => Err(CliError::usage(
             "name the Room, or run this command from inside it",
@@ -131,7 +131,7 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
         RoomCommand::Location { action, global } => location(Some(workspace), action, *global),
         RoomCommand::List => Ok(list(&here.rooms)),
         RoomCommand::Path { name } => {
-            let room = named(&here, name)?;
+            let room = found(name, workspace.room(name))?;
             Ok(Rendered {
                 human: room.path.clone(),
                 data: json!({ "room": room }),
@@ -195,7 +195,7 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             let is_met = here.rooms.iter().any(|other| other.goes_to(&room));
             let turn = is_met.then(|| project.lock_merges());
             let _turn = turn.transpose().map_err(error)?;
-            let room = project.room(&room.name).map_err(error)?;
+            let room = found(&room.name, project.room_again(&room))?;
             let rooms = project.rooms().map_err(error)?;
             let above = room.source_layer_id.clone();
             let above = above.map(|layer| (here.layer_label(&layer), layer));
