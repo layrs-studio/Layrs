@@ -191,14 +191,8 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             let project = &project.as_ref().unwrap_or(&here.folder).workspace;
             project.release_session();
             let _lock = project.lock_room(&room.name).map_err(error)?;
-            // No Room is made from it meanwhile either, and none merges into it.
-            let _turn = project.lock_merges().map_err(error)?;
-            let rooms = project.rooms().map_err(error)?;
             let room = found(&room.name, project.room_again(&room))?;
-            let above = room.source_layer_id.clone();
-            let above = above.map(|layer| (here.layer_label(&layer), layer));
-            let family = Family { rooms, above };
-            drop_room(cli, project, &family, room, *force, *full, *discard_ignored)
+            drop_room(cli, &here, project, room, *force, *full, *discard_ignored)
         }
     }
 }
@@ -294,8 +288,7 @@ fn new(
     let layer_name = free_layer_name(here, name)?;
     // The Room's Layer starts at this folder's current Step (unsaved work is
     // captured first, as for any Layer creation).
-    let layer = workspace.create_layer(&layer_name).map_err(error)?;
-    let base_step_id = own_base_step(&workspace.state().map_err(error)?)?;
+    let (layer, base_step_id) = workspace.start_layer(&layer_name).map_err(error)?;
     let virtual_room = !physical && cfg!(windows);
     let (kind, worktree_id, ticket) = if virtual_room {
         let data = crate::native_vfs::create_room_host(
@@ -327,7 +320,7 @@ fn new(
         path: path_text.clone(),
         layer_id: layer.id().clone(),
         layer_name: layer_name.clone(),
-        source_layer_id: here.layer(),
+        source_layer_id: layer.parent_layer_ids().first().cloned(),
         base_step_id,
         worktree_id,
         ticket,
@@ -557,29 +550,44 @@ pub(crate) fn step(
 
 fn drop_room(
     cli: &Cli,
+    here: &Here,
     project: &NativeWorkspace,
-    family: &Family,
     mut room: RoomRecord,
     force: bool,
     full: bool,
     discard_ignored: bool,
 ) -> Result<Rendered, CliError> {
-    if let Some(finished) = finish_interrupted_drop(project, family, &room, discard_ignored)? {
-        return Ok(finished);
-    }
     // Whatever the folder holds is captured first: dropping never loses work
     // that the capture sees, it stays on the Room's Layer. Two equal passes; a
     // physical Room trusts its change index as git trusts its index, unless
     // `--full` rereads every local byte. A virtual Room rechecks its
     // placeholders live.
     let span = layrs_store_local::perf::span("room.drop.capture");
-    let gone = room.is_gone();
-    let (head, identity, outside) = if gone {
-        (step_without_folder(project, &room, force)?, None, vec![])
-    } else {
-        capture_before_drop(cli, project, &mut room, full)?
-    };
+    let mut captured = None;
+    if !room.is_gone() {
+        captured = Some(capture_before_drop(cli, project, &mut room, full)?);
+    }
     drop(span);
+    // Then no Room is made from it, and none merges into it, until the end. If one
+    // did since the capture, its folder is read again.
+    let _turn = project.lock_merges().map_err(error)?;
+    room = project.room(&room.name).map_err(error)?;
+    captured =
+        captured.filter(|(head, ..)| step_to_merge(project, &room).is_ok_and(|last| last == *head));
+    let above = room.source_layer_id.clone();
+    let family = &Family {
+        rooms: project.rooms().map_err(error)?,
+        above: above.map(|layer| (here.layer_label(&layer), layer)),
+    };
+    if let Some(finished) = finish_interrupted_drop(project, family, &room, discard_ignored)? {
+        return Ok(finished);
+    }
+    let gone = room.is_gone();
+    let (head, identity, outside) = match captured {
+        Some(captured) => captured,
+        None if gone => (step_without_folder(project, &room, force)?, None, vec![]),
+        None => capture_before_drop(cli, project, &mut room, full)?,
+    };
     let above_keeps_it = family.above_keeps(project, &head).map_err(error)?;
     // So does the Layer it was last merged into, whichever that is.
     let settled = match &room.merged_layer_id {

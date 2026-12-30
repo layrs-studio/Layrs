@@ -85,10 +85,11 @@ fn a_drop_refuses_what_changed_since_its_capture() {
     }
 }
 
-/// A merge under way may end in the Room to drop, which none did before.
+/// A command that waits for another one goes on from what that one left. A drop
+/// captures without waiting for a merge, and has no merge wait for that.
 #[test]
-fn a_drop_reads_the_other_rooms_once_no_merge_is_under_way() {
-    let root = temp_dir::TempDir::new("room-drop-merge");
+fn a_room_is_made_and_dropped_from_what_it_waited_for() {
+    let root = temp_dir::TempDir::new("room-waits");
     fs::create_dir_all(root.join("project")).unwrap();
     let project = NativeWorkspace::initialize(root.join("project"), "Rooms").unwrap();
     let globals = GlobalFlags {
@@ -100,19 +101,45 @@ fn a_drop_reads_the_other_rooms_once_no_merge_is_under_way() {
             globals: globals.clone(),
             command: CliCommand::Room(command.clone()),
         };
-        run(&cli, &command).unwrap()
+        run(&cli, &command).unwrap().data
     };
-    for name in ["lea", "xav"] {
+    let new = |name: &str| {
         run_here(RoomCommand::New {
             name: name.into(),
             physical: true,
             dir: Some(root.join(name)),
-        });
-    }
-    let (into, mut merged) = (project.room("lea").unwrap(), project.room("xav").unwrap());
+        })
+    };
+    let a_moment = || std::thread::sleep(Duration::from_millis(100));
+    new("xav");
+
+    // Another command goes to a new Layer, with a Step there.
+    let name = project.lock_room("lea").unwrap();
+    let side = std::thread::scope(|scope| {
+        scope.spawn(|| new("lea"));
+        a_moment();
+        let side = project.create_layer("side").unwrap();
+        project.switch_layer("side").unwrap();
+        fs::write(root.join("project/side.txt"), b"side").unwrap();
+        project.capture().unwrap();
+        drop(name);
+        side
+    });
+    let lea = project.room("lea").unwrap();
+    assert_eq!(lea.source_layer_id.as_ref(), Some(side.id()));
+    assert_eq!(
+        lea.base_step_id,
+        project.last_step(project.worktree_id()).unwrap()
+    );
+
+    // The merge under way writes the folder of the Room to drop, and records that
+    // the other Room goes there.
+    let step = || last_step(&project, &lea).unwrap();
+    let before = step();
+    fs::write(root.join("lea/new.txt"), b"new").unwrap();
     let merge = project.lock_merges().unwrap();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
+    let (dropped, merged) = std::thread::scope(|scope| {
+        let dropped = scope.spawn(|| {
             run_here(RoomCommand::Drop {
                 name: Some("lea".into()),
                 force: true,
@@ -120,10 +147,21 @@ fn a_drop_reads_the_other_rooms_once_no_merge_is_under_way() {
                 discard_ignored: false,
             })
         });
-        std::thread::sleep(Duration::from_millis(100));
-        merged.merged_layer_id = Some(into.layer_id);
-        project.update_room(&merged).unwrap();
+        while step() == before {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        a_moment();
+        fs::write(root.join("lea/merged.txt"), b"merged").unwrap();
+        let there = NativeWorkspace::open(root.join("lea")).unwrap();
+        there.capture().unwrap();
+        drop(there);
+        let mut xav = project.room("xav").unwrap();
+        xav.merged_layer_id = Some(lea.layer_id.clone());
+        project.update_room(&xav).unwrap();
+        let merged = step();
         drop(merge);
+        (dropped.join().unwrap(), merged)
     });
+    assert_eq!(dropped["stepId"], merged.as_str());
     assert_eq!(project.room("xav").unwrap().merged_layer_id, None);
 }

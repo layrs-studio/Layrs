@@ -30,12 +30,13 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
     let root = cli.root()?;
     let mut here = Here::find(&root)?;
     drop(span);
-    // One merge at a time, until its end: after a wait, what was read is old.
+    // One merge at a time, until its end: what was read before that may be old.
     let _turn = if asked.preview {
         None
     } else {
-        let (turn, waited) = here.folder.workspace.lock_merges().map_err(error)?;
-        if waited {
+        let workspace = &here.folder.workspace;
+        let (turn, waited) = workspace.lock_merges().map_err(error)?;
+        if waited || workspace.rooms().map_err(error)? != here.rooms {
             here = Here::find(&root)?;
         }
         Some(turn)
@@ -488,7 +489,7 @@ impl Merge<'_> {
             }
             // Its folder is gone, say: what to do about it.
             Some((_, Err(failed))) => {
-                format!("{}. It has conflicts to resolve first", failed.message)
+                format!("there are conflicts to resolve first. {}", failed.message)
             }
             None => format!(
                 "{} has conflicts to resolve first: {rule}",

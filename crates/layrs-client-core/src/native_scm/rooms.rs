@@ -677,9 +677,10 @@ impl NativeWorkspace {
         Ok(file)
     }
 
-    /// Held by a whole merge: two of them never write one folder at once. The
-    /// held session is released before a wait, or the other merge could not
-    /// write. Answers whether it waited: what was read before is then old.
+    /// Held by a whole merge: two of them never write one folder at once. An undo
+    /// and the drop of a Room hold it too. The held session is released before a
+    /// wait, or the other merge could not write. Answers whether it waited: what
+    /// was read before is then old.
     pub fn lock_merges(&self) -> Result<(std::fs::File, bool)> {
         let file = open_lock(&self.create_rooms_registry()?.join("merge.lock"))?;
         let waits = fs2::FileExt::try_lock_exclusive(&file).is_err();
@@ -773,7 +774,7 @@ fn same_room(registry: &Path, room: &RoomRecord) -> Result<RoomRecord> {
         || current.created_at != room.created_at
     {
         return Err(NativeClientError::Refused(format!(
-            "Room {} was dropped and made again meanwhile: run this command again",
+            "Room {} was dropped meanwhile, and another one has its name: see it with `layrs room list` before you run this command again",
             room.name
         )));
     }

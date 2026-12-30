@@ -57,10 +57,15 @@ impl NativeClient {
 
 impl NativeWorkspace {
     pub fn create_layer(&self, name: &str) -> Result<Layer> {
-        self.retry(|| self.create_layer_once(name))
+        self.start_layer(name).map(|(layer, _)| layer)
     }
 
-    fn create_layer_once(&self, name: &str) -> Result<Layer> {
+    /// Creates a Layer, and answers the Step it starts on.
+    pub fn start_layer(&self, name: &str) -> Result<(Layer, StepId)> {
+        self.retry(|| self.start_layer_once(name))
+    }
+
+    fn start_layer_once(&self, name: &str) -> Result<(Layer, StepId)> {
         let stamp = MutationStamp::fresh()?;
         let id = LayerId::parse(format!("layer:{}", uuid::Uuid::new_v4()))?;
         let (source, layer) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
@@ -87,7 +92,7 @@ impl NativeWorkspace {
             vec![EntityRecord::Layer(layer.clone())],
         );
         self.add_layer(&source, layer.id(), &step, records, "Create Layer", stamp)?;
-        Ok(layer)
+        Ok((layer, step))
     }
 
     /// Adds `layer`, on `step`, to those this folder sees.
