@@ -230,13 +230,14 @@ impl Planner<'_> {
         )))
     }
 
-    /// Refuses a Conflict of the input that the result could not publish.
+    /// Refuses a Conflict of the input that the result could not publish, or
+    /// could not take apart to undo its Weave.
     fn require_vouched(&self, conflict: &PlannedConflict) -> MergeResult<()> {
         if self.receipt || !conflict.needs_receipt() {
             return Ok(());
         }
         Err(GraphMergeError::Unsupported(
-            "this would bring back a conflict that only its Weave can record: edit the files, or go back with `layrs undo`".into(),
+            "a conflict on the way can only be recorded by its Weave: edit the files, or go back with `layrs undo`".into(),
         ))
     }
 
