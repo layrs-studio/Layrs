@@ -137,13 +137,8 @@ impl PinnedDirectory {
     fn open_child_with_access(&self, name: &OsStr, writable: bool) -> io::Result<Self> {
         validate_name(name)?;
         let display_path = self.display_path.join(name);
-        let file =
-            platform::open_directory_at(&self.file, name, false, writable).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("open pinned directory {}: {error}", display_path.display()),
-                )
-            })?;
+        let file = platform::open_directory_at(&self.file, name, false, writable)
+            .map_err(|error| unopened(&display_path, error))?;
         Self::from_opened(file, display_path)
     }
 
@@ -341,7 +336,7 @@ impl PinnedDirectory {
         for entry in fs::read_dir(&self.display_path)? {
             let entry = entry?;
             let name = entry.file_name();
-            let remove = || -> io::Result<bool> {
+            let mut remove = || -> io::Result<bool> {
                 let found = entry.metadata()?;
                 if found.is_dir() {
                     let child = self.open_child(&name)?;

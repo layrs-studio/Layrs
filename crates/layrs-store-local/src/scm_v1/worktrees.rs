@@ -1,6 +1,6 @@
 //! Local checkout locators are hints until their complete binding is validated.
 use super::{NativeScmReader, NativeStoreOpen};
-use crate::secure_fs::PinnedDirectory;
+use crate::secure_fs::{PinnedDirectory, unopened};
 use layrs_core::scm::{LayerId, OperationId, StepId, StoreId, Worktree, WorktreeId};
 use layrs_store::scm::{ScmReader, StoreError};
 use serde::{Deserialize, Serialize};
@@ -270,7 +270,9 @@ fn publish_reservation(root: &Path) -> io::Result<WorktreeLocator> {
 fn read_locator_named(root: &Path, name: &str) -> io::Result<WorktreeLocator> {
     let root = std::path::absolute(root)?;
     let directory = PinnedDirectory::open(&root)?;
-    let file = directory.open_file(name.as_ref())?;
+    let file = directory
+        .open_file(name.as_ref())
+        .map_err(|error| unopened(&root.join(name), error))?;
     read_locator_file(&directory, &file, name)
 }
 

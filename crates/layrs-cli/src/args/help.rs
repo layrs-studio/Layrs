@@ -1,5 +1,5 @@
 /// What the help says of one command, named by the first words of `topic`: its
-/// own lines, else those that mention it. All of it if there are none.
+/// own lines, else those that mention it. All of it if none does.
 pub fn usage_of(topic: &[String]) -> String {
     let (_, commands) = usage().split_once("Commands:\n").unwrap_or_default();
     let (commands, _) = commands.split_once("\n\n").unwrap_or_default();
@@ -28,7 +28,10 @@ pub fn usage_of(topic: &[String]) -> String {
             return format!("Usage:\n{}", found.join("\n"));
         }
     }
-    usage().to_owned()
+    if topic.is_empty() {
+        return usage().to_owned();
+    }
+    format!("No command is named `{}`.\n\n{}", topic.join(" "), usage())
 }
 
 pub fn usage() -> &'static str {
@@ -104,6 +107,7 @@ Commands:
     (for example in CI, so no pass outlives a job's cleanup).
   layrs identity [--actor ACTOR_ID [--device DEVICE_ID] [--name NAME]]
   layrs history STEP_OR_REFERENCE [--path PATH] [--actor ACTOR_ID] [--since RFC3339] [--until RFC3339] [--limit N] [--cursor JSON]
+    STEP_OR_REFERENCE: a Layer's name, @marker:NAME, @release:VERSION or a Step's ID.
   layrs replay STEP_OR_REFERENCE [--mainline PARENT] [--preview]
   layrs revert STEP_OR_REFERENCE [--mainline PARENT] [--preview]
   layrs squash FIRST_STEP [--preview]
@@ -112,8 +116,8 @@ Commands:
   layrs remote provision WORKSPACE_SLUG SPACE_SLUG --endpoint HTTPS_URL
   layrs remote publish [--integrate] | receive --endpoint HTTPS_URL
   layrs remote publish-candidates --endpoint HTTPS_URL
-  layrs remote clone SPACE_ID EMPTY_DIRECTORY --endpoint HTTPS_URL
-  layrs remote clone-partial SPACE_ID STEP_ID EMPTY_DIRECTORY [--include PATH ...] [--include-tree SUBTREE ...] --endpoint HTTPS_URL
+  layrs remote clone SPACE_ID NEW_OR_EMPTY_DIRECTORY --endpoint HTTPS_URL
+  layrs remote clone-partial SPACE_ID STEP_ID NEW_OR_EMPTY_DIRECTORY [--include PATH ...] [--include-tree SUBTREE ...] --endpoint HTTPS_URL
     Select exact leaves/subtrees; omitting selection preserves the full authorized clone.
   layrs remote partial-select --expected-generation N --include PATH [--include-tree SUBTREE ...] --endpoint HTTPS_URL
     Add paths to the current selection and hydrate them; partial-hydrate is an alias.
@@ -209,7 +213,7 @@ Commands:
   layrs git export DESTINATION [--ref FULL_REF ... | --snapshot STEP_ID] [--resume] [--timeout-seconds N]
   layrs git scan-cache SOURCE --output NEW_FILE [--ref FULL_REF ...] [--timeout-seconds N]
   layrs git import-cache FILE --digest sha256:HEX [--dry-run]
-  layrs restore STEP_ID [--path PATH] [--preview | --expected JSON]
+  layrs restore STEP_OR_REFERENCE [--path PATH] [--preview | --expected JSON]
   layrs restore-view OPERATION_ID [--preview | --expected JSON]
   layrs undo
   layrs redo [OPERATION_ID]
@@ -221,7 +225,7 @@ Commands:
   layrs marker show MARKER_ID
   layrs releases
   layrs release create VERSION
-  layrs diff [STEP_ID] [--stat] [--name-only] [--window START:LIMIT]
+  layrs diff [STEP_OR_REFERENCE] [--stat] [--name-only] [--window START:LIMIT]
   layrs timeline [--limit N]
   layrs status [--full]
   layrs layers

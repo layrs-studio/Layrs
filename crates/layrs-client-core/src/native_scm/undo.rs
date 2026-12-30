@@ -5,6 +5,7 @@ use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::NativeScmReader;
 
 /// The summary of the capture that a command makes before it writes the folder.
+/// The Operations of a project keep it: another text would hide them from `undo`.
 pub(super) const CAPTURED_FIRST: &str = "Capture Worktree before an Operation";
 
 /// The Operations whose View the next undo and the next redo show again.

@@ -57,12 +57,16 @@ fn a_store_of_another_format_says_so_from_its_rooms_too() {
 #[cfg(unix)]
 #[test]
 fn a_store_behind_a_link_says_what_to_do() {
-    let (root, project, _) = project_with_a_room("linked");
+    let (root, project, room) = project_with_a_room("linked");
     let (store, elsewhere) = (project.join(".layrs"), root.join("elsewhere"));
     fs::rename(&store, &elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
-    let said = said(&project, &["status"]);
-    assert!(said.contains("is a link: put the folder"), "{said}");
+    for folder in [&project, &room] {
+        for command in ["status", "doctor"] {
+            let said = said(folder, &[command]);
+            assert!(said.contains(".layrs is a link"), "{command}: {said}");
+        }
+    }
 }
 
 #[test]

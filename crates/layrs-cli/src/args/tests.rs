@@ -105,5 +105,9 @@ fn the_help_of_a_command_is_its_own_lines() {
         assert!(told.contains("layrs weave [ROOM]"), "{told}");
         assert!(!told.contains("layrs init"), "{told}");
     }
-    assert_eq!(usage_of(&["nothing".to_owned()]), usage());
+    let told = usage_of(&["nothing".to_owned()]);
+    assert!(
+        told.starts_with("No command") && told.ends_with(usage()),
+        "{told}"
+    );
 }

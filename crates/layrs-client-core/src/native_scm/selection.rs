@@ -42,8 +42,18 @@ impl NativeWorkspace {
                 head: None,
             }
         };
-        self.client()
-            .resolve_step(store, self.worktree_id(), &selector, 100_000)
+        let found = self
+            .client()
+            .resolve_step(store, self.worktree_id(), &selector, 100_000);
+        found.map_err(|failure| match failure {
+            NativeClientError::Selector(SelectorError::Missing {
+                kind: ReferenceKind::Layer,
+                value,
+            }) => NativeClientError::Refused(format!(
+                "no Layer is named `{value}`: another Step goes by @marker:NAME, @release:VERSION or its whole ID"
+            )),
+            failure => failure,
+        })
     }
 }
 

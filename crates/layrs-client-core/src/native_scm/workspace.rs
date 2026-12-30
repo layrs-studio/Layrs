@@ -295,12 +295,6 @@ impl NativeWorkspace {
         let pinned = scm_v1::checkout::CheckoutReader::open(directory, None)?;
         for root in start.ancestors() {
             match std::fs::symlink_metadata(root.join(".layrs")) {
-                Ok(found) if found.is_symlink() => {
-                    return Err(NativeClientError::Refused(format!(
-                        "the `.layrs` of {} is a link: put the folder that it leads to in its place",
-                        root.display()
-                    )));
-                }
                 Ok(_) => return Self::open_session_pinned(root, Some(pinned)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
