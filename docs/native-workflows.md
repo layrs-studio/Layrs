@@ -228,7 +228,8 @@ options. Desktop transmet ce contrôle automatiquement après son aperçu.
 
 `layrs marker show MARKER_ID` rétablit la visibilité de l'objet immuable masqué,
 sans déplacer les Layers ni capturer les fichiers présents. Desktop propose
-« Rétablir un repère masqué » avec son identifiant exact. Les noms de markers
+« Rétablir un repère masqué » avec son identifiant exact, que `layrs markers`
+affiche tant qu'il est visible. Les noms de markers
 peuvent être ambigus : dans ce cas, utilisez l'identifiant. Une Release corrigée
 utilise un nouvel objet et un nouveau numéro de version ; la révocation conserve
 l'ancien manifeste.

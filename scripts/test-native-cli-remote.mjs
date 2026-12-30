@@ -70,11 +70,13 @@ async function everydayProject(run, name) {
     await publish(folder, 1);
   }
   await receive(copy, "fourth.txt");
-  // Both sides move: the original receives, and its head joins the other one.
+  // Both sides move: the original receives, from a folder in it, and its head joins the other one.
   await save(copy, "theirs.txt");
   const [theirs] = await publish(copy, 1);
   await save(original, "ours.txt");
-  ensure((await run(["receive"], { space: original })).received.divergent, "A receive hid that both sides moved");
+  await mkdir(path.join(original, "empty"));
+  const { received } = await run(["receive"], { space: path.join(original, "empty") });
+  ensure(received.divergent && received.divergentLayers.join() === "main", "A receive hid that both sides moved");
   ensure((await publish(original, 1, "--integrate")).length === 2, "An integration after a receive lost a head");
   await run(["weave", theirs, "--target", "main"], { space: original, local: true });
   ensure((await publish(original, 1)).length === 1, "A merge did not join the two heads");

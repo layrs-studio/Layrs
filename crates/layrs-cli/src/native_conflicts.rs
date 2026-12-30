@@ -21,11 +21,7 @@ pub(super) fn list(workspace: &NativeWorkspace, layer: Option<&str>) -> Result<V
         }
     };
     let conflicts = workspace.layer_conflicts(&id).map_err(error)?;
-    // Two Layers may have the same name: a command takes only the ID of these.
-    let mut names = state.layers.iter().map(|layer| layer.name());
-    let name = names
-        .find(|name| NativeWorkspace::layer_named_in(&state, name).is_ok_and(|named| named == id));
-    Ok(json!({"layerId":id,"layerName":name,"conflicts":conflicts}))
+    Ok(json!({"layerId":id,"layer":state.layer_label(&id),"conflicts":conflicts}))
 }
 
 /// One version of a conflict, or its difference from the version `against`.
@@ -108,7 +104,6 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
     };
     let (step, conflicts, layer) = match command {
         CliCommand::Conflicts { .. } => {
-            let layer = data["layerName"].as_str().or(data["layerId"].as_str());
             let conflicts = data["conflicts"].as_array().into_iter().flatten();
             let conflicts: Vec<_> = conflicts.map(listed).collect();
             return Some(if conflicts.is_empty() {
@@ -117,7 +112,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 format!(
                     "{}\nKeep a version with `layrs resolve-term CONFLICT_ID TERM_ID --layer {}`.",
                     conflicts.join("\n"),
-                    quoted(layer.unwrap_or(""))
+                    quoted(&text(&data["layer"]))
                 )
             });
         }

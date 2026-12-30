@@ -4,7 +4,7 @@
 use super::remote::{is_digest, is_plain};
 use super::{
     transfer_control, NativeClientError, NativeDevicePoll, NativeRemote, NativeRemoteError,
-    NativeWorkspace,
+    NativeWorkspace, ReceiveReport,
 };
 use crate::secret_store::{OsSecretStore, SecretStore, SecretStoreError};
 use layrs_core::scm::{LayerId, ObjectId, SpaceId, StepId};
@@ -289,6 +289,20 @@ fn answer(value: impl Serialize) -> Answer {
     serde_json::to_value(value).map_err(|_| "remote answer has no JSON form".into())
 }
 
+fn cloned(workspace: &NativeWorkspace) -> Answer {
+    let state = workspace.state()?;
+    Ok(json!({"status":"cloned","conflicted":state.conflicted(),"state":state}))
+}
+
+/// What a receive did, with the Layers it left with several heads.
+fn received(workspace: &NativeWorkspace, report: &ReceiveReport) -> Answer {
+    let mut received = json!(report);
+    if report.divergent {
+        received["divergentLayers"] = json!(workspace.state()?.divergent_layers());
+    }
+    Ok(received)
+}
+
 fn dispatch(root: &Path, request: NativeRemoteRequest, secrets: &impl SecretStore) -> Answer {
     validate_offline_action(&request.action)?;
     let ca = request.ca_pem.as_deref().map(str::as_bytes);
@@ -499,8 +513,7 @@ impl<S: SecretStore> Session<'_, S> {
             }
             Clone { space, name } => {
                 let workspace = remote.clone_into(root, &space, &name)?;
-                let state = workspace.state()?;
-                Ok(json!({"status":"cloned","conflicted":state.conflicted(),"state":state}))
+                cloned(&workspace)
             }
             CloneCancellable {
                 space,
@@ -510,10 +523,9 @@ impl<S: SecretStore> Session<'_, S> {
                 let transfer = self.register(&transfer_id)?;
                 let workspace =
                     remote.clone_into_cancellable(root, &space, &name, &transfer.control)?;
-                let state = workspace.state()?;
-                Ok(
-                    json!({"status":"cloned","transferId":transfer_id,"conflicted":state.conflicted(),"state":state}),
-                )
+                let mut answer = cloned(&workspace)?;
+                answer["transferId"] = json!(transfer_id);
+                Ok(answer)
             }
             CancelTransfer { transfer_id } => {
                 let origin = remote.origin();
@@ -670,11 +682,16 @@ impl<S: SecretStore> Session<'_, S> {
                     remote.publish_candidates_cancellable(&checkout()?, &transfer.control)?;
                 Ok(json!({"transferId":transfer_id,"receipt":receipt}))
             }
-            Receive => Ok(json!({"received":remote.receive(&checkout()?)?})),
+            Receive => {
+                let workspace = checkout()?;
+                let report = remote.receive(&workspace)?;
+                Ok(json!({"received":received(&workspace, &report)?}))
+            }
             ReceiveCancellable { transfer_id } => {
                 let transfer = self.register(&transfer_id)?;
-                let received = remote.receive_cancellable(&checkout()?, &transfer.control)?;
-                Ok(json!({"transferId":transfer_id,"received":received}))
+                let workspace = checkout()?;
+                let report = remote.receive_cancellable(&workspace, &transfer.control)?;
+                Ok(json!({"transferId":transfer_id,"received":received(&workspace, &report)?}))
             }
             PreviewChoose {
                 layer,

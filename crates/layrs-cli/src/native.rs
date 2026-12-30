@@ -645,7 +645,7 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
     }
     match command {
         CliCommand::OperationHistory { .. } => {
-            let mut output = rows(data, "operations", "summary", "operationId");
+            let mut output = rows(data, "operations", &["summary", "operationId"]);
             if !data["next"].is_null() {
                 output.push_str(&format!("\nNext cursor: {}", data["next"]));
             }
@@ -705,11 +705,11 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
             data["status"].as_str().unwrap_or("Captured"),
             data["stepId"].as_str().unwrap_or("")
         ),
-        CliCommand::Layers => rows(data, "layers", "name", "layerId"),
+        CliCommand::Layers => rows(data, "layers", &["name", "layerId"]),
         CliCommand::LayerCreate { name } => format!("Layer {name} created."),
-        CliCommand::Markers => rows(data, "markers", "name", "targetStepId"),
-        CliCommand::Releases => rows(data, "releases", "version", "targetStepId"),
-        CliCommand::Timeline { .. } => rows(data, "operations", "summary", "operationId"),
+        CliCommand::Markers => rows(data, "markers", &["name", "markerId", "targetStepId"]),
+        CliCommand::Releases => rows(data, "releases", &["version", "targetStepId"]),
+        CliCommand::Timeline { .. } => rows(data, "operations", &["summary", "operationId"]),
         CliCommand::Recover => format!("Recovered {} interrupted operation(s).", data["recovered"]),
         CliCommand::ConflictVariant { against, .. } => {
             if against.is_none() {
@@ -752,22 +752,16 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
         ),
     }
 }
-fn rows(data: &serde_json::Value, key: &str, label: &str, id: &str) -> String {
-    data[key]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{}  {}",
-                        v[label].as_str().unwrap_or(""),
-                        v[id].as_str().unwrap_or("")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or("None.".into())
+/// A line for each of `data[key]`, with its `columns`.
+fn rows(data: &serde_json::Value, key: &str, columns: &[&str]) -> String {
+    let items = data[key].as_array().into_iter().flatten();
+    let line = |item: &serde_json::Value| {
+        let cells = columns.iter().map(|key| item[*key].as_str().unwrap_or(""));
+        cells.collect::<Vec<_>>().join("  ")
+    };
+    let lines: Vec<_> = items.map(line).collect();
+    if lines.is_empty() {
+        return "None.".into();
+    }
+    lines.join("\n")
 }

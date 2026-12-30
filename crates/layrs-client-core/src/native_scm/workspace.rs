@@ -54,11 +54,25 @@ impl WorkspaceState {
         own.is_some_and(|own| own.status() == WorktreeStatus::Conflicted)
     }
 
-    /// The names of the Layers with several heads, which a Weave joins.
+    /// What names `layer` to a command: its name, or its ID when another Layer
+    /// has the same name.
+    pub fn layer_label<'s>(&'s self, layer: &'s LayerId) -> &'s str {
+        let mut layers = self.layers.iter();
+        let name = layers.find(|other| other.id() == layer).map(Layer::name);
+        let same = self
+            .layers
+            .iter()
+            .filter(|other| Some(other.name()) == name);
+        name.filter(|_| same.count() == 1).unwrap_or(layer.as_str())
+    }
+
+    /// The Layers with several heads, which a Weave joins, as commands name them.
     pub fn divergent_layers(&self) -> Vec<&str> {
-        let layers = self.view.layer_heads().iter().zip(&self.layers);
-        let divergent = layers.filter(|(heads, _)| heads.step_ids().len() > 1);
-        divergent.map(|(_, layer)| layer.name()).collect()
+        let heads = self.view.layer_heads().iter();
+        let divergent = heads.filter(|heads| heads.step_ids().len() > 1);
+        divergent
+            .map(|heads| self.layer_label(heads.layer_id()))
+            .collect()
     }
 }
 

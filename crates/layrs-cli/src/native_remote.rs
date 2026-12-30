@@ -5,7 +5,7 @@ use crate::{
     render::{Rendered, divergent},
 };
 use layrs_client_core::native_scm::{
-    NativeRemoteAction as Action, NativeRemoteRequest, NativeWorkspace, execute_remote,
+    NativeRemoteAction as Action, NativeRemoteRequest, execute_remote,
 };
 use serde_json::{Value, json};
 use std::{
@@ -220,10 +220,6 @@ fn execute(prepared: PreparedRequest) -> Result<Rendered, CliError> {
     let receipt = &data["receipt"];
     if let Some(refusal) = refusal.filter(|_| receipt["status"] != "applied") {
         return Err(CliError::runtime(format!("{refusal}{}", reasons(receipt))));
-    }
-    if data.pointer("/received/divergent") == Some(&json!(true)) {
-        let state = NativeWorkspace::open(&root).and_then(|received| received.state());
-        data["received"]["divergentLayers"] = json!(state.map_err(error)?.divergent_layers());
     }
     if let Some((path, preview)) = output.zip(preview) {
         write_preview(&path, data.pointer(preview).unwrap_or(&Value::Null))?;
