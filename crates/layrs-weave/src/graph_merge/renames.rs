@@ -42,14 +42,14 @@ impl Planner<'_> {
         if self.join || self.plan.merge_bases != bases {
             let movements = Movements::read(self.objects, base, sides, self.plan.limits)?;
             for path in movements.iter().flat_map(Movements::diverging).flatten() {
-                self.moved.insert(path.to_string(), undecided());
+                self.moved.insert(path.to_string(), None);
             }
             return Ok(());
         }
         for conflict in conflicts(self.objects, base, sides, self.plan.limits)? {
             let id = conflict.id();
             for path in conflict.anchor_paths()? {
-                let other = self.moved.insert(path.to_string(), id.clone());
+                let other = self.moved.insert(path.to_string(), Some(id.clone()));
                 if other.is_some() {
                     return Err(invalid("overlapping rename conflict anchors"));
                 }

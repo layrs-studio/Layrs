@@ -473,10 +473,10 @@ fn an_unchanged_step_is_decided_by_the_status_view() {
     assert_eq!(step("changed.perf"), (false, true));
 }
 
-/// A fast-forward removes the folders it empties, as git does, so the next
-/// `status` is still decided by the status view.
+/// A write removes the folders it empties, as git does, so the next `status` is
+/// still decided by the status view.
 #[test]
-fn a_fast_forward_removes_the_folders_it_empties() {
+fn a_write_removes_the_folders_it_empties() {
     let fixture = Fixture::new();
     let project = init(&fixture);
     fs::create_dir_all(project.join("deep/er")).unwrap();
@@ -491,6 +491,10 @@ fn a_fast_forward_removes_the_folders_it_empties() {
     run(&project, &["room", "merge", "agent-e"], true);
     assert!(!project.join("deep").exists());
     assert_eq!(fs::read(project.join("src/a.txt")).unwrap(), b"a, again\n");
+    run(&project, &["undo"], true);
+    assert!(project.join("deep/er/c.txt").exists());
+    run(&project, &["redo"], true);
+    assert!(!project.join("deep").exists());
     let perf = fixture.0.join("emptied.perf");
     let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
         .current_dir(&project)

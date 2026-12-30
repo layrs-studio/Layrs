@@ -731,18 +731,20 @@ fn is_undecided(entry: &TreeEntry) -> bool {
 }
 
 /// The one entry (or absence) that every side holds, or that every side which
-/// changed the only base holds. A retained Conflict is never settled.
+/// changed the only base holds. A retained Conflict is settled by the sides that
+/// resolved it alike, and by nothing else.
 fn settled<'a>(
     bases: &[Option<&'a TreeEntry>],
     sides: &[Option<&'a TreeEntry>],
 ) -> Option<Option<&'a TreeEntry>> {
-    if bases.iter().chain(sides).flatten().any(|e| is_conflict(e)) {
+    let conflicted = |terms: &[Option<&TreeEntry>]| terms.iter().flatten().any(|e| is_conflict(e));
+    if conflicted(sides) {
         return None;
     }
     if sides.iter().all(|side| *side == sides[0]) {
         return Some(sides[0]);
     }
-    if bases.len() > 1 {
+    if conflicted(bases) || bases.len() > 1 {
         return None;
     }
     let base = bases.first().copied().flatten();
@@ -760,8 +762,8 @@ struct Planner<'a> {
     output_bytes: usize,
     retained_trees: BTreeSet<TreeId>,
     /// The paths that both sides changed around a move, with the Conflict that
-    /// joins them: `undecided` when no Conflict can name the base.
-    moved: BTreeMap<String, ConflictId>,
+    /// joins them, if one can name the base.
+    moved: BTreeMap<String, Option<ConflictId>>,
     ahead: Option<ahead::Ahead>,
     /// Whether the result is only a base: what nothing merges is `undecided`.
     join: bool,
@@ -805,15 +807,17 @@ impl<'a> Planner<'a> {
         let root = |id: &StepId| Some(self.objects.steps[id].root_tree_id().clone());
         let bases: Vec<_> = bases.iter().map(root).collect();
         let sides: Vec<_> = sides.iter().map(|id| (id.clone(), root(id))).collect();
-        self.tree("", &bases, &sides, 0)
+        let root = self.tree("", &bases, &sides, 0)?;
+        Ok(root.expect("a root, even empty"))
     }
+    /// `None` for a folder in which nothing is left: no checkout can hold it.
     fn tree(
         &mut self,
         prefix: &str,
         bases: &[Option<TreeId>],
         sides: &[SideTree],
         depth: usize,
-    ) -> MergeResult<TreeId> {
+    ) -> MergeResult<Option<TreeId>> {
         if depth > self.plan.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
         }
@@ -856,8 +860,9 @@ impl<'a> Planner<'a> {
             if !self.moved.is_empty() {
                 moved = self.moved.get(&joined(prefix, name.as_str()));
             }
-            if let Some(id) = moved.filter(|id| self.join || **id != undecided()) {
-                let target = TreeEntryTarget::conflict(id.clone());
+            let id = moved.and_then(|id| id.clone().or(self.join.then(undecided)));
+            if let Some(id) = id {
+                let target = TreeEntryTarget::conflict(id);
                 entries.push(TreeEntry::new(name.clone(), target, false));
                 continue;
             }
@@ -877,13 +882,16 @@ impl<'a> Planner<'a> {
             entries.extend(self.entry(&joined(prefix, name.as_str()), name, b, &s, depth)?);
             self.files.release();
         }
+        if entries.is_empty() && !prefix.is_empty() {
+            return Ok(None);
+        }
         let tree = Tree::new(entries).map_err(invalid)?;
         let id = tree.id().clone();
         if !self.plan.trees.contains_key(&id) {
             self.charge(tree.identity_len().map_err(invalid)?)?;
             self.plan.trees.insert(id.clone(), tree);
         }
-        Ok(id)
+        Ok(Some(id))
     }
     /// The entry of a name that is not `settled`.
     fn entry(
@@ -895,19 +903,16 @@ impl<'a> Planner<'a> {
         depth: usize,
     ) -> MergeResult<Option<TreeEntry>> {
         let tree = |entry: &TreeEntry| entry.target().tree_id().cloned();
-        let below: Vec<_> = (sides.iter())
-            .map(|(step, entry)| (step.clone(), entry.as_ref().and_then(tree)))
-            .collect();
-        if below.iter().all(|(_, tree)| tree.is_some())
-            && (bases.iter().flatten()).all(|base| base.target().tree_id().is_some())
-        {
+        let present = sides.iter().filter_map(|(_, entry)| entry.as_ref());
+        // A side without this folder has none of its files.
+        if (bases.iter().copied().flatten().chain(present)).all(|entry| tree(entry).is_some()) {
             let bases: Vec<_> = bases.iter().map(|base| base.and_then(tree)).collect();
-            let id = self.tree(path, &bases, &below, depth + 1)?;
-            return Ok(Some(TreeEntry::new(
-                name.clone(),
-                TreeEntryTarget::tree(id),
-                false,
-            )));
+            let sides: Vec<_> = (sides.iter())
+                .map(|(step, entry)| (step.clone(), entry.as_ref().and_then(tree)))
+                .collect();
+            let folder = self.tree(path, &bases, &sides, depth + 1)?;
+            let folder = folder.map(TreeEntryTarget::tree);
+            return Ok(folder.map(|target| TreeEntry::new(name.clone(), target, false)));
         }
         let terms = match (bases, sides) {
             ([base], [(_, a), (_, b)]) => Some([*base, a.as_ref(), b.as_ref()]),

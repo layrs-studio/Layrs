@@ -2,7 +2,7 @@ use super::*;
 
 type Files<'a> = &'a [(&'a str, &'a [u8])];
 
-/// Resolves the Conflict that `left` and `right` make in `folder`, then
+/// Resolves the Conflict that `left` and `right` make in `folder` as `right`, then
 /// reverts that resolution, which would bring the Conflict back, or the Weave
 /// that made it.
 fn revert_after_a_resolution(
@@ -22,7 +22,7 @@ fn revert_after_a_resolution(
     assert_eq!(merged.conflicts().len(), 1);
     install(&mut objects, &merged);
     let woven = merged.step().id();
-    let resolved = save(&mut objects, left, std::slice::from_ref(woven));
+    let resolved = save(&mut objects, right, std::slice::from_ref(woven));
     let (reverted, mainline) = if of_the_weave {
         (woven, Some(&a))
     } else {

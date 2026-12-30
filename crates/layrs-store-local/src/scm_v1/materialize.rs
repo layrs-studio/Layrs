@@ -49,7 +49,7 @@ use attempt::Attempt;
 pub use attempt::{sweep_retired_attempts, undo_stopped_moves};
 use lease::LeaseKeeper;
 use leaves::{matches_content, set_executable, split};
-use paths::{ByPath, Change, left_folders, respelled_folders};
+use paths::{ByPath, Change, left_folders};
 pub use recover::recover_checkout;
 pub use sources::{CheckoutSources, FileSource, SharedSource, StageContent, WriteContent};
 use store::{BoundStore, checkout_lock_name, lock_checkout};

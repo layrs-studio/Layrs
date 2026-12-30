@@ -1,5 +1,5 @@
-//! Sides that took the same work apart, and so have several merge bases. What
-//! each merge must give is what `git` gives on the same history.
+//! Merges of whole histories, those of sides that took the same work apart and
+//! so have several merge bases. Each must give what `git` gives on the same one.
 use super::*;
 
 /// The content of a file that is one line, and of one in Conflict.
@@ -72,7 +72,12 @@ impl History {
         let mut files = Files::new();
         let mut trees = vec![(self.0.steps[step].root_tree_id(), String::new())];
         while let Some((id, prefix)) = trees.pop() {
-            for entry in self.0.trees[id].entries() {
+            let entries = self.0.trees[id].entries();
+            assert!(
+                prefix.is_empty() || !entries.is_empty(),
+                "{prefix} is empty"
+            );
+            for entry in entries {
                 let path = joined(&prefix, entry.name().as_str());
                 if let Some(id) = entry.target().tree_id() {
                     trees.push((id, path));
@@ -86,6 +91,80 @@ impl History {
             }
         }
         files
+    }
+}
+
+#[test]
+fn sides_that_resolved_a_conflict_alike_do_not_conflict_again() {
+    let mut history = History::default();
+    let start = history.start(&[("a", "0")]);
+    let one = history.write(&start, "a", Some("1"));
+    let other = history.write(&start, "a", Some("2"));
+    let conflicted = history.merge(&one, &other);
+    let mut files = history.files(&conflicted);
+    assert_eq!(files["a"], CONFLICT);
+    files.insert("a".into(), "2".into());
+    let here = history.step(&files, &[&conflicted]);
+    files.insert("b".into(), "new".into());
+    let there = history.step(&files, &[&conflicted]);
+    let merged = history.merge(&here, &there);
+    assert_eq!(history.files(&merged), files);
+}
+
+/// No checkout can hold an empty folder.
+#[test]
+fn a_folder_is_merged_file_by_file_and_goes_with_the_last_one() {
+    let mut history = History::default();
+    let start = history.start(&[("d/x", "0"), ("d/y", "0"), ("keep", "")]);
+    let without_x = history.write(&start, "d/x", None);
+    let without_y = history.write(&start, "d/y", None);
+    let without = history.write(&without_x, "d/y", None);
+    let changed = history.write(&start, "d/x", Some("1"));
+    let added = history.write(&start, "d/new", Some("new"));
+    let mut expect = |one: &StepId, other: &StepId, left: &[(&str, &str)]| {
+        let merged = history.merge(one, other);
+        let left = left.iter().chain(&[("keep", "")]);
+        let left = left.map(|(path, text)| (path.to_string(), text.to_string()));
+        assert_eq!(history.files(&merged), left.collect());
+        merged
+    };
+    expect(&without_x, &without_y, &[]);
+    expect(&without, &added, &[("d/new", "new")]);
+    let conflicted = expect(&without, &changed, &[("d/x", CONFLICT)]);
+
+    let objects = &mut history.0;
+    let deleted = objects.conflicts.iter().map(|(id, conflict)| {
+        let sides = conflict.0["sides"].as_array().unwrap().iter();
+        let mut absent = sides.filter(|side| side["values"][0]["value"]["kind"] == "absent");
+        let term = absent.next().unwrap()["termId"].as_str().unwrap();
+        (id.clone(), ObjectId::parse(term).unwrap())
+    });
+    let limits = GraphMergeLimits::default();
+    let resolved = resolve_terms(objects, &conflicted, &deleted.collect(), limits).unwrap();
+    // Goes back on the Step that added the only file left.
+    let only_new = history.write(&added, "d/x", None);
+    let only_new = history.write(&only_new, "d/y", None);
+    let (objects, own) = (&history.0, Some(&start));
+    let reverted = plan_replay(
+        objects,
+        None,
+        &added,
+        own,
+        &only_new,
+        true,
+        policy(),
+        limits,
+    );
+    for bundle in [resolved, reverted.unwrap()] {
+        let root = bundle.step.root_tree_id();
+        let root = bundle.trees.iter().find(|tree| tree.id() == root).unwrap();
+        let names: Vec<_> = root
+            .entries()
+            .iter()
+            .map(|entry| entry.name().as_str())
+            .collect();
+        assert_eq!(names, ["keep"]);
+        assert!(bundle.trees.iter().all(|tree| !tree.entries().is_empty()));
     }
 }
 

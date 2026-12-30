@@ -233,7 +233,6 @@ fn head(w: &NativeWorkspace) -> StepId {
 }
 
 /// Every file of `folder` but the Store's, by its path as the folder spells it.
-/// An emptied folder may stay.
 fn listing(folder: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut found = BTreeMap::new();
     let mut pending = vec![String::new()];

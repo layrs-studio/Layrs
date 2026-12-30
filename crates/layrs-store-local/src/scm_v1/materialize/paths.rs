@@ -319,6 +319,8 @@ fn same_but_for_case<'a>(
 }
 
 /// The folders that the `removed` leaves were in and that none of `kept` is in.
+/// Where names are compared without their case, one of them may keep its old name
+/// for the new leaves, unless it goes first.
 pub(super) fn left_folders<'a>(
     removed: impl Iterator<Item = &'a str>,
     kept: &ByPath<'_>,
@@ -326,23 +328,6 @@ pub(super) fn left_folders<'a>(
     let mut left: BTreeSet<&str> = removed.flat_map(folders).collect();
     left.retain(|folder| kept.below(folder).next().is_none());
     left
-}
-
-/// Those of them that the `added` leaves make again under a name that differs
-/// only by its case. Removed first once empty, or they keep the old one.
-pub(super) fn respelled_folders<'a>(
-    removed: impl Iterator<Item = &'a str>,
-    kept: &ByPath<'_>,
-    added: impl Iterator<Item = &'a str>,
-) -> BTreeSet<&'a str> {
-    if !CASELESS {
-        return BTreeSet::new();
-    }
-    let left = left_folders(removed, kept);
-    respelled(left.into_iter(), added.flat_map(folders))
-        .into_iter()
-        .map(|(_, old)| old)
-        .collect()
 }
 
 fn folders(path: &str) -> impl Iterator<Item = &str> {

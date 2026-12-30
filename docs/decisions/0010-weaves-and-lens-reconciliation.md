@@ -73,7 +73,8 @@ The native planner first reconciles them two by two, over their own merge bases
 and without a Lens. It uses the result only to tell what each side changed, and
 records no virtual base: the receipt and the ConflictObjects name the real ones,
 from which the same result is derived again. Where these bases conflict, all
-their terms are retained.
+their terms are retained; when a side made that path a folder, for each file in
+it.
 
 The engine must not choose one base using iteration, timestamp, Layer name, or
 database row order. Ambiguity that the configured algorithm cannot represent
