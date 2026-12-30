@@ -1,7 +1,7 @@
 use super::Result;
 use super::{
     prepare,
-    references::{admitted_step, base_step, layer_heads},
+    references::{admitted_step, base_step, holds_step, layer_heads},
     worktree_operations::{
         moved_heads, next_view, own_worktree, ready_on, view_on_step, Frontier, EDITS_ON_A_CONFLICT,
     },
@@ -246,12 +246,7 @@ impl NativeWorkspace {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
         let reader = NativeScmReader::new(&store)?;
-        for head in layer_heads(&state, layer)? {
-            if head == step || reader.is_step_ancestor(step, head)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        holds_step(&reader, layer_heads(&state, layer)?, step)
     }
 
     fn fast_forward_layer_once(

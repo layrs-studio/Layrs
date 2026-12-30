@@ -61,10 +61,11 @@ async function everydayProject(run, name) {
   await save(original, "third.txt");
   await publish(original, 1);
   await receive(copy, "third.txt");
-  // The project and its Room publish in turn: neither moves the Layer of the other back.
-  const room = path.join(temporary, "room");
-  await run(["room", "new", "bob", "--physical", "--dir", room], { space: original, local: true });
-  for (const [folder, file] of [[room, "room.txt"], [original, "fourth.txt"], [room, "more.txt"]]) {
+  // The project and its Rooms publish in turn: none moves the Layer of another back, or drops what it never saw.
+  const [bob, alice] = ["bob", "alice"].map((room) => path.join(temporary, room));
+  for (const room of [bob, alice]) await run(["room", "new", path.basename(room), "--physical", "--dir", room], { space: original, local: true });
+  await run(["marker", "create", "first-room"], { space: alice, local: true });
+  for (const [folder, file] of [[alice, "alice.txt"], [bob, "bob.txt"], [original, "fourth.txt"], [bob, "more.txt"]]) {
     await save(folder, file);
     await publish(folder, 1);
   }

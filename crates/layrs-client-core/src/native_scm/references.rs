@@ -334,6 +334,20 @@ pub(super) fn layer_heads<'s>(state: &'s WorkspaceState, layer: &LayerId) -> Res
         .step_ids())
 }
 
+/// Whether one of `heads` is `step` or descends from it.
+pub(super) fn holds_step(
+    reader: &NativeScmReader<'_>,
+    heads: &[StepId],
+    step: &StepId,
+) -> Result<bool> {
+    for head in heads {
+        if head == step || reader.is_step_ancestor(step, head)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn base_step(source: &WorkspaceState) -> Result<StepId> {
     let step = own_worktree(source)?.base_step_id().cloned();
     step.ok_or(NativeClientError::Missing("Worktree base Step"))

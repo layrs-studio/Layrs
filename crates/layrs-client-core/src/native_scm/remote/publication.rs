@@ -1,6 +1,6 @@
 //! Shared immutable preparation and exact durable receipt completion.
 use super::*;
-use crate::native_scm::worktree_operations::own_worktree;
+use crate::native_scm::{references::holds_step, worktree_operations::own_worktree};
 impl NativeRemote {
     /// Publishes the captured state, moving references by `mode`, or the pending
     /// request of an earlier attempt.
@@ -263,9 +263,9 @@ impl NativeRemote {
     }
 }
 
-/// The references of `state`, unless they are those of the server already. The
-/// Layer of another folder, which published it from this Store since, is not
-/// moved back to where this folder last saw it.
+/// The references of `state`, unless they are those of the server already.
+/// Those that another folder of this Store published since are kept: none is
+/// removed, and no Layer is moved back to where this folder last saw it.
 fn moved_references(
     workspace: &NativeWorkspace,
     state: &WorkspaceState,
@@ -275,24 +275,26 @@ fn moved_references(
     let store = workspace.open_store()?;
     let reader = NativeScmReader::new(&store)?;
     let active = own_worktree(state)?.active_layer_id();
+    let current = &remote.current_repository_view;
     let mut layer_heads = state.view.layer_heads().to_vec();
-    for local in &mut layer_heads {
-        let mut served = remote.current_repository_view.record.layer_heads().iter();
-        let Some(served) = served.find(|served| served.layer_id() == local.layer_id()) else {
-            continue;
-        };
-        if Some(local.layer_id()) != active && includes(&reader, served, local)? {
-            *local = served.clone();
+    for served in current.record.layer_heads() {
+        let mut ours = layer_heads.iter_mut();
+        match ours.find(|ours| ours.layer_id() == served.layer_id()) {
+            None => layer_heads.push(served.clone()),
+            Some(ours) => {
+                if Some(ours.layer_id()) != active && includes(&reader, served, ours)? {
+                    *ours = served.clone();
+                }
+            }
         }
     }
     let view = RepositoryView::new(
         state.space.id().clone(),
         layer_heads,
-        state.view.marker_ids().to_vec(),
-        state.view.release_ids().to_vec(),
+        union(state.view.marker_ids(), current.record.marker_ids()),
+        union(state.view.release_ids(), current.record.release_ids()),
         vec![],
     )?;
-    let current = &remote.current_repository_view;
     if view.id() == current.record.id() {
         return Ok(None);
     }
@@ -327,11 +329,7 @@ fn includes(
     earlier: &LayerHeadSet,
 ) -> RemoteResult<bool> {
     for head in earlier.step_ids() {
-        let mut included = later.step_ids().contains(head);
-        for descendant in later.step_ids() {
-            included = included || reader.is_step_ancestor(head, descendant)?;
-        }
-        if !included {
+        if !holds_step(reader, later.step_ids(), head)? {
             return Ok(false);
         }
     }
