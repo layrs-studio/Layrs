@@ -54,6 +54,10 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   `weave` prend l'ID que le `drop` a donné.
 - Un `room new` tué entre l'enregistrement du dossier et celui de la Room laisse
   un dossier que `layrs worktree list` montre et qu'aucune Room ne peut reprendre.
+- Un `room new` qui renonce laisse aussi son dossier si le projet est occupé plus
+  de deux minutes de suite : supprimer ce dossier, puis relancer la commande.
+- Deux Rooms dont les fichiers sont des liens physiques entre elles seules, puis
+  supprimées en même temps : un des dossiers peut revenir, entier, sans sa Room.
 - Une commande longue (`layer use` de milliers de fichiers) refuse après
   quelques secondes si d'autres enregistrent sans arrêt dans le même dossier. Une
   Room par agent l'évite.
