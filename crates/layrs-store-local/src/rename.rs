@@ -16,12 +16,27 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_while_held(|| fs::rename(from, to))
 }
 
+/// `rename`, but never in place of something: that a folder is not replaced by the
+/// one that comes back to its path, even empty.
+pub fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return crate::secure_fs::rename_to_free(from, to);
+    #[cfg(windows)]
+    return move_file(from, to, 0);
+}
+
 /// Gives the file `source` the name `destination`, at once in place of the file
 /// that has it. The name is durable once the caller synced the folder.
 #[cfg(windows)]
 pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    move_file(source, destination, flags)
+}
+
+#[cfg(windows)]
+fn move_file(source: &Path, destination: &Path, flags: u32) -> io::Result<()> {
     #[link(name = "Kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
@@ -30,13 +45,7 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()
     let destination = native_path(destination)?;
     retry_while_held(|| {
         // SAFETY: both path buffers are NUL-terminated and live for the native call.
-        let moved = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
+        let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
         if moved == 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -97,11 +106,28 @@ fn is_held(error: &io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
 
+    #[test]
+    fn a_folder_comes_back_only_to_a_free_name() {
+        let root = std::env::temp_dir().join(format!("layrs-free-{}", std::process::id()));
+        let (aside, path) = (root.join("aside"), root.join("folder"));
+        fs::create_dir_all(aside.join("work")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let refused = rename_to_free(&aside, &path).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        fs::remove_dir(&path).unwrap();
+        rename_to_free(&aside, &path).unwrap();
+        assert!(path.join("work").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn a_file_is_replaced_past_260_characters() {
         let root = std::env::temp_dir().join(format!("layrs-long-{}", std::process::id()));
@@ -115,6 +141,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_rename_waits_for_a_scanner() {
         const FILE_SHARE_READ: u32 = 1;

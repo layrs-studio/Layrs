@@ -11,7 +11,7 @@ mod lock;
 pub mod perf;
 pub mod projection;
 mod rename;
-pub use rename::rename;
+pub use rename::{rename, rename_to_free};
 pub mod scm_v1;
 #[cfg(unix)]
 pub use secure_fs::empty_folder;

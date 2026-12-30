@@ -13,6 +13,8 @@ mod privacy;
 pub(crate) use leaf::PinnedLeaf;
 #[cfg(target_os = "linux")]
 pub(crate) use platform::exists_without_links;
+#[cfg(unix)]
+pub(crate) use platform::rename_to_free;
 pub use privacy::private_spool_file;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

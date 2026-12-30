@@ -855,7 +855,7 @@ fn finish_interrupted_drop(
     let aside = set_aside_folder(project, room)?;
     if !project.worktree_retired(worktree).map_err(error)? {
         if let Some((aside, _)) = aside {
-            layrs_store_local::rename(&aside, Path::new(&room.path)).map_err(|e| {
+            layrs_store_local::rename_to_free(&aside, Path::new(&room.path)).map_err(|e| {
                 error(format!(
                     "putting the folder of Room {} back from {} to {}: {e}",
                     room.name,
@@ -931,7 +931,7 @@ fn drop_physical_folder(
         retire(project, room)?;
         return Ok(None);
     };
-    let put_back = |e: CliError| match layrs_store_local::rename(&aside, path) {
+    let put_back = |e: CliError| match layrs_store_local::rename_to_free(&aside, path) {
         Ok(()) => e,
         Err(_) => CliError::runtime(format!(
             "{}; the Room's folder was left at {} (rename it back to {})",
@@ -1166,7 +1166,7 @@ fn set_aside(path: &Path, identity: &str) -> Result<Option<PathBuf>, CliError> {
         }
     }
     if !same_folder(&aside, identity) {
-        let _ = layrs_store_local::rename(&aside, path);
+        let _ = layrs_store_local::rename_to_free(&aside, path);
         return Err(CliError::runtime(format!(
             "Room folder {} changed before it was deleted (another folder took its place). Nothing was deleted.",
             path.display()
@@ -1296,10 +1296,7 @@ pub fn purge_dropped(args: &[String]) -> i32 {
             // A program at work there wrote since: its files go back to where
             // the folder was, if nothing took that place.
             Ok(Some(false)) => {
-                let before = path.with_file_name(name);
-                if !before.exists() {
-                    let _ = layrs_store_local::rename(&path, &before);
-                }
+                let _ = layrs_store_local::rename_to_free(&path, &path.with_file_name(name));
                 return 0;
             }
             Ok(None) => return 2,
