@@ -1,7 +1,7 @@
 //! Other Worktrees go on while a batch is prepared or its files are written,
 //! and move the references that it expects. What it records comes from the
-//! state of its own Worktree alone: unless that one has moved too, the batch is
-//! prepared again on the references as the others left them.
+//! state of its own Worktree, and from the others as it read them: unless its own
+//! has moved too, the batch is prepared again on the references as they are now.
 use super::{NativeCasWriter, NativeTransactionalScmReader, repository::precheck_mutations};
 use layrs_core::scm::OperationId;
 use layrs_store::scm::*;

@@ -35,9 +35,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, CliError> {
         CliCommand::Help { topic } => {
             let human = usage_of(topic).ok_or_else(|| {
                 let name = topic.join(" ");
-                CliError::usage(format!(
-                    "No command is named `{name}`: `layrs help` tells them"
-                ))
+                CliError::usage(format!("unknown command `{name}`: `layrs help` lists them"))
             })?;
             let data = json!({ "usage": human });
             Ok(Rendered { human, data })

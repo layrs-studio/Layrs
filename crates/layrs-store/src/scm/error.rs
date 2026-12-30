@@ -229,7 +229,7 @@ impl fmt::Display for StoreError {
             Self::UnfinishedWrite { worktree_id } => {
                 write!(
                     formatter,
-                    "a write to the folder of {worktree_id} has not ended: wait for it, or run `layrs recover` there"
+                    "a write to the folder of {worktree_id} has not ended"
                 )
             }
             Self::TransactionReplayMismatch { transaction_id } => write!(

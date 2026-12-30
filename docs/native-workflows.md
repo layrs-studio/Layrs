@@ -72,12 +72,12 @@ layrs undo
 layrs redo
 layrs timeline --limit 100
 layrs restore-view operation:IDENTIFIANT
-layrs history @layer:main --path src/main.rs --limit 30
+layrs history main --path src/main.rs --limit 30
 layrs operation-history --search capture --since 2026-09-01T00:00:00Z --limit 30
 layrs release create 1.0.0
 ```
 
-Sélecteurs : ID `blake3:…`, nom exact `@layer:…` (son dernier Step dans le dossier qui le suit, même depuis une autre Room ; à défaut, celui que ce dossier connaît), `@marker:…` ou `@release:…`. Aucun choix implicite parmi des doublons ou plusieurs têtes. Une page d'historique fournit un curseur JSON réutilisable avec `--cursor` ; il reste ancré sur son Step initial pendant de nouvelles captures. Le filtre chemin suit le chemin exact et ne déduit pas les renommages.
+Sélecteurs : ID `blake3:…`, nom exact d'un Layer (`main` ou `@layer:main` : son dernier Step dans le dossier qui le suit, même depuis une autre Room ; à défaut, celui que ce dossier connaît), `@marker:…` ou `@release:…`. Aucun choix implicite parmi des doublons ou plusieurs têtes. Une page d'historique fournit un curseur JSON réutilisable avec `--cursor` ; il reste ancré sur son Step initial pendant de nouvelles captures. Le filtre chemin suit le chemin exact et ne déduit pas les renommages.
 
 Undo/redo et restauration de View ajoutent des Operations ; l'histoire n'est pas supprimée. Chaque `undo` répété remonte d'une étape de plus, et chaque `redo` en refait une. Les modifications non capturées du dossier deviennent d'abord un Step, que la réponse nomme ; `undo` n'enlève alors qu'elles. L'undo d'un conflit garde dans le dossier les modifications faites depuis. Après un nouveau travail, `redo OPERATION_ID` exige une cible explicite. Desktop propose les aperçus avant restauration et transformation. Si un journal de matérialisation reste ouvert après panne, `status` signale `needsRepair` et `layrs recover` vérifie les fichiers puis restaure les originaux ou finalise le résultat déjà commité. Une modification extérieure ambiguë bloque la réparation et conserve les sauvegardes.
 

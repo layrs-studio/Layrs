@@ -44,7 +44,7 @@ impl NativeWorkspace {
             let state = self.state_with(store)?;
             let Some(layer) = state.layers.iter().find(|layer| layer.name() == name) else {
                 return Err(NativeClientError::Refused(format!(
-                    "no Layer is named `{name}`: another Step goes by @marker:NAME, @release:VERSION or its whole ID"
+                    "no Layer is named `{name}`: `layrs layers` lists them, and another Step goes by @marker:NAME, @release:VERSION or its whole ID"
                 )));
             };
             // A folder whose files follow the Layer has its last Steps.

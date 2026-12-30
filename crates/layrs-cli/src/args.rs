@@ -355,7 +355,7 @@ where
         "conflict" => parse_conflict(args)?,
         _ => {
             return Err(CliParseError::new(format!(
-                "unknown command `{command_name}`; run `layrs --help`"
+                "unknown command `{command_name}`: `layrs help` lists them"
             )));
         }
     };

@@ -93,7 +93,7 @@ fn every_command_waits_a_minute_for_the_store() {
 }
 
 #[test]
-fn timeout_preserves_stage_budget_elapsed_attempts_and_exact_contention() {
+fn timeout_preserves_stage_budget_attempts_and_exact_contention() {
     for local in [false, true] {
         let calls = Cell::new(0u64);
         let path = PathBuf::from("fixture/metadata/layrs.lock");

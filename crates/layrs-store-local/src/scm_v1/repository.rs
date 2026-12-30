@@ -231,10 +231,7 @@ impl NativeScmRepository {
             })
     }
 
-    pub(super) fn with_reader<T>(
-        &self,
-        f: impl FnOnce(&NativeScmReader<'_>) -> Result<T>,
-    ) -> Result<T> {
+    fn with_reader<T>(&self, f: impl FnOnce(&NativeScmReader<'_>) -> Result<T>) -> Result<T> {
         let store = open_for_read_with_retry(&self.root).map_err(native_backend)?;
         let store = match &self.expected_identities {
             Some((store_root, metadata)) => store
