@@ -441,7 +441,7 @@ impl Capture<'_> {
             if next.is_some() {
                 scope.spawn(|| self.record_index(next, pending, change.step_id()));
             }
-            self.workspace.client.accept(change)
+            self.workspace.client.record(change)
         })?;
         Ok(())
     }

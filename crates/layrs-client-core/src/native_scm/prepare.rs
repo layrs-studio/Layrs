@@ -51,6 +51,18 @@ impl PreparedMutation {
     pub fn step_id(&self) -> &StepId {
         &self.step_id
     }
+
+    /// Applies `batch`, which is this change, or it prepared again.
+    fn apply(
+        &self,
+        repository: &mut NativeScmRepository,
+        batch: &WriteBatch,
+    ) -> layrs_store::scm::Result<ApplyBatchOutcome> {
+        let Some(chunks) = &self.chunks else {
+            return repository.apply_batch(batch);
+        };
+        repository.apply_batch_with_chunks(batch, &chunks.descriptors(), |id| chunks.read(id))
+    }
 }
 
 #[derive(Debug)]
@@ -243,16 +255,20 @@ impl NativeClient {
             .with_store_id(self.store_id.clone())
     }
 
+    /// Applies exactly `change`: refuses once any Worktree has moved.
     pub fn accept(&self, change: &PreparedMutation) -> Result<ApplyBatchOutcome> {
+        Ok(change.apply(&mut self.repository(), change.batch())?)
+    }
+
+    /// Applies `change`, prepared again on the references as other Worktrees
+    /// left them if they overtook it.
+    pub(super) fn record(&self, change: &PreparedMutation) -> Result<ApplyBatchOutcome> {
         let mut repository = self.repository();
-        Ok(match &change.chunks {
-            Some(chunks) => {
-                repository.apply_batch_with_chunks(change.batch(), &chunks.descriptors(), |id| {
-                    chunks.read(id)
-                })?
-            }
-            None => repository.apply_batch(change.batch())?,
-        })
+        Ok(
+            repository.apply_after_others(change.batch(), |repository, batch| {
+                change.apply(repository, batch)
+            })?,
+        )
     }
 
     pub fn capture_base(&self, worktree_id: &WorktreeId) -> Result<CaptureBase> {

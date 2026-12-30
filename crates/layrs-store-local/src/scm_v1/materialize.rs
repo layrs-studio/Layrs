@@ -38,7 +38,6 @@ mod lease;
 mod leaves;
 mod paths;
 mod quarantine;
-mod rebase;
 mod recover;
 mod replace;
 mod sources;
@@ -164,11 +163,11 @@ pub fn apply_checkout(
     };
     if write.change.paths.is_empty() {
         drop(session);
-        return write
-            .store
-            .repository()
-            .apply_batch_with_chunks(batch, sources.chunks, &mut sources.read_chunk)
-            .map_err(io::Error::other);
+        let mut repository = write.store.repository();
+        let outcome = repository.apply_after_others(batch, |repository, batch| {
+            repository.apply_batch_with_chunks(batch, sources.chunks, &mut sources.read_chunk)
+        });
+        return outcome.map_err(io::Error::other);
     }
     if write.check_folder(fast_forward.is_some())? {
         drop(session);
@@ -262,25 +261,18 @@ impl CheckoutWrite<'_> {
             batch: self.batch.request_digest(),
             clock: &clock,
         };
-        let mut apply = |batch: &WriteBatch| {
-            self.store.repository().apply_journaled_batch(
-                &permit,
-                session.take(),
-                batch,
-                sources.chunks,
-                &mut sources.read_chunk,
-            )
-        };
+        let mut repository = self.store.repository();
         let outcome = std::thread::scope(|scope| {
             scope.spawn(record);
-            let mut outcome = apply(self.batch);
-            for _ in 0..8 {
-                if !matches!(outcome, Err(StoreError::CasMismatch { .. })) {
-                    break;
-                }
-                outcome = apply(&rebase::on_current_references(self)?);
-            }
-            outcome
+            repository.apply_after_others(self.batch, |repository, batch| {
+                repository.apply_journaled_batch(
+                    &permit,
+                    session.take(),
+                    batch,
+                    sources.chunks,
+                    &mut sources.read_chunk,
+                )
+            })
         })
         .map_err(|failure| match failure {
             // The files are written: not a refusal to start again from.

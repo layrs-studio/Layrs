@@ -111,7 +111,7 @@ impl NativeWorkspace {
             summary,
             stamp,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(())
     }
 
@@ -182,7 +182,7 @@ impl NativeWorkspace {
             "Create Marker",
             stamp,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(marker)
     }
 
@@ -212,7 +212,7 @@ impl NativeWorkspace {
             "Hide Marker",
             MutationStamp::fresh()?,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(())
     }
 
@@ -255,7 +255,7 @@ impl NativeWorkspace {
             "Restore Marker visibility",
             MutationStamp::fresh()?,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(marker)
     }
 
@@ -303,7 +303,7 @@ impl NativeWorkspace {
             "Create Release",
             stamp,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(release)
     }
 }

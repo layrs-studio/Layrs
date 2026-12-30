@@ -346,7 +346,7 @@ impl NativeWorkspace {
             "Move Layer to a later Step",
             MutationStamp::fresh()?,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(false)
     }
 
@@ -527,7 +527,9 @@ impl NativeWorkspace {
         let _span = layrs_store_local::perf::span("transition.materialize");
         let Some((before, after)) = files else {
             drop(session);
-            self.client().repository().apply_batch(&batch)?;
+            let mut repository = self.client().repository();
+            repository
+                .apply_after_others(&batch, |repository, batch| repository.apply_batch(batch))?;
             return Ok(());
         };
         self.materialize_projection(before, after, &batch, fast_forward, faults, session)

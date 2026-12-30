@@ -26,6 +26,7 @@ pub use identity::{LocalIdentity, configure_local_identity, local_identity};
 pub mod materialize;
 pub mod projection_cache;
 mod read;
+mod rebase;
 pub mod recovery;
 mod references;
 mod repository;
