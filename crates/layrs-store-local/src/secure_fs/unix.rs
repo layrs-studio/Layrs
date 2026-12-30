@@ -145,6 +145,13 @@ pub(super) fn open_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
     open_at(parent.as_raw_fd(), &name, FILE_OPEN_FLAGS, 0)
 }
 
+/// Opens what has this name, whatever it is, only to ask about it: a link itself,
+/// and a file that this user may not read.
+pub(super) fn open_any_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    open_at(parent.as_raw_fd(), &c_name(name)?, flags, 0)
+}
+
 /// `rename` that refuses a name already taken: the call of the standard library
 /// puts a folder in place of an empty one.
 pub(crate) fn rename_to_free(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {

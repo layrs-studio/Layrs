@@ -5,7 +5,7 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
-use std::{collections::BTreeSet, os::unix::fs::MetadataExt, time::Duration};
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt, time::Duration};
 
 mod directory_move;
 mod leaf;
@@ -332,33 +332,33 @@ impl PinnedDirectory {
     /// folder that took its path since only lends names to look for. The files
     /// changed from `since` on, a time since the epoch, stay, unless they have a name
     /// elsewhere; answers whether there is none. `unlinked`: those that this changed
-    /// by the loss of a name.
+    /// by the loss of a name, with when.
     #[cfg(unix)]
-    fn empty(&self, since: Duration, unlinked: &mut BTreeSet<(u64, u64)>) -> io::Result<bool> {
+    fn empty(&self, since: Duration, unlinked: &mut Unlinked) -> io::Result<bool> {
         let mut is_empty = true;
         for entry in fs::read_dir(&self.display_path)? {
             let entry = entry?;
             let name = entry.file_name();
             let mut remove = || -> io::Result<bool> {
-                let found = entry.metadata()?;
+                let file = platform::open_any_at(&self.file, &name)?;
+                let found = file.metadata()?;
                 if found.is_dir() {
+                    drop(file); // not one more at each level
                     let child = self.open_child(&name)?;
                     if !child.empty(since, unlinked)? {
                         return Ok(false);
                     }
                     platform::remove_empty_directory_at(&self.file, &name)?;
                 } else {
-                    // No program can set this time back, as it can that of the content.
-                    let changed = Duration::new(found.ctime() as u64, found.ctime_nsec() as u32);
-                    let file = (found.dev(), found.ino());
-                    let is_late = changed >= since && !unlinked.contains(&file);
+                    let (id, changed) = ((found.dev(), found.ino()), changed_at(&found));
+                    let is_late = is_since(changed, since) && unlinked.get(&id) != Some(&changed);
                     let is_last_name = found.nlink() == 1;
                     if is_late && is_last_name {
                         return Ok(false);
                     }
                     self.unlink_file(&name)?;
                     if !is_late && !is_last_name {
-                        unlinked.insert(file);
+                        unlinked.insert(id, changed_at(&file.metadata()?));
                     }
                 }
                 Ok(true)
@@ -657,6 +657,24 @@ pub(crate) fn basic_times(file: &File) -> io::Result<(i64, i64, u32)> {
     platform::basic_times(file)
 }
 
+/// Files by device and number, each with when it last changed.
+#[cfg(unix)]
+type Unlinked = BTreeMap<(u64, u64), Duration>;
+
+/// No program can set this time back, as it can that of the content.
+#[cfg(unix)]
+fn changed_at(found: &Metadata) -> Duration {
+    Duration::new(found.ctime() as u64, found.ctime_nsec() as u32)
+}
+
+/// Whether a change recorded at `changed` may have come from `since` on: some
+/// volumes keep whole seconds.
+#[cfg(unix)]
+fn is_since(changed: Duration, since: Duration) -> bool {
+    let is_whole = changed.subsec_nanos() == 0;
+    changed >= since || is_whole && changed.as_secs() == since.as_secs()
+}
+
 /// Deletes what is inside the folder of `identity` at `path`, which stays, but
 /// the files changed there from `since` on, a time since the epoch: answers whether
 /// there is none.
@@ -667,7 +685,7 @@ pub fn empty_folder(path: &Path, identity: &str, since: Duration) -> io::Result<
     if folder.identity_token() != identity {
         return Ok(None);
     }
-    folder.empty(since, &mut BTreeSet::new()).map(Some)
+    folder.empty(since, &mut Unlinked::new()).map(Some)
 }
 
 /// The failure to open `path`, which says of a link that it is not followed.
@@ -958,7 +976,12 @@ mod directory_capability_tests {
         fs::rename(&path, &moved).unwrap();
         fill();
         let (later, before) = (Duration::MAX, Duration::ZERO);
-        assert!(folder.empty(later, &mut BTreeSet::new()).unwrap());
+        // The other name is that of the file which is not to be deleted.
+        fs::hard_link(path.join("sub/file"), root.join("lent")).unwrap();
+        assert!(!folder.empty(before, &mut Unlinked::new()).unwrap());
+        assert!(moved.join("sub/file").exists());
+        fs::remove_file(root.join("lent")).unwrap();
+        assert!(folder.empty(later, &mut Unlinked::new()).unwrap());
         assert_eq!(fs::read(path.join("sub/file")).unwrap(), b"bytes");
         assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
 
@@ -972,7 +995,35 @@ mod directory_capability_tests {
         let emptied = empty_folder(&path, &identity, later);
         assert_eq!(emptied.unwrap(), Some(true));
         assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+
+        // One that lost its other name to this goes, unless it was written after.
+        let folder = PinnedDirectory::open(&path).unwrap();
+        let (one, other) = (path.join("one"), root.join("other"));
+        fs::write(&other, b"bytes").unwrap();
+        fs::hard_link(&other, &one).unwrap();
+        fs::remove_file(&other).unwrap();
+        let found = fs::metadata(&one).unwrap();
+        let id = (found.dev(), found.ino());
+        let mut unlinked = Unlinked::from([(id, before)]);
+        assert!(!folder.empty(before, &mut unlinked).unwrap());
+        unlinked.insert(id, changed_at(&found));
+        assert!(folder.empty(before, &mut unlinked).unwrap());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_time_in_whole_seconds_is_that_of_the_whole_second() {
+        let since = Duration::from_millis(10_500);
+        for (changed, expected) in [
+            (10_499, false),
+            (10_500, true),
+            (10_000, true),
+            (9_000, false),
+        ] {
+            let changed = Duration::from_millis(changed);
+            assert_eq!(is_since(changed, since), expected, "{changed:?}");
+        }
     }
 
     #[test]
