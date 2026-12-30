@@ -610,6 +610,12 @@ fn undo_redo_append_operations_and_preserve_intervening_work() {
     assert_eq!(history.len(), 7);
     assert_eq!(history[0].kind(), OperationKind::Redo);
     assert!(history.iter().any(|op| op.id() == &saved));
+    // The undo of a redo chosen after new work gives that work back.
+    workspace.undo().unwrap();
+    assert_eq!(
+        fs::read(checkout.0.join("hello")).unwrap(),
+        b"intervening work"
+    );
 }
 
 #[test]

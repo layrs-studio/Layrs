@@ -731,6 +731,51 @@ fn undo_and_redo_of_a_conflicted_weave_keep_the_files_and_later_edits() {
     assert!(!w.is_dirty().unwrap());
     assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
 }
+/// Two conflicts, one resolved: each undo goes further back, to the edits.
+#[test]
+fn repeated_undos_leave_a_half_resolved_weave() {
+    let f = Fixture::new();
+    let w = f.workspace();
+    w.create_layer("topic").unwrap();
+    w.switch_layer("topic").unwrap();
+    f.write("code.ts", b"source a\n");
+    f.write("b", b"source b\n");
+    w.capture().unwrap();
+    let source = head(&w);
+    w.switch_layer("main").unwrap();
+    f.write("code.ts", b"target a\n");
+    f.write("b", b"target b\n");
+    w.capture().unwrap();
+    let view = || w.state().unwrap().view;
+    let before = view();
+    let preview = w
+        .preview_structural_merge(&[source], &layer(&w), policy(), GraphMergeLimits::default())
+        .unwrap();
+    w.accept_merge(&preview).unwrap();
+    let woven = view();
+    let (id, conflict) = preview.plan().conflicts().iter().next().unwrap();
+    let kept = conflict.document()["bases"][0]["termId"].as_str().unwrap();
+    let choice = [(id.clone(), ObjectId::parse(kept).unwrap())].into();
+    let plan = w
+        .preview_conflict_resolution(&layer(&w), &choice, GraphMergeLimits::default())
+        .unwrap();
+    w.accept_conflict_resolution(&plan).unwrap();
+    let half = view();
+    assert!(w.state().unwrap().conflicted());
+
+    f.write("code.ts", b"local edits\n");
+    for expected in [&woven, &before] {
+        w.undo().unwrap();
+        assert_eq!(&view(), expected);
+        assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"local edits\n");
+    }
+    f.write("code.ts", b"target a\n");
+    for expected in [&woven, &half] {
+        w.redo(None).unwrap();
+        assert_eq!(&view(), expected);
+    }
+    assert!(w.redo(None).is_err());
+}
 #[test]
 fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_replayable() {
     use layrs_weave::graph_merge::ConflictReplacement;
