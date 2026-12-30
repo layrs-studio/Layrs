@@ -72,7 +72,7 @@ Commands:
   layrs vfs serve ROOT
     Foreground Windows VFS host; create/serve/resume prints one nonsecret ticket, then stays running.
     Use --json and redirect stdout to a ticket file for subsequent control commands.
-  layrs [--space SOURCE] vfs resume ROOM_ID [--background]
+  layrs vfs resume ROOM_ID [--space SOURCE] [--background]
     Recover an interrupted creation using its retained exact ID from the ordinary source workspace.
     Uses the recorded root and original Step, including failures before root registration/locator.
   layrs vfs start ROOT [--ready-timeout-seconds 1..300]

@@ -294,9 +294,9 @@ Garde-fous :
   renommé ni remplacé. Unix ne permet pas de retenir le nom d'un dossier : le
   contenu y est effacé par le descripteur vérifié (`openat`, `unlinkat`),
   jamais par son chemin, et un dossier mis à sa place garde le sien. Un
-  programme resté dans le dossier peut encore y écrire : un fichier plus récent
-  que le renommage est gardé, et revient au chemin de la Room si rien ne l'a
-  pris. Dans les deux cas, seul un dossier vide est ensuite retiré par son
+  programme resté dans le dossier peut encore y écrire : un fichier changé
+  depuis le renommage est gardé, sauf s'il a un autre nom (lien physique), et
+  revient au chemin de la Room si rien ne l'a pris. Dans les deux cas, seul un dossier vide est ensuite retiré par son
   chemin. Si un
   handle ouvert empêche le renommage, rien n'est effacé et le `drop` échoue.
   Un `drop` interrompu

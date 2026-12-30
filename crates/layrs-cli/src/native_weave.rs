@@ -482,16 +482,19 @@ impl Merge<'_> {
         }
         let layer = self.source.layer.as_ref();
         let place = layer.map(|layer| (layer, self.here.folder_of(layer)));
-        let why = match place {
+        let first = match place {
             Some((layer, Ok(elsewhere))) => {
-                let folder = elsewhere.as_ref().unwrap_or(&self.here.folder);
-                return Ok(self.nothing_merged(room, &self.to_resolve(layer, folder), &brought));
+                self.to_resolve(layer, elsewhere.as_ref().unwrap_or(&self.here.folder))
             }
             // Its folder is gone, say: what to do about it.
-            Some((_, Err(failed))) => failed.message,
-            None => rule,
+            Some((_, Err(failed))) => {
+                format!("{}. It has conflicts to resolve first", failed.message)
+            }
+            None => format!(
+                "{} has conflicts to resolve first: {rule}",
+                self.source.name
+            ),
         };
-        let first = format!("{} has conflicts to resolve first. {why}", self.source.name);
         Ok(self.nothing_merged(room, &first, &brought))
     }
 
