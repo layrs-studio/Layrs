@@ -16,9 +16,12 @@ pub fn error_json(message: &str) -> String {
 
 /// `name` as an argument of a command to copy.
 pub(crate) fn quoted(name: &str) -> String {
-    if name.contains(char::is_whitespace) {
-        format!("\"{name}\"")
-    } else {
+    if name
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/_.:-".contains(c))
+    {
         name.to_owned()
+    } else {
+        format!("\"{name}\"")
     }
 }

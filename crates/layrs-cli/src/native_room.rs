@@ -375,7 +375,7 @@ fn new(
         .find(|candidate| !taken.contains(candidate))
         .ok_or_else(|| CliError::usage("no free Layer name for this Room"))?;
     let layer = workspace.create_layer(&layer_name).map_err(error)?;
-    let base_step_id = own_base_step(workspace)?;
+    let base_step_id = own_base_step(&workspace.state().map_err(error)?)?;
     let virtual_room = !physical && cfg!(windows);
     let (kind, worktree_id, ticket) = if virtual_room {
         let data =
@@ -427,12 +427,10 @@ fn new(
     })
 }
 
-fn own_base_step(workspace: &NativeWorkspace) -> Result<String, CliError> {
-    workspace
-        .state()
-        .map_err(error)?
+fn own_base_step(state: &WorkspaceState) -> Result<String, CliError> {
+    state
         .view
-        .worktree(workspace.worktree_id())
+        .worktree(state.worktree.id())
         .and_then(|own| own.base_step_id())
         .map(|step| step.as_str().to_owned())
         .ok_or_else(|| CliError::runtime("folder has no base Step"))
@@ -555,9 +553,9 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
             let (room_workspace, session, _) = project.open_room(room).map_err(error)?;
             drop(session);
             let dirty = room_workspace.is_dirty().map_err(error)?;
-            let conflicted = room_workspace.state().map_err(error)?.conflicted();
-            let step = own_base_step(&room_workspace)?;
-            Ok(json!({ "stepId": step, "dirty": dirty, "conflicted": conflicted }))
+            let state = room_workspace.state().map_err(error)?;
+            let step = own_base_step(&state)?;
+            Ok(json!({ "stepId": step, "dirty": dirty, "conflicted": state.conflicted() }))
         }
     }
 }
@@ -830,7 +828,13 @@ impl RoomMerge<'_> {
         let dirty = preview
             .then(|| self.project.is_dirty().map_err(error))
             .transpose()?;
-        let human = if !conflicts.is_empty() {
+        let target_conflicts = self.project.layer_conflicts(&self.target_id);
+        let human = if !target_conflicts.map_err(error)?.is_empty() {
+            format!(
+                "{target} has conflicts to resolve first: see `layrs weave conflicts --layer {}`; nothing was merged",
+                quoted(target),
+            )
+        } else if !conflicts.is_empty() {
             format!(
                 "Room {name} conflicts with {target} on {} path(s); nothing was merged. In the project folder, `layrs weave {} --target {}` records the conflict to resolve.",
                 conflicts.len(),
@@ -1511,7 +1515,8 @@ fn capture_before_drop(
             .map_err(error)?;
             // What the capture kept out is listed by the drop, once the
             // folder is set aside.
-            Ok((own_base_step(&workspace)?, Some(identity), Vec::new()))
+            let captured = workspace.state().map_err(error)?;
+            Ok((own_base_step(&captured)?, Some(identity), Vec::new()))
         }
     }
 }

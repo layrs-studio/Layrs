@@ -370,8 +370,8 @@ fn execute(
                 None => workspace.status_report(!*full),
             }
             .map_err(error)?;
-            let conflicted = report.state.conflicted();
-            json!({"dirty":report.dirty,"needsRepair":report.needs_repair,"conflicted":conflicted,"state":report.state})
+            let (conflicted, divergent) = (report.state.conflicted(), report.state.divergent());
+            json!({"dirty":report.dirty,"needsRepair":report.needs_repair,"conflicted":conflicted,"divergent":divergent,"state":report.state})
         }
         CliCommand::Step { full } => {
             let plan = match opening {
@@ -690,6 +690,8 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
                 "Unresolved conflict: see `layrs weave conflicts`"
             } else if data["dirty"] == true {
                 "Changes to capture"
+            } else if data["divergent"] == true {
+                "The Layer has several heads: `layrs weave LAYER --target LAYER` joins them"
             } else {
                 "Working tree clean"
             },

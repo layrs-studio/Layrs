@@ -45,6 +45,7 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Une première publication envoie une requête par objet.
 - Un Space publié en plusieurs parties peut dépasser ce que porte un clone :
   reste `layrs remote clone-partial`, limité à 100 000 chemins.
+- Un projet dont un Layer a plusieurs têtes ne se clone pas avant leur réunion.
 - Un clone partiel demande ses fichiers un par un.
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et

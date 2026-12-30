@@ -53,6 +53,14 @@ impl WorkspaceState {
         let own = self.view.worktree(self.worktree.id());
         own.is_some_and(|own| own.status() == WorktreeStatus::Conflicted)
     }
+
+    /// Whether the active Layer has several heads, which a Weave joins.
+    pub fn divergent(&self) -> bool {
+        let own = self.view.worktree(self.worktree.id());
+        let active = own.and_then(|own| own.active_layer_id());
+        let mut layers = self.view.layer_heads().iter();
+        layers.any(|heads| Some(heads.layer_id()) == active && heads.step_ids().len() > 1)
+    }
 }
 
 impl MutationStamp {

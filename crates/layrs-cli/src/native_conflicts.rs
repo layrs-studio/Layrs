@@ -13,7 +13,7 @@ fn layer_named(workspace: &NativeWorkspace, name: &str) -> Result<LayerId, CliEr
 pub(super) fn list(workspace: &NativeWorkspace, layer: Option<&str>) -> Result<Value, CliError> {
     let state = workspace.state().map_err(error)?;
     let id = match layer {
-        Some(name) => layer_named(workspace, name)?,
+        Some(name) => NativeWorkspace::layer_named_in(&state, name).map_err(error)?,
         None => {
             let own = state.view.worktree(workspace.worktree_id());
             own.and_then(|own| own.active_layer_id().cloned())
@@ -21,8 +21,10 @@ pub(super) fn list(workspace: &NativeWorkspace, layer: Option<&str>) -> Result<V
         }
     };
     let conflicts = workspace.layer_conflicts(&id).map_err(error)?;
-    let name = state.layers.iter().find(|layer| layer.id() == &id);
-    let name = name.map(|layer| layer.name());
+    // Two Layers may have the same name: a command takes only the ID of these.
+    let mut names = state.layers.iter().map(|layer| layer.name());
+    let name = names
+        .find(|name| NativeWorkspace::layer_named_in(&state, name).is_ok_and(|named| named == id));
     Ok(json!({"layerId":id,"layerName":name,"conflicts":conflicts}))
 }
 
@@ -105,6 +107,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
     };
     let (step, conflicts, layer) = match command {
         CliCommand::Conflicts { .. } => {
+            let layer = data["layerName"].as_str().or(data["layerId"].as_str());
             let conflicts = data["conflicts"].as_array().into_iter().flatten();
             let conflicts: Vec<_> = conflicts.map(listed).collect();
             return Some(if conflicts.is_empty() {
@@ -113,7 +116,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 format!(
                     "{}\nKeep a version with `layrs resolve-term CONFLICT_ID TERM_ID --layer {}`.",
                     conflicts.join("\n"),
-                    quoted(&text(&data["layerName"]))
+                    quoted(layer.unwrap_or(""))
                 )
             });
         }
