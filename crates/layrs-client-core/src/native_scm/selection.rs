@@ -20,8 +20,8 @@ pub struct ResolvedStep {
 
 impl NativeWorkspace {
     /// Exact Step ID, or a visible name: of a Marker or a Release with its kind,
-    /// else of a Layer, for its last Step in the folder that follows it, or as this
-    /// one last saw it. No prefix matching.
+    /// else of a Layer, for its last Step in the folder that follows it, or, when
+    /// none does, in the project or here. No prefix matching.
     pub fn resolve_step_name(&self, input: &str) -> Result<ResolvedStep> {
         self.resolve_step_name_with(&*self.session_store()?, input)
     }
@@ -48,14 +48,20 @@ impl NativeWorkspace {
                 )));
             };
             // A folder whose files follow the Layer has its last Steps.
+            let mut head = None;
             if own_worktree(&state)?.active_layer_id() != Some(layer.id()) {
                 if let Some((worktree, _)) = Self::following(store, layer.id())?.first() {
                     seen_by = worktree.id().clone();
+                } else if let [last] = self.latest_heads(layer.id())?.as_slice() {
+                    head = Some(last.clone());
                 }
             }
-            StepSelector::Layer {
-                reference: ReferenceSelector::Name(name.into()),
-                head: None,
+            match head {
+                Some(last) => StepSelector::Step(last),
+                None => StepSelector::Layer {
+                    reference: ReferenceSelector::Name(name.into()),
+                    head: None,
+                },
             }
         };
         self.client()

@@ -95,6 +95,14 @@ fn the_name_of_a_layer_is_its_last_step_in_the_project() {
             assert_eq!(history["steps"][0]["stepId"], *last, "{layer}: {history}");
         }
     }
+    // No folder is on `main` any more: the project has what is merged there.
+    run(&family.project, &["layer", "create", "side"], true);
+    run(&family.project, &["layer", "use", "side"], true);
+    let merged = run(&lea, &["weave"], true)["weave"]["stepId"].take();
+    for folder in [&family.project, &lea] {
+        let history = run(folder, &["history", "main", "--limit", "1"], true);
+        assert_eq!(history["steps"][0]["stepId"], merged, "{history}");
+    }
 }
 
 #[test]

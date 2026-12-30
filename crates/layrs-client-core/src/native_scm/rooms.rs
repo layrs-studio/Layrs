@@ -5,6 +5,7 @@
 //! tree by default so tools scanning the project never see Room copies.
 use super::{
     worktree_operations::{check_ready, own_worktree},
+    worktrees::ordinary_identity,
     NativeClient, NativeClientError, NativeWorkspace, Result, WorkspaceState,
 };
 use layrs_core::projection::{PathSemantics, ReservedPaths};
@@ -114,6 +115,12 @@ pub fn is_folder_gone(root: &Path, id: Option<&str>) -> bool {
         },
         (Err(e), _) => matches!(e.kind(), NotFound | NotADirectory),
     }
+}
+
+/// Whether the files of `worktree`, which sees `view`, follow `layer`.
+fn follows(worktree: &Worktree, view: &RepositoryView, layer: &LayerId) -> bool {
+    let state = view.worktree(worktree.id());
+    state.and_then(WorktreeViewState::active_layer_id) == Some(layer)
 }
 
 fn is_gone(worktree: &Worktree) -> bool {
@@ -348,28 +355,37 @@ impl NativeWorkspace {
         store: &NativeStoreOpen,
         layer: &LayerId,
     ) -> Result<Vec<(Worktree, RepositoryView)>> {
-        let mut following = Vec::new();
-        for worktree in registered_worktrees(store)? {
-            let view = NativeClient::view_of_worktree(store, worktree.id())?;
-            let state = view.worktree(worktree.id());
-            if state.and_then(WorktreeViewState::active_layer_id) == Some(layer) {
-                following.push((worktree, view));
-            }
-        }
+        let mut following = Self::views(store)?;
+        following.retain(|(worktree, view)| follows(worktree, view, layer));
         following.sort_by_key(|(worktree, _)| is_gone(worktree));
         Ok(following)
     }
 
+    /// The Worktrees, with what each sees.
+    fn views(store: &NativeStoreOpen) -> Result<Vec<(Worktree, RepositoryView)>> {
+        let mut views = Vec::new();
+        for worktree in registered_worktrees(store)? {
+            let view = NativeClient::view_of_worktree(store, worktree.id())?;
+            views.push((worktree, view));
+        }
+        Ok(views)
+    }
+
     /// The heads of `layer` that this folder sees (it may have received later
-    /// ones), those of the folders whose files follow it, and the `others`,
-    /// without any that another one holds.
-    pub fn latest_heads(&self, layer: &LayerId, others: &[StepId]) -> Result<Vec<StepId>> {
+    /// ones), those of the folders whose files follow it, and those of the project,
+    /// where the merges into a Layer that no folder follows are recorded, without
+    /// any that another one holds.
+    pub fn latest_heads(&self, layer: &LayerId) -> Result<Vec<StepId>> {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
-        let own = state.view.heads_of(layer);
-        let mut heads: BTreeSet<_> = own.iter().chain(others).cloned().collect();
-        for (_, view) in Self::following(&store, layer)? {
-            heads.extend(view.heads_of(layer).iter().cloned());
+        let project = self.store_root().parent().map(ordinary_identity);
+        let project = project.transpose()?;
+        let mut heads: BTreeSet<_> = state.view.heads_of(layer).iter().cloned().collect();
+        for (worktree, view) in Self::views(&store)? {
+            let is_project = project.as_deref() == Some(worktree.filesystem_identity());
+            if is_project || follows(&worktree, &view, layer) {
+                heads.extend(view.heads_of(layer).iter().cloned());
+            }
         }
         let reader = NativeScmReader::new(&store)?;
         let mut latest = Vec::new();

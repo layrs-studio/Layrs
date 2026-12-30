@@ -174,7 +174,7 @@ impl Source {
                 let (steps, stopped) = match last_step() {
                     Ok(step) => (vec![step], None),
                     Err(failed) => {
-                        let heads = workspace.latest_heads(&room.layer_id, &[]);
+                        let heads = workspace.latest_heads(&room.layer_id);
                         let heads = heads.map_err(error)?;
                         if workspace.conflicts_at(&heads).map_err(error)?.is_empty() {
                             return Err(failed);
@@ -193,11 +193,7 @@ impl Source {
                 }
             }
             Named::Layer(layer) => {
-                let project = here.project()?;
-                let there = project.as_ref().map(|project| project.heads(&layer));
-                let there = there.unwrap_or_default();
-                let steps = workspace.latest_heads(&layer, there);
-                let steps = steps.map_err(error)?;
+                let steps = workspace.latest_heads(&layer).map_err(error)?;
                 let label = here.layer_label(&layer);
                 if steps.is_empty() {
                     let missing = format!("Layer {label} is not visible from here");
