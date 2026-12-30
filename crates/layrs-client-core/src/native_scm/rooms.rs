@@ -361,6 +361,23 @@ impl NativeWorkspace {
         Ok(following)
     }
 
+    /// The heads of `layer` in the folders whose files follow it, or, if none is
+    /// there, `latest_heads`.
+    pub(super) fn heads_elsewhere(
+        &self,
+        store: &NativeStoreOpen,
+        layer: &LayerId,
+    ) -> Result<Vec<StepId>> {
+        let mut following = Self::following(store, layer)?;
+        following.retain(|(worktree, _)| !is_gone(worktree));
+        if following.is_empty() {
+            return self.latest_heads(layer);
+        }
+        let heads = following.iter().flat_map(|(_, view)| view.heads_of(layer));
+        let heads: BTreeSet<_> = heads.cloned().collect();
+        Ok(Vec::from_iter(heads))
+    }
+
     /// The Worktrees, with what each sees.
     fn views(store: &NativeStoreOpen) -> Result<Vec<(Worktree, RepositoryView)>> {
         let mut views = Vec::new();

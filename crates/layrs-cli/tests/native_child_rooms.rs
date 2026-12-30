@@ -103,6 +103,17 @@ fn the_name_of_a_layer_is_its_last_step_in_the_project() {
         let history = run(folder, &["history", "main", "--limit", "1"], true);
         assert_eq!(history["steps"][0]["stepId"], merged, "{history}");
     }
+    // Two folders on `side`, then not at the same Step.
+    run(&family.project, &["layer", "use", "main"], true);
+    let [one, _] = ["one", "two"].map(|name| family.on_side(name));
+    let asked = ["history", "side", "--limit", "1"];
+    let both = run(&family.project, &asked, true)["steps"][0]["stepId"].take();
+    let since = step(&one, "one.txt", "since\n");
+    let refused = run(&family.project, &asked, false)["message"].take();
+    for step in [&both, &since] {
+        let step = step.as_str().unwrap();
+        assert!(refused.as_str().unwrap().contains(step), "{refused}");
+    }
 }
 
 #[test]
