@@ -54,7 +54,7 @@ fn create_spool(path: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 fn create_spool(path: &Path) -> io::Result<File> {
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::{
         Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
         Security::SECURITY_ATTRIBUTES,
@@ -68,14 +68,7 @@ fn create_spool(path: &Path) -> io::Result<File> {
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };
-    let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
-    if name.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "spool path contains NUL",
-        ));
-    }
-    name.push(0);
+    let name = crate::rename::native_path(path)?;
     // SAFETY: the terminated filename and security descriptor outlive this
     // call. CREATE_NEW never opens/replaces a preexisting file or reparse leaf;
     // sharing=0 and delete-on-close remain enforced for the handle lifetime.

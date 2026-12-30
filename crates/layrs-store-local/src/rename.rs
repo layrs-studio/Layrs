@@ -20,16 +20,14 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// that has it. The name is durable once the caller synced the folder.
 #[cfg(windows)]
 pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
     #[link(name = "Kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
     }
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
-    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    let source = native_path(source)?;
+    let destination = native_path(destination)?;
     retry_while_held(|| {
         // SAFETY: both path buffers are NUL-terminated and live for the native call.
         let moved = unsafe {
@@ -50,6 +48,30 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()
 #[cfg(not(windows))]
 pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(source, destination)
+}
+
+/// `path` for a native call, with its final NUL. In the verbatim form, which
+/// has no limit of 260 characters; the standard library does the same.
+#[cfg(windows)]
+pub(crate) fn native_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    let path = std::path::absolute(path)?;
+    let (verbatim, skipped) = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => (r"\\?\", 0),
+            Prefix::UNC(..) => (r"\\?\UNC", 1),
+            _ => ("", 0),
+        },
+        _ => ("", 0),
+    };
+    let path: Vec<u16> = path.as_os_str().encode_wide().skip(skipped).collect();
+    if path.contains(&0) {
+        let message = "a path contains NUL";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
+    Ok(verbatim.encode_utf16().chain(path).chain([0]).collect())
 }
 
 /// Runs `rename` until Windows no longer answers that another program holds
@@ -79,6 +101,19 @@ fn is_held(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_file_is_replaced_past_260_characters() {
+        let root = std::env::temp_dir().join(format!("layrs-long-{}", std::process::id()));
+        let folder = root.join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&folder).unwrap();
+        let (new, old) = (folder.join("new"), folder.join("old"));
+        fs::write(&new, b"new").unwrap();
+        fs::write(&old, b"old").unwrap();
+        atomic_replace(&new, &old).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"new");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_rename_waits_for_a_scanner() {
