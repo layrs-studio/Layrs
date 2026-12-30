@@ -111,6 +111,11 @@ pub fn is_folder_gone(root: &Path, id: Option<&str>) -> bool {
     }
 }
 
+fn is_gone(worktree: &Worktree) -> bool {
+    let root = Path::new(worktree.checkout_root());
+    is_folder_gone(root, Some(worktree.id().as_str()))
+}
+
 /// Paths that a Room's folder holds and its last Step does not.
 #[derive(Debug, Default)]
 pub struct LostWithFolder {
@@ -327,21 +332,8 @@ impl NativeWorkspace {
 
     /// The Worktree whose files follow `layer`.
     pub fn worktree_on(&self, layer: &LayerId) -> Result<Option<Worktree>> {
-        let followed = self.followed(&*self.session_store()?, layer)?;
-        Ok(followed.map(|(worktree, _)| worktree))
-    }
-
-    /// `worktree_on`, with what that Worktree sees: this one rather than another.
-    fn followed(
-        &self,
-        store: &NativeStoreOpen,
-        layer: &LayerId,
-    ) -> Result<Option<(Worktree, RepositoryView)>> {
-        let state = self.state_with(store)?;
-        if own_worktree(&state)?.active_layer_id() == Some(layer) {
-            return Ok(Some((state.worktree, state.view)));
-        }
-        Ok(Self::following(store, layer)?.into_iter().next())
+        let following = Self::following(&*self.session_store()?, layer)?;
+        Ok(following.into_iter().next().map(|(worktree, _)| worktree))
     }
 
     /// The Worktrees whose files follow `layer`, with what each sees: first those
@@ -358,12 +350,7 @@ impl NativeWorkspace {
                 following.push((worktree, view));
             }
         }
-        following.sort_by_key(|(worktree, _)| {
-            is_folder_gone(
-                Path::new(worktree.checkout_root()),
-                Some(worktree.id().as_str()),
-            )
-        });
+        following.sort_by_key(|(worktree, _)| is_gone(worktree));
         Ok(following)
     }
 
@@ -388,26 +375,48 @@ impl NativeWorkspace {
         Ok(latest)
     }
 
-    /// Whether `layer` holds `step` for good, as the folder whose files follow
-    /// it sees it, or else this one. A merge that left conflicts to resolve may
-    /// still be undone: only the Step that the files stay on counts.
+    /// Whether `layer` holds `step` for good, as one of the folders whose files
+    /// follow it sees it. When there is none, those that were deleted by hand
+    /// answer, and this one.
     pub fn keeps(&self, layer: &LayerId, step: &StepId) -> Result<bool> {
         let store = self.session_store()?;
-        if let Some((worktree, view)) = self.followed(&store, layer)? {
-            let (id, root) = (worktree.id(), Path::new(worktree.checkout_root()));
-            let folder = view.worktree(id);
-            let conflicted = folder.filter(|folder| folder.status() == WorktreeStatus::Conflicted);
-            let under = conflicted.map(base_step_of).transpose()?;
-            let steps = under.as_ref().map(std::slice::from_ref);
-            let held = self.is_held(step, steps.unwrap_or(view.heads_of(layer)))?;
-            // What was merged since that folder was deleted by hand is seen here.
-            if held || !is_folder_gone(root, Some(id.as_str())) {
-                return Ok(held);
+        let state = self.state_with(&store)?;
+        // This folder first: a project may have many others to read.
+        let is_own = own_worktree(&state)?.active_layer_id() == Some(layer);
+        if is_own && self.stays(&state.view, self.worktree_id(), layer, step)? {
+            return Ok(true);
+        }
+        let following = Self::following(&store, layer)?;
+        let is_followed = is_own || following.iter().any(|(worktree, _)| !is_gone(worktree));
+        for (worktree, view) in &following {
+            let answers = is_gone(worktree) != is_followed;
+            if answers && self.stays(view, worktree.id(), layer, step)? {
+                return Ok(true);
             }
         }
-        let state = self.state_with(&store)?;
+        if is_followed {
+            return Ok(false);
+        }
         let heads = state.view.heads_of(layer);
         Ok(self.is_held(step, heads)? && self.conflicts_at(heads)?.is_empty())
+    }
+
+    /// Whether the folder of `worktree`, whose files follow `layer`, holds `step`
+    /// in `view`. A merge that left conflicts to resolve may still be undone: only
+    /// the Step that the files stay on counts.
+    fn stays(
+        &self,
+        view: &RepositoryView,
+        worktree: &WorktreeId,
+        layer: &LayerId,
+        step: &StepId,
+    ) -> Result<bool> {
+        let folder = view.worktree(worktree);
+        let folder = folder.ok_or(NativeClientError::Missing("Worktree View state"))?;
+        if folder.status() == WorktreeStatus::Conflicted {
+            return self.is_held(step, &[base_step_of(folder)?]);
+        }
+        self.is_held(step, view.heads_of(layer))
     }
 
     /// Refuses to take this folder to the Layer `name` when a Room is on one side:

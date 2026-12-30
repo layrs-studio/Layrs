@@ -414,15 +414,19 @@ fn a_layer_is_merged_without_the_folder_that_followed_it() {
     run(&tom, &["room", "drop"], true);
 }
 
-/// Each folder on a Layer has the Steps made in it: a merge takes them all.
+/// Each folder on a Layer has the work done in it: a merge takes it from them all,
+/// and a Room merged in one of them can go.
 #[test]
-fn a_layer_is_merged_from_every_folder_that_follows_it() {
+fn a_layer_is_what_every_folder_that_follows_it_holds() {
     let family = Family::new();
     let folders = [family.side(), family.on_side("other")];
-    for (folder, file) in folders.iter().zip(["one.txt", "two.txt"]) {
-        step(folder, file, "from its folder\n");
+    for (folder, name) in folders.iter().zip(["tom", "zoe"]) {
+        let room = family.room(folder, name);
+        step(&room, name, "from its Room\n");
+        run(folder, &["weave", name], true);
+        run(folder, &["room", "drop", name], true);
         run(&family.project, &["weave", "side"], true);
-        assert!(read(&family.project, file).is_some(), "{file}");
+        assert!(read(&family.project, name).is_some(), "{name}");
     }
 }
 
