@@ -728,6 +728,9 @@ struct Planner<'a> {
     retained_trees: BTreeSet<TreeId>,
     rename_overrides: BTreeMap<String, ConflictId>,
     ahead: Option<ahead::Ahead>,
+    /// Whether a receipt will vouch for the Lenses: a Conflict names one, with
+    /// its blocks, only then.
+    receipt: bool,
 }
 impl<'a> Planner<'a> {
     fn new(
@@ -746,6 +749,7 @@ impl<'a> Planner<'a> {
             retained_trees: BTreeSet::new(),
             rename_overrides: BTreeMap::new(),
             ahead: None,
+            receipt: true,
         }
     }
     fn charge(&mut self, bytes: usize) -> MergeResult<()> {
@@ -891,6 +895,7 @@ impl<'a> Planner<'a> {
             self.record_execution(path, bases, sides, execution.as_ref(), None)?;
             return merged(file);
         }
+        let execution = execution.filter(|_| self.receipt);
         let id = self.file_conflict(path, bases, sides, execution.as_ref())?;
         self.record_execution(path, bases, sides, execution.as_ref(), Some(&id))?;
         Ok(Some(TreeEntry::new(

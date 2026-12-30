@@ -1,5 +1,5 @@
 use crate::endpoint::applied;
-use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
+use layrs_client_core::native_scm::{CapturePlan, NativeRemote, NativeWorkspace};
 use layrs_core::scm::{ConflictId, FileId, LayerId, ObjectId, WorktreeStatus};
 use layrs_sync::v3::LayerMutationMode;
 use std::{collections::BTreeMap, path::Path};
@@ -41,6 +41,46 @@ pub fn shared_revert(
             matches!(&file.content, layrs_store_local::scm_v1::checkout::CheckoutContent::File { bytes, .. } if bytes == &[0,255,10])
         );
     }
+}
+
+/// The Conflict of a revert is published, and so is its resolution.
+pub fn conflicting_revert(
+    remote: &NativeRemote,
+    a: &NativeWorkspace,
+    b: &NativeWorkspace,
+    aroot: &Path,
+    broot: &Path,
+) {
+    let file = aroot.join("lines.txt");
+    let save = |line: &str| {
+        std::fs::write(&file, format!("one\n{line}\nthree\n")).unwrap();
+        a.capture().unwrap();
+        let CapturePlan::Unchanged { step_id } = a.capture().unwrap() else {
+            panic!("a capture left changes")
+        };
+        step_id
+    };
+    save("base");
+    let first = save("first");
+    save("second");
+    let plan = a.prepare_revert(&first, None).unwrap();
+    let [conflict] = plan.conflicts() else {
+        panic!("one conflict expected")
+    };
+    let kept = conflict.document()["sides"][0]["termId"].as_str().unwrap();
+    let choice = (conflict.id(), ObjectId::parse(kept).unwrap());
+    a.apply_rewrite(&plan).unwrap();
+    applied(remote.publish(a, LayerMutationMode::Advance));
+    assert!(!remote.receive(b).unwrap().materialized);
+
+    let layer = plan.summary().target_layer_id.clone();
+    let choices = [choice].into_iter().collect();
+    let resolution = a.preview_conflict_resolution(&layer, &choices, Default::default());
+    a.accept_conflict_resolution(&resolution.unwrap()).unwrap();
+    applied(remote.publish(a, LayerMutationMode::Advance));
+    assert!(remote.receive(b).unwrap().materialized);
+    let received = std::fs::read(broot.join("lines.txt")).unwrap();
+    assert_eq!(received, std::fs::read(&file).unwrap());
 }
 
 pub fn run(

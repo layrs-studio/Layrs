@@ -60,6 +60,7 @@ pub fn plan_replay(
         enforced_host: None,
     };
     let mut planner = Planner::new(objects, &files, Some(&InProcess), plan);
+    planner.receipt = false;
     // A replay delta base need not be the sides' DAG merge base. Do not emit
     // a rename Conflict claiming Weave ancestry for that different operation.
     // The validator above already checked exactly this base/side closure and

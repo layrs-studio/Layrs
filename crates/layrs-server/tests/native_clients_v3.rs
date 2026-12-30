@@ -626,6 +626,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
         );
         conflict_drill::run(&remote, &a, &b, &aroot, &broot, &provision.layer_id);
         conflict_drill::shared_revert(&remote, &a, &b, &aroot, &broot);
+        conflict_drill::conflicting_revert(&remote, &a, &b, &aroot, &broot);
         let old_heads = a.state().unwrap().view.layer_heads().to_vec();
         let later_marker = a
             .create_marker("after-merge", "reference-only publication")
