@@ -317,7 +317,7 @@ impl NativeScmRepository {
     fn apply_in_session(
         &self,
         session: BatchSession,
-        batch: &WriteBatch,
+        submitted: &WriteBatch,
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
         mut guard: impl FnMut(GuardPoint) -> Result<()>,
@@ -340,14 +340,14 @@ impl NativeScmRepository {
         let writer = Mutex::new(writer);
         let (replayed, batch) = {
             let _span = crate::perf::span("batch.precheck");
-            let replayed = receipts::exists(&writer, batch)?;
+            let replayed = receipts::exists(&writer, submitted)?;
             let batch = if replayed {
-                Cow::Borrowed(batch)
+                Cow::Borrowed(submitted)
             } else if self.follows_others {
-                rebase::after_others(batch, &cas, &writer)?
+                rebase::after_others(submitted, &cas, &writer)?
             } else {
-                mutations::precheck(&writer, batch)?;
-                Cow::Borrowed(batch)
+                mutations::precheck(&writer, submitted)?;
+                Cow::Borrowed(submitted)
             };
             store.verify_filesystem_identity().map_err(native_backend)?;
             (replayed, batch)
@@ -379,6 +379,7 @@ impl NativeScmRepository {
             repository: self,
             connection: &writer,
             cas: &cas,
+            submitted,
             batch,
             permit,
             locked_at_ms,

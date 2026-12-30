@@ -3,7 +3,7 @@
 use super::references::base_step;
 use super::worktree_operations::own_worktree;
 use super::*;
-use layrs_core::scm::StepId;
+use layrs_core::scm::{CaptureReason, StepId};
 use layrs_store_local::scm_v1::NativeStoreOpen;
 use std::{
     cell::{Cell, LazyCell, RefCell},
@@ -315,6 +315,28 @@ fn meet(folder: &Folder, (name, prepare, act): Command, (other_name, other): (&s
             orders.iter().map(|order| &**order).collect::<Vec<_>>()
         );
     }
+}
+
+/// It is recorded on other references than those it was made for.
+#[test]
+fn a_change_that_was_overtaken_and_asked_for_again_is_recorded_once() {
+    let folder = Folder::new();
+    let Project { here, room, .. } = folder.project();
+    write(&here, "file", "edits");
+    let change = here.client().prepare_disk_capture(
+        here.worktree_id(),
+        SnapshotLimits::streaming(),
+        MutationStamp::fresh().unwrap(),
+        CaptureReason::ManualSnapshot,
+        false,
+    );
+    let CapturePlan::Change(change) = change.unwrap() else {
+        panic!("the edits are a change");
+    };
+    step(&room, "more", "work");
+    let first = here.client().record(&change).unwrap();
+    let again = here.client().record(&change).unwrap();
+    assert_eq!([first.was_replay(), again.was_replay()], [false, true]);
 }
 
 #[test]
