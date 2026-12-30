@@ -598,10 +598,12 @@ impl NativeWorkspace {
     /// commit. A pending recovery, a Worktree that is not ready, or a Room that an
     /// older version moved off its own Layer, refuses.
     pub fn room_step(&self, room: &RoomRecord, id: &WorktreeId) -> Result<StepId> {
-        let store = self.session_store()?;
-        if materialize::recovery_pending(&store, id)? {
-            return Err(NativeClientError::NeedsRepair);
+        while materialize::recovery_pending(&*self.session_store()?, id)? {
+            if !self.await_writer_of(id)? {
+                return Err(NativeClientError::NeedsRepair);
+            }
         }
+        let store = self.session_store()?;
         let state = NativeClient::worktree_state_with(&store, id)?;
         check_ready(&state)?;
         if state.active_layer_id() != Some(&room.layer_id) {

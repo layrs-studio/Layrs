@@ -310,10 +310,8 @@ pub fn undo_stopped_moves<E: From<io::Error>>(
     if unjournaled(session, &backups, target.worktree_id)?.is_empty() {
         return Ok(());
     }
-    let _checkout_lock = match lock_checkout(session, target.worktree_id) {
-        Err(failure) if failure.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            return Ok(());
-        }
+    let _checkout_lock = match lock_checkout(&store.metadata, target.worktree_id) {
+        Err(failure) if failure.kind() == io::ErrorKind::WouldBlock => return Ok(()),
         lock => lock?,
     };
     // Listed again: the write that had just left a folder may have ended.
@@ -425,7 +423,7 @@ pub fn sweep_retired_attempts(target: &CheckoutTarget<'_>) -> io::Result<()> {
     }
     let store = BoundStore::pin(target)?;
     let session = store.open()?;
-    let _checkout_lock = lock_checkout(&session, target.worktree_id)?;
+    let _checkout_lock = lock_checkout(&store.metadata, target.worktree_id)?;
     let backups = backups(&store)?;
     for name in unjournaled(&session, &backups, target.worktree_id)? {
         sweep(&store, &backups, &name);

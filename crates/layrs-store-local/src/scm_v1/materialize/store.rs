@@ -69,12 +69,12 @@ pub(super) fn checkout_lock_name(worktree: &WorktreeId) -> String {
     )
 }
 
-/// Held until the returned file drops; refused while another write holds it.
+/// Held until the returned file drops; refused as `WouldBlock` while another
+/// write holds it.
 pub(super) fn lock_checkout(
-    store: &NativeStoreOpen,
+    metadata: &PinnedDirectory,
     worktree: &WorktreeId,
 ) -> io::Result<PinnedFile> {
-    let metadata = PinnedDirectory::open(store.layout().metadata_dir())?;
     let name = checkout_lock_name(worktree);
     let file = match metadata.create_file(name.as_ref()) {
         Ok(file) => {
@@ -87,6 +87,29 @@ pub(super) fn lock_checkout(
         }
         Err(failure) => return Err(failure),
     };
-    fs2::FileExt::try_lock_exclusive(file.file())?;
-    Ok(file)
+    let held_elsewhere = fs2::lock_contended_error().raw_os_error();
+    match fs2::FileExt::try_lock_exclusive(file.file()) {
+        Err(failure) if failure.raw_os_error() == held_elsewhere => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another command is writing this folder: run this one again once it ends",
+        )),
+        locked => locked.map(|()| file),
+    }
+}
+
+/// Waits for the end of the write that another process makes to the folder of
+/// `target`; answers whether there was one. The caller holds no session of the
+/// Store: that write needs it alone to end.
+pub fn await_writer(target: &CheckoutTarget<'_>) -> io::Result<bool> {
+    let store = BoundStore::pin(target)?;
+    match lock_checkout(&store.metadata, target.worktree_id) {
+        Err(failure) if failure.kind() == io::ErrorKind::WouldBlock => {
+            let _span = crate::perf::span("materialize.await_writer");
+            let name = checkout_lock_name(target.worktree_id);
+            let file = store.metadata.open_file(name.as_ref())?;
+            fs2::FileExt::lock_exclusive(file.file())?;
+            Ok(true)
+        }
+        lock => lock.map(|_| false),
+    }
 }

@@ -1,6 +1,5 @@
 use super::{
     prepare,
-    restore::retry_stale,
     worktree_operations::{next_view, own_worktree, Frontier},
     MutationStamp, NativeClient, NativeClientError, NativeWorkspace, PreparedMutation, Result,
     WorkspaceState,
@@ -58,7 +57,7 @@ impl NativeClient {
 
 impl NativeWorkspace {
     pub fn create_layer(&self, name: &str) -> Result<Layer> {
-        retry_stale(|| self.create_layer_once(name))
+        self.retry(|| self.create_layer_once(name))
     }
 
     fn create_layer_once(&self, name: &str) -> Result<Layer> {
@@ -148,6 +147,10 @@ impl NativeWorkspace {
     }
 
     pub fn create_marker(&self, name: &str, notes: &str) -> Result<Marker> {
+        self.retry(|| self.create_marker_once(name, notes))
+    }
+
+    fn create_marker_once(&self, name: &str, notes: &str) -> Result<Marker> {
         let stamp = MutationStamp::fresh()?;
         let id = MarkerId::parse(format!("marker:{}", uuid::Uuid::new_v4()))?;
         let (source, marker) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
@@ -260,6 +263,10 @@ impl NativeWorkspace {
     }
 
     pub fn create_release(&self, version: &str, notes: &str) -> Result<Release> {
+        self.retry(|| self.create_release_once(version, notes))
+    }
+
+    fn create_release_once(&self, version: &str, notes: &str) -> Result<Release> {
         if self.releases()?.iter().any(|r| r.version() == version) {
             return Err(NativeClientError::InvalidState(
                 "Release version already visible",

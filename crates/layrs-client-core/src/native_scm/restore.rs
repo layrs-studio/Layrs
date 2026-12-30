@@ -15,7 +15,10 @@ use layrs_store_local::scm_v1::{
     materialize::{FileSource, MaterializationFaults, NoMaterializationFaults, StageContent},
     NativeScmReader,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 
 /// What an Operation does to the folder and to the View.
 pub(super) struct Transition<'a> {
@@ -53,6 +56,35 @@ pub struct RestoredStep {
 }
 
 impl NativeWorkspace {
+    /// Makes `attempt` again as `retry_stale` does, and once another command has
+    /// ended its write to this folder.
+    pub(super) fn retry<T>(&self, attempt: impl Fn() -> Result<T>) -> Result<T> {
+        retry_if(attempt, |failure| self.is_overtaken(failure))
+    }
+
+    /// Whether a command failed because of another one, whose write to this folder
+    /// has then ended.
+    pub(super) fn is_overtaken(&self, failure: &NativeClientError) -> Result<bool> {
+        Ok(is_stale(failure) || (is_being_written(failure) && self.await_writer()?))
+    }
+
+    /// Waits for the end of the write that another command makes to this folder;
+    /// answers whether there was one.
+    fn await_writer(&self) -> Result<bool> {
+        self.await_writer_of(self.worktree_id())
+    }
+
+    /// `await_writer`, for the folder of the Worktree `id`.
+    pub(super) fn await_writer_of(&self, id: &WorktreeId) -> Result<bool> {
+        self.release_session();
+        Ok(scm_v1::materialize::await_writer(
+            &scm_v1::materialize::CheckoutTarget {
+                worktree_id: id,
+                ..self.checkout_target()
+            },
+        )?)
+    }
+
     pub fn recover(&self) -> Result<usize> {
         self.recover_with_faults(&NoMaterializationFaults)
     }
@@ -203,6 +235,10 @@ impl NativeWorkspace {
     pub fn switch_layer(&self, name_or_id: &str) -> Result<StepId> {
         let _total = layrs_store_local::perf::span("switch.total");
         self.check_stays_on_layer(name_or_id)?;
+        self.retry(|| self.switch_layer_once(name_or_id))
+    }
+
+    fn switch_layer_once(&self, name_or_id: &str) -> Result<StepId> {
         let span = layrs_store_local::perf::span("switch.capture_before");
         let (source, (layer, step)) =
             self.capture_to_make(CaptureReason::BeforeLayerSwitch, |state| {
@@ -263,13 +299,13 @@ impl NativeWorkspace {
         step: &StepId,
     ) -> Result<bool> {
         let _total = layrs_store_local::perf::span("room.fast_forward");
-        retry_stale(|| self.fast_forward_layer_once(target, expected_head, step))
+        self.retry(|| self.fast_forward_layer_once(target, expected_head, step))
     }
 
     /// Shows `layer` again, on `step`: this folder went back to before it had
     /// that Layer.
     pub fn show_layer(&self, layer: &LayerId, step: &StepId) -> Result<()> {
-        retry_stale(|| {
+        self.retry(|| {
             let (source, stamp) = (self.state()?, MutationStamp::fresh()?);
             self.add_layer(&source, layer, step, vec![], "Show Layer again", stamp)
         })
@@ -365,7 +401,8 @@ impl NativeWorkspace {
             CapturePlan::Change(change) => Some(change.step_id().clone()),
             CapturePlan::Unchanged { .. } => None,
         };
-        let step_id = self.restore_step_from_state(&self.state()?, step, path, faults)?;
+        let step_id =
+            self.retry(|| self.restore_step_from_state(&self.state()?, step, path, faults))?;
         Ok(RestoredStep {
             step_id,
             captured_step_id: captured,
@@ -739,15 +776,38 @@ fn read_file(reader: &NativeScmReader<'_>, id: &FileId) -> Result<Vec<u8>> {
 /// Makes `attempt` again when another Store write came between its reads and
 /// its commit: it was refused before it wrote any file.
 pub(super) fn retry_stale<T>(attempt: impl Fn() -> Result<T>) -> Result<T> {
-    for _ in 0..8 {
+    retry_if(attempt, |failure| Ok(is_stale(failure)))
+}
+
+/// Those of a command that others keep overtaking: eight, and more for ten
+/// seconds.
+pub(super) fn attempts() -> impl Iterator<Item = usize> {
+    let give_up = Instant::now() + Duration::from_secs(10);
+    (0..).take_while(move |made| *made < 8 || Instant::now() < give_up)
+}
+
+fn retry_if<T>(
+    attempt: impl Fn() -> Result<T>,
+    again: impl Fn(&NativeClientError) -> Result<bool>,
+) -> Result<T> {
+    for _ in attempts() {
         match attempt() {
-            Err(error) if is_stale(&error) => {
+            Err(failure) if again(&failure)? => {
                 layrs_store_local::perf::count("store.stale_retry", 1);
             }
             result => return result,
         }
     }
     attempt()
+}
+
+/// Whether another command was writing the folder, or stopped while it did.
+fn is_being_written(error: &NativeClientError) -> bool {
+    match error {
+        NativeClientError::NeedsRepair => true,
+        NativeClientError::Filesystem(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+        _ => false,
+    }
 }
 
 /// Whether the Worktree or the Store (its CAS, reported directly or through

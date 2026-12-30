@@ -51,6 +51,7 @@ use leaves::{matches_content, set_executable, split};
 use paths::{ByPath, Change, left_folders};
 pub use recover::recover_checkout;
 pub use sources::{CheckoutSources, FileSource, SharedSource, StageContent, WriteContent};
+pub use store::await_writer;
 use store::{BoundStore, checkout_lock_name, lock_checkout};
 
 /// The Worktree whose checkout is written, in the very Store directories the
@@ -129,7 +130,7 @@ pub fn apply_checkout(
         Some(session) => store.bind(session)?,
         None => store.open()?,
     };
-    let _checkout_lock = lock_checkout(&session, target.worktree_id)?;
+    let _checkout_lock = lock_checkout(&store.metadata, target.worktree_id)?;
     if recovery_pending(&session, target.worktree_id)? {
         return Err(error(
             "an interrupted checkout write must be recovered first",

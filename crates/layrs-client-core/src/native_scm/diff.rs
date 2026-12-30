@@ -100,11 +100,8 @@ impl NativeWorkspace {
                     &store,
                     self.worktree_id(),
                 )? {
-                    return Ok(StatusReport {
-                        needs_repair: true,
-                        dirty: None,
-                        state,
-                    });
+                    drop(store);
+                    return self.status_beside_a_write(state, trust_index);
                 }
                 // A view without a Step is bound to its root Tree.
                 let step = base_step(&state)?;
@@ -148,6 +145,23 @@ impl NativeWorkspace {
         self.status_report_full(store, state, trust_index)
     }
 
+    /// The status after a write to the folder that had not ended in `state`, or
+    /// that this one is to be recovered.
+    fn status_beside_a_write(
+        &self,
+        state: super::WorkspaceState,
+        trust_index: bool,
+    ) -> Result<StatusReport> {
+        if !self.needs_repair()? {
+            return self.status_report(trust_index);
+        }
+        Ok(StatusReport {
+            needs_repair: true,
+            dirty: None,
+            state,
+        })
+    }
+
     /// `status_report_in` without the status view.
     fn status_report_full(
         &self,
@@ -157,11 +171,8 @@ impl NativeWorkspace {
     ) -> Result<StatusReport> {
         let span = layrs_store_local::perf::span("status.session");
         if layrs_store_local::scm_v1::materialize::recovery_pending(&store, self.worktree_id())? {
-            return Ok(StatusReport {
-                needs_repair: true,
-                dirty: None,
-                state,
-            });
+            drop(store);
+            return self.status_beside_a_write(state, trust_index);
         }
         // The change index is a file of its own: decoded on another thread
         // while this one reads the Store.

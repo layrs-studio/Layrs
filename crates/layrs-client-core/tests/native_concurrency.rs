@@ -3,8 +3,9 @@ mod temp_dir;
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::*;
+use layrs_store_local::scm_v1::materialize::{MaterializationFaults, MaterializationPoint};
 use layrs_store_local::scm_v1::{self, NativeScmRepository};
-use std::{fs, sync::Barrier};
+use std::{fs, sync::mpsc, sync::Barrier, time::Duration};
 use temp_dir::TempDir;
 
 struct Fixture(TempDir, NativeWorkspace);
@@ -243,4 +244,56 @@ fn guarded_restore_multihead_view_preserves_divergence_and_undo_recovers_dirty_w
             .unwrap()
             .is_clean()
     );
+}
+
+/// A write that tells when it is part way, and stays there for a while.
+struct Slow(mpsc::Sender<()>);
+impl MaterializationFaults for Slow {
+    fn check(&self, point: MaterializationPoint) -> std::io::Result<()> {
+        if point == MaterializationPoint::AfterJournal {
+            self.0.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Ok(())
+    }
+    fn held_session(&self) -> bool {
+        false
+    }
+}
+
+/// Such a write looks like one that stopped: nothing is to be recovered.
+#[test]
+fn a_command_waits_for_the_write_that_another_makes_to_its_folder() {
+    let Fixture(root, workspace) = &Fixture::new();
+    let first = workspace.last_step(workspace.worktree_id()).unwrap();
+    type Command = fn(&NativeWorkspace, &StepId);
+    let commands: [(&str, Command); 6] = [
+        ("status", |w, _| {
+            let status = w.status_report(true).unwrap();
+            assert_eq!((status.needs_repair, status.dirty), (false, Some(false)));
+        }),
+        ("recover", |w, _| assert_eq!(w.recover().unwrap(), 0)),
+        ("step", |w, _| {
+            assert!(matches!(w.capture(), Ok(CapturePlan::Unchanged { .. })));
+        }),
+        ("layer create", |w, _| drop(w.create_layer("side").unwrap())),
+        ("restore", |w, first| {
+            drop(w.restore_step(first, None).unwrap())
+        }),
+        ("layer use", |w, _| drop(w.switch_layer("side").unwrap())),
+    ];
+    for (name, command) in commands {
+        fs::write(root.join("file"), name).unwrap();
+        workspace.capture().unwrap();
+        let (started, part_way) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let writer = NativeWorkspace::open(root).unwrap();
+                writer.restore_step_with_faults(&first, None, &Slow(started))
+            });
+            part_way.recv().unwrap();
+            command(&NativeWorkspace::open(root).unwrap(), &first);
+        });
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"original", "{name}");
+    }
 }
