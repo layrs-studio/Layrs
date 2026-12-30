@@ -245,6 +245,8 @@ impl NativeClient {
     /// Applies `change`, on the references as other Worktrees left them if they
     /// overtook it.
     pub(super) fn record(&self, change: &PreparedMutation) -> Result<ApplyBatchOutcome> {
+        #[cfg(test)]
+        super::overtaken_tests::before_write();
         change.apply(self.repository().following_others())
     }
 

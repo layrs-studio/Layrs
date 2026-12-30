@@ -66,8 +66,13 @@ impl NativeWorkspace {
     /// Whether a command failed because of another one, whose write to this folder
     /// has then ended.
     pub(super) fn is_overtaken(&self, failure: &NativeClientError) -> Result<bool> {
-        Ok(is_stale(failure)
-            || (is_being_written(failure) && !self.is_interrupted(self.worktree_id())?))
+        if !is_being_written(failure) {
+            return Ok(is_stale(failure));
+        }
+        if self.is_interrupted(self.worktree_id())? {
+            return Err(NativeClientError::NeedsRepair);
+        }
+        Ok(true)
     }
 
     /// Whether a write to the folder of the Worktree `id` stopped part way. Waits
@@ -99,19 +104,42 @@ impl NativeWorkspace {
     /// folder if it has any. An undo is not such work: the next one goes
     /// further back.
     pub fn undo(&self) -> Result<RestoredView> {
-        self.retry(|| {
-            let shown = self.state()?;
-            let target = match self.undo_targets()?.undo {
-                Some(target) => target,
-                // Only edits, if any, are left to take back.
-                None if shown.conflicted() || !self.is_dirty()? => {
-                    return Err(NativeClientError::InvalidState(
-                        "no earlier Operation to go back to",
-                    ));
-                }
-                None => shown.operation.id().clone(),
-            };
-            self.go_to(&shown, &target, OperationKind::Undo)
+        // No merge comes between the capture of the edits and their undo.
+        let _turn = self.lock_merges()?;
+        // Captured once, whatever overtakes the rest. A conflict has no edits.
+        let edits = match self.state()?.conflicted() {
+            true => None,
+            false => match self.capture_with_reason(CaptureReason::BeforeOperation)? {
+                CapturePlan::Change(edits) => Some(edits.step_id().clone()),
+                CapturePlan::Unchanged { .. } => None,
+            },
+        };
+        self.retry(|| self.undo_last(edits.as_ref()))
+    }
+
+    /// Takes back the `edits` that this command captured, or else the last work.
+    fn undo_last(&self, edits: Option<&StepId>) -> Result<RestoredView> {
+        let shown = self.state()?;
+        let step = base_step(&shown)?;
+        if let Some(edits) = edits {
+            if !is_captured_first(&shown.operation) || step != *edits {
+                return Err(NativeClientError::Refused(format!(
+                    "another command recorded its work after your edits, now in Step {edits}: `layrs undo` takes that work back, and once more your edits"
+                )));
+            }
+        }
+        let target = self.undo_targets()?.undo;
+        let target = target.ok_or(NativeClientError::InvalidState(
+            "no earlier Operation to go back to",
+        ))?;
+        if shown.conflicted() {
+            return self.go_to(&shown, &target, OperationKind::Undo);
+        }
+        let after = self.view_after(&shown, &target)?;
+        let restored = self.show_view(&step, &shown, after, OperationKind::Undo)?;
+        Ok(RestoredView {
+            captured_step_id: edits.cloned(),
+            ..restored
         })
     }
 
@@ -136,7 +164,7 @@ impl NativeWorkspace {
     }
 
     /// Goes to `target`, chosen while the project was as `initial`.
-    pub(super) fn go_to(
+    fn go_to(
         &self,
         initial: &WorkspaceState,
         target: &OperationId,
@@ -160,15 +188,12 @@ impl NativeWorkspace {
         }
         let (source, after) = self.capture_to_make(CaptureReason::BeforeOperation, |state| {
             let (now, shown) = (&state.operation, initial.operation.id());
-            let edited = now.id() != shown;
-            if edited && !(is_captured_first(now) && now.parent_operation_ids() == [shown.clone()])
-            {
+            let edited = is_captured_first(now) && now.parent_operation_ids() == [shown.clone()];
+            if now.id() != shown && !edited {
                 // The work of another command.
                 return Err(NativeClientError::StaleCapture);
             }
-            // An undo takes back the edits just captured, and only them.
-            let takes_edits = edited && kind == OperationKind::Undo;
-            self.view_after(state, if takes_edits { shown } else { target })
+            self.view_after(state, target)
         })?;
         self.show_view(&before, &source, after, kind)
     }
@@ -572,6 +597,8 @@ impl NativeWorkspace {
         // handed over for its first reads and the staging, and released
         // before that.
         let session = self.take_held_session();
+        #[cfg(test)]
+        let session = super::overtaken_tests::before_write_in(session);
         let _span = layrs_store_local::perf::span("transition.materialize");
         let Some((before, after)) = files else {
             drop(session);
@@ -789,28 +816,27 @@ pub(super) fn retry_stale<T>(attempt: impl Fn() -> Result<T>) -> Result<T> {
     retry_if(attempt, |failure| Ok(is_stale(failure)))
 }
 
-/// Those of a command that others keep overtaking: for ten seconds, and longer to
-/// make eight, but none after a minute.
-pub(super) fn attempts() -> impl Iterator<Item = usize> {
-    let started = Instant::now();
-    (0..).take_while(move |made| {
-        started.elapsed() < Duration::from_secs(if *made < 8 { 60 } else { 10 })
-    })
-}
-
-fn retry_if<T>(
-    attempt: impl Fn() -> Result<T>,
+/// Makes `attempt` again while `again` says that something else came between: for
+/// five seconds, and longer to make eight, but not after a minute. The waits of
+/// `again` do not count.
+pub(super) fn retry_if<T>(
+    mut attempt: impl FnMut() -> Result<T>,
     again: impl Fn(&NativeClientError) -> Result<bool>,
 ) -> Result<T> {
-    for _ in attempts() {
-        match attempt() {
-            Err(failure) if again(&failure)? => {
-                layrs_store_local::perf::count("store.stale_retry", 1);
-            }
+    let (mut made, mut spent) = (0, Duration::ZERO);
+    loop {
+        let started = Instant::now();
+        let result = attempt();
+        (made, spent) = (made + 1, spent + started.elapsed());
+        match result {
+            Err(failure) if again(&failure)? => {}
             result => return result,
         }
+        if spent > Duration::from_secs(if made < 8 { 60 } else { 5 }) {
+            return Err(NativeClientError::Overtaken);
+        }
+        layrs_store_local::perf::count("store.stale_retry", 1);
     }
-    attempt()
 }
 
 /// Whether another command was writing the folder, or stopped while it did. A

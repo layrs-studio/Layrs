@@ -195,29 +195,4 @@ mod tests {
             }
         }
     }
-
-    /// What another command records once the target is chosen is not taken back
-    /// with the work before it.
-    #[test]
-    fn an_undo_goes_back_from_the_state_it_was_chosen_in() {
-        let root = std::env::temp_dir().join(format!("layrs-undo-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        let workspace = NativeWorkspace::initialize(&root, "Undo").unwrap();
-        let file = root.join("file");
-        let work = |text: &str| {
-            std::fs::write(&file, text).unwrap();
-            workspace.capture().unwrap();
-        };
-        work("one");
-        work("two");
-        let shown = workspace.state().unwrap();
-        let target = workspace.undo_targets().unwrap().undo.unwrap();
-        work("of another command");
-        let stale = workspace.go_to(&shown, &target, OperationKind::Undo);
-        assert!(matches!(stale, Err(NativeClientError::StaleCapture)));
-        workspace.undo().unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), b"two");
-        drop(workspace);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
 }

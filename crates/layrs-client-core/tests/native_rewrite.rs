@@ -289,27 +289,6 @@ fn state_or_disk_change_after_preparation_invalidates_plan_without_overwrite() {
 }
 
 #[test]
-fn a_rewrite_that_another_command_overtakes_is_planned_again() {
-    let fixture = Fixture::new();
-    let workspace = fixture.workspace();
-    let first = fs::read(fixture.0.join("code.ts")).unwrap();
-    fixture.text(b"a\nB\nc\n");
-    workspace.capture().unwrap();
-    let edit = head(&workspace);
-    let is_first = std::cell::Cell::new(true);
-    let planned = workspace.rewrite(|| {
-        let plan = workspace.prepare_revert(&edit, None);
-        if is_first.replace(false) {
-            workspace.create_marker("meanwhile", "").unwrap();
-        }
-        plan
-    });
-    assert_eq!(planned.unwrap().1, head(&workspace));
-    assert_eq!(fs::read(fixture.0.join("code.ts")).unwrap(), first);
-    assert_eq!(workspace.markers().unwrap().len(), 1);
-}
-
-#[test]
 fn merge_replay_requires_actual_mainline_and_squash_rejects_noncontiguous_range() {
     let fixture = Fixture::new();
     let workspace = fixture.workspace();

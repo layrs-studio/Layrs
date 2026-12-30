@@ -42,6 +42,8 @@ pub use rewrite::{NativeRewriteKind, NativeRewritePlan, NativeRewriteSummary};
 mod references;
 mod restore;
 pub use restore::{RestoredStep, RestoredView};
+#[cfg(test)]
+mod overtaken_tests;
 mod restore_preview;
 mod restore_projection;
 pub use restore_preview::{NativeRestorePreview, RestoreCollision, RestoreExpectation};
@@ -136,6 +138,8 @@ pub enum NativeClientError {
     /// The Layer holds the Steps to merge already.
     NothingToMerge,
     StaleCapture,
+    /// Each of the attempts at it was overtaken: it is not to be retried.
+    Overtaken,
     NeedsRepair,
     InvalidState(&'static str),
     /// A rule that the command would break, in a sentence for people.
@@ -158,7 +162,7 @@ impl NativeClientError {
             Self::Missing(_) => "missing_native_state",
             Self::NeedsIntegration => "operation_integration_required",
             Self::NothingToMerge => "nothing_to_merge",
-            Self::StaleCapture => "stale_capture_base",
+            Self::StaleCapture | Self::Overtaken => "stale_capture_base",
             Self::NeedsRepair => "worktree_needs_repair",
             Self::InvalidState(_) | Self::Refused(_) => "invalid_worktree_state",
             Self::Selector(_) => "invalid_selector",
@@ -186,6 +190,10 @@ impl fmt::Display for NativeClientError {
             Self::StaleCapture => write!(
                 f,
                 "the folder or the project changed while it was read: run the command again"
+            ),
+            Self::Overtaken => write!(
+                f,
+                "the folder or the project kept changing while it was read: run the command again once what writes there has ended"
             ),
             Self::NeedsRepair => write!(
                 f,
