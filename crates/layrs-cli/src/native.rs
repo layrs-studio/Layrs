@@ -107,17 +107,21 @@ fn init(root: &Path, name: &str) -> Result<Rendered, CliError> {
 
 fn doctor(root: &Path) -> Result<Rendered, CliError> {
     let data = diagnose_checkout(root).map_err(error)?;
-    let human = format!(
-        "Integrity: {}. {} objects, {} rows checked.\n{}",
+    let mut human = format!(
+        "Integrity: {}. {} objects, {} rows checked.",
         if data["clean"] == true && data["complete"] == true {
             "clean"
         } else {
             "needs attention"
         },
         data["checkedObjects"],
-        data["checkedRows"],
-        serde_json::to_string_pretty(&data["findings"]).map_err(error)?
+        data["checkedRows"]
     );
+    let findings = data["findings"].as_array();
+    if let Some(findings) = findings.filter(|findings| !findings.is_empty()) {
+        human.push('\n');
+        human.push_str(&serde_json::to_string_pretty(findings).map_err(error)?);
+    }
     Ok(Rendered { human, data })
 }
 
@@ -696,6 +700,7 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
             data["stepId"].as_str().unwrap_or("")
         ),
         CliCommand::Layers => rows(data, "layers", "name", "layerId"),
+        CliCommand::LayerCreate { name } => format!("Layer {name} created."),
         CliCommand::Markers => rows(data, "markers", "name", "targetStepId"),
         CliCommand::Releases => rows(data, "releases", "version", "targetStepId"),
         CliCommand::Timeline { .. } => rows(data, "operations", "summary", "operationId"),

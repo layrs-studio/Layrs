@@ -7,8 +7,8 @@ cette page. Le Store et le moteur sont décrits en anglais, comme leur code.
 
 Neuf critères restent à fermer avant une distribution :
 
-1. **Fusion, plateformes** : Windows et Linux x86_64 sont qualifiés. macOS et
-   les autres architectures sont refusés à l'exécution.
+1. **Fusion, plateformes** : Windows et Linux x86_64 sont qualifiés. macOS
+   ne se construit pas ; les autres architectures sont refusées à l'exécution.
 2. **Fusion, identités** : mêmes octets et mêmes identifiants pour tous les
    profils visés. Acquis pour Text et Code sous Windows et Linux.
 3. **Budgets de performance** : les mesures locales existent, pas les

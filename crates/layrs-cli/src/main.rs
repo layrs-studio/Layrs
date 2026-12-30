@@ -4,6 +4,7 @@ use layrs_cli::render::{self, Rendered};
 use layrs_client_core::native_scm::{
     MAINTENANCE_COMMAND, run_detached_maintenance, start_due_maintenance,
 };
+use std::io::{ErrorKind, Write};
 
 fn main() {
     layrs_store_local::reserve_descriptors();
@@ -28,7 +29,7 @@ fn main() {
         Ok(cli) => cli,
         Err(error) => {
             if wants_json {
-                println!("{}", render::error_json(error.message()));
+                say(&render::error_json(error.message()));
             } else {
                 eprintln!("{error}");
                 eprintln!("{}", usage());
@@ -55,15 +56,15 @@ fn main() {
                 ExitCode::Success
             };
             if json {
-                println!("{}", render::ok_json(rendered.data));
+                say(&render::ok_json(rendered.data));
             } else {
-                println!("{}", rendered.human);
+                say(&rendered.human);
             }
             exit_code.as_i32()
         }
         Err(error) => {
             if json {
-                println!("{}", render::error_json(&error.message));
+                say(&render::error_json(&error.message));
             } else {
                 eprintln!("{error}");
             }
@@ -76,6 +77,16 @@ fn main() {
     // Opt-in diagnostics (LAYRS_PERF=1) go to stderr, never into the JSON envelope.
     layrs_store_local::perf::emit(&std::env::args().skip(1).collect::<Vec<_>>().join(" "));
     std::process::exit(code);
+}
+
+/// Prints an answer. A reader that stops early, as `head` does, is no failure.
+fn say(answer: &str) {
+    match writeln!(std::io::stdout(), "{answer}") {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            panic!("failed printing to stdout: {error}")
+        }
+        _ => {}
+    }
 }
 
 fn run(cli: Cli) -> Result<Rendered, CliError> {

@@ -113,7 +113,11 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
             return Some(if conflicts.is_empty() {
                 "None.".into()
             } else {
-                conflicts.join("\n")
+                format!(
+                    "{}\nKeep a version with `layrs resolve-term CONFLICT_ID TERM_ID --layer {}`.",
+                    conflicts.join("\n"),
+                    text(&data["layerId"])
+                )
             });
         }
         CliCommand::Weave { preview: true, .. }
