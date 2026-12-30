@@ -3,7 +3,7 @@
 // Fixture credentials and device codes never appear in output or request files.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, writeFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -29,6 +29,37 @@ function noCredentialFields(value) {
     ensure(!/^(access_?token|refresh_?token|device_?code|password)$/i.test(key), "CLI exposed a credential field");
     noCredentialFields(child);
   }
+}
+
+// A new project goes to the server and comes back in a clone; then each side receives what the other published.
+async function everydayProject(run, name) {
+  const original = path.join(temporary, "original");
+  const copy = path.join(temporary, "copy");
+  for (const folder of [original, copy]) await mkdir(folder);
+  const save = async (space, file) => {
+    await writeFile(path.join(space, file), file);
+    await run(["step"], { space, local: true });
+  };
+  const publish = async (space, steps) => {
+    const { receipt } = await run(["publish"], { space });
+    ensure(receipt.status === "applied" && receipt.acceptedStepIds.length === steps, "A publication did not carry the saved Steps");
+  };
+  const receive = async (space, file) => {
+    ensure((await run(["receive"], { space })).received.materialized, "What the other side published did not reach the folder");
+    ensure(await readFile(path.join(space, file), "utf8") === file, "A received file has other content");
+  };
+  const { spaceId } = await run(["init", name], { space: original, local: true });
+  await save(original, "first.txt");
+  await run(["provision", name, name], { space: original });
+  await publish(original, 2);
+  await run(["clone", spaceId, copy], { space: original });
+  ensure(await readFile(path.join(copy, "first.txt"), "utf8") === "first.txt", "The clone lacks the published file");
+  await save(copy, "second.txt");
+  await publish(copy, 1);
+  await receive(original, "second.txt");
+  await save(original, "third.txt");
+  await publish(original, 1);
+  await receive(copy, "third.txt");
 }
 
 async function main() {
@@ -58,7 +89,9 @@ async function main() {
     const timeout = Math.min(options.timeout ?? 20_000, deadline - Date.now());
     ensure(timeout > 0, "CLI remote test exceeded its overall deadline");
     return new Promise((resolve, reject) => {
-      const child = spawn(binary, ["--json", "--space", fixture.workspaceRoot, "remote", ...arguments_, "--endpoint", origin.origin, "--ca", ca], {
+      const target = ["--json", "--space", options.space ?? fixture.workspaceRoot];
+      const command = options.local ? arguments_ : ["remote", ...arguments_, "--endpoint", origin.origin, "--ca", ca];
+      const child = spawn(binary, [...target, ...command], {
         cwd: repository, env: environment, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       });
       let stdout = "";
@@ -303,8 +336,14 @@ async function main() {
   const metrics = await run(["metrics"]);
   ensure(metrics.http.completed > 0 && metrics.http.statusClasses.length === 5, "Admin metrics are absent or unbounded");
   const chooseRequest = await requestFile("choose-request.json",{layer:fixture.layerId,chosenHeads:[],reason:"Retirer les têtes du projet jetable puis les rétablir"});
-  const candidates = await run(["publish-candidates"]);
-  ensure(candidates.receipt.status === "applied" && !candidates.receipt.viewResult,"Candidate admission moved the remote View");
+  // The project has nothing new: each command succeeds and moves nothing.
+  for (const command of ["publish-candidates", "publish", "publish"]) {
+    const { receipt } = await run([command]);
+    ensure(receipt.status === "applied" && !receipt.viewResult && receipt.acceptedStepIds.length === 0, `Repeated ${command} moved the remote View`);
+  }
+  for (const command of ["receive", "receive"])
+    ensure(!(await run([command])).received.materialized, `Repeated ${command} rewrote the folder`);
+  await everydayProject(run, `cli-${nonce}`);
   const invalidChoose = await requestFile("invalid-choose.json",{layer:fixture.layerId,chosenHeads:[],reason:"Invalid closed request",unexpected:true});
   await run(["choose-preview",invalidChoose],{expectFailure:true});
   const chooseFile = path.join(temporary,"choose-preview.json");
