@@ -139,7 +139,7 @@ pub(super) fn export(
 ) -> Result<Value, CliError> {
     let report = layrs_git_bridge::export_workspace(
         workspace,
-        destination,
+        &absolute(destination)?,
         mode,
         limits(seconds),
         resume,

@@ -17,6 +17,16 @@ fn request(args: &[&str]) -> Result<PreparedRequest, CliError> {
 }
 
 #[test]
+fn a_partial_migration_goes_to_the_folder_named_from_the_current_one() {
+    let prepared = request(&["migrate-partial", "layer:test", "../checkout"]).unwrap();
+    let current = std::env::current_dir().unwrap();
+    assert_eq!(
+        serde_json::to_value(prepared.action).unwrap()["destination"],
+        json!(current.parent().unwrap().join("checkout"))
+    );
+}
+
+#[test]
 fn selected_clone_keeps_exact_paths_separate_from_history_filter() {
     let step = format!("blake3:{}", "1".repeat(64));
     let prepared = request(&[

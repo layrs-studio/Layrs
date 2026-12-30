@@ -1,5 +1,6 @@
 //! The words of a `layrs remote` command as the action they ask for.
 use super::*;
+use crate::input::absolute_text;
 use layrs_client_core::native_scm::{AdministrationCommand, remote::ProjectionHistoricalSelection};
 use layrs_core::scm::{LayerId, ObjectId, RepoPath, SpaceId, StepId};
 
@@ -98,7 +99,7 @@ fn partial(words: &[&str], options: &Options) -> Result<Option<Action>, CliError
         },
         ["migrate-partial", id, destination] => Action::MigrateProjection {
             layer_id: layer(id)?,
-            destination: (*destination).to_owned(),
+            destination: absolute_text(destination.as_ref())?,
         },
         ["partial-historical-preview", patch, id, step, paths] => {
             Action::PreviewProjectionHistoricalRestore {

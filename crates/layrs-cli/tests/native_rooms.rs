@@ -926,6 +926,8 @@ fn a_folder_may_be_named_from_the_current_one() {
     let other = run(&project, &["init", "Other", "--path", "../other"], true);
     let other = Path::new(other["path"].as_str().unwrap());
     assert_eq!(other, fixture.0.join("other"));
+    run(&project, &["git", "export", "../exported.git"], true);
+    assert!(fixture.0.join("exported.git/HEAD").is_file());
     // As for the system, `..` after a link leaves what the link leads to.
     #[cfg(unix)]
     {

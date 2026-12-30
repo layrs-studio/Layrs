@@ -1,26 +1,22 @@
 use crate::{
     args::WorktreeCommand,
     error::{CliError, error},
-    input::absolute,
+    input::absolute_text,
     render::Rendered,
 };
 use layrs_client_core::native_scm::{NativeWorkspace, WorkspaceAction, execute_workspace};
 use std::path::Path;
 
 pub(super) fn run(root: &Path, command: &WorktreeCommand) -> Result<Rendered, CliError> {
-    let path_text = |path: &Path| {
-        let path = absolute(path)?.into_os_string().into_string();
-        path.map_err(|_| CliError::usage("Worktree path must be UTF-8"))
-    };
     let action = match command {
         WorktreeCommand::List => WorkspaceAction::ListWorktrees,
         WorktreeCommand::Create { path, layer, step } => WorkspaceAction::CreateWorktree {
-            path: path_text(path)?,
+            path: absolute_text(path)?,
             layer: layer.clone(),
             step: step.clone(),
         },
         WorktreeCommand::Open { path } => WorkspaceAction::OpenWorktree {
-            path: path_text(path)?,
+            path: absolute_text(path)?,
         },
         WorktreeCommand::Resume => WorkspaceAction::ResumeWorktreeCreation,
     };
