@@ -111,6 +111,13 @@ impl NativeWorkspace {
         self.create_worktree_inner(root, layer_id, step_id, faults, creation_faults, false)
     }
 
+    /// Refuses a `root` where no Worktree may be made, before anything else is
+    /// made for it.
+    pub fn check_worktree_root(&self, root: &Path) -> Result<()> {
+        let checkout = CheckoutReader::open(root, None)?;
+        Ok(validate_root(&self.open_store()?, checkout.root())?)
+    }
+
     /// A Room's physical folder: as `create_worktree`, with its change index
     /// (ADR 0025) enabled before materialization, so the files written there
     /// are already recognised by the first capture without being reopened.

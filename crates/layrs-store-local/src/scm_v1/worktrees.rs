@@ -372,13 +372,19 @@ pub fn validate_secondary_root_with_vfs(
     }
     for registered in registered_worktrees(store).map_err(io::Error::other)? {
         let existing = Path::new(registered.checkout_root());
+        let overlap = || {
+            let existing = existing.display();
+            invalid(&format!(
+                "the folder overlaps {existing}, a folder of this project"
+            ))
+        };
         if root_path.starts_with(existing)
             || existing.starts_with(&root_path)
             || ancestors
                 .iter()
                 .any(|identity| identity == registered.filesystem_identity())
         {
-            return Err(invalid("Worktree roots must not overlap"));
+            return Err(overlap());
         }
         let backend = registered
             .metadata()
@@ -409,7 +415,7 @@ pub fn validate_secondary_root_with_vfs(
                     if identity == root_identity
                         || (parent == existing && ancestors.contains(&identity))
                     {
-                        return Err(invalid("Worktree roots must not overlap"));
+                        return Err(overlap());
                     }
                 }
                 Err(e)

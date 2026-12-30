@@ -52,6 +52,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Après un `room drop`, un `undo` du projet remonte avant ce que la Room lui a
   laissé : plus aucun Layer ne mène à son dernier Step. `redo` l'y remet, et
   `weave` prend l'ID que le `drop` a donné.
+- Un `room new` tué entre l'enregistrement du dossier et celui de la Room laisse
+  un dossier que `layrs worktree list` montre et qu'aucune Room ne peut reprendre.
 - Un clone partiel demande ses fichiers un par un.
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et

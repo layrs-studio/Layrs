@@ -259,28 +259,6 @@ impl NativeClient {
         self.capture_base_with(&self.open_store()?, worktree_id)
     }
 
-    /// The base Step of `worktree_id` as its own active Operation records it:
-    /// its last captured (or materialized) Step. `room merge` merges it
-    /// without capturing the Room, as git merges a branch's last commit. A
-    /// pending recovery, or a Worktree that is not ready, refuses.
-    pub fn worktree_base_step_with(
-        &self,
-        store: &layrs_store_local::scm_v1::NativeStoreOpen,
-        worktree_id: &WorktreeId,
-    ) -> Result<StepId> {
-        if layrs_store_local::scm_v1::materialize::recovery_pending(store, worktree_id)? {
-            return Err(NativeClientError::NeedsRepair);
-        }
-        let state = Self::worktree_state_with(store, worktree_id)?;
-        if state.status() != WorktreeStatus::Ready {
-            return Err(NativeClientError::InvalidState(
-                "the Room is not ready: finish or resolve it first",
-            ));
-        }
-        let step = state.base_step_id().cloned();
-        step.ok_or(NativeClientError::Missing("base Step"))
-    }
-
     /// What the active Operation of `worktree_id` records of it.
     pub(super) fn worktree_state_with(
         store: &layrs_store_local::scm_v1::NativeStoreOpen,

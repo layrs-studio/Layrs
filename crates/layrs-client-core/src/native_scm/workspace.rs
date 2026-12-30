@@ -344,12 +344,6 @@ impl NativeWorkspace {
         }
     }
 
-    /// `NativeClient::worktree_base_step_with`, in the held session if one is.
-    pub fn worktree_base_step(&self, worktree_id: &WorktreeId) -> Result<StepId> {
-        self.client
-            .worktree_base_step_with(&*self.session_store()?, worktree_id)
-    }
-
     /// The held session if any, else a session of its own.
     pub(super) fn session_store(&self) -> Result<SessionStore> {
         let held = self.held.0.lock().ok().and_then(|held| held.clone());

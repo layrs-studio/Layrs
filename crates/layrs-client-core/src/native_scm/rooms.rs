@@ -3,9 +3,12 @@
 //! A Room is a Worktree with its own Layer, recorded in the Store's room
 //! registry (`.layrs/rooms/<name>.json`). Its folder lives outside the project
 //! tree by default so tools scanning the project never see Room copies.
-use super::{NativeClientError, NativeWorkspace, Result, WorkspaceState};
+use super::{NativeClient, NativeClientError, NativeWorkspace, Result, WorkspaceState};
 use layrs_core::projection::{PathSemantics, ReservedPaths};
-use layrs_store_local::scm_v1::{durable_file, NativeStoreOpen};
+use layrs_core::scm::{StepId, WorktreeId, WorktreeStatus, WorktreeViewState};
+use layrs_store_local::scm_v1::{
+    durable_file, materialize, worktrees::read_locator, NativeStoreOpen,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -41,11 +44,20 @@ pub struct RoomRecord {
 
 impl RoomRecord {
     /// Whether the Room is no longer in its folder, deleted or moved by hand.
-    /// Something else may stand there.
+    /// Something else may stand there: another project or Room, or a copy of
+    /// this one, which is not the folder that the Store knows.
     pub fn is_gone(&self) -> bool {
-        use std::io::ErrorKind::{NotADirectory, NotFound};
-        let locator = std::fs::symlink_metadata(Path::new(&self.path).join(".layrs"));
-        locator.is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+        use std::io::ErrorKind::{InvalidData, NotADirectory, NotFound};
+        let root = Path::new(&self.path);
+        match std::fs::symlink_metadata(root.join(".layrs")) {
+            Ok(store) if store.is_dir() => true,
+            Ok(_) if self.kind == RoomKind::Virtual => false,
+            Ok(_) => match read_locator(root) {
+                Ok(found) => self.worktree_id.as_deref() != Some(found.worktree_id.as_str()),
+                Err(e) => e.kind() == InvalidData,
+            },
+            Err(e) => matches!(e.kind(), NotFound | NotADirectory),
+        }
     }
 }
 
@@ -57,6 +69,11 @@ pub struct LostWithFolder {
     /// What the capture leaves out (`.layrsignore`, `.git`), each non-empty
     /// folder named once.
     pub left_out: Vec<String>,
+}
+
+fn base_step_of(worktree: &WorktreeViewState) -> Result<StepId> {
+    let step = worktree.base_step_id().cloned();
+    step.ok_or(NativeClientError::Missing("base Step"))
 }
 
 fn is_empty_folder(path: &Path) -> std::io::Result<bool> {
@@ -231,7 +248,7 @@ impl NativeWorkspace {
     ) -> Result<(NativeWorkspace, NativeStoreOpen, WorkspaceState)> {
         if room.is_gone() {
             return Err(NativeClientError::Missing(
-                "Room at its path: its folder was moved or deleted",
+                "Room at its path: its folder was moved, replaced or deleted (`layrs room drop NAME --force` lets the Room go)",
             ));
         }
         let (workspace, session, state) = NativeWorkspace::open_session(&room.path)?;
@@ -302,7 +319,7 @@ impl NativeWorkspace {
     /// Retires a Room's Worktree: its history stays, but it is no longer
     /// listed, discovered or protected as a registered folder.
     pub fn retire_worktree(&self, id: &str) -> Result<()> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         if &id == self.worktree_id() {
             return Err(NativeClientError::InvalidState(
                 "cannot retire the current folder",
@@ -330,9 +347,7 @@ impl NativeWorkspace {
         use layrs_store_local::scm_v1::{change_index::ChangeIndex, checkout};
         let kept = self.read_step_projection(step)?;
         let worktree = room.worktree_id.clone();
-        let worktree = worktree
-            .map(layrs_core::scm::WorktreeId::parse)
-            .transpose()?;
+        let worktree = worktree.map(WorktreeId::parse).transpose()?;
         let mut index = worktree.and_then(|id| ChangeIndex::load(self.store_root(), &id));
         if let Some(index) = &mut index {
             index.resolve(&kept);
@@ -374,11 +389,26 @@ impl NativeWorkspace {
 
     /// The last Step of the Worktree `id`, which may be retired, not ready, or
     /// without its folder.
-    pub fn last_step(&self, id: &str) -> Result<layrs_core::scm::StepId> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
-        let state = super::NativeClient::worktree_state_with(&*self.session_store()?, &id)?;
-        let step = state.base_step_id().cloned();
-        step.ok_or(NativeClientError::Missing("base Step"))
+    pub fn last_step(&self, id: &WorktreeId) -> Result<StepId> {
+        let store = self.session_store()?;
+        base_step_of(&NativeClient::worktree_state_with(&store, id)?)
+    }
+
+    /// The last Step of the Worktree `id`, captured or materialized: `room
+    /// merge` merges it without capturing the Room, as git merges a branch's
+    /// last commit. A pending recovery, or a Worktree that is not ready, refuses.
+    pub fn worktree_base_step(&self, id: &WorktreeId) -> Result<StepId> {
+        let store = self.session_store()?;
+        if materialize::recovery_pending(&store, id)? {
+            return Err(NativeClientError::NeedsRepair);
+        }
+        let state = NativeClient::worktree_state_with(&store, id)?;
+        if state.status() != WorktreeStatus::Ready {
+            return Err(NativeClientError::InvalidState(
+                "the Room is not ready: finish or resolve it first",
+            ));
+        }
+        base_step_of(&state)
     }
 
     /// Whether the Worktree `id` was retired (its Room dropped).
@@ -394,7 +424,7 @@ impl NativeWorkspace {
     /// not.
     pub fn worktree_identity(&self, id: &str) -> Result<Option<String>> {
         use layrs_store::scm::ScmReader;
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         let store = self.open_store()?;
         Ok(layrs_store_local::scm_v1::NativeScmReader::new(&store)?
             .get_worktree(&id)?
@@ -424,7 +454,7 @@ impl NativeWorkspace {
 
     /// Deletes a retired Room Worktree's change index (a cache).
     pub fn forget_change_index(&self, id: &str) -> Result<()> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         layrs_store_local::scm_v1::change_index::ChangeIndex::remove(self.store_root(), &id);
         Ok(())
     }
@@ -432,7 +462,7 @@ impl NativeWorkspace {
     /// Removes a retired Room Worktree's staged attempt folders that no
     /// journal names (a materialization stopped while staging). Best effort.
     pub fn forget_staged_attempts(&self, id: &str) -> Result<()> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         let _ = layrs_store_local::scm_v1::materialize::sweep_retired_attempts(
             &layrs_store_local::scm_v1::materialize::CheckoutTarget {
                 worktree_id: &id,
@@ -447,7 +477,7 @@ impl NativeWorkspace {
     /// the pinned Store directories. Best effort: a leftover journal only
     /// takes space.
     pub fn forget_vfs_journal(&self, id: &str) -> Result<()> {
-        let id = layrs_core::scm::WorktreeId::parse(id.to_owned())?;
+        let id = WorktreeId::parse(id.to_owned())?;
         let _ = layrs_store_local::scm_v1::vfs_recovery::remove_journal(
             self.store_root(),
             self.store_identity(),

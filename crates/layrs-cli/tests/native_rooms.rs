@@ -147,7 +147,7 @@ fn a_room_without_its_layer_nor_its_folder_drops() {
 
     let refused = run(&project, &["room", "drop", "agent"], false);
     let message = refused["message"].as_str().unwrap();
-    assert!(message.contains("no longer at"), "{message}");
+    assert!(message.contains("no longer in its folder"), "{message}");
     let dropped = run(&project, &["room", "drop", "agent", "--force"], true);
     assert_eq!(dropped["stepId"], step);
     assert!(
@@ -508,31 +508,29 @@ fn room_commands_refuse_another_project_at_the_rooms_path() {
     let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
     let moved = fixture.0.join("moved");
     fs::rename(&room, &moved).unwrap();
+    let gone = || run(&project, &["room", "list"], true)["rooms"][0]["gone"].clone();
+    // A copy of the Room is not its folder.
     fs::create_dir_all(room.join("src")).unwrap();
+    fs::copy(moved.join(".layrs"), room.join(".layrs")).unwrap();
+    assert_eq!(gone(), true);
+    fs::remove_file(room.join(".layrs")).unwrap();
     for file in ["src/a.txt", "src/b.txt", "readme.txt"] {
         fs::copy(project.join(file), room.join(file)).unwrap();
     }
     run(&room, &["init", "Rooms"], true);
     let refused = run(&project, &["room", "drop", "agent", "--full"], false);
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("another Worktree or project"),
-        "{refused}"
-    );
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("no longer in its folder"), "{message}");
     fs::write(room.join("src/a.txt"), b"the other project's work\n").unwrap();
     run(&project, &["room", "step", "agent"], false);
     // The other project, its history, the moved Room and its record are intact.
     assert_eq!(run(&room, &["status"], true)["dirty"], true);
     assert_eq!(fs::read(moved.join("src/a.txt")).unwrap(), b"a\n");
-    assert_eq!(
-        run(&project, &["room", "list"], true)["rooms"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(gone(), true);
+    // Told to, a drop lets the Room go and touches neither.
+    run(&project, &["room", "drop", "agent", "--force"], true);
+    assert_eq!(run(&room, &["status"], true)["dirty"], true);
+    assert_eq!(fs::read(moved.join("src/a.txt")).unwrap(), b"a\n");
 }
 
 /// A fast-forward needs the target's head as an ancestor: a Room switched
@@ -832,6 +830,20 @@ fn room_names_and_folders_are_validated() {
         b"keep"
     );
     run(&project, &["room", "drop", "missing"], false);
+
+    // A refused folder leaves neither a Step nor a Layer behind.
+    let dir = fixture.room_dir("a");
+    let new = |name, dir| ["room", "new", name, "--physical", "--dir", dir];
+    run(&project, &new("a", &dir), true);
+    let layers = run(&project, &["layers"], true);
+    fs::remove_dir_all(&dir).unwrap();
+    fs::write(project.join("readme.txt"), b"edited\n").unwrap();
+    let refused = run(&project, &new("b", &dir), false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("layrs room drop a"), "{message}");
+    run(&project, &new("b", "src/b"), false);
+    assert_eq!(run(&project, &["layers"], true), layers);
+    assert_eq!(run(&project, &["status"], true)["dirty"], true);
 }
 
 /// Rooms captured and merged into one Layer at once all reach it: a merge

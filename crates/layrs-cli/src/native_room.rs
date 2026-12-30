@@ -302,27 +302,33 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
 
 fn list(workspace: &NativeWorkspace) -> Result<Rendered, CliError> {
     let rooms = workspace.rooms().map_err(error)?;
+    let rooms: Vec<_> = rooms.iter().map(|room| (room, room.is_gone())).collect();
     let human = if rooms.is_empty() {
         "No Room yet. Start one with `layrs room new NAME`.".to_owned()
     } else {
         rooms
             .iter()
-            .map(|room| {
+            .map(|(room, gone)| {
                 format!(
                     "{:<24} {:<8} {:<28} {}{}",
                     room.name,
                     kind_text(room.kind),
                     room.layer_name,
                     room.path,
-                    if room.is_gone() { "  (gone)" } else { "" }
+                    if *gone { "  (gone)" } else { "" }
                 )
             })
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let listed = rooms.iter().map(|(room, gone)| {
+        let mut listed = json!(room);
+        listed["gone"] = json!(gone);
+        listed
+    });
     Ok(Rendered {
         human,
-        data: json!({ "rooms": rooms }),
+        data: json!({ "rooms": listed.collect::<Vec<_>>() }),
     })
 }
 
@@ -357,7 +363,14 @@ fn new(
             name,
         ),
     };
+    if let Some(holder) = room_at(workspace, &path)? {
+        return Err(CliError::usage(format!(
+            "Room {holder} has that folder, {}: `layrs room drop {holder}` first, or name another folder",
+            path.display()
+        )));
+    }
     prepare_empty_folder(&path)?;
+    workspace.check_worktree_root(&path).map_err(error)?;
     let path_text = path
         .to_str()
         .ok_or_else(|| CliError::usage("Room path must be UTF-8"))?
@@ -437,11 +450,15 @@ fn own_base_step(state: &WorkspaceState) -> Result<String, CliError> {
         .ok_or_else(|| CliError::runtime("folder has no base Step"))
 }
 
+fn worktree_of(room: &RoomRecord) -> Result<WorktreeId, CliError> {
+    let id = room.worktree_id.clone();
+    let id = id.ok_or_else(|| CliError::runtime("the Room has no Worktree yet"))?;
+    WorktreeId::parse(id).map_err(error)
+}
+
 /// The Room's last Step, as the Store recorded it.
 fn last_step(project: &NativeWorkspace, room: &RoomRecord) -> Result<StepId, CliError> {
-    let worktree = room.worktree_id.as_deref();
-    let worktree = worktree.ok_or_else(|| CliError::runtime("the Room has no Worktree yet"))?;
-    project.last_step(worktree).map_err(error)
+    project.last_step(&worktree_of(room)?).map_err(error)
 }
 
 /// Sends a command to a virtual Room's VFS host, starting the host first
@@ -640,18 +657,14 @@ fn step_to_merge(
         return StepId::parse(step).map_err(error);
     }
     let _span = layrs_store_local::perf::span("room.merge.room_head");
-    let worktree = room
-        .worktree_id
-        .clone()
-        .ok_or_else(|| CliError::runtime("the Room has no Worktree yet"))?;
-    let worktree = WorktreeId::parse(worktree).map_err(error)?;
+    let worktree = worktree_of(room)?;
     project.worktree_base_step(&worktree).map_err(error)
 }
 
 fn merge(
     cli: &Cli,
     project: &NativeWorkspace,
-    project_state: &WorkspaceState,
+    state: &WorkspaceState,
     room: &mut RoomRecord,
     into: Option<&str>,
     preview: bool,
@@ -659,7 +672,7 @@ fn merge(
 ) -> Result<Rendered, CliError> {
     // Layer names and ids are those discovery read: the Room's capture
     // changes only its own Layer's head. An unknown target refuses here.
-    let target_id = merge_target(project_state, room, into)?;
+    let target = merge_target(state, room, into)?;
     let head = step_to_merge(cli, project, room, capture)?;
     let _turn = (!preview)
         .then(|| project.lock_merges())
@@ -667,13 +680,12 @@ fn merge(
         .map_err(error)?;
     let merge = RoomMerge {
         project,
-        target: project_state.layer_name(&target_id).to_owned(),
-        label: quoted(project_state.layer_label(&target_id)),
-        target_id,
+        state,
+        target,
         head,
         captured: capture,
     };
-    if merge.is_known_merged(project_state, room)? {
+    if merge.is_known_merged(room)? {
         return merge.nothing_new(room, preview);
     }
     if !preview {
@@ -692,10 +704,9 @@ fn merge(
 /// A Room's captured Step on its way into a Layer.
 struct RoomMerge<'a> {
     project: &'a NativeWorkspace,
-    target: String,
-    /// `target` as a command to copy takes it.
-    label: String,
-    target_id: LayerId,
+    /// The project, as discovery read it.
+    state: &'a WorkspaceState,
+    target: LayerId,
     head: StepId,
     /// `head` holds the Room's files as they are now.
     captured: bool,
@@ -705,23 +716,23 @@ impl RoomMerge<'_> {
     /// Nothing to merge: the Room captured nothing, or the target already
     /// holds its Step. The Room's last merge is only a hint (it may have gone
     /// to another Layer): the target's own head decides.
-    fn is_known_merged(
-        &self,
-        project: &WorkspaceState,
-        room: &RoomRecord,
-    ) -> Result<bool, CliError> {
+    fn is_known_merged(&self, room: &RoomRecord) -> Result<bool, CliError> {
         if self.head.as_str() == room.base_step_id {
             return Ok(true);
         }
-        let at_head = project.view.layer_heads().iter().any(|target| {
-            target.layer_id() == &self.target_id && target.step_ids() == [self.head.clone()]
+        let at_head = self.state.view.layer_heads().iter().any(|target| {
+            target.layer_id() == &self.target && target.step_ids() == [self.head.clone()]
         });
         Ok((at_head || self.is_recorded(room)) && self.target_holds_head()?)
     }
 
+    fn target_name(&self) -> &str {
+        self.state.layer_name(&self.target)
+    }
+
     fn target_holds_head(&self) -> Result<bool, CliError> {
         self.project
-            .is_held(&self.head, Some(&self.target_id))
+            .is_held(&self.head, Some(&self.target))
             .map_err(error)
     }
 
@@ -745,7 +756,8 @@ impl RoomMerge<'_> {
         }
         let human = format!(
             "Room {}: no new captured Step to merge into {}",
-            room.name, self.target
+            room.name,
+            self.target_name()
         );
         Ok(self.rendered(room, human, json!({ "merged": false, "conflicts": [] })))
     }
@@ -767,14 +779,19 @@ impl RoomMerge<'_> {
             let staged = scope.spawn(|| self.project.stage_room_update(&merged));
             let attempt = self
                 .project
-                .fast_forward_layer(&self.target_id, &expected, &self.head);
+                .fast_forward_layer(&self.target, &expected, &self.head);
             (attempt, staged.join())
         });
         drop(span);
         let materialized = match attempt {
             Ok(materialized) => materialized,
             Err(NativeClientError::NeedsIntegration) => return Ok(None),
-            Err(e) => return Err(error(format!("fast-forwarding {}: {e}", self.target))),
+            Err(e) => {
+                return Err(error(format!(
+                    "fast-forwarding {}: {e}",
+                    self.target_name()
+                )));
+            }
         };
         let _span = layrs_store_local::perf::span("room.merge.update_room");
         if staged.is_ok_and(|staged| staged.is_ok_and(|staged| staged.commit().is_ok())) {
@@ -793,7 +810,7 @@ impl RoomMerge<'_> {
     /// captured: its working changes are carried, unrecorded; acceptance writes
     /// only the paths the result changes, each proven to hold its base content.
     fn weave(&self, room: &mut RoomRecord, preview: bool) -> Result<Rendered, CliError> {
-        let (project, head, target) = (self.project, self.head.as_str(), self.target_id.as_str());
+        let (project, head, target) = (self.project, self.head.as_str(), self.target.as_str());
         let (plan, accepted) = if preview {
             let plan = project.prepare_named_weave_without_capture(head, target);
             (plan.map_err(error)?, None)
@@ -821,7 +838,8 @@ impl RoomMerge<'_> {
         preview: bool,
         conflicts: &[Value],
     ) -> Result<Rendered, CliError> {
-        let (name, target, label) = (&room.name, &self.target, &self.label);
+        let (name, target) = (&room.name, self.target_name());
+        let label = quoted(self.state.layer_label(&self.target));
         // The folder is not captured: say so when it has working changes.
         let dirty = preview
             .then(|| self.project.is_dirty().map_err(error))
@@ -836,7 +854,7 @@ impl RoomMerge<'_> {
             format!("Room {name} merges cleanly into {target}{files}")
         } else if self
             .project
-            .layer_conflicts(&self.target_id)
+            .layer_conflicts(&self.target)
             .map_err(error)?
             .is_empty()
         {
@@ -862,23 +880,24 @@ impl RoomMerge<'_> {
         };
         let human = format!(
             "Room {} merged into {} ({how}){files}",
-            room.name, self.target
+            room.name,
+            self.target_name()
         );
         self.rendered(room, human, data)
     }
 
     /// What happened, with the keys every merge answers. Edits not captured are
-    /// named whenever the Room's files were not: whether they hold any is not
-    /// known without reading them.
+    /// named whenever the Room's files were not, if they are still there: whether
+    /// they hold any is not known without reading them.
     fn rendered(&self, room: &RoomRecord, mut human: String, mut data: Value) -> Rendered {
-        if !self.captured {
+        if !self.captured && !room.is_gone() {
             human += &format!(
                 "\nedits not captured in Room {} are not merged (`layrs room step`, or `room merge --capture`)",
                 room.name
             );
         }
         data["room"] = json!(room);
-        data["target"] = json!(self.target);
+        data["target"] = json!(self.target_name());
         data["stepId"] = json!(self.head);
         data["captured"] = json!(self.captured);
         Rendered { human, data }
@@ -939,6 +958,7 @@ fn drop_room(
     };
     let purging = match identity {
         Some(identity) => drop_physical_folder(project, &room, &identity, &head, discard_ignored)?,
+        // A virtual Room, whose folder its host answers for.
         #[cfg(windows)]
         None if !gone => drop_virtual_folder(cli, project, &mut room)?,
         None => {
@@ -975,7 +995,7 @@ fn step_without_folder(
     }
     let (name, path) = (&room.name, &room.path);
     Err(CliError::usage(format!(
-        "The folder of Room {name} is no longer at {path}. If it was moved, move it back; if it was deleted, --force drops the Room without touching that path: its last Step, {step}, stays in the history."
+        "Room {name} is no longer in its folder, {path}, which was moved, deleted, or replaced (by a copy too). Put that very folder back, or drop the Room with --force: nothing at that path is touched, and its last Step, {step}, stays in the history."
     )))
 }
 
