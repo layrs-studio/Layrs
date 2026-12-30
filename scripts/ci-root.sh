@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Runs a command as root on a CI runner, for at most SECONDS, and up to three
+# times: a package mirror that stops answering must not hold the job.
+# Usage: scripts/ci-root.sh SECONDS COMMAND [ARGUMENT]...
+set -uo pipefail
+seconds=$1
+shift
+for attempt in 1 2 3; do
+  sudo env "PATH=$PATH" timeout "$seconds" "$@" && exit
+  echo "$1: attempt $attempt failed" >&2
+done
+exit 1
