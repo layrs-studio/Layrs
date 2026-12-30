@@ -16,7 +16,10 @@ use layrs_core::scm::{LayerId, StepId, WorktreeId};
 #[cfg(unix)]
 use layrs_store_local::empty_folder;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// `layrs room location`: applies a change to this project's or the user's
 /// choice, then shows where new Rooms go and every level's setting.
@@ -406,7 +409,7 @@ fn host_request(
             .and_then(|client| {
                 client.request_with_timeout(
                     VfsHostCommand::Status {},
-                    std::time::Duration::from_secs(3),
+                    Duration::from_secs(3),
                 )
             })
             .is_ok_and(|response| {
@@ -1253,48 +1256,60 @@ fn same_folder(path: &Path, identity: &str) -> bool {
 
 /// The detached deletion. It only ever deletes a folder renamed aside by
 /// `set_aside` (its name says so), retrying briefly while handles close,
-/// and only what is inside the folder of the given identity: anything else is
-/// left for recovery.
+/// and only what is inside the folder of the given identity, as old as its new
+/// name: anything else is left.
 pub fn purge_dropped(args: &[String]) -> i32 {
     let [path, identity] = args else {
         return 2;
     };
     let path = PathBuf::from(path);
-    let marked = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with('.') && name.contains(DROPPED_MARK));
-    if !marked || !path.is_absolute() {
+    let marked = path.file_name().and_then(|name| name.to_str());
+    let marked = marked.and_then(|name| name.strip_prefix('.')?.rsplit_once(DROPPED_MARK));
+    let Some((name, Ok(aside_at))) = marked.map(|(name, at)| (name, at.parse::<u64>())) else {
+        return 2;
+    };
+    if !path.is_absolute() {
         return 2;
     }
+    // The clock of the files may be a tick late.
+    let since = Duration::from_millis(aside_at.saturating_sub(10));
     for attempt in 0..20 {
         if !path.exists() {
             return 0;
         }
-        let removed = match empty_folder(&path, identity) {
+        let removed = match empty_folder(&path, identity, UNIX_EPOCH + since) {
             // Only an empty folder is removed by path: one that took this name
             // since then keeps its content.
-            Ok(true) => std::fs::remove_dir(&path),
-            Ok(false) => return 2,
+            Ok(Some(true)) => std::fs::remove_dir(&path),
+            // A program at work there wrote since: its files go back to where
+            // the folder was, if nothing took that place.
+            Ok(Some(false)) => {
+                let before = path.with_file_name(name);
+                if !before.exists() {
+                    let _ = layrs_store_local::rename(&path, &before);
+                }
+                return 0;
+            }
+            Ok(None) => return 2,
             Err(error) => Err(error),
         };
         if removed.is_ok() {
             return 0;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
+        std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
     }
     1
 }
 
 /// Deletes everything inside the folder of `identity` at `path`, which stays,
-/// never following a link. `false`, with nothing deleted, if another folder is
-/// there.
+/// never following a link. No program was at work in a folder that Windows
+/// renamed. `None`, with nothing deleted, if another folder is there.
 #[cfg(windows)]
-fn empty_folder(path: &Path, identity: &str) -> std::io::Result<bool> {
+fn empty_folder(path: &Path, identity: &str, _: SystemTime) -> std::io::Result<Option<bool>> {
     // Held in place from the identity check until its content is gone.
     let _pin = pin_folder(path)?;
     if !same_folder(path, identity) {
-        return Ok(false);
+        return Ok(None);
     }
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
@@ -1309,7 +1324,7 @@ fn empty_folder(path: &Path, identity: &str) -> std::io::Result<bool> {
             std::fs::remove_file(path)?;
         }
     }
-    Ok(true)
+    Ok(Some(true))
 }
 
 /// Holds a folder in place: a handle that does not share deletion keeps it
@@ -1435,8 +1450,8 @@ fn kind_text(kind: RoomKind) -> &'static str {
 }
 
 fn unix_millis() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis().to_string())
         .unwrap_or_default()
 }

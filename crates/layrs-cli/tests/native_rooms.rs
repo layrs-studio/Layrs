@@ -688,7 +688,11 @@ fn an_interrupted_room_drop_finishes_again() {
     };
     let room = new();
     let registry = project.join(".layrs/metadata/retired-worktrees.json");
-    let aside = room.with_file_name(".agent.dropped-1");
+    // Named after the time of the drop: a file written since is kept.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let later = later.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let mark = format!("dropped-{}", later.as_millis());
+    let aside = room.with_file_name(format!(".agent.{mark}"));
     fs::rename(&room, &aside).unwrap();
     // The detached deletion acts only on the folder of the identity it is
     // given: without one, or under another, it deletes nothing.
@@ -717,7 +721,7 @@ fn an_interrupted_room_drop_finishes_again() {
         .as_str()
         .unwrap()
         .to_owned();
-    let aside = room.with_file_name(".agent.dropped-2");
+    let aside = room.with_file_name(format!(".agent.{mark}"));
     fs::rename(&room, &aside).unwrap();
     let mut retired: Vec<String> = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
     retired.push(worktree);
@@ -726,7 +730,7 @@ fn an_interrupted_room_drop_finishes_again() {
     fs::write(aside.join("late.txt"), b"late").unwrap();
     let refused = run(&project, &["room", "drop", "agent"], false).to_string();
     assert!(
-        refused.contains("late.txt") && refused.contains("dropped-2"),
+        refused.contains("late.txt") && refused.contains(&mark),
         "{refused}"
     );
     assert_eq!(fs::read(aside.join("late.txt")).unwrap(), b"late");

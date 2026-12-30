@@ -4,6 +4,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::time::SystemTime;
 
 mod directory_move;
 mod leaf;
@@ -329,27 +331,38 @@ impl PinnedDirectory {
         platform::remove_empty_directory_at(&self.file, name)
     }
 
-    /// Deletes everything inside this folder, through it, never following a
-    /// link: a folder that took its path since only lends names to look for.
+    /// Deletes what is inside this folder, through it, never following a link: a
+    /// folder that took its path since only lends names to look for. The files
+    /// written from `since` on stay; answers whether there is none.
     #[cfg(unix)]
-    fn empty(&self) -> io::Result<()> {
+    fn empty(&self, since: SystemTime) -> io::Result<bool> {
+        let mut is_empty = true;
         for entry in fs::read_dir(&self.display_path)? {
             let entry = entry?;
             let name = entry.file_name();
-            let removed = if entry.file_type()?.is_dir() {
-                self.open_child(&name).and_then(|child| {
-                    child.empty()?;
-                    platform::remove_empty_directory_at(&self.file, &name)
-                })
-            } else {
-                self.unlink_file(&name)
+            let remove = || -> io::Result<bool> {
+                let found = entry.metadata()?;
+                if found.is_dir() {
+                    let child = self.open_child(&name)?;
+                    if !child.empty(since)? {
+                        return Ok(false);
+                    }
+                    platform::remove_empty_directory_at(&self.file, &name)?;
+                } else {
+                    let times = [found.modified(), found.created()];
+                    if times.into_iter().flatten().any(|time| time >= since) {
+                        return Ok(false);
+                    }
+                    self.unlink_file(&name)?;
+                }
+                Ok(true)
             };
-            match removed {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
+            match remove() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                removed => is_empty &= removed?,
             }
         }
-        Ok(())
+        Ok(is_empty)
     }
 
     pub(crate) fn existing_parent(
@@ -638,16 +651,16 @@ pub(crate) fn basic_times(file: &File) -> io::Result<(i64, i64, u32)> {
     platform::basic_times(file)
 }
 
-/// Deletes everything inside the folder of `identity` at `path`, which stays.
-/// `false`, with nothing deleted, if another folder is there.
+/// Deletes what is inside the folder of `identity` at `path`, which stays, but
+/// the files written there from `since` on: answers whether there is none.
+/// `None`, with nothing deleted, if another folder is there.
 #[cfg(unix)]
-pub fn empty_folder(path: &Path, identity: &str) -> io::Result<bool> {
+pub fn empty_folder(path: &Path, identity: &str, since: SystemTime) -> io::Result<Option<bool>> {
     let folder = PinnedDirectory::open(path)?;
     if folder.identity_token() != identity {
-        return Ok(false);
+        return Ok(None);
     }
-    folder.empty()?;
-    Ok(true)
+    folder.empty(since).map(Some)
 }
 
 fn validate_name(name: &OsStr) -> io::Result<()> {
@@ -921,14 +934,23 @@ mod directory_capability_tests {
         let folder = PinnedDirectory::open(&path).unwrap();
         fs::rename(&path, &moved).unwrap();
         fill();
-        folder.empty().unwrap();
+        let (later, before) = (
+            SystemTime::now() + std::time::Duration::from_secs(9),
+            SystemTime::UNIX_EPOCH,
+        );
+        assert!(folder.empty(later).unwrap());
         assert_eq!(fs::read(path.join("sub/file")).unwrap(), b"bytes");
         assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
 
-        assert!(!empty_folder(&path, &folder.identity_token()).unwrap());
-        assert!(path.join("sub/file").exists());
+        let other = empty_folder(&path, &folder.identity_token(), later);
+        assert_eq!(other.unwrap(), None);
         let identity = PinnedDirectory::open(&path).unwrap().identity_token();
-        assert!(empty_folder(&path, &identity).unwrap());
+        // Files written since then stay.
+        let kept = empty_folder(&path, &identity, before);
+        assert_eq!(kept.unwrap(), Some(false));
+        assert!(path.join("sub/file").exists());
+        let emptied = empty_folder(&path, &identity, later);
+        assert_eq!(emptied.unwrap(), Some(true));
         assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
         fs::remove_dir_all(&root).unwrap();
     }

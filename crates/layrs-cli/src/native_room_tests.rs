@@ -54,4 +54,17 @@ fn a_drop_refuses_what_changed_since_its_capture() {
     let message = refused.unwrap_err().message;
     assert!(message.contains("cannot retire"), "{message}");
     assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"two");
+
+    // A program at work in the folder writes on after the last check.
+    #[cfg(unix)]
+    {
+        std::thread::sleep(Duration::from_millis(50));
+        let aside = set_aside(&folder, &identity).unwrap().unwrap();
+        fs::write(aside.join("late.txt"), b"late").unwrap();
+        let aside = aside.to_str().unwrap().to_owned();
+        assert_eq!(purge_dropped(&[aside, identity]), 0);
+        let left = fs::read_dir(&folder).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["late.txt"]);
+    }
 }

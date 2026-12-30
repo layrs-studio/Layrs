@@ -293,8 +293,11 @@ Garde-fous :
   tient ouvert sans partage de suppression : le dossier ne peut être ni
   renommé ni remplacé. Unix ne permet pas de retenir le nom d'un dossier : le
   contenu y est effacé par le descripteur vérifié (`openat`, `unlinkat`),
-  jamais par son chemin, et un dossier mis à sa place garde le sien. Dans les
-  deux cas, seul un dossier vide est ensuite retiré par son chemin. Si un
+  jamais par son chemin, et un dossier mis à sa place garde le sien. Un
+  programme resté dans le dossier peut encore y écrire : un fichier plus récent
+  que le renommage est gardé, et revient au chemin de la Room si rien ne l'a
+  pris. Dans les deux cas, seul un dossier vide est ensuite retiré par son
+  chemin. Si un
   handle ouvert empêche le renommage, rien n'est effacé et le `drop` échoue.
   Un `drop` interrompu
   se reprend en le relançant : un dossier resté à côté revient à sa place ;
