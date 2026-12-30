@@ -328,8 +328,9 @@ impl PinnedDirectory {
 
     /// Deletes what is inside this folder, through it, never following a link: a
     /// folder that took its path since only lends names to look for. The files
-    /// changed from `since` on, a time since the epoch, stay; answers whether there
-    /// is none. `unlinked`: those that had other names, changed by the loss of one.
+    /// changed from `since` on, a time since the epoch, stay, unless they have a name
+    /// elsewhere; answers whether there is none. `unlinked`: those that this changed
+    /// by the loss of a name.
     #[cfg(unix)]
     fn empty(&self, since: Duration, unlinked: &mut BTreeSet<(u64, u64)>) -> io::Result<bool> {
         let mut is_empty = true;
@@ -348,11 +349,13 @@ impl PinnedDirectory {
                     // No program can set this time back, as it can that of the content.
                     let changed = Duration::new(found.ctime() as u64, found.ctime_nsec() as u32);
                     let file = (found.dev(), found.ino());
-                    if changed >= since && !unlinked.contains(&file) {
+                    let is_late = changed >= since && !unlinked.contains(&file);
+                    let is_last_name = found.nlink() == 1;
+                    if is_late && is_last_name {
                         return Ok(false);
                     }
                     self.unlink_file(&name)?;
-                    if found.nlink() > 1 {
+                    if !is_late && !is_last_name {
                         unlinked.insert(file);
                     }
                 }

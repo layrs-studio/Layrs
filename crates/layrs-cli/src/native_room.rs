@@ -192,10 +192,8 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             project.release_session();
             let _lock = project.lock_room(&room.name).map_err(error)?;
             // No Room is made from it meanwhile either, and none merges into it.
+            let _turn = project.lock_merges().map_err(error)?;
             let rooms = project.rooms().map_err(error)?;
-            let is_met = rooms.iter().any(|other| other.goes_to(&room));
-            let turn = is_met.then(|| project.lock_merges());
-            let _turn = turn.transpose().map_err(error)?;
             let room = found(&room.name, project.room_again(&room))?;
             let above = room.source_layer_id.clone();
             let above = above.map(|layer| (here.layer_label(&layer), layer));

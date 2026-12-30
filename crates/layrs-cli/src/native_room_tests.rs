@@ -56,15 +56,25 @@ fn a_drop_refuses_what_changed_since_its_capture() {
     assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"two");
 
     // A program at work in the folder writes on after the last check. The date it
-    // gives to a file does not count, nor does the loss of another name.
+    // gives to a file does not count, nor does the loss of another name, here or in
+    // a cache that lends its files.
     #[cfg(unix)]
     {
         let date = |file: &Path, at| fs::File::open(file).unwrap().set_modified(at).unwrap();
-        fs::hard_link(folder.join("a.txt"), folder.join("twin.txt")).unwrap();
+        let (cached, elsewhere) = (root.join("cached"), root.join("elsewhere"));
+        fs::write(&cached, b"lent").unwrap();
+        for (file, name) in [
+            (&cached, &elsewhere),
+            (&cached, &folder.join("lent.txt")),
+            (&folder.join("a.txt"), &folder.join("twin.txt")),
+        ] {
+            fs::hard_link(file, name).unwrap();
+        }
         let later = std::time::SystemTime::now() + Duration::from_secs(3600);
         date(&folder.join("new.txt"), later);
         std::thread::sleep(Duration::from_millis(50));
         let aside = set_aside(&folder, &identity).unwrap().unwrap();
+        fs::remove_file(&elsewhere).unwrap();
         fs::write(aside.join("late.txt"), b"late").unwrap();
         date(&aside.join("late.txt"), std::time::UNIX_EPOCH);
         let aside = aside.to_str().unwrap().to_owned();
@@ -73,4 +83,47 @@ fn a_drop_refuses_what_changed_since_its_capture() {
         let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(left, ["late.txt"]);
     }
+}
+
+/// A merge under way may end in the Room to drop, which none did before.
+#[test]
+fn a_drop_reads_the_other_rooms_once_no_merge_is_under_way() {
+    let root = temp_dir::TempDir::new("room-drop-merge");
+    fs::create_dir_all(root.join("project")).unwrap();
+    let project = NativeWorkspace::initialize(root.join("project"), "Rooms").unwrap();
+    let globals = GlobalFlags {
+        space: Some(root.join("project")),
+        json: true,
+    };
+    let run_here = |command: RoomCommand| {
+        let cli = Cli {
+            globals: globals.clone(),
+            command: CliCommand::Room(command.clone()),
+        };
+        run(&cli, &command).unwrap()
+    };
+    for name in ["lea", "xav"] {
+        run_here(RoomCommand::New {
+            name: name.into(),
+            physical: true,
+            dir: Some(root.join(name)),
+        });
+    }
+    let (into, mut merged) = (project.room("lea").unwrap(), project.room("xav").unwrap());
+    let merge = project.lock_merges().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            run_here(RoomCommand::Drop {
+                name: Some("lea".into()),
+                force: true,
+                full: false,
+                discard_ignored: false,
+            })
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        merged.merged_layer_id = Some(into.layer_id);
+        project.update_room(&merged).unwrap();
+        drop(merge);
+    });
+    assert_eq!(project.room("xav").unwrap().merged_layer_id, None);
 }
