@@ -120,27 +120,15 @@ impl PlannedConflict {
         Ok(Self(value))
     }
 
-    pub(super) fn entries(
-        &self,
-        role: &str,
-        name: &RepoPathComponent,
-    ) -> MergeResult<Vec<TermEntry>> {
-        if self.is_multi_placement() {
-            return Err(GraphMergeError::Unsupported(
-                "operation requires all rename placements".into(),
-            ));
-        }
-        self.0[role]
-            .as_array()
-            .expect("validated conflict terms")
-            .iter()
-            .map(|t| {
-                Ok((
-                    StepId::parse(t["provenance"]["stepId"].as_str().unwrap()).map_err(invalid)?,
-                    value_entry(&t["values"][0]["value"], name)?,
-                ))
-            })
-            .collect()
+    /// What each term of `role` holds at `path`, one of its placements.
+    fn entries_at(&self, role: &str, path: &str) -> MergeResult<Vec<TermEntry>> {
+        let terms = self.0[role].as_array().expect("validated conflict terms");
+        let terms = terms.iter().map(|term| {
+            let step = StepId::parse(term["provenance"]["stepId"].as_str().unwrap());
+            let id = ObjectId::parse(term["termId"].as_str().unwrap()).map_err(invalid)?;
+            Ok((step.map_err(invalid)?, self.selected_at(&id, path)?))
+        });
+        terms.collect()
     }
 }
 
@@ -183,6 +171,11 @@ pub(super) fn value_entry(
     Ok(Some(TreeEntry::new(name.clone(), target, executable)))
 }
 
+fn would_split() -> GraphMergeError {
+    let rule = "a conflict of moved files is merged whole, and the other side changed a part of it";
+    GraphMergeError::Unsupported(rule.into())
+}
+
 impl Planner<'_> {
     pub(super) fn expanded_conflict(
         &mut self,
@@ -198,13 +191,17 @@ impl Planner<'_> {
                 if let Some(id) = entry.as_ref().and_then(|e| e.target().conflict_id()) {
                     let stored = &self.objects.conflicts[id];
                     self.require_vouched(stored)?;
+                    // The other paths of the Conflict would keep it.
+                    if !is_base && stored.is_multi_placement() {
+                        return Err(would_split());
+                    }
                     if !stored.0["blocks"].as_array().unwrap().is_empty() {
                         return Err(GraphMergeError::Unsupported(
                             "resolve semantic blocks before reconciling this conflict again".into(),
                         ));
                     }
-                    expanded_bases.extend(stored.entries("bases", name)?);
-                    let retained = stored.entries("sides", name)?;
+                    expanded_bases.extend(stored.entries_at("bases", path)?);
+                    let retained = stored.entries_at("sides", path)?;
                     if is_base {
                         expanded_bases.extend(retained);
                     } else {
@@ -241,11 +238,19 @@ impl Planner<'_> {
         ))
     }
 
-    pub(super) fn retain_conflicts(&mut self, id: &TreeId, depth: usize) -> MergeResult<()> {
+    /// Adds the Conflicts under a Tree of the result to the plan. `in_term` when a
+    /// side of another Conflict holds this Tree: to keep it or not would leave a
+    /// Conflict of moved files on a part of its paths.
+    pub(super) fn retain_conflicts(
+        &mut self,
+        id: &TreeId,
+        depth: usize,
+        in_term: bool,
+    ) -> MergeResult<()> {
         if depth > self.plan.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
         }
-        if !self.retained_trees.insert(id.clone()) {
+        if !self.retained_trees.insert((id.clone(), in_term)) {
             return Ok(());
         }
         let tree = self
@@ -257,7 +262,7 @@ impl Planner<'_> {
             .clone();
         for entry in tree.entries() {
             if let Some(id) = entry.target().tree_id() {
-                self.retain_conflicts(id, depth + 1)?;
+                self.retain_conflicts(id, depth + 1, in_term)?;
             }
             if let Some(id) = entry.target().conflict_id() {
                 if !self.plan.conflicts.contains_key(id) {
@@ -272,14 +277,14 @@ impl Planner<'_> {
                     self.plan.conflicts.insert(id.clone(), conflict.clone());
                 }
                 let conflict = self.plan.conflicts[id].clone();
-                for (_, retained) in conflict
-                    .placed_entries("bases")?
-                    .into_iter()
-                    .chain(conflict.placed_entries("sides")?)
-                {
-                    if let Some(tree) = retained.as_ref().and_then(|entry| entry.target().tree_id())
-                    {
-                        self.retain_conflicts(tree, depth + 1)?;
+                if in_term && conflict.is_multi_placement() {
+                    return Err(would_split());
+                }
+                for role in ["bases", "sides"] {
+                    for (_, retained) in conflict.placed_entries(role)? {
+                        if let Some(tree) = retained.as_ref().and_then(|e| e.target().tree_id()) {
+                            self.retain_conflicts(tree, depth + 1, role == "sides")?;
+                        }
                     }
                 }
             }

@@ -483,29 +483,48 @@ fn plan_with(
     InputValidator::new(objects, &files, limits).steps(heads.iter().chain(bases.to_read()))?;
     let joined = bases.merged(objects, &files, file_policy, limits)?;
     let objects = joined.as_ref().unwrap_or(objects);
-    let mut plan =
+    let mut unmerged =
         GraphMergePlan::unmerged([sources, targets], bases.steps.clone(), file_policy, limits)?;
-    plan.enforced_host = executor.and_then(FileExecutor::profile);
+    unmerged.enforced_host = executor.and_then(FileExecutor::profile);
     // A receipt lets a Lens read one real base only.
     let executor = executor.filter(|_| bases.steps.len() == 1);
     let bases = &bases.walked[..];
-    let mut planner = Planner::new(objects, &files, executor, plan);
-    planner.install_renames(bases, &heads)?;
-    let lens_files = match (executor, bases, &heads[..]) {
-        (Some(_), [base], [a, b]) => planner.lens_files([base, a, b]),
-        _ => Default::default(),
-    };
     let sides = &heads;
-    // The walk owns the planner, so that a panic drops the calls ahead too.
-    let (mut planner, root) = ahead::beside(executor, file_policy, lens_files, move |ahead| {
-        planner.ahead = ahead;
-        let root = planner.root(bases, sides);
-        planner.ahead = None;
-        (planner, root)
-    });
-    let root = root?;
+    let mut misplaced = BTreeSet::new();
+    let (mut planner, root) = loop {
+        let mut planner = Planner::new(objects, &files, executor, unmerged.clone());
+        planner.install_renames(bases, sides)?;
+        let known = misplaced.iter().map(RepoPath::to_string);
+        planner.moved.extend(known.map(|path| (path, None)));
+        let lens_files = match (executor, bases, &sides[..]) {
+            (Some(_), [base], [a, b]) => planner.lens_files([base, a, b]),
+            _ => Default::default(),
+        };
+        // The walk owns the planner, so that a panic drops the calls ahead too.
+        let (planner, root) = ahead::beside(executor, file_policy, lens_files, move |ahead| {
+            planner.ahead = ahead;
+            let root = planner.root(bases, sides);
+            planner.ahead = None;
+            (planner, root)
+        });
+        let root = root?;
+        // Merged again, with a Conflict at each of these.
+        let found = planner.misplaced(&root, sides)?;
+        if found.is_empty() {
+            break (planner, root);
+        }
+        if found.is_subset(&misplaced) {
+            return Err(invalid("a file that both sides have would be lost"));
+        }
+        misplaced.extend(found);
+    };
+    if planner.moved.values().any(Option::is_some) {
+        return Err(invalid(
+            "a conflict of moved files is not on all of its paths",
+        ));
+    }
     planner.plan.step = Step::new(heads, root.clone()).map_err(invalid)?;
-    planner.retain_conflicts(&root, 0)?;
+    planner.retain_conflicts(&root, 0, false)?;
     planner.charge(planner.plan.step.identity_bytes().len())?;
     if planner.plan.installation_bundle()?.canonical_len()? > limits.max_output_bytes {
         return Err(GraphMergeError::Limit("serialized output bytes"));
@@ -731,23 +750,20 @@ fn is_undecided(entry: &TreeEntry) -> bool {
 }
 
 /// The one entry (or absence) that every side holds, or that every side which
-/// changed the only base holds. A retained Conflict is settled by the sides that
-/// resolved it alike, and by nothing else.
+/// changed the only base holds: one that still has a Conflict of the base chose
+/// nothing.
 fn settled<'a>(
     bases: &[Option<&'a TreeEntry>],
     sides: &[Option<&'a TreeEntry>],
 ) -> Option<Option<&'a TreeEntry>> {
-    let conflicted = |terms: &[Option<&TreeEntry>]| terms.iter().flatten().any(|e| is_conflict(e));
-    if conflicted(sides) {
-        return None;
-    }
     if sides.iter().all(|side| *side == sides[0]) {
         return Some(sides[0]);
     }
-    if conflicted(bases) || bases.len() > 1 {
-        return None;
-    }
-    let base = bases.first().copied().flatten();
+    let base = match bases {
+        [] => None,
+        [base] => *base,
+        _ => return None,
+    };
     let mut changed = sides.iter().copied().filter(|side| *side != base);
     let first = changed.next()?;
     changed.all(|side| side == first).then_some(first)
@@ -760,9 +776,9 @@ struct Planner<'a> {
     plan: GraphMergePlan,
     paths: usize,
     output_bytes: usize,
-    retained_trees: BTreeSet<TreeId>,
-    /// The paths that both sides changed around a move, with the Conflict that
-    /// joins them, if one can name the base.
+    retained_trees: BTreeSet<(TreeId, bool)>,
+    /// The paths still to walk that both sides changed around a move, with the
+    /// Conflict to place there: none when it could not name the bases.
     moved: BTreeMap<String, Option<ConflictId>>,
     ahead: Option<ahead::Ahead>,
     /// Whether the result is only a base: what nothing merges is `undecided`.
@@ -856,12 +872,13 @@ impl<'a> Planner<'a> {
                 );
             }
             let (mut b, s) = row.split_at(bases.len());
-            let mut moved = None;
+            let (mut moved, mut moved_inside) = (None, false);
             if !self.moved.is_empty() {
-                moved = self.moved.get(&joined(prefix, name.as_str()));
+                let path = joined(prefix, name.as_str());
+                moved = self.moved.remove(&path);
+                moved_inside = self.has_moved_in(&path);
             }
-            let id = moved.and_then(|id| id.clone().or(self.join.then(undecided)));
-            if let Some(id) = id {
+            if let Some(Some(id)) = moved {
                 let target = TreeEntryTarget::conflict(id);
                 entries.push(TreeEntry::new(name.clone(), target, false));
                 continue;
@@ -873,7 +890,7 @@ impl<'a> Planner<'a> {
                 real.extend(steps.map(|step| objects.entry_at(step, &path)));
                 b = &real;
             }
-            if let Some(entry) = settled(b, s) {
+            if let Some(entry) = settled(b, s).filter(|_| !moved_inside) {
                 entries.extend(entry.cloned());
                 continue;
             }
@@ -892,6 +909,13 @@ impl<'a> Planner<'a> {
             self.plan.trees.insert(id.clone(), tree);
         }
         Ok(Some(id))
+    }
+    /// Whether both sides changed, around a move, a path of the folder at `path`:
+    /// even a folder that a single side changed may have one.
+    fn has_moved_in(&self, path: &str) -> bool {
+        let folder = format!("{path}/");
+        let next = self.moved.range(folder.clone()..).next();
+        next.is_some_and(|(path, _)| path.starts_with(&folder))
     }
     /// The entry of a name that is not `settled`.
     fn entry(

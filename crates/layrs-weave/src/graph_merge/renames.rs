@@ -19,6 +19,16 @@ struct Snapshot {
     entries: Inventory,
 }
 
+impl Snapshot {
+    fn read(objects: &MergeObjects, step: &StepId, limits: GraphMergeLimits) -> MergeResult<Self> {
+        let mut entries = Inventory::new();
+        let root = objects.steps[step].root_tree_id();
+        inventory_tree(objects, root, "", 0, &mut entries, limits)?;
+        let step = step.clone();
+        Ok(Self { step, entries })
+    }
+}
+
 /// The values the sides moved, by exact value.
 struct Movements {
     base: Snapshot,
@@ -40,9 +50,11 @@ impl Planner<'_> {
             return Ok(());
         };
         if self.join || self.plan.merge_bases != bases {
-            let movements = Movements::read(self.objects, base, sides, self.plan.limits)?;
+            let (objects, limits) = (self.objects, self.plan.limits);
+            let movements = Movements::read(objects, base, sides, limits)?;
             for path in movements.iter().flat_map(Movements::diverging).flatten() {
-                self.moved.insert(path.to_string(), None);
+                let id = self.join.then(undecided);
+                self.moved.insert(path.to_string(), id);
             }
             return Ok(());
         }
@@ -58,6 +70,101 @@ impl Planner<'_> {
             self.plan.conflicts.insert(id, conflict);
         }
         Ok(())
+    }
+
+    /// The places of the values that two sides hold and that the result `root` lost,
+    /// or has twice though a base had them: the join of several bases does not tell
+    /// which side moved them.
+    pub(super) fn misplaced(
+        &self,
+        root: &TreeId,
+        sides: &[StepId],
+    ) -> MergeResult<BTreeSet<RepoPath>> {
+        let mut paths = BTreeSet::new();
+        if self.plan.merge_bases.len() > 1 {
+            for (at, one) in sides.iter().enumerate() {
+                for other in &sides[..at] {
+                    self.misplaced_by(root, one, other, &mut paths)?;
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// A loss that the sides made is left, as with one base: a base had every copy and
+    /// each side removed those of the other, or each wrote something else over them.
+    fn misplaced_by(
+        &self,
+        root: &TreeId,
+        one: &StepId,
+        other: &StepId,
+        paths: &mut BTreeSet<RepoPath>,
+    ) -> MergeResult<()> {
+        let (objects, limits) = (self.objects, self.plan.limits);
+        let [a, b] = [one, other].map(|side| objects.steps[side].root_tree_id());
+        let apart = &values_only_in(objects, a, b, true, limits)?
+            & &values_only_in(objects, b, a, true, limits)?;
+        if apart.is_empty() {
+            return Ok(());
+        }
+        let read = |step| Ok(occurrences(&Snapshot::read(objects, step, limits)?.entries));
+        let bases = self.plan.merge_bases.iter().map(read);
+        let bases = bases.collect::<MergeResult<Vec<_>>>()?;
+        let (in_one, in_other) = (read(one)?, read(other)?);
+        let placed = |path: &RepoPath| self.placed(root, path);
+        let wrote = |side, path: &RepoPath| {
+            let entry = objects.entry_at(side, path.as_str());
+            entry.and_then(identity).is_some()
+        };
+        // One that this merge made has what both sides hold there.
+        let is_open = |entry: &TreeEntry| {
+            let conflict = entry.target().conflict_id();
+            conflict.is_some_and(|id| self.plan.conflicts.contains_key(id))
+        };
+        for value in &apart {
+            let (a, b) = (&in_one[value], &in_other[value]);
+            // All sorted.
+            let had: Vec<_> = bases.iter().filter_map(|base| base.get(value)).collect();
+            let had_all = |held: &&Vec<_>| {
+                a.iter()
+                    .chain(b)
+                    .all(|path| held.binary_search(path).is_ok())
+            };
+            let has = |places: &[RepoPath]| {
+                let mut placed = places.iter().filter_map(placed);
+                placed.any(|entry| identity(entry).as_ref() == Some(value))
+            };
+            let is_misplaced = match (has(a), has(b)) {
+                (false, false) => {
+                    let is_edited = a.iter().all(|path| wrote(other, path))
+                        && b.iter().all(|path| wrote(one, path));
+                    let is_removed = is_edited || had.iter().any(had_all);
+                    !is_removed && !a.iter().chain(b).filter_map(placed).any(is_open)
+                }
+                (true, true) => {
+                    !had.is_empty() && !a.iter().any(|path| b.binary_search(path).is_ok())
+                }
+                _ => false,
+            };
+            if is_misplaced {
+                paths.extend(a.iter().chain(b).cloned());
+            }
+        }
+        Ok(())
+    }
+
+    /// What the result `root` has at `path`, or the Conflict that it has above.
+    fn placed(&self, root: &TreeId, path: &RepoPath) -> Option<&TreeEntry> {
+        let tree = |id| self.plan.trees.get(id).or(self.objects.trees.get(id));
+        let (mut folder, mut found) = (tree(root), None);
+        for name in path.as_str().split('/') {
+            found = folder?.entry_named(name);
+            folder = found?.target().tree_id().and_then(tree);
+            if found.is_some_and(is_conflict) {
+                break;
+            }
+        }
+        found
     }
 }
 
@@ -101,8 +208,8 @@ fn moves_a_value(
 ) -> MergeResult<bool> {
     for side in sides {
         let [base, side] = [base, side].map(|id| objects.steps[id].root_tree_id());
-        let removed = values_only_in(objects, base, side, limits)?;
-        let added = values_only_in(objects, side, base, limits)?;
+        let removed = values_only_in(objects, base, side, false, limits)?;
+        let added = values_only_in(objects, side, base, false, limits)?;
         if !removed.is_disjoint(&added) {
             return Ok(true);
         }
@@ -121,15 +228,7 @@ impl Movements {
         if !moves_a_value(objects, base, sides, limits)? {
             return Ok(None);
         }
-        let snapshot = |step: &StepId| -> MergeResult<Snapshot> {
-            let mut entries = Inventory::new();
-            let root = objects.steps[step].root_tree_id();
-            inventory_tree(objects, root, "", 0, &mut entries, limits)?;
-            Ok(Snapshot {
-                step: step.clone(),
-                entries,
-            })
-        };
+        let snapshot = |step| Snapshot::read(objects, step, limits);
         let mut sides = sides
             .iter()
             .map(snapshot)
@@ -182,19 +281,18 @@ impl Movements {
         }
     }
 
-    /// Parent existence/type is part of the exact tree state too. Include only
-    /// changed structural ancestors, not every changed Tree hash (which would
-    /// couple unrelated edits in an otherwise existing directory).
+    /// Joins each path to the parents that are not a folder everywhere: the file
+    /// there and those of the folder exclude each other.
     fn join_changed_parents(&mut self) -> MergeResult<()> {
         let leaves: Vec<_> = self.links.keys().cloned().collect();
         for leaf in leaves {
             for (at, _) in leaf.as_str().match_indices('/') {
                 let parent = RepoPath::parse(&leaf.as_str()[..at]).map_err(invalid)?;
-                let is_folder = |snapshot: &Snapshot| {
+                let is_other = |snapshot: &Snapshot| {
                     let entry = snapshot.entries.get(&parent);
-                    entry.is_some_and(|entry| entry.target().tree_id().is_some())
+                    entry.is_some_and(|entry| entry.target().tree_id().is_none())
                 };
-                if !is_folder(&self.base) || !self.sides.iter().all(is_folder) {
+                if self.sides.iter().chain([&self.base]).any(is_other) {
                     self.join(&leaf, &parent);
                 }
             }
@@ -214,7 +312,17 @@ impl Movements {
     fn conflicts(&self, limits: GraphMergeLimits) -> MergeResult<Vec<PlannedConflict>> {
         let mut output_bytes = 0usize;
         let mut conflicts = vec![];
-        for paths in self.diverging() {
+        // A path in Conflict cannot be a term of another one: those are merged
+        // one by one.
+        let in_conflict = |paths: &BTreeSet<&RepoPath>| {
+            let mut snapshots = self.sides.iter().chain([&self.base]);
+            snapshots.any(|snapshot| {
+                let mut held = paths.iter().filter_map(|path| snapshot.entries.get(*path));
+                held.any(is_conflict)
+            })
+        };
+        let groups = self.diverging().into_iter();
+        for paths in groups.filter(|paths| !in_conflict(paths)) {
             if paths.len() > MAX_PLACEMENTS {
                 return Err(GraphMergeError::Limit(
                     "4096 paths in one conflict of moved files",
@@ -264,12 +372,14 @@ fn diverge(paths: &BTreeSet<&RepoPath>, base: &Snapshot, sides: &[Snapshot]) -> 
     matches!(changed[..], [one, other, ..] if !same(one, other))
 }
 
-/// Values of the leaves of `tree` whose paths `other` does not hold. A pair of
-/// Trees is compared once, wherever its paths are, and an equal one never.
+/// Values of the leaves of `tree` at the paths that `other` does not have, and, if
+/// `or_edited`, at those where it has something else. A pair of Trees is compared
+/// once, wherever its paths are, and an equal one never.
 fn values_only_in(
     objects: &MergeObjects,
     tree: &TreeId,
     other: &TreeId,
+    or_edited: bool,
     limits: GraphMergeLimits,
 ) -> MergeResult<BTreeSet<Identity>> {
     let load = |id: &TreeId| {
@@ -303,7 +413,7 @@ fn values_only_in(
                 if let Some(tree) = entry.target().tree_id() {
                     let other = same_path.and_then(|entry| entry.target().tree_id());
                     level.insert((tree, other));
-                } else if same_path.is_none() {
+                } else if same_path.is_none() || or_edited && same_path != Some(entry) {
                     values.extend(identity(entry));
                 }
             }

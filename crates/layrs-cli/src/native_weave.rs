@@ -251,17 +251,18 @@ impl Merge<'_> {
             }
             Some(moved) => moved.map(|materialized| NativeMerge::FastForward { materialized }),
         };
-        let (how, materialized, mut data) = match merge.map_err(error)? {
-            NativeMerge::NothingNew => return self.nothing_new(room, true),
-            NativeMerge::Conflicts(plan, recorded) => {
+        let (how, materialized, mut data) = match merge {
+            Err(failed) => return self.refused(&room, failed),
+            Ok(NativeMerge::NothingNew) => return self.nothing_new(room, true),
+            Ok(NativeMerge::Conflicts(plan, recorded)) => {
                 return self.conflicts(room, &plan, recorded, false);
             }
-            NativeMerge::FastForward { materialized } => (
+            Ok(NativeMerge::FastForward { materialized }) => (
                 format!("fast-forward to {step}"),
                 materialized,
                 json!({ "fastForward": true }),
             ),
-            NativeMerge::Accepted(accepted) => (
+            Ok(NativeMerge::Accepted(accepted)) => (
                 format!("Step {}", accepted.step_id),
                 accepted.materialized,
                 json!({ "weave": accepted }),
@@ -326,13 +327,14 @@ impl Merge<'_> {
         }
         let inherited = self.inherited(room.as_ref())?;
         let plan = workspace.plan_merge_steps(&self.source.steps, &self.target);
-        let result = match plan.map_err(error)? {
-            NativeMergePlan::NothingNew => return self.nothing_new(room, false),
-            NativeMergePlan::FastForward(_) => self.source.steps[0].clone(),
-            NativeMergePlan::Merge(plan) if plan.plan().conflicts().is_empty() => {
+        let result = match plan {
+            Err(failed) => return self.refused(&room, failed),
+            Ok(NativeMergePlan::NothingNew) => return self.nothing_new(room, false),
+            Ok(NativeMergePlan::FastForward(_)) => self.source.steps[0].clone(),
+            Ok(NativeMergePlan::Merge(plan)) if plan.plan().conflicts().is_empty() => {
                 plan.plan().step().id().clone()
             }
-            NativeMergePlan::Merge(plan) => return self.conflicts(room, &plan, None, true),
+            Ok(NativeMergePlan::Merge(plan)) => return self.conflicts(room, &plan, None, true),
         };
         // The folder is not captured: say so when it has working changes.
         let dirty = workspace.is_dirty().map_err(error)?;
@@ -452,6 +454,27 @@ impl Merge<'_> {
         Ok(self.rendered(room, human, data))
     }
 
+    /// A merge that failed: the conflicts of one side may be all that stops it.
+    fn refused(
+        &self,
+        room: &Option<RoomRecord>,
+        failed: NativeClientError,
+    ) -> Result<Rendered, CliError> {
+        if let Some(refused) = self.unresolved(room)? {
+            return Ok(refused);
+        }
+        let mut failed = error(failed);
+        if self.brings_conflicts()? {
+            failed.message += &format!(" ({} has conflicts to resolve)", self.source.name);
+        }
+        Err(failed)
+    }
+
+    fn brings_conflicts(&self) -> Result<bool, CliError> {
+        let brought = self.folder.workspace.conflicts_at(&self.source.steps);
+        Ok(!brought.map_err(error)?.is_empty())
+    }
+
     /// The answer to any merge into a Layer that has conflicts to resolve first.
     fn unresolved(&self, room: &Option<RoomRecord>) -> Result<Option<Rendered>, CliError> {
         let (folder, target) = (self.folder, &self.target);
@@ -494,10 +517,10 @@ impl Merge<'_> {
             let places = places.into_iter().flatten();
             paths.extend(places.filter_map(|place| place["path"].as_str().map(str::to_owned)));
         }
+        paths.sort_unstable();
         let (source, target) = (&self.source, self.target_label());
         let mut what = format!("{} conflict(s) in {}", conflicts.len(), first_paths(&paths));
-        let brought = self.folder.workspace.conflicts_at(&source.steps);
-        if !brought.map_err(error)?.is_empty() {
+        if self.brings_conflicts()? {
             what += &format!(
                 " (some come from {}, which has conflicts to resolve)",
                 source.name

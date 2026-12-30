@@ -261,7 +261,7 @@ fn two_distinct_sources_competing_for_one_destination_form_one_component() {
 }
 
 #[test]
-fn nested_move_preserves_created_and_removed_ancestor_values() {
+fn a_folder_that_a_move_puts_in_place_of_a_file_is_in_the_conflict() {
     let mut objects = MergeObjects::default();
     let entry = file(&mut objects, "a", b"same");
     let dir = Tree::new(vec![entry]).unwrap();
@@ -273,7 +273,12 @@ fn nested_move_preserves_created_and_removed_ancestor_values() {
             false,
         )
     };
-    let base = step(&mut objects, vec![parent_entry("old")], &[]);
+    let replaced = file(&mut objects, "new", b"a file here");
+    let base = step(
+        &mut objects,
+        vec![parent_entry("old"), replaced.clone()],
+        &[],
+    );
     let left = step(
         &mut objects,
         vec![parent_entry("new")],
@@ -285,11 +290,14 @@ fn nested_move_preserves_created_and_removed_ancestor_values() {
     objects.trees.insert(id.clone(), changed_dir);
     let right = step(
         &mut objects,
-        vec![TreeEntry::new(
-            RepoPathComponent::parse("old").unwrap(),
-            TreeEntryTarget::tree(id),
-            false,
-        )],
+        vec![
+            TreeEntry::new(
+                RepoPathComponent::parse("old").unwrap(),
+                TreeEntryTarget::tree(id),
+                false,
+            ),
+            replaced,
+        ],
         std::slice::from_ref(&base),
     );
     let conflicts = rename_conflicts(
@@ -306,7 +314,7 @@ fn nested_move_preserves_created_and_removed_ancestor_values() {
         .iter()
         .map(|v| v["path"].as_str().unwrap())
         .collect();
-    assert_eq!(paths, BTreeSet::from(["old", "old/a", "new", "new/a"]));
+    assert_eq!(paths, BTreeSet::from(["old/a", "new", "new/a"]));
 }
 
 #[test]

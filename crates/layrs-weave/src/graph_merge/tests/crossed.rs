@@ -34,7 +34,7 @@ impl History {
         self.step(&files, &[from])
     }
 
-    /// Merges with only what `MergeBases` says that a merge reads.
+    /// Merges with only what `MergeBases` and `RenameMerge` say that a merge reads.
     fn merge(&mut self, one: &StepId, other: &StepId) -> StepId {
         let mut heads = vec![one.clone(), other.clone()];
         heads.sort();
@@ -44,7 +44,11 @@ impl History {
         let bases = MergeBases::of(bases, parents).unwrap();
         let mut read = self.0.clone();
         read.trees.clear();
-        for step in heads.iter().chain(bases.to_read()) {
+        let moved = RenameMerge::of(self.0.conflicts.values());
+        let moved = moved
+            .iter()
+            .flat_map(|of| of.bases().iter().chain(of.sides()));
+        for step in heads.iter().chain(bases.to_read()).chain(moved) {
             self.trees_under(self.0.steps[step].root_tree_id(), &mut read.trees);
         }
         let merged = plan(&read, &heads[..1], &heads[1..]);
@@ -64,6 +68,11 @@ impl History {
         for entry in tree.entries() {
             if let Some(id) = entry.target().tree_id() {
                 self.trees_under(id, found);
+            }
+            if let Some(id) = entry.target().conflict_id() {
+                for id in self.0.conflicts[id].references().unwrap().trees {
+                    self.trees_under(&id, found);
+                }
             }
         }
     }
@@ -109,6 +118,144 @@ fn sides_that_resolved_a_conflict_alike_do_not_conflict_again() {
     let there = history.step(&files, &[&conflicted]);
     let merged = history.merge(&here, &there);
     assert_eq!(history.files(&merged), files);
+}
+
+#[test]
+fn sides_that_resolved_a_conflict_of_moved_files_apart_are_still_merged() {
+    let mut history = History::default();
+    let text = |path: &str, text: &str| Files::from([(path.to_owned(), text.to_owned())]);
+    let start = history.start(&[("old", "text")]);
+    let one = history.step(&text("one", "text"), &[&start]);
+    let other = history.step(&text("other", "text"), &[&start]);
+    let conflicted = history.merge(&one, &other);
+    let here = history.step(&text("one", "text"), &[&conflicted]);
+    let there = history.step(&text("other", "text"), &[&conflicted]);
+    let merged = history.merge(&here, &there);
+    let mut expected = text("one", CONFLICT);
+    expected.extend(text("other", CONFLICT));
+    assert_eq!(history.files(&merged), expected);
+}
+
+/// A folder that one side alone changed holds its part of the Conflict too.
+#[test]
+fn a_file_moved_to_another_folder_and_changed_is_resolved_by_either_side() {
+    for from in ["a/same", "b/same"] {
+        let mut history = History::default();
+        let start = [
+            ("a/one", "1"),
+            ("a/same", "text"),
+            ("b/same", "text"),
+            ("b/two", "2"),
+        ];
+        let start = history.start(&start);
+        let moved = history.write(&start, from, None);
+        let moved = history.write(&moved, "b/new", Some("text"));
+        let changed = history.write(&start, "a/same", Some("changed"));
+        let merged = history.merge(&moved, &changed);
+        let conflict = history.0.conflicts.values().next().unwrap();
+        for term in conflict.document()["sides"].as_array().unwrap() {
+            let [side, chosen] = [&term["provenance"]["stepId"], &term["termId"]];
+            let side = StepId::parse(side.as_str().unwrap()).unwrap();
+            let chosen = ObjectId::parse(chosen.as_str().unwrap()).unwrap();
+            let chosen = BTreeMap::from([(conflict.id(), chosen)]);
+            let resolved = resolve_terms(&history.0, &merged, &chosen, Default::default());
+            let kept = history.0.steps[&side].root_tree_id();
+            assert_eq!(resolved.unwrap().step.root_tree_id(), kept);
+        }
+    }
+}
+
+/// Half of it in another Conflict could neither be resolved nor published.
+#[test]
+fn an_open_conflict_of_moved_files_is_merged_whole_or_refused() {
+    let mut history = History::default();
+    let start = [("old/file", "1"), ("old/stays", "0"), ("other", "0")];
+    let start = history.start(&start);
+    let moved = history.write(&start, "old/file", None);
+    let moved = history.write(&moved, "new/file", Some("1"));
+    let changed = history.write(&start, "old/file", Some("2"));
+    let open = history.merge(&moved, &changed);
+    let file = |path: &str| (path.to_owned(), "0".to_owned());
+    for (files, is_whole) in [
+        (vec!["old/file", "old/stays", "other", "beside"], true),
+        (vec!["old/file", "old/stays", "other", "new"], false),
+        (vec!["old/file", "old/stays", "new"], false),
+        (vec!["old", "other"], false),
+    ] {
+        let mut files: Files = files.into_iter().map(file).collect();
+        files
+            .entry("old/file".into())
+            .and_modify(|text| *text = "1".into());
+        let other = history.step(&files, &[&start]);
+        let limits = GraphMergeLimits::default();
+        let merged = merge(&history.0, &[other], &[open.clone()], policy(), limits);
+        match merged {
+            Ok(_) => assert!(is_whole, "{files:?}"),
+            Err(GraphMergeError::Unsupported(_)) => assert!(!is_whole, "{files:?}"),
+            Err(failed) => panic!("{failed}"),
+        }
+    }
+}
+
+/// The merges that resolved it have it in their base, as half of a folder.
+#[test]
+fn a_version_with_a_part_of_a_conflict_of_moved_files_is_not_kept() {
+    let mut history = History::default();
+    let file = |path: &str, text: &str| Files::from([(path.to_owned(), text.to_owned())]);
+    let start = history.step(&file("in/old", "1"), &[]);
+    let moved = history.step(&file("in/new/file", "1"), &[&start]);
+    let changed = history.step(&file("in/old", "2"), &[&start]);
+    let open = history.merge(&moved, &changed);
+    let one = history.step(&file("in/new", "3"), &[&open]);
+    let other = history.step(&file("in/new/file", "4"), &[&open]);
+    let merged = history.merge(&one, &other);
+    // A version that has that Conflict has only a mention of the half.
+    let beside = history.step(&file("in", "5"), &[&start]);
+    let around = history.merge(&merged, &beside);
+    for (step, path, base_is_kept) in [(merged, "in/new", false), (around, "in", true)] {
+        let conflict = history.0.entry_at(&step, path).unwrap().target();
+        let conflict = &history.0.conflicts[conflict.conflict_id().unwrap()];
+        for (role, is_kept) in [("bases", base_is_kept), ("sides", true)] {
+            for term in conflict.document()[role].as_array().unwrap() {
+                let chosen = ObjectId::parse(term["termId"].as_str().unwrap()).unwrap();
+                let chosen = BTreeMap::from([(conflict.id(), chosen)]);
+                match resolve_terms(&history.0, &step, &chosen, Default::default()) {
+                    Err(GraphMergeError::Unsupported(_)) => assert!(!is_kept),
+                    resolved => assert!(is_kept && resolved.is_ok()),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_moved_folder_conflicts_only_on_the_files_that_the_other_side_changed() {
+    let mut history = History::default();
+    let files = |files: &[(&str, &str)]| -> Files {
+        let files = files.iter();
+        files
+            .map(|(path, text)| (path.to_string(), text.to_string()))
+            .collect()
+    };
+    let start = history.start(&[("old/a", "a"), ("old/b", "b")]);
+    let moved = history.step(&files(&[("new/a", "a"), ("new/b", "b")]), &[&start]);
+    let changed = [("old/a", "changed"), ("old/b", "b"), ("old/c", "added")];
+    let changed = history.step(&files(&changed), &[&start]);
+    let merged = history.merge(&moved, &changed);
+    let expected = [
+        ("new/a", CONFLICT),
+        ("new/b", "b"),
+        ("old/a", CONFLICT),
+        ("old/c", "added"),
+    ];
+    assert_eq!(history.files(&merged), files(&expected));
+
+    // A side with no part in the conflict takes it as it is.
+    let other = history.write(&start, "beside", Some("0"));
+    let both = history.merge(&merged, &other);
+    let mut expected = files(&expected);
+    expected.insert("beside".into(), "0".into());
+    assert_eq!(history.files(&both), expected);
 }
 
 /// No checkout can hold an empty folder.
@@ -241,20 +388,36 @@ fn only_what_both_sides_changed_since_they_crossed_conflicts() {
 #[test]
 fn what_the_bases_do_not_agree_on_is_left_to_the_sides() {
     let mut history = History::default();
-    let start = history.start(&[("a", "0"), ("from", "text"), ("d/x", "0"), ("d/y", "0")]);
+    let mut start = vec![
+        ("a", "0"),
+        ("from/moved", "text"),
+        ("d/x", "0"),
+        ("d/y", "0"),
+    ];
+    let folders = [("from/stays", "0"), ("one/stays", "0"), ("two/stays", "0")];
+    start.extend(folders);
+    let start = history.start(&start);
     let mut one = history.write(&start, "a", Some("1"));
     let mut other = history.write(&start, "a", Some("2"));
     // Each moves the same file elsewhere.
-    for (side, to) in [(&mut one, "to one"), (&mut other, "to other")] {
-        *side = history.write(side, "from", None);
+    for (side, to) in [(&mut one, "one/moved"), (&mut other, "two/moved")] {
+        *side = history.write(side, "from/moved", None);
         *side = history.write(side, to, Some("text"));
     }
     // One deletes the folder in which the other works.
     one = history.write(&one, "d/x", None);
     one = history.write(&one, "d/y", None);
     other = history.write(&other, "d/x", Some("2"));
-    let kept = [("a", "3"), ("to one", "text"), ("d/x", "2"), ("d/y", "0")];
-    let kept = Files::from(kept.map(|(path, text)| (path.to_owned(), text.to_owned())));
+    let kept = [
+        ("a", "3"),
+        ("one/moved", "text"),
+        ("d/x", "2"),
+        ("d/y", "0"),
+    ];
+    let kept = kept.into_iter().chain(folders);
+    let kept: Files = kept
+        .map(|(path, text)| (path.to_owned(), text.to_owned()))
+        .collect();
     let resolve = |history: &mut History, name: &str, change: &[(&str, Option<&str>)]| {
         let mut files = kept.clone();
         files.insert(name.into(), name.into());
@@ -273,13 +436,13 @@ fn what_the_bases_do_not_agree_on_is_left_to_the_sides() {
 
     let change = [
         ("a", Some("4")),
-        ("to one", None),
-        ("to other", Some("text")),
+        ("one/moved", None),
+        ("two/moved", Some("text")),
     ];
     let right = resolve(&mut history, "right", &change);
     let merged = history.merge(&left, &right);
     // The file that each kept under its own name is in neither lost.
-    for path in ["a", "to one", "to other"] {
+    for path in ["a", "one/moved", "two/moved"] {
         expected.insert(path.into(), CONFLICT.into());
     }
     assert_eq!(history.files(&merged), expected);
@@ -288,6 +451,89 @@ fn what_the_bases_do_not_agree_on_is_left_to_the_sides() {
     let merged = history.merge(&left, &right);
     assert_eq!(history.files(&merged)["d/y"], CONFLICT);
     assert_eq!(history.files(&merged)["d/x"], "2");
+}
+
+/// Two sides that keep the same file, each at a place of its own, never merge
+/// into none, nor into both.
+#[test]
+fn a_file_that_each_side_keeps_elsewhere_is_in_a_conflict() {
+    let mut history = History::default();
+    let places = ["one/file", "two/file"];
+    // Each side merges both parents, and keeps the file at its place.
+    let sides = |history: &mut History, parents: &[StepId; 2]| {
+        let sides = places.map(|path| {
+            let files = Files::from([(path.into(), "1".into())]);
+            history.step(&files, &[&parents[0], &parents[1]])
+        });
+        let merged = history.merge(&sides[0], &sides[1]);
+        let expected = places.map(|path| (path.into(), CONFLICT.into()));
+        assert_eq!(history.files(&merged), Files::from(expected));
+        sides
+    };
+    // The bases do not agree on what is in the file that both sides move.
+    let start = history.start(&[("file", "0")]);
+    let bases = ["1", "2"].map(|text| history.write(&start, "file", Some(text)));
+    let moved = sides(&mut history, &bases);
+    // Each takes the other then, and keeps its own place.
+    sides(&mut history, &moved);
+    // Each base has written the file at one place.
+    let start = history.start(&[]);
+    let bases = places.map(|path| history.write(&start, path, Some("1")));
+    sides(&mut history, &bases);
+    let step = |history: &mut History, files: &[(&str, &str)], parents: &[&StepId]| {
+        let files = files.iter();
+        let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
+        history.step(&files.collect(), parents)
+    };
+    let in_conflict = |paths: &[&str]| -> Files {
+        let paths = paths.iter();
+        paths
+            .map(|path| (path.to_string(), CONFLICT.into()))
+            .collect()
+    };
+    for (bases, sides, lost) in [
+        // One has a folder at the place of the other, which wrote over its own.
+        (
+            [&[("one", "1")][..], &[("two", "1")]],
+            [
+                &[("one", "1"), ("two/file", "3")][..],
+                &[("one", "2"), ("two", "1")],
+            ],
+            &["one", "two"][..],
+        ),
+        // No base had all the copies.
+        (
+            [
+                &[("more", "1"), ("one", "1")],
+                &[("one", "1"), ("two", "1")],
+            ],
+            [&[("more", "1"), ("one", "1")], &[("two", "1")]],
+            &["more", "one", "two"],
+        ),
+    ] {
+        let bases = bases.map(|files| step(&mut history, files, &[&start]));
+        let sides = sides.map(|files| step(&mut history, files, &[&bases[0], &bases[1]]));
+        let merged = history.merge(&sides[0], &sides[1]);
+        assert_eq!(history.files(&merged), in_conflict(lost));
+    }
+    let bases = ["one", "two"].map(|path| history.write(&start, path, Some("1")));
+    let parents = [&bases[0], &bases[1]];
+    let one = step(&mut history, &[("one", "1")], &parents);
+    // A conflict that comes with a side does not have the file.
+    let open = ["2", "3"].map(|text| history.write(&bases[0], "one", Some(text)));
+    let open = history.merge(&open[0], &open[1]);
+    let open = history.merge(&open, &bases[1]);
+    let merged = history.merge(&one, &open);
+    assert_eq!(history.files(&merged), in_conflict(&["one", "two"]));
+    // Two of three heads keep it.
+    let two = step(&mut history, &[("two", "1")], &parents);
+    let all = [("beside", "4"), ("one", "1"), ("two", "1")];
+    let all = step(&mut history, &all, &parents);
+    let merged = plan(&history.0, &[one, two], &[all]);
+    install(&mut history.0, &merged);
+    let mut expected = in_conflict(&["one", "two"]);
+    expected.insert("beside".into(), "4".into());
+    assert_eq!(history.files(merged.step().id()), expected);
 }
 
 /// Every merge of these reads the ones before it, up to a bound: past it, the

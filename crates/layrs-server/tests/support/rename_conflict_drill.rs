@@ -68,7 +68,7 @@ pub fn run(remote: &NativeRemote, root: &Path, server: &Endpoint, lose_response:
         .unwrap()
         .document()
         .clone();
-    assert_eq!(doc["placements"].as_array().unwrap().len(), 4);
+    assert_eq!(doc["placements"].as_array().unwrap().len(), 2);
     assert!(!a.accept_merge(&preview).unwrap().materialized);
     let provision = remote.provision(&a, "rename-sync", "rename", None).unwrap();
     lose_response.store(true, Ordering::SeqCst);

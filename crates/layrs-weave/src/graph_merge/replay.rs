@@ -59,7 +59,7 @@ pub fn plan_replay(
     }
     let root = planner.root(&bases, &sides)?;
     planner.plan.step = Step::new(vec![target.clone()], root.clone()).map_err(invalid)?;
-    planner.retain_conflicts(&root, 0)?;
+    planner.retain_conflicts(&root, 0, false)?;
     let bundle = planner.plan.installation_bundle()?;
     if bundle.canonical_len()? > limits.max_output_bytes {
         return Err(GraphMergeError::Limit("replay output bytes"));

@@ -162,7 +162,8 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
 fn listed(conflict: &Value) -> String {
     let document = &conflict["document"];
     let paths = document["placements"].as_array().into_iter().flatten();
-    let paths: Vec<_> = paths.filter_map(|place| place["path"].as_str()).collect();
+    let mut paths: Vec<_> = paths.filter_map(|place| place["path"].as_str()).collect();
+    paths.sort_unstable();
     let mut output = format!(
         "{}  {}",
         paths.join(", "),

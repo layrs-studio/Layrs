@@ -195,12 +195,22 @@ fn a_room_resolves_the_conflict_that_the_project_stands_on() {
 /// whether or not a folder is on the Layer.
 #[test]
 fn a_merge_that_waits_for_its_conflict_is_not_made() {
-    for layer in ["main", "side"] {
+    for (layer, changed, is_moved) in [
+        ("main", "zoe.txt", false),
+        ("side", "zoe.txt", false),
+        ("main", "a.txt", true),
+    ] {
         let family = Family::new();
         let tom = family.room(&family.project, "tom");
         let zoe = family.room(&family.project, "zoe");
-        step(&zoe, "zoe.txt", "zoe\n");
-        step(&family.project, "a.txt", "main\n");
+        step(&zoe, changed, "zoe\n");
+        if is_moved {
+            let [from, to] = ["a.txt", "moved.txt"].map(|file| family.project.join(file));
+            fs::rename(from, to).unwrap();
+            run(&family.project, &["step"], true);
+        } else {
+            step(&family.project, "a.txt", "main\n");
+        }
         step(&tom, "a.txt", "tom\n");
         run(&family.project, &["layer", "create", "side"], true);
         run(&family.project, &["layer", "use", layer], true);
@@ -219,6 +229,11 @@ fn a_merge_that_waits_for_its_conflict_is_not_made() {
         let refused = run(&tom, &["room", "drop"], false);
         let message = refused["message"].as_str().unwrap();
         assert!(message.contains("not merged yet"), "{message}");
+        if is_moved {
+            let refused = run(&zoe, &["merge", "main"], false);
+            let message = refused["message"].as_str().unwrap();
+            assert!(message.contains("Layer main has conflicts"), "{message}");
+        }
     }
 }
 

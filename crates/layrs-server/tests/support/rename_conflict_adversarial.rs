@@ -73,26 +73,24 @@ pub fn run(
         if case == 1 {
             paths[0] = "wrong".into();
         }
-        let tree = Tree::new(
-            paths
-                .into_iter()
-                .map(|p| {
-                    TreeEntry::new(
-                        RepoPathComponent::parse(p).unwrap(),
-                        TreeEntryTarget::conflict(conflict.clone()),
-                        false,
-                    )
-                })
-                .collect(),
-        )
-        .unwrap();
-        server.upload(
-            &seed.space_id,
-            &seed.client_id,
-            ObjectKind::Tree,
-            tree.id().as_str(),
-            serde_jcs::to_vec(&tree).unwrap(),
-        );
+        let upload = |entries| {
+            let tree = Tree::new(entries).unwrap();
+            let (space, client) = (&seed.space_id, &seed.client_id);
+            let (id, bytes) = (tree.id().as_str(), serde_jcs::to_vec(&tree).unwrap());
+            server.upload(space, client, ObjectKind::Tree, id, bytes);
+            tree.id().clone()
+        };
+        let entry = |name: &str, target| {
+            TreeEntry::new(RepoPathComponent::parse(name).unwrap(), target, false)
+        };
+        let anchor = |name: &str| entry(name, TreeEntryTarget::conflict(conflict.clone()));
+        let anchors = paths.iter().map(|path| match path.split_once('/') {
+            Some((folder, name)) => {
+                entry(folder, TreeEntryTarget::tree(upload(vec![anchor(name)])))
+            }
+            None => anchor(path),
+        });
+        let tree = upload(anchors.collect());
         let parent = if case == 3 {
             StepId::parse(
                 document["bases"][0]["provenance"]["stepId"]
@@ -105,7 +103,7 @@ pub fn run(
         };
         let mut request = seed.clone();
         request.idempotency_key = IdempotencyKey::parse(uuid::Uuid::new_v4().to_string()).unwrap();
-        request.steps = vec![Step::new(vec![parent], tree.id().clone()).unwrap()];
+        request.steps = vec![Step::new(vec![parent], tree).unwrap()];
         request.products.clear();
         request.view_mutation = None;
         request.known_event_cursor = None;

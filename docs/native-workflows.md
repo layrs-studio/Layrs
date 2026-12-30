@@ -407,6 +407,8 @@ Un conflit de renommage peut concerner plusieurs chemins. `resolve-term` choisit
 alors une variante complète pour tous ces chemins ; Desktop présente leur liste
 et le même aperçu. La comparaison d'un fichier seul et `resolve-file` refusent ce
 cas, car ils ne décriraient pas la création/suppression des autres chemins.
+Un tel conflit qu'une version plus ancienne de Layrs a enregistré peut ne plus se
+lire : `layrs undo`, puis refaites la fusion.
 
 ## Historique distant et transformations publiées
 
