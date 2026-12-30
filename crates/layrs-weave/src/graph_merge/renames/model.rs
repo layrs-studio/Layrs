@@ -2,15 +2,15 @@ use super::*;
 
 /// The merge of two Steps that renames made conflict.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenameMerge {
+pub struct RenameMerge<'a> {
     bases: Vec<StepId>,
     sides: Vec<StepId>,
-    conflicts: Vec<PlannedConflict>,
+    conflicts: Vec<&'a PlannedConflict>,
 }
 
-impl RenameMerge {
+impl<'a> RenameMerge<'a> {
     /// The merges that the Conflicts of renames among `conflicts` name.
-    pub fn of<'a>(conflicts: impl IntoIterator<Item = &'a PlannedConflict>) -> Vec<Self> {
+    pub fn of(conflicts: impl IntoIterator<Item = &'a PlannedConflict>) -> Vec<Self> {
         let mut merges = BTreeMap::<_, Vec<_>>::new();
         for conflict in conflicts.into_iter().filter(|c| c.is_multi_placement()) {
             let steps = ["bases", "sides"].map(|role| {
@@ -19,7 +19,7 @@ impl RenameMerge {
                 let steps: BTreeSet<_> = ids.map(|id| StepId::parse(id).unwrap()).collect();
                 Vec::from_iter(steps)
             });
-            merges.entry(steps).or_default().push(conflict.clone());
+            merges.entry(steps).or_default().push(conflict);
         }
         let mut found = Vec::with_capacity(merges.len());
         for ([bases, sides], conflicts) in merges {
@@ -53,7 +53,7 @@ impl RenameMerge {
         let base = read(&bases[0])?;
         let sides = self.sides.iter().map(read);
         let sides = sides.collect::<MergeResult<Vec<_>>>()?;
-        for conflict in &self.conflicts {
+        for &conflict in &self.conflicts {
             let placements = conflict.0["placements"].as_array().unwrap();
             if document(placements, &base, &sides)? != *conflict {
                 return Err(invalid(
