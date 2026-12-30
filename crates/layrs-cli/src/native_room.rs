@@ -913,7 +913,7 @@ fn drop_room(
     let span = layrs_store_local::perf::span("room.drop.capture");
     let (head, identity, outside) = capture_before_drop(cli, project, &mut room, full)?;
     drop(span);
-    let settled = head == room.base_step_id || room.merged_step_id.as_deref() == Some(&head);
+    let settled = is_merged(project, &room, &head)?;
     if !settled && !force {
         return Err(CliError::usage(format!(
             "Room {} has work not merged yet (kept on Layer {}). Merge it with `layrs room merge {}`, or drop it anyway with --force (the work stays on that Layer).",
@@ -953,6 +953,30 @@ fn drop_room(
         human: format!("Room {} dropped; {kept}", room.name),
         data: json!({ "room": room, "dropped": true, "stepId": head, "unmergedKept": !settled, "purging": purging }),
     })
+}
+
+/// Whether nothing is left to merge of a Room that ends at `head`. A merge it
+/// recorded may have been undone since: a Layer must hold that Step.
+fn is_merged(project: &NativeWorkspace, room: &RoomRecord, head: &str) -> Result<bool, CliError> {
+    if head == room.base_step_id {
+        return Ok(true);
+    }
+    if room.merged_step_id.as_deref() != Some(head) {
+        return Ok(false);
+    }
+    let step = StepId::parse(head).map_err(error)?;
+    let view = project.state().map_err(error)?.view;
+    let layers = view.layer_heads().iter().map(|heads| heads.layer_id());
+    // Most Rooms merge into the Layer they came from.
+    let source = room.source_layer_id.as_deref();
+    let (first, others): (Vec<_>, Vec<_>) =
+        layers.partition(|layer| Some(layer.as_str()) == source);
+    for layer in first.into_iter().chain(others) {
+        if project.layer_contains_step(layer, &step).map_err(error)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Moves the Room's Layer in the project, which saw it only as the Room began,

@@ -107,8 +107,12 @@ fn physical_room_new_step_merge_drop_and_recreate() {
         true,
     );
     assert_eq!(again["room"]["layerName"], "room/agent-a-2");
-    // Dropped with work that nothing merged: its Layer leads there still.
+    // Dropped with work whose merge was undone: its Layer leads there still.
     fs::write(room.join("later.txt"), b"later\n").unwrap();
+    run(&project, &["room", "merge", "agent-a", "--capture"], true);
+    run(&project, &["undo"], true);
+    let refused = run(&project, &["room", "drop", "agent-a"], false);
+    assert!(refused["message"].as_str().unwrap().contains("not merged"));
     let dropped = run(&project, &["room", "drop", "agent-a", "--force"], true);
     assert_eq!(dropped["unmergedKept"], true);
     let woven = ["weave", "room/agent-a-2", "--target", "main"];
