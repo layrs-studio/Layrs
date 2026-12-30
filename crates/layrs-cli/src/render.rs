@@ -20,7 +20,7 @@ pub(crate) fn divergent(layers: &Value) -> Option<String> {
     let joins = layers.map(|layer| {
         let name = layer["name"].as_str().unwrap_or("");
         let label = quoted(layer["label"].as_str().unwrap_or(""));
-        format!("Layer {name} has several heads: `layrs weave {label} --target {label}` joins them")
+        format!("Layer {name} has several heads: `layrs weave {label} --into {label}` joins them")
     });
     let joins: Vec<_> = joins.collect();
     (!joins.is_empty()).then(|| joins.join("\n"))

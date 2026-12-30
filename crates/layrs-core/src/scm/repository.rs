@@ -551,6 +551,12 @@ impl RepositoryView {
     pub fn layer_heads(&self) -> &[LayerHeadSet] {
         &self.layer_heads
     }
+    /// The heads of `layer`; none if this View does not see it.
+    pub fn heads_of(&self, layer: &LayerId) -> &[StepId] {
+        let mut layers = self.layer_heads.iter();
+        let seen = layers.find(|heads| heads.layer_id() == layer);
+        seen.map_or(&[], LayerHeadSet::step_ids)
+    }
     pub fn marker_ids(&self) -> &[MarkerId] {
         &self.marker_ids
     }

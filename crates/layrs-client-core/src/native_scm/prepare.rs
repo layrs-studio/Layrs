@@ -1,4 +1,4 @@
-use super::worktree_operations::{capture_layer_heads, moved_view, Frontier, ON_A_CONFLICT};
+use super::worktree_operations::{capture_layer_heads, check_ready, moved_view, Frontier};
 use super::{NativeClientError, PreparedSnapshot, Result};
 use layrs_core::scm::{
     CaptureReason, ChunkId, FileId, FileManifest, Layer, LayerHeadSet, LayerId, Metadata,
@@ -264,6 +264,17 @@ impl NativeClient {
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
         worktree_id: &WorktreeId,
     ) -> Result<WorktreeViewState> {
+        let view = Self::view_of_worktree(store, worktree_id)?;
+        let state = view.worktree(worktree_id);
+        let state = state.ok_or(NativeClientError::Missing("Worktree View state"))?;
+        Ok(state.clone())
+    }
+
+    /// What `worktree_id` sees: the View of its active Operation.
+    pub(super) fn view_of_worktree(
+        store: &layrs_store_local::scm_v1::NativeStoreOpen,
+        worktree_id: &WorktreeId,
+    ) -> Result<RepositoryView> {
         let reader = NativeScmReader::new(store)?;
         let worktree = reader
             .get_worktree(worktree_id)?
@@ -279,9 +290,7 @@ impl NativeClient {
                 "the Room's Operation or View belongs to another Space",
             ));
         }
-        view.worktree(worktree_id)
-            .cloned()
-            .ok_or(NativeClientError::Missing("Worktree View state"))
+        Ok(view)
     }
 
     /// `capture_base` on an already open Store.
@@ -432,12 +441,7 @@ fn captured_layer(
     let state = view
         .worktree(worktree.id())
         .ok_or(NativeClientError::Missing("Worktree View state"))?;
-    if state.status() != WorktreeStatus::Ready {
-        return Err(NativeClientError::InvalidState(match state.status() {
-            WorktreeStatus::Conflicted => ON_A_CONFLICT,
-            _ => "capture requires a ready Worktree",
-        }));
-    }
+    check_ready(state)?;
     let layer = state
         .active_layer_id()
         .ok_or(NativeClientError::Missing("active Layer"))?;

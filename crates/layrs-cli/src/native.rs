@@ -1,6 +1,6 @@
 use crate::{
-    args::{Cli, CliCommand},
-    error::{CliError, error},
+    args::{Cli, CliCommand, usage},
+    error::{CliError, error, not_found},
     input::{absolute, optional},
     render::{Rendered, divergent},
 };
@@ -30,13 +30,16 @@ mod worktree;
 /// The session a Workspace was discovered in, with the state it read.
 type Opening = Option<(NativeStoreOpen, WorkspaceState)>;
 
-/// `None` if the command needs a project and the folder has none.
-pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
-    Some(match &cli.command {
-        CliCommand::Help => return None,
+pub fn run(cli: &Cli) -> Result<Rendered, CliError> {
+    match &cli.command {
+        CliCommand::Help => Ok(Rendered {
+            human: usage().to_string(),
+            data: json!({ "usage": usage() }),
+        }),
         CliCommand::Offline(command) => crate::native_offline::run(cli, command),
         CliCommand::Vfs(command) => crate::native_vfs::run(cli, command),
         CliCommand::Room(command) => crate::native_room::run(cli, command),
+        CliCommand::Weave(asked) => crate::native_weave::run(cli, asked),
         CliCommand::Partial { args } => partial_command(cli, args),
         CliCommand::Remote { args } => crate::native_remote::run(cli, args),
         CliCommand::GitScanCache {
@@ -59,35 +62,26 @@ pub fn try_run(cli: &Cli) -> Option<Result<Rendered, CliError>> {
             timeout_seconds,
         } => git::resume(checkpoint, digest, *timeout_seconds)
             .map(|plan| git::dry_run(&plan, "cached commits")),
-        command => return run_in_folder(cli, command),
-    })
+        command => run_in_folder(&cli.root()?, command),
+    }
 }
 
-fn run_in_folder(cli: &Cli, command: &CliCommand) -> Option<Result<Rendered, CliError>> {
-    let root = match cli.root() {
-        Ok(root) => root,
-        Err(e) => return Some(Err(e)),
-    };
+fn run_in_folder(root: &Path, command: &CliCommand) -> Result<Rendered, CliError> {
     if let CliCommand::Init { name, path } = command {
-        let root = path.as_deref().map_or(Ok(root), absolute);
-        return Some(root.and_then(|root| init(&root, name)));
+        let path = path.as_deref().map(absolute).transpose()?;
+        return init(path.as_deref().unwrap_or(root), name);
     }
-    if let Err(error) = crate::native_vfs::refuse_ordinary_workspace(&root) {
-        return Some(Err(error));
-    }
+    crate::native_vfs::refuse_ordinary_workspace(root)?;
     match command {
-        CliCommand::Doctor => return Some(doctor(&root)),
-        CliCommand::Worktree(command) => return Some(worktree::run(&root, command)),
+        CliCommand::Doctor => return doctor(root),
+        CliCommand::Worktree(command) => return worktree::run(root, command),
         // Maintenance must run before opening a Store fenced by an interrupted
         // compaction.
-        CliCommand::Compact { resume } => return Some(maintenance::compact(&root, *resume)),
+        CliCommand::Compact { resume } => return maintenance::compact(root, *resume),
         _ => {}
     }
-    match discover(&root, command) {
-        Ok((workspace, opening)) => Some(run_in_workspace(&workspace, opening, command)),
-        Err(NativeClientError::Missing("checkout .layrs directory")) => None,
-        Err(e) => Some(Err(error(e))),
-    }
+    let (workspace, opening) = discover(root, command).map_err(not_found)?;
+    run_in_workspace(&workspace, opening, command)
 }
 
 fn init(root: &Path, name: &str) -> Result<Rendered, CliError> {
@@ -269,11 +263,6 @@ fn execute(
             executable,
             preview,
         } => conflicts::resolve_file(workspace, layer, conflict, file, *executable, *preview)?,
-        CliCommand::Weave {
-            source,
-            target,
-            preview,
-        } => weave(workspace, source, target, *preview)?,
         CliCommand::ConflictVariant {
             layer,
             conflict,
@@ -453,6 +442,7 @@ fn execute(
         | CliCommand::Offline(_)
         | CliCommand::Vfs(_)
         | CliCommand::Room(_)
+        | CliCommand::Weave(_)
         | CliCommand::Partial { .. }
         | CliCommand::Remote { .. }
         | CliCommand::GitScanCache { .. }
@@ -463,28 +453,6 @@ fn execute(
         | CliCommand::Maintenance
         | CliCommand::Diff { .. } => unreachable!("answered before it reaches here"),
     })
-}
-
-fn weave(
-    workspace: &NativeWorkspace,
-    source: &str,
-    target: &str,
-    preview: bool,
-) -> Result<Value, CliError> {
-    if !preview {
-        let merge = workspace
-            .prepare_named_weave(source, target)
-            .map_err(error)?;
-        let accepted = workspace.accept_merge(&merge).map_err(error)?;
-        return Ok(json!({"weave":accepted,"layer":merge.target_label()}));
-    }
-    let merge = workspace
-        .preview_named_weave(source, target)
-        .map_err(error)?;
-    let plan = merge.plan();
-    Ok(
-        json!({"resultStep":plan.step(),"sourceHeads":plan.source_heads(),"targetHeads":plan.target_heads(),"conflicts":plan.conflicts().values().collect::<Vec<_>>()}),
-    )
 }
 
 fn rewrite(
@@ -711,16 +679,17 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
         | CliCommand::Restore { .. } => {
             let made = data["operationId"].as_str().or(data["stepId"].as_str());
             let done = format!("Done. {}", made.unwrap_or(""));
-            let back = if matches!(command, CliCommand::Undo) {
-                "redo"
-            } else {
-                "undo"
+            let Some(step) = data["capturedStepId"].as_str() else {
+                return done;
             };
-            match data["capturedStepId"].as_str() {
-                Some(step) => format!(
-                    "{done}\nThe edits of the folder were captured first, as Step {step}: `layrs {back}` brings them back"
-                ),
-                None => done,
+            if matches!(command, CliCommand::Undo) {
+                format!(
+                    "{done}\nOnly the edits of the folder were undone, captured first as Step {step}: `layrs redo` brings them back, and `layrs undo` again undoes the command before them"
+                )
+            } else {
+                format!(
+                    "{done}\nThe edits of the folder were captured first, as Step {step}: `layrs undo` brings them back"
+                )
             }
         }
         CliCommand::Layers => rows(data, "layers", &["name", "layerId"]),

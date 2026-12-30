@@ -41,24 +41,8 @@ pub fn plan_replay(
     sides.sort();
     sides.dedup();
     InputValidator::new(objects, &files, limits).steps(sides.iter().chain(&bases))?;
-    let placeholder = Step::new(
-        vec![target.clone()],
-        objects.steps[target].root_tree_id().clone(),
-    )
-    .map_err(invalid)?;
-    let plan = GraphMergePlan {
-        source_heads: vec![incoming],
-        target_heads: vec![target.clone()],
-        merge_bases: bases.clone(),
-        step: placeholder,
-        trees: BTreeMap::new(),
-        files: BTreeMap::new(),
-        conflicts: BTreeMap::new(),
-        executions: vec![],
-        file_policy,
-        limits,
-        enforced_host: None,
-    };
+    let heads = [vec![incoming], vec![target.clone()]];
+    let plan = GraphMergePlan::unmerged(heads, bases.clone(), file_policy, limits)?;
     let mut planner = Planner::new(objects, &files, Some(&InProcess), plan);
     planner.receipt = false;
     // A replay delta base need not be the sides' DAG merge base. Do not emit
@@ -73,9 +57,9 @@ pub fn plan_replay(
             "resolve coupled movements in a Weave before replay".into(),
         ));
     }
-    let root = planner.tree("", &objects.roots(&bases), &objects.roots(&sides), 0)?;
+    let root = planner.root(&bases, &sides)?;
     planner.plan.step = Step::new(vec![target.clone()], root.clone()).map_err(invalid)?;
-    planner.retain_conflicts(&root, 0)?;
+    planner.retain_conflicts(&root, 0, false)?;
     let bundle = planner.plan.installation_bundle()?;
     if bundle.canonical_len()? > limits.max_output_bytes {
         return Err(GraphMergeError::Limit("replay output bytes"));

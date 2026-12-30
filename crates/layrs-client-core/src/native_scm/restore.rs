@@ -202,6 +202,7 @@ impl NativeWorkspace {
 
     pub fn switch_layer(&self, name_or_id: &str) -> Result<StepId> {
         let _total = layrs_store_local::perf::span("switch.total");
+        self.check_stays_on_layer(name_or_id)?;
         let span = layrs_store_local::perf::span("switch.capture_before");
         let (source, (layer, step)) =
             self.capture_to_make(CaptureReason::BeforeLayerSwitch, |state| {
@@ -265,17 +266,6 @@ impl NativeWorkspace {
         retry_stale(|| self.fast_forward_layer_once(target, expected_head, step))
     }
 
-    /// Whether `layer`, or some Layer when none is named, holds `step`: one of
-    /// its heads is that Step or descends from it.
-    pub fn is_held(&self, step: &StepId, layer: Option<&LayerId>) -> Result<bool> {
-        let store = self.session_store()?;
-        let state = self.state_with(&store)?;
-        let layers = state.view.layer_heads().iter();
-        let named = layers.filter(|heads| layer.is_none_or(|layer| heads.layer_id() == layer));
-        let heads = named.flat_map(LayerHeadSet::step_ids);
-        Ok(NativeScmReader::new(&store)?.is_held(step, heads)?)
-    }
-
     /// Shows `layer` again, on `step`: this folder went back to before it had
     /// that Layer.
     pub fn show_layer(&self, layer: &LayerId, step: &StepId) -> Result<()> {
@@ -313,7 +303,7 @@ impl NativeWorkspace {
                 return Err(NativeClientError::Missing("Step admitted to this Space"));
             }
             // Only a descendant of the head replaces it: a Step of another
-            // line (a Room switched to another Layer, say) would drop the
+            // line (a Room that went back and worked on, say) would drop the
             // target's own work from its files. Proven in the session that
             // read the head; a Weave reconciles any other Step.
             if !reader.is_step_ancestor(expected_head, step)? {
@@ -324,8 +314,11 @@ impl NativeWorkspace {
         drop(span);
         let heads = moved_heads(&source, target, step)?;
         let own = own_worktree(&source)?;
-        if own.active_layer_id() == Some(target) && own.base_step_id() == Some(expected_head) {
-            let (before, after) = self.read_projections(source.space.id(), expected_head, step)?;
+        if own.active_layer_id() == Some(target) {
+            // Not always the head: on a conflict, which `step` then resolves,
+            // the folder keeps the files of the Step before.
+            let held = base_step(&source)?;
+            let (before, after) = self.read_projections(source.space.id(), &held, step)?;
             let worktree = ready_on(&source, target, step, &projection_tree_id(&after)?);
             self.apply_transition(
                 &source,
@@ -336,7 +329,7 @@ impl NativeWorkspace {
                     view: next_view(&source, heads, worktree)?,
                     created: vec![],
                     kind: OperationKind::MoveLayerHeads,
-                    summary: "Move Layer to a Step of a Room",
+                    summary: "Move Layer to a later Step",
                     rewrite_map: vec![],
                 },
                 &NoMaterializationFaults,
@@ -350,7 +343,7 @@ impl NativeWorkspace {
             next,
             vec![],
             OperationKind::MoveLayerHeads,
-            "Move Layer to a Step of a Room",
+            "Move Layer to a later Step",
             MutationStamp::fresh()?,
         )?;
         self.client().accept(&change)?;

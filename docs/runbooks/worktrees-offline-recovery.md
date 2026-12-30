@@ -103,8 +103,8 @@ not exist in A's private View:
 
 ```powershell
 $BStep = 'blake3:<exact Step ID returned by B step>'
-layrs --space "$A" weave "$BStep" --target task-a --preview
-layrs --space "$A" weave "$BStep" --target task-a
+layrs --space "$A" weave "$BStep" --into task-a --preview
+layrs --space "$A" weave "$BStep" --into task-a
 layrs --space "$A" weave status
 layrs --space "$A" --json status
 ```

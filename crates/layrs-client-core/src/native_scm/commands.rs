@@ -227,6 +227,7 @@ fn run(workspace: &NativeWorkspace, action: WorkspaceAction) -> Result<Option<Va
         }
         WorkspaceAction::CreateWorktree { path, layer, step } => {
             let layer = worktrees::resolve_layer(workspace, &layer)?;
+            super::rooms::check_no_room_on(&workspace.rooms()?, &layer)?;
             let step = workspace.resolve_step_name(&step)?.step_id;
             worktrees::describe(&workspace.create_worktree(path, &layer, &step)?)?
         }

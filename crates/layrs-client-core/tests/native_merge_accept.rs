@@ -1011,9 +1011,10 @@ fn a_merge_with_many_conflicts_lists_them_all() {
     w.create_layer("topic").unwrap();
     w.switch_layer("topic").unwrap();
     write_all("topic");
+    let topic = head(&w);
     w.switch_layer("main").unwrap();
     write_all("main");
-    let preview = w.prepare_named_weave("topic", "main").unwrap();
+    let preview = w.preview_merge(&[topic], &layer(&w)).unwrap();
     let accepted = w.accept_merge(&preview).unwrap();
     assert_eq!(accepted.conflict_ids.len(), FILES);
     assert_eq!(w.layer_conflicts(&layer(&w)).unwrap().len(), FILES);

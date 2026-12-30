@@ -10,8 +10,8 @@ use layrs_store::scm::*;
 use layrs_store_local::scm_v1::open;
 use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::{
-    self, ConflictChoices, GraphMergeLimits, GraphMergePlan, InstallationBundle, MergeMode,
-    PlannedConflict,
+    self, ConflictChoices, GraphMergeError, GraphMergeLimits, GraphMergePlan, InstallationBundle,
+    MergeMode, PlannedConflict,
 };
 use layrs_weave::reconciliation::FileMergePolicy;
 use std::collections::BTreeMap;
@@ -37,10 +37,6 @@ pub struct NativeMergePreview {
 impl NativeMergePreview {
     pub fn expected_state(&self) -> &WorkspaceState {
         &self.state
-    }
-    /// The Layer it goes to, as a command takes it.
-    pub fn target_label(&self) -> &str {
-        self.state.layer_label(&self.target_layer)
     }
     pub fn plan(&self) -> &GraphMergePlan {
         &self.plan
@@ -68,6 +64,13 @@ impl NativeResolutionPreview {
 
 fn merge_error(error: impl std::fmt::Display) -> NativeClientError {
     NativeClientError::InvalidSnapshot(format!("native reconciliation: {error}"))
+}
+
+fn merge_refused(error: GraphMergeError) -> NativeClientError {
+    match error {
+        GraphMergeError::Unsupported(rule) => NativeClientError::Refused(rule),
+        error => merge_error(error),
+    }
 }
 
 impl NativeWorkspace {
@@ -126,7 +129,10 @@ impl NativeWorkspace {
             limits,
             mode,
         )
-        .map_err(merge_error)?;
+        .map_err(|error| match error {
+            GraphMergeError::NoChanges => NativeClientError::NothingToMerge,
+            error => merge_refused(error),
+        })?;
         Ok(NativeMergePreview {
             state,
             target_layer: target_layer.clone(),
@@ -191,7 +197,7 @@ impl NativeWorkspace {
         )?;
         let files = Some(&input.files as &dyn graph_merge::MergeFileSource);
         let bundle = graph_merge::resolve_conflicts(&input.objects, files, parent, choices, limits)
-            .map_err(merge_error)?;
+            .map_err(merge_refused)?;
         Ok(NativeResolutionPreview {
             state,
             target_layer: target_layer.clone(),

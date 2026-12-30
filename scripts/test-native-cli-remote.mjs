@@ -70,6 +70,15 @@ async function everydayProject(run, name) {
     await publish(folder, 1);
   }
   await receive(copy, "fourth.txt");
+  // A Room that received `main` brings it, before the project has received it.
+  await save(copy, "fifth.txt");
+  await publish(copy, 1);
+  await run(["receive"], { space: alice });
+  await run(["merge", "main"], { space: alice, local: true });
+  ensure(await readFile(path.join(alice, "fifth.txt"), "utf8") === "fifth.txt", "A Room did not bring what it received");
+  await publish(alice, 1);
+  await receive(original, "fifth.txt");
+  await run(["receive"], { space: copy });
   // Both sides move: the original receives, from a folder in it, and its head joins the other one.
   await save(copy, "theirs.txt");
   const [theirs] = await publish(copy, 1);
@@ -78,7 +87,7 @@ async function everydayProject(run, name) {
   const { received } = await run(["receive"], { space: path.join(original, "empty") });
   ensure(received.divergent && received.divergentLayers.map(layer => layer.label).join() === "main", "A receive hid that both sides moved");
   ensure((await publish(original, 1, "--integrate")).length === 2, "An integration after a receive lost a head");
-  await run(["weave", theirs, "--target", "main"], { space: original, local: true });
+  await run(["weave", theirs, "--into", "main"], { space: original, local: true });
   ensure((await publish(original, 1)).length === 1, "A merge did not join the two heads");
   // The copy adds its own to a head it never received.
   await save(copy, "later.txt");
@@ -87,14 +96,14 @@ async function everydayProject(run, name) {
   ensure((await publish(copy, 0, "--integrate")).length === 2, "An integration before a receive lost a head");
   // Both edit the same file: the conflict that one publishes reaches the other, which is told.
   await run(["receive"], { space: original });
-  await run(["weave", "main", "--target", "main"], { space: original, local: true });
+  await run(["weave", "main", "--into", "main"], { space: original, local: true });
   await publish(original, 1);
   await receive(copy, "later.txt");
   await save(copy, "first.txt", "theirs");
   await publish(copy, 1);
   await save(original, "first.txt", "ours");
   await run(["receive"], { space: original });
-  await run(["weave", "main", "--target", "main"], { space: original, local: true });
+  await run(["weave", "main", "--into", "main"], { space: original, local: true, expectConflict: true });
   await publish(original, 2);
   ensure((await run(["receive"], { space: copy })).conflicted, "A receive hid the conflict it brought");
   ensure(await readFile(path.join(copy, "first.txt"), "utf8") === "theirs", "A conflict changed the files of the folder");
@@ -175,7 +184,7 @@ async function main() {
               || /^Windows Credential Manager (?:refused|could not read|could not delete) the Layrs token \(error \d+\)\.$/.exec(message)?.[0];
             const status = /remote HTTP status (\d{3})/.exec(message)?.[1];
             const errorCode = category || status ? ` (${category || "HTTP"}${status ? ` ${status}` : ""})` : "";
-            ensure(code === 0 && response.ok === true, `Native CLI command ${arguments_[0]} failed${errorCode} (output withheld)`);
+            ensure(code === (options.expectConflict ? 3 : 0) && response.ok === true, `Native CLI command ${arguments_[0]} failed${errorCode} (output withheld)`);
           }
           resolve(response.data);
         } catch (error) {

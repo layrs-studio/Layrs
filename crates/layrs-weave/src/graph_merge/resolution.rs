@@ -106,7 +106,8 @@ pub fn resolve_conflicts(
         trees: BTreeMap::new(),
         bytes: replacement_wire,
     };
-    let root = resolution.tree(parent_step.root_tree_id(), "", 0)?;
+    let root = resolution.tree(parent_step.root_tree_id(), "", 0, false)?;
+    let root = root.expect("a root, even empty");
     if resolution.applied.len() != choices.len() {
         return Err(invalid(
             "the Layer has no such conflict: it may be resolved already",
@@ -143,9 +144,17 @@ struct Resolution<'a> {
     bytes: usize,
 }
 impl Resolution<'_> {
-    /// The Tree `id` with the choices applied, itself if none is in it. The
+    /// The Tree `id` with the choices applied, itself if none is in it, or none
+    /// for a folder in which they leave nothing. `in_term` when it is a version that
+    /// was kept: the other paths of a Conflict of moved files are not in it. The
     /// validator bounded the entries it walks.
-    fn tree(&mut self, id: &TreeId, prefix: &str, depth: usize) -> MergeResult<TreeId> {
+    fn tree(
+        &mut self,
+        id: &TreeId,
+        prefix: &str,
+        depth: usize,
+        in_term: bool,
+    ) -> MergeResult<Option<TreeId>> {
         if depth > self.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
         }
@@ -158,6 +167,7 @@ impl Resolution<'_> {
         for entry in tree.entries() {
             let mut entry = entry.clone();
             let path = joined(prefix, entry.name().as_str());
+            let mut in_term = in_term;
             if let Some(id) = entry.target().conflict_id() {
                 let conflict = self
                     .objects
@@ -165,18 +175,30 @@ impl Resolution<'_> {
                     .get(id)
                     .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
                 match self.chosen(conflict, id, &entry, &path)? {
-                    Some(chosen) => entry = chosen,
+                    Some(chosen) if chosen != entry => (entry, in_term) = (chosen, true),
+                    Some(_) if in_term && conflict.is_multi_placement() => {
+                        return Err(GraphMergeError::Unsupported(
+                            "this version still has a conflict of moved files: keep another one"
+                                .into(),
+                        ));
+                    }
+                    Some(_) => {}
                     None => continue,
                 }
             }
             if let Some(id) = entry.target().tree_id() {
-                let root = self.tree(id, &path, depth + 1)?;
-                entry = TreeEntry::new(entry.name().clone(), TreeEntryTarget::tree(root), false);
+                let Some(folder) = self.tree(id, &path, depth + 1, in_term)? else {
+                    continue;
+                };
+                entry = TreeEntry::new(entry.name().clone(), TreeEntryTarget::tree(folder), false);
             }
             entries.push(entry);
         }
         if entries == tree.entries() {
-            return Ok(id.clone());
+            return Ok(Some(id.clone()));
+        }
+        if entries.is_empty() && !prefix.is_empty() {
+            return Ok(None);
         }
         let tree = Tree::new(entries).map_err(invalid)?;
         let id = tree.id().clone();
@@ -184,7 +206,7 @@ impl Resolution<'_> {
             self.charge(tree.identity_len().map_err(invalid)?, "output bytes")?;
             self.trees.insert(id.clone(), tree);
         }
-        Ok(id)
+        Ok(Some(id))
     }
     /// What the choice for `conflict`, met at `path` as `entry`, puts there:
     /// `entry` itself without a choice, `None` for nothing.
@@ -199,8 +221,7 @@ impl Resolution<'_> {
         let one_file = || {
             if conflict.is_multi_placement() {
                 return Err(GraphMergeError::Unsupported(
-                    "multi-placement conflicts require one complete canonical term; \
-                     single-file/manual replacement is unavailable"
+                    "a conflict of moved files takes one whole version, with `layrs resolve-term`"
                         .into(),
                 ));
             }

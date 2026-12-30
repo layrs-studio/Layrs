@@ -51,7 +51,9 @@ impl RenameMerge {
         let found = conflicts(objects, &bases[0], &self.sides, limits)?;
         let found: BTreeSet<_> = found.iter().map(PlannedConflict::id).collect();
         if !self.conflicts.is_subset(&found) {
-            return Err(invalid("rename proposal differs from actual source Trees"));
+            return Err(invalid(
+                "a conflict of moved files is not the one that its merge finds, as when an older Layrs recorded it: go back with `layrs undo`, then merge again",
+            ));
         }
         Ok(())
     }
@@ -60,11 +62,10 @@ impl RenameMerge {
 /// The Conflict of the `paths` that moves join. A reader of its bytes must also
 /// validate its [`RenameMerge`] before it plans or resolves it.
 pub(super) fn conflict(
-    base: &Snapshot,
-    sides: &[Snapshot],
     paths: &BTreeSet<&RepoPath>,
     movements: &Movements,
 ) -> MergeResult<PlannedConflict> {
+    let Movements { base, sides, .. } = movements;
     let mut placements = vec![];
     for &path in paths {
         let source = movements.sources.contains(path);

@@ -10,16 +10,15 @@ Commands:
     rewrites files keeping their size and dates).
   layrs room new NAME [--dir PATH] [--virtual | --physical]
     Create a Room (a working folder with a Layer of its own) at this folder's
-    current Step, captured first. NAME below may be omitted inside a Room.
+    current Step, captured first. This folder is its parent: run in a Room, it
+    makes a Room of that Room. NAME below may be omitted inside a Room.
   layrs room list | path NAME | status [NAME]
   layrs room step [NAME]
     Capture the Room's files as a Step of its Layer.
-  layrs room merge [NAME] [--into LAYER] [--preview] [--capture]
-    Merge the Room's last captured Step into the Layer it came from, or LAYER;
-    --capture captures its files first.
   layrs room drop [NAME] [--force] [--full] [--discard-ignored]
     Capture the Room, then delete its folder; its history stays. --force drops
-    a Room whose work is not merged, or whose folder is gone.
+    a Room whose work is not merged, or whose folder is gone, or that has Rooms
+    made from it: they go to its own parent.
   layrs room location [set DIR | reset] [--global]
     Show or choose where new Rooms go: --dir wins, then this project's choice,
     then your choice for every project (--global, one subfolder per project),
@@ -195,7 +194,14 @@ Commands:
   layrs layers
   layrs layer use NAME_OR_ID
   layrs layer create NAME
-  layrs weave SOURCE --target TARGET [--preview]
+  layrs weave [ROOM] [--into LAYER] [--preview] [--capture]
+    Merge the last captured Step of a Room into its parent, and update the files
+    there. Run it in the Room, or in the folder of the parent; elsewhere, --into
+    says where the work goes. --capture captures the files of the Room first.
+    A Layer (`layrs weave main`) or a Step comes to the Layer of this folder.
+    A conflict is recorded in this folder only: when the merge goes to another,
+    bring its work here first, resolve, then merge again.
+    `layrs merge` is the same command.
   layrs weave status | conflicts [--layer LAYER]
   layrs resolve-term CONFLICT_ID TERM_ID --layer LAYER [--preview]
   layrs resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]
@@ -209,5 +215,12 @@ Use resolve-term/resolve-file/resolve-block and undo with immutable conflict his
 
 Global flags:
   --space PATH     Use a local Layrs space at PATH instead of discovering from cwd.
-  --json           Emit stable JSON: {\"ok\":true,\"data\":...} or {\"ok\":false,\"error\":...}."
+  --json           Emit stable JSON: {\"ok\":true,\"data\":...} or {\"ok\":false,\"error\":...}.
+
+Exit codes:
+  0 done, or nothing to do.
+  1 failed, or refused by the state of a folder.
+  2 not done as asked: it takes another argument, or --force.
+  3 the merge, replay or revert (or its preview) has conflicts, or the Layer
+    merged, or merged into, has some to resolve first."
 }

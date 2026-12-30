@@ -96,8 +96,8 @@ Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`.
 ## Fusion et résolution
 
 ```text
-layrs weave essai --target main --preview
-layrs weave essai --target main
+layrs weave essai --into main --preview
+layrs weave essai --into main
 layrs weave conflicts --json
 layrs resolve-term CONFLICT_ID TERM_ID --layer main --preview
 layrs resolve-term CONFLICT_ID TERM_ID --layer main
@@ -105,9 +105,11 @@ layrs resolve-file CONFLICT_ID CHEMIN_DU_FICHIER_FINAL --layer main --preview
 layrs resolve-file CONFLICT_ID CHEMIN_DU_FICHIER_FINAL --layer main
 ```
 
+Sans `--into`, `layrs weave essai` apporte le Layer `essai` dans celui de ce dossier. Lancé dans une Room, `layrs weave` fusionne la Room dans son parent. Un conflit donne le code de sortie 3 : voir l'[ADR 0025](decisions/0025-rooms.md).
+
 Le résultat contient les deux ascendances et un reçu Weave atomique. Les conflits restent des objets avec leurs variantes identifiées ; choisissez le `termId` d'un élément `document.sides` du conflit affiché. La résolution crée un descendant et conserve le conflit original dans l'histoire. Une résolution partielle conserve les fichiers de la projection précédente ; la résolution complète installe les fichiers résultants. Desktop expose le même aperçu et le choix des variantes. Une fusion sémantique exécutée sans sandbox complète n'est pas acceptée.
 
-Les aperçus de fusion et de réécriture sont sans écriture. Si le checkout contient des modifications, faites `layrs step` avant de demander l'aperçu. L'application d'un aperçu Desktop devenu périmé est refusée sans capturer de nouvel état.
+Les aperçus de fusion et de réécriture sont sans écriture. Si le checkout contient des modifications, faites `layrs step` avant de demander l'aperçu d'une réécriture, ou celui d'une fusion dans Desktop. L'application d'un aperçu Desktop devenu périmé est refusée sans capturer de nouvel état.
 
 Desktop peut lire le texte d'une variante (UTF-8, sans NUL, au plus 1 MiB), le copier dans un brouillon et prévisualiser un contenu final manuel. Les brouillons restent dans l'écran, séparés du conflit immuable. `resolve-file` accepte les octets exacts d'un fichier texte ou binaire, jusqu'à 64 MiB et dans les budgets globaux de résolution. Enregistrez ce fichier hors du checkout conflictuel pour garder sa projection intacte ; l'application refuse les modifications concurrentes. Un remplacement vide crée un fichier vide ; la suppression se choisit via une variante absente. `--executable` s'applique aux plateformes Unix capables de matérialiser ce mode.
 
@@ -130,7 +132,7 @@ layrs remote logout --endpoint https://layrs.example.com
 
 `login` affiche un code à approuver sur la page HTTPS de l'instance. `LAYRS_SERVER_ENDPOINT` évite de répéter `--endpoint`. Une autorité privée peut être fournie avec `--ca certificat.pem` ; la vérification du certificat reste activée. Le dossier de clonage doit déjà exister et être vide.
 
-Une publication dont la réponse a été perdue reste inscrite localement : relancer la publication réutilise sa transaction. `publish --integrate` conserve les têtes concurrentes, sans choisir arbitrairement un contenu. Quand les deux côtés ont avancé, un Layer a plusieurs têtes après une réception ou cette publication. Faites `receive` si ce n'est pas fait, puis `layrs weave main --target main` les réunit et `publish` envoie le résultat. Les Operations et chemins Worktree restent locaux. Layers, markers et releases sont publiés avec leurs identités natives. Les protections et droits sont vérifiés par le serveur, y compris pour les appels directs à l'API.
+Une publication dont la réponse a été perdue reste inscrite localement : relancer la publication réutilise sa transaction. `publish --integrate` conserve les têtes concurrentes, sans choisir arbitrairement un contenu. Quand les deux côtés ont avancé, un Layer a plusieurs têtes après une réception ou cette publication. Faites `receive` si ce n'est pas fait, puis `layrs weave main --into main` les réunit et `publish` envoie le résultat. Les Operations et chemins Worktree restent locaux. Layers, markers et releases sont publiés avec leurs identités natives. Les protections et droits sont vérifiés par le serveur, y compris pour les appels directs à l'API.
 
 Desktop et Studio Web exposent les propositions de revue, versions, commentaires, approbations et demandes de modification. Les décisions se rapportent à la version exacte ; une nouvelle proposition ne récupère pas automatiquement les anciennes approbations. Le panneau CI lit les exécutions et preuves produites par le service.
 
@@ -405,6 +407,8 @@ Un conflit de renommage peut concerner plusieurs chemins. `resolve-term` choisit
 alors une variante complète pour tous ces chemins ; Desktop présente leur liste
 et le même aperçu. La comparaison d'un fichier seul et `resolve-file` refusent ce
 cas, car ils ne décriraient pas la création/suppression des autres chemins.
+Un tel conflit qu'une version plus ancienne de Layrs a enregistré peut ne plus se
+lire : `layrs undo`, puis refaites la fusion.
 
 ## Historique distant et transformations publiées
 

@@ -59,13 +59,21 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   relancer. Aucun fichier n'a changé ; les modifications du dossier ont pu être
   capturées.
 - Une commande refuse au lieu d'attendre quand une autre écrit le même dossier :
-  un `room new` pendant qu'un `room merge` de plus de 64 fichiers s'écrit.
+  un `room new` pendant qu'une fusion de plus de 64 fichiers s'écrit.
+- Rien ne se fusionne dans une Room virtuelle : seul son hôte écrit ses fichiers.
+- Une fusion vers une Layer dont le dossier a été supprimé à la main part de ce
+  que le projet en voit. Le travail capturé là-bas depuis reste à part :
+  `layrs weave LAYER --into LAYER`, dans le projet, l'y ramène.
 - Un clone partiel demande ses fichiers un par un.
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
   sans compression.
-- Une fusion refuse un conflit de renommage de plus de 4 096 chemins : un dossier
-  d'environ 2 000 fichiers déplacé d'un côté et modifié de l'autre.
+- Quand un fichier déplacé a le même contenu que d'autres restés en place (des
+  `__init__.py` vides), un conflit sur l'un les prend tous. Après deux ancêtres
+  communs, un fichier égal que l'autre côté ajoute suffit à faire ce conflit.
+- Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par
+  exemple des milliers de fichiers vides déplacés d'un côté, l'un d'eux modifié de
+  l'autre.
 - Sous Windows, liens symboliques et mode exécutable ne sont pas matérialisés.
 - Sous Windows, une fusion qui ne change que la casse d'un nom est refusée quand
   un fichier y devient aussi un dossier, ou l'inverse, et dans une copie

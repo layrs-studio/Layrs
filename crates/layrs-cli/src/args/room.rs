@@ -30,14 +30,6 @@ pub enum RoomCommand {
     Step {
         name: Option<String>,
     },
-    /// `capture`: capture the Room's files first (else its last captured
-    /// Step is merged, as git merges a branch's last commit).
-    Merge {
-        name: Option<String>,
-        into: Option<String>,
-        preview: bool,
-        capture: bool,
-    },
     /// `full`: reread every local byte before deleting (else a physical
     /// Room trusts its change index, as git trusts its index).
     /// `discard_ignored`: also delete what no Step keeps (ignored files),
@@ -129,17 +121,10 @@ pub(super) fn parse(invoked_as: &str, mut args: Vec<String>) -> Result<CliComman
                 name: optional_name(args, "step")?,
             }))
         }
+        // The same command as `layrs merge`.
         Some("merge") => {
             args.remove(0);
-            let preview = take_bool_flag(&mut args, "--preview")?;
-            let capture = take_bool_flag(&mut args, "--capture")?;
-            let into = take_string_option(&mut args, "--into")?.filter(|s| !s.is_empty());
-            Ok(CliCommand::Room(RoomCommand::Merge {
-                name: optional_name(args, "merge")?,
-                into,
-                preview,
-                capture,
-            }))
+            super::parse_merge(args)
         }
         Some("drop") => {
             args.remove(0);
@@ -155,7 +140,7 @@ pub(super) fn parse(invoked_as: &str, mut args: Vec<String>) -> Result<CliComman
         }
         Some("create" | "open" | "resume") => Ok(CliCommand::Worktree(worktree::parse(args)?)),
         _ => Err(CliParseError::new(
-            "usage: layrs room new NAME [--virtual | --physical] [--dir PATH] | list | path NAME | location [set DIR | reset] [--global] | status [NAME] | step [NAME] | merge [NAME] [--into LAYER] [--preview] [--capture] | drop [NAME] [--force] [--full] [--discard-ignored]  (alias: loom)",
+            "usage: layrs room new NAME [--virtual | --physical] [--dir PATH] | list | path NAME | location [set DIR | reset] [--global] | status [NAME] | step [NAME] | drop [NAME] [--force] [--full] [--discard-ignored]  (alias: loom)",
         )),
     }
 }
@@ -228,6 +213,7 @@ mod tests {
                 &["location", "set"][..],
                 &["location", "elsewhere"],
                 &["location", "set", "--global"],
+                &["merge", "agent-a", "--preview", "--capture"],
             ] {
                 let mut words = vec![name];
                 words.extend_from_slice(bad);
@@ -246,15 +232,8 @@ mod tests {
                 CliCommand::Worktree(WorktreeCommand::Create { .. })
             ));
             assert_eq!(
-                parse_args([name, "merge", "--into", "main"])
-                    .unwrap()
-                    .command,
-                CliCommand::Room(RoomCommand::Merge {
-                    name: None,
-                    into: Some("main".into()),
-                    preview: false,
-                    capture: false
-                })
+                parse_args([name, "merge", "--into", "main"]).unwrap(),
+                parse_args(["weave", "--into", "main"]).unwrap()
             );
             assert_eq!(
                 parse_args([name, "drop", "agent-a", "--force"])

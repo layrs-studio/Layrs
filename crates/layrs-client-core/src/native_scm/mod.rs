@@ -28,6 +28,7 @@ pub use history::{
     OperationHistoryCursor, OperationHistoryFilter, OperationHistoryPage, StepHistoryCursor,
     StepHistoryFilter, StepHistoryPage,
 };
+pub use workflow_merge::{NativeMerge, NativeMergePlan};
 mod local_identity;
 pub use local_identity::LocalIdentity;
 mod maintenance;
@@ -88,8 +89,8 @@ pub use room_location::{
 };
 mod rooms;
 pub use rooms::{
-    default_rooms_parent, is_virtual_room_root, room_layer_name, unregister_virtual_room,
-    virtual_room_origin, RoomKind, RoomRecord, StagedRoomUpdate,
+    default_rooms_parent, is_folder_gone, is_virtual_room_root, room_layer_name, room_on,
+    unregister_virtual_room, virtual_room_origin, RoomKind, RoomRecord, StagedRoomUpdate,
 };
 mod worktree_operations;
 pub use remote::{
@@ -132,9 +133,13 @@ pub enum NativeClientError {
     InvalidSnapshot(String),
     Missing(&'static str),
     NeedsIntegration,
+    /// The Layer holds the Steps to merge already.
+    NothingToMerge,
     StaleCapture,
     NeedsRepair,
     InvalidState(&'static str),
+    /// A rule that the command would break, in a sentence for people.
+    Refused(String),
     Selector(layrs_graph::scm::SelectorError),
     /// A new project whose Store holds nothing yet, and why.
     CreationStopped(Box<Self>),
@@ -152,9 +157,10 @@ impl NativeClientError {
             Self::InvalidSnapshot(_) => "invalid_snapshot",
             Self::Missing(_) => "missing_native_state",
             Self::NeedsIntegration => "operation_integration_required",
+            Self::NothingToMerge => "nothing_to_merge",
             Self::StaleCapture => "stale_capture_base",
             Self::NeedsRepair => "worktree_needs_repair",
-            Self::InvalidState(_) => "invalid_worktree_state",
+            Self::InvalidState(_) | Self::Refused(_) => "invalid_worktree_state",
             Self::Selector(_) => "invalid_selector",
             Self::CreationStopped(cause) => cause.code(),
         }
@@ -174,7 +180,9 @@ impl fmt::Display for NativeClientError {
                 f,
                 "the Layer has several heads: `layrs status` says how to join them"
             ),
+            Self::NothingToMerge => write!(f, "nothing to merge: the Layer holds it already"),
             Self::InvalidState(reason) => write!(f, "invalid Worktree state: {reason}"),
+            Self::Refused(rule) => f.write_str(rule),
             Self::StaleCapture => write!(
                 f,
                 "the folder or the project changed while it was read: run the command again"

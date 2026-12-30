@@ -76,21 +76,28 @@ fn physical_room_new_step_merge_drop_and_recreate() {
     );
     assert_eq!(fs::read(project.join("src/new.txt")).unwrap(), b"new\n");
     // A merge the record lost (interrupted before recording it): the
-    // target holds the Room's Step, so the next merge records it, and the
-    // drop then sees the work merged. A preview changes nothing.
+    // target holds the Room's Step, so the next merge records it. A preview
+    // changes nothing.
     let record = project.join(".layrs/rooms/agent-a.json");
-    let mut stale: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-    stale.as_object_mut().unwrap().remove("mergedStepId");
-    fs::write(&record, serde_json::to_vec(&stale).unwrap()).unwrap();
+    let read = || serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
+    let recorded = read();
+    let mut stale = recorded.clone();
+    for key in ["mergedStepId", "mergedLayerId"] {
+        stale.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    let lose = || fs::write(&record, serde_json::to_vec(&stale).unwrap()).unwrap();
+    lose();
     run(&project, &["room", "merge", "agent-a", "--preview"], true);
-    let refused = run(&project, &["room", "drop", "agent-a"], false);
-    assert!(refused["message"].as_str().unwrap().contains("not merged"));
+    assert_eq!(read(), stale);
     assert_eq!(
         run(&project, &["room", "merge", "agent-a"], true)["merged"],
         false,
         "nothing new to merge"
     );
+    assert_eq!(read(), recorded);
 
+    // A drop asks the Layers, not the record, whether the work is merged.
+    lose();
     run(&project, &["room", "drop", "agent-a"], true);
     assert!(!room.exists());
     assert_eq!(
@@ -113,10 +120,13 @@ fn physical_room_new_step_merge_drop_and_recreate() {
     run(&project, &["undo"], true);
     let refused = run(&project, &["room", "drop", "agent-a"], false);
     let message = refused["message"].as_str().unwrap();
-    assert!(message.contains("no Layer holds its work now"), "{message}");
+    assert!(
+        message.contains("merged into main, which does not hold"),
+        "{message}"
+    );
     let dropped = run(&project, &["room", "drop", "agent-a", "--force"], true);
     assert_eq!(dropped["unmergedKept"], true);
-    let woven = ["weave", "room/agent-a-2", "--target", "main"];
+    let woven = ["weave", "room/agent-a-2", "--into", "main"];
     run(&project, &woven, true);
     assert_eq!(fs::read(project.join("later.txt")).unwrap(), b"later\n");
 }
@@ -154,7 +164,7 @@ fn a_room_without_its_layer_nor_its_folder_drops() {
         other.exists(),
         "another folder took the place of the Room's"
     );
-    let woven = ["weave", "room/agent", "--target", "main"];
+    let woven = ["weave", "room/agent", "--into", "main"];
     run(&project, &woven, true);
     assert_eq!(fs::read(project.join("later.txt")).unwrap(), b"later\n");
 }
@@ -463,10 +473,10 @@ fn an_unchanged_step_is_decided_by_the_status_view() {
     assert_eq!(step("changed.perf"), (false, true));
 }
 
-/// A fast-forward removes the folders it empties, as git does, so the next
-/// `status` is still decided by the status view.
+/// A write removes the folders it empties, as git does, so the next `status` is
+/// still decided by the status view.
 #[test]
-fn a_fast_forward_removes_the_folders_it_empties() {
+fn a_write_removes_the_folders_it_empties() {
     let fixture = Fixture::new();
     let project = init(&fixture);
     fs::create_dir_all(project.join("deep/er")).unwrap();
@@ -481,6 +491,10 @@ fn a_fast_forward_removes_the_folders_it_empties() {
     run(&project, &["room", "merge", "agent-e"], true);
     assert!(!project.join("deep").exists());
     assert_eq!(fs::read(project.join("src/a.txt")).unwrap(), b"a, again\n");
+    run(&project, &["undo"], true);
+    assert!(project.join("deep/er/c.txt").exists());
+    run(&project, &["redo"], true);
+    assert!(!project.join("deep").exists());
     let perf = fixture.0.join("emptied.perf");
     let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
         .current_dir(&project)
@@ -543,30 +557,28 @@ fn room_commands_refuse_another_project_at_the_rooms_path() {
     assert_eq!(fs::read(moved.join("src/a.txt")).unwrap(), b"a\n");
 }
 
-/// A fast-forward needs the target's head as an ancestor: a Room switched
-/// to another Layer holds a Step of another line, and its merge is a Weave
+/// A fast-forward needs the target's head as an ancestor: a Room that went back
+/// from the Step it merged holds one of another line, and its merge is a Weave
 /// that keeps the target's own work.
 #[test]
 fn room_merge_weaves_a_step_that_does_not_descend_from_the_target() {
     let fixture = Fixture::new();
     let project = init(&fixture);
-    run(&project, &["layer", "create", "side"], true);
-    fs::write(project.join("keep.txt"), b"kept on main\n").unwrap();
-    run(&project, &["step"], true);
     let dir = fixture.room_dir("agent");
     let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
     let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
-    run(&room, &["layer", "use", "side"], true);
-    fs::write(room.join("agent.txt"), b"agent\n").unwrap();
-    run(&room, &["room", "step"], true);
+    fs::write(room.join("first.txt"), b"first\n").unwrap();
+    run(&room, &["step"], true);
+    let merged = run(&project, &["room", "merge", "agent"], true);
+    assert_eq!(merged["fastForward"], true, "{merged}");
+    run(&room, &["undo"], true);
+    fs::write(room.join("second.txt"), b"second\n").unwrap();
+    run(&room, &["step"], true);
     let merged = run(&project, &["room", "merge", "agent"], true);
     assert_eq!(merged["merged"], true, "{merged}");
     assert!(merged["fastForward"].is_null(), "{merged}");
-    assert_eq!(
-        fs::read(project.join("keep.txt")).unwrap(),
-        b"kept on main\n"
-    );
-    assert_eq!(fs::read(project.join("agent.txt")).unwrap(), b"agent\n");
+    assert_eq!(fs::read(project.join("first.txt")).unwrap(), b"first\n");
+    assert_eq!(fs::read(project.join("second.txt")).unwrap(), b"second\n");
 }
 
 /// Each destination is decided by its own head: a merge into one Layer
@@ -616,11 +628,10 @@ fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
     }
 }
 
-/// A conflict's hint names the exact Step the merge wove: the project may
-/// still see the Room's Layer at its first Step, where `weave room/NAME`
-/// finds nothing to merge.
+/// A conflict is kept in the folder that merges, where the message says to see
+/// it. A preview keeps none, and the command it gives does.
 #[test]
-fn room_merge_conflict_hint_weaves_the_rooms_own_step() {
+fn a_room_that_conflicts_is_resolved_in_the_folder_that_merges_it() {
     let fixture = Fixture::new();
     let project = init(&fixture);
     let dir = fixture.room_dir("demo");
@@ -630,24 +641,28 @@ fn room_merge_conflict_hint_weaves_the_rooms_own_step() {
     run(&room, &["room", "step"], true);
     fs::write(project.join("src/a.txt"), b"a by the project\n").unwrap();
     run(&project, &["step"], true);
-    let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
-        .current_dir(&project)
-        .args(["room", "merge", "demo"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let human = String::from_utf8_lossy(&output.stdout);
-    let hint = human
-        .split('`')
-        .find(|part| part.starts_with("layrs weave "))
-        .unwrap_or_else(|| panic!("no hint in {human}"));
-    let mut args: Vec<&str> = hint.split(' ').skip(1).collect();
-    args.push("--preview");
-    let preview = run(&project, &args, true);
-    assert!(
-        !preview["conflicts"].as_array().unwrap().is_empty(),
-        "{hint}: {preview}"
-    );
+    // The command that the last one gives.
+    let next = |args: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .current_dir(&project)
+            .args(args.split(' '))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let human = String::from_utf8(output.stdout).unwrap();
+        let mut commands = human.split('`').skip(1).step_by(2);
+        let hint = commands
+            .next()
+            .unwrap_or_else(|| panic!("no hint in {human}"));
+        hint.strip_prefix("layrs ").unwrap().to_owned()
+    };
+    let merge = next("room merge demo --preview");
+    assert_eq!(run(&project, &["status"], true)["conflicted"], false);
+    let see = next(&merge);
+    let args: Vec<_> = see.split(' ').collect();
+    let seen = run(&project, &args, true);
+    let conflicts = seen["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{see}: {seen}");
     assert_eq!(
         fs::read(project.join("src/a.txt")).unwrap(),
         b"a by the project\n"
@@ -696,6 +711,8 @@ fn an_interrupted_room_drop_finishes_again() {
     let room = new();
     fs::write(room.join("merged.txt"), b"merged").unwrap();
     run(&project, &["room", "merge", "agent", "--capture"], true);
+    let child = fixture.room_dir("child");
+    run(&room, &["room", "new", "child", "--dir", &child], true);
     let worktree = run(&project, &["room", "list"], true)["rooms"][0]["worktreeId"]
         .as_str()
         .unwrap()
@@ -716,6 +733,9 @@ fn an_interrupted_room_drop_finishes_again() {
     fs::remove_file(aside.join("late.txt")).unwrap();
     let resumed = run(&project, &["room", "drop", "agent"], true);
     assert_eq!(resumed["resumed"], true, "{resumed}");
+    assert_eq!(resumed["children"][0]["name"], "child");
+    assert_eq!(run(Path::new(&child), &["weave"], true)["target"], "main");
+    run(&project, &["room", "drop", "child"], true);
     assert_eq!(listed(), 0);
     for _ in 0..200 {
         if !aside.exists() {

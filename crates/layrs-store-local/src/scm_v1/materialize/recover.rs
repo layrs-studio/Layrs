@@ -138,12 +138,8 @@ impl Replaced<'_, '_> {
             let content = path.evidence.before.as_ref()?;
             Some((path.path.as_str(), content))
         }))?;
-        let respelled = respelled_folders(
-            holding(|evidence| evidence.before.is_none()),
-            &before,
-            holding(|evidence| evidence.before.is_some()),
-        );
-        leaves::remove_empty_folders(&self.checkout, respelled);
+        let added = holding(|evidence| evidence.before.is_none());
+        leaves::remove_empty_folders(&self.checkout, left_folders(added, &before));
         leaves::clear_obstructing_directories(
             &self.checkout,
             holding(|evidence| evidence.after.is_some()),

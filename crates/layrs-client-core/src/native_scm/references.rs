@@ -324,11 +324,10 @@ pub(super) fn admitted_step(
 
 /// The heads of a Layer visible in `state`.
 pub(super) fn layer_heads<'s>(state: &'s WorkspaceState, layer: &LayerId) -> Result<&'s [StepId]> {
-    let mut layers = state.view.layer_heads().iter();
-    let heads = layers.find(|heads| heads.layer_id() == layer);
-    Ok(heads
-        .ok_or(NativeClientError::Missing("Layer heads"))?
-        .step_ids())
+    match state.view.heads_of(layer) {
+        [] => Err(NativeClientError::Missing("Layer heads")),
+        heads => Ok(heads),
+    }
 }
 
 pub(super) fn base_step(source: &WorkspaceState) -> Result<StepId> {

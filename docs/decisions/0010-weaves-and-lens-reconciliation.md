@@ -69,9 +69,30 @@ records that fact. If several minimal merge bases exist, the engine must either:
 - recursively reconcile them into a deterministic virtual base; or
 - retain all base terms in the resulting ConflictObjects.
 
-It must not choose one base using iteration, timestamp, Layer name, or database
-row order. Ambiguity that the configured algorithm cannot represent rejects the
-Weave before it mutates repository references.
+The native planner first reconciles them two by two, over their own merge bases
+and without a Lens. It uses the result only to tell what each side changed, and
+records no virtual base: the receipt and the ConflictObjects name the real ones,
+from which the same result is derived again. Where these bases conflict, all
+their terms are retained; when a side made that path a folder, for each file in
+it. When two sides resolved one Conflict of moved files each in its own way,
+each of its paths is a Conflict.
+
+With several merge bases, the result is then compared with each pair of sides. A
+file that both keep, each at places of its own, and that the result has at none,
+or twice though a base had it, becomes a Conflict at each of these places. What
+two sides hold so never leaves the result without a Conflict, unless a base had
+every copy and each side removed those of the other, or each wrote another file
+over them.
+
+A Conflict of moved files that a side still has is merged whole. When the other
+side changed a part of it, the Weave is rejected until it is resolved.
+
+A folder merges entry by entry. A path that a side changes from a file to a
+folder, or back, is one Conflict, even if the other side only deletes in it.
+
+The engine must not choose one base using iteration, timestamp, Layer name, or
+database row order. Ambiguity that the configured algorithm cannot represent
+rejects the Weave before it mutates repository references.
 
 ### Preview is pure
 

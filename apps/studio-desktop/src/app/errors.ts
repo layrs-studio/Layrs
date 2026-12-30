@@ -51,6 +51,16 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
     );
   if (detail.includes("checkout has edits"))
     return make("Des modifications locales empêchent cette opération.", "Capturez-les ou terminez la fusion en cours, puis recommencez. Aucun fichier n’a été remplacé.");
+  if (detail.includes("a Room stays on its own Layer"))
+    return make(
+      "Une Room garde son propre Layer.",
+      "Pour y amener le travail d’un autre Layer, fusionnez-le ici ; pour une autre tâche, créez une autre Room. Rien n’a changé.",
+    );
+  if (detail.includes("is that of Room"))
+    return make(
+      "Ce Layer est celui d’une Room ouverte.",
+      "Travaillez dans le dossier de cette Room, ou fusionnez son travail ici. Rien n’a changé.",
+    );
   if (detail.includes("edits beside its conflict"))
     return make(
       "Le dossier contient des modifications en plus du conflit.",

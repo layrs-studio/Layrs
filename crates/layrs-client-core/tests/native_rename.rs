@@ -143,11 +143,7 @@ fn rename_terms_apply_all_placements_after_reopen_and_undo_preserves_history() {
         fs::write(f.0.join("keep"), b"untouched").unwrap();
         let resolved = w.accept_conflict_resolution(&selected).unwrap();
         assert!(resolved.materialized && resolved.conflict_ids.is_empty());
-        assert!(!f.0.join(if nested { "old/a" } else { "old" }).exists());
-        // Checkout intentionally retains harmless empty untracked directories.
-        if nested {
-            assert!(fs::read_dir(f.0.join("old")).unwrap().next().is_none());
-        }
+        assert!(!f.0.join("old").exists());
         assert!(!f.0.join("elsewhere").exists());
         assert_eq!(
             fs::read(f.0.join(if nested { "new/a" } else { "new" })).unwrap(),

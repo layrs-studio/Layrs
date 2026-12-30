@@ -1,6 +1,6 @@
 # 0025 — Rooms : espaces de travail légers
 
-Date : 4 novembre 2026, révisé le 25 décembre 2026. Statut : accepté. Remplace le
+Date : 4 novembre 2026, révisé le 30 décembre 2026. Statut : accepté. Remplace le
 terme « Worktree » dans le produit.
 
 ## Nom
@@ -16,9 +16,10 @@ Une Room doit être assez légère pour qu'on en ouvre une sans y penser, en
 particulier une par agent :
 
 - **Créer ou supprimer une Room est quasi instantané** et ne copie pas le projet.
-- **Une Room a sa propre Layer**, dérivée de la Layer source à la Step courante.
-  Ses changements y restent (Steps) jusqu'à leur **Weave** vers la Layer cible
-  (par défaut la Layer source).
+- **Une Room a sa propre Layer**, dérivée de celle du dossier où elle est créée,
+  à sa Step courante (ses modifications sont capturées d'abord). Ce dossier est
+  son **parent** : le projet, ou une autre Room. Ses changements restent sur sa
+  Layer (Steps) jusqu'à leur **Weave** vers celle du parent.
 - **Une Room se présente comme un dossier complet** : l'agent lit, écrit, compile
   et teste normalement. Les outils ne voient jamais un dossier partiel.
 - **Par défaut une Room est physique** : un dossier réel complet, lu comme n'importe quel dossier.
@@ -36,9 +37,46 @@ particulier une par agent :
   Le registre des Rooms vit dans `.layrs/rooms/`. Les outils qui parcourent le
   projet principal ne voient donc jamais les Rooms.
 - **Commandes** : `layrs room new NOM [--virtual]` (affiche le chemin), `room list`,
-  `room path NOM`, `room merge NOM [--into LAYER] [--preview] [--capture]`,
-  `room drop NOM [--force] [--full] [--discard-ignored]`.
-  Une Room ne change jamais de Layer : on en ouvre une autre.
+  `room path NOM`, `room drop NOM [--force] [--full] [--discard-ignored]`, et
+  `layrs weave [ROOM] [--into LAYER] [--preview] [--capture]`, la seule commande
+  de fusion (`layrs merge` et `layrs room merge` en sont d'autres noms).
+
+- **Une Room ne change jamais de Layer** : on en ouvre une autre. `layrs layer use`
+  y refuse toute Layer que la sienne, dans Desktop aussi. Aucun autre dossier ne
+  va sur la Layer d'une Room ouverte. Une Room qu'une version plus ancienne a
+  laissée sur une autre Layer revient par `layrs layer use room/NOM`, et
+  `layrs merge` y apporte ensuite le travail fait là-bas. Sans son dossier,
+  `room drop --force` donne son dernier Step, et sa Layer garde le reste.
+
+## Fusionner entre dossiers
+
+- **Où va le travail.** Sans nom, `weave` prend la Room où il est lancé. Une Room
+  va chez son parent, depuis son dossier ou celui du parent ; d'ailleurs, la
+  commande refuse et demande `--into`. Dans une Room, le nom de son parent, ou
+  celui d'une Layer comme `main`, apporte ce travail **ici**. Un nom porté à la
+  fois par une Room et par une Layer est refusé.
+- **Où la fusion s'écrit** : dans le dossier qui suit la Layer cible, dont les
+  fichiers sont mis à jour ; à défaut dans le projet, où seule la Layer avance.
+  Une Room virtuelle ne reçoit pas encore de fusion.
+- **Un conflit s'enregistre dans le dossier où la commande est lancée, jamais dans
+  un autre.** D'une Room vers son parent, rien n'est écrit : on apporte d'abord
+  le travail du parent dans la Room, on y résout, puis on fusionne à nouveau.
+- **Deux Rooms qui ont chacune ramené `main` ne sont pas en conflit pour autant** :
+  la fusion part de tout ce qu'elles ont en commun, comme `git`
+  ([ADR 0010](0010-weaves-and-lens-reconciliation.md)).
+- **Code de sortie 3** pour un conflit, enregistré ou seulement prévu, d'une
+  fusion, d'un `replay` ou d'un `revert`. Rien à fusionner : une phrase et 0.
+- **Un conflit à résoudre arrête les fusions suivantes** vers la même Layer, la
+  même fusion redemandée comprise, qu'un dossier suive cette Layer ou non : elle
+  n'est faite qu'une fois résolue.
+- **Ce qui est fusionné.** `room drop` laisse partir une Room sans `--force` quand
+  la Layer de son parent tient son dernier Step, ou quand la Room a été
+  fusionnée ailleurs et que ce travail y est encore.
+- **Supprimer un parent.** `room drop` refuse une Room dont d'autres sont issues.
+  Avec `--force`, elles passent au parent du dessus. Celles qui tiennent du
+  travail que ce parent n'a pas le gardent : le `drop` le dit, puis la fusion
+  qui l'apporte. Une Room, issue d'elle ou non, qui n'était fusionnée que dans la
+  Room supprimée est à fusionner de nouveau.
 
 ## Invariants
 
@@ -81,23 +119,22 @@ particulier une par agent :
   parcours des métadonnées (aucun fichier ouvert ni hydraté, seule l'entrée
   de contrôle `.layrs` validée est exemptée) ; un hôte plus ancien qui ne le
   dit pas est arrêté puis remplacé, et sans réponse le `drop` refuse.
-- `room merge` fusionne la dernière Step capturée de la Room, lue dans
+- `weave` fusionne la dernière Step capturée de la Room, lue dans
   l'Opération active de son Worktree, sans lire ses fichiers : une
   modification de la Room qui n'a pas été capturée reste dans la Room et la
-  sortie le rappelle ; `room merge --capture` capture d'abord la Room (le
-  comportement d'avant). `room drop` continue de protéger ce qui n'est ni
-  capturé ni fusionné. Quand la cible contient déjà la Step de la Room,
-  `room merge` n'a rien à fusionner mais enregistre cette fusion si la Room
-  l'ignorait (fusion interrompue avant d'être notée) ; `--preview`
-  n'écrit rien.
-- `room merge` ne capture jamais le dossier du projet : une modification de travail sur un
+  sortie le rappelle ; `--capture` capture d'abord la Room. `room drop`
+  continue de protéger ce qui n'est ni capturé ni fusionné. Quand la cible
+  contient déjà la Step de la Room, `weave` n'a rien à fusionner mais
+  enregistre cette fusion si la Room l'ignorait (fusion interrompue avant
+  d'être notée) ; `--preview` n'écrit rien.
+- `weave` ne capture le dossier qui reçoit la fusion que pour y enregistrer un
+  conflit, qui se résout et s'annule sur un dossier capturé. Sinon une modification de travail sur un
   chemin que la fusion n'écrit pas est conservée telle quelle, sans être
   enregistrée ; un chemin que la fusion écrit doit encore avoir son contenu de
   base, prouvé juste avant son remplacement, sinon la fusion refuse avant
   toute écriture (de même pour un dossier remplacé par un fichier qui contient
-  autre chose que du contenu suivi supprimé par la fusion). `room merge
-  --preview` n'exige plus un dossier propre. `layrs weave` garde sa capture
-  préalable.
+  autre chose que du contenu suivi supprimé par la fusion). `--preview`
+  n'exige pas un dossier propre.
 - Le statut et la capture d'une Room virtuelle sont en O(changements) : un
   fichier jamais modifié reste identique à sa base sans être relu.
 
