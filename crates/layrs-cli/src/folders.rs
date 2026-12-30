@@ -28,7 +28,7 @@ impl NewFolder {
 
 impl Drop for NewFolder {
     fn drop(&mut self) {
-        let mut made = self.0.iter();
+        let mut made = self.0.iter().filter(|folder| folder.exists());
         made.all(|folder| std::fs::remove_dir(folder).is_ok());
     }
 }

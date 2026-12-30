@@ -982,6 +982,12 @@ fn a_room_that_waited_too_long_can_be_asked_for_again() {
     assert!(!Path::new(&dir).exists());
     drop(gate);
     outcome(&mut new, true);
+    // Nor does a folder that cannot be made leave the ones above it.
+    let above = fixture.0.join("above");
+    let dir = above.join("x".repeat(300));
+    let new = ["room", "new", "last", "--dir", dir.to_str().unwrap()];
+    run(&project, &new, false);
+    assert!(!above.exists());
 }
 
 /// As `run`, with the user's configuration folder redirected to `config`.

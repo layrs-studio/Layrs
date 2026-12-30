@@ -8,6 +8,6 @@ shift
 for attempt in 1 2 3; do
   sudo env "PATH=$PATH" timeout -k 10 "$seconds" "$@" && exit
   echo "$1: attempt $attempt failed" >&2
-  sudo dpkg --configure -a # what the limit cut
+  sudo timeout -k 10 "$seconds" dpkg --configure -a # what the limit cut
 done
 exit 1

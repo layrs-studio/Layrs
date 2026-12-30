@@ -258,10 +258,13 @@ where
     let mut args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let globals = take_global_flags(&mut args)?;
 
+    let is_merge = is_merge(&args);
     let asked = args.first().is_none_or(|first| first == "help");
     if asked || args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let topic = args.into_iter().skip(usize::from(asked));
         let topic = topic.filter(|word| !word.starts_with('-') && word != "help");
+        // What a merge takes is no command of its own.
+        let topic = topic.take(if is_merge { 1 } else { usize::MAX });
         let is_room = |word: &str| matches!(word, "loom" | "worktree");
         let topic = topic.map(|word| if is_room(&word) { "room".into() } else { word });
         return Ok(Cli {
@@ -519,9 +522,13 @@ fn parse_conflicts(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     parse_no_extra(args, CliCommand::Conflicts { layer })
 }
 
+/// A Layer may be named `status`: only its merge takes `--into`.
+fn is_merge(args: &[String]) -> bool {
+    args.iter().any(|arg| arg.starts_with("--into"))
+}
+
 fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
-    // A Layer may have one of these names: only its merge takes `--into`.
-    let is_merge = args.iter().any(|arg| arg.starts_with("--into"));
+    let is_merge = is_merge(&args);
     match args.first().map(String::as_str).filter(|_| !is_merge) {
         Some("status" | "conflicts") => {
             args.remove(0);
