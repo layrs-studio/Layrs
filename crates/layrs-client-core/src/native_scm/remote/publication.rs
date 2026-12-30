@@ -84,22 +84,23 @@ impl NativeRemote {
                  carries: `layrs squash` makes one Step of a linear range",
             ));
         }
-        let view_mutation = match mode {
-            Some(mode) => moved_references(workspace, state, &remote, mode)?,
-            None => None,
-        };
-        // The protocol has no empty transaction: with nothing new, the server
-        // confirms a head that it has.
-        if steps.is_empty() && products.is_empty() && view_mutation.is_none() {
+        let view_mutation = {
             let store = workspace.open_store()?;
-            let mut heads = state.view.layer_heads().iter().flat_map(|h| h.step_ids());
-            if let Some(head) = heads.next() {
-                steps.push(super::graph::read_step(
-                    &NativeScmReader::new(&store)?,
-                    head,
-                )?);
+            let reader = NativeScmReader::new(&store)?;
+            let mutation = match mode {
+                Some(mode) => moved_references(&reader, state, &steps, &remote, mode)?,
+                None => None,
+            };
+            // The protocol has no empty transaction: with nothing new, the
+            // server confirms a head that it has.
+            if steps.is_empty() && products.is_empty() && mutation.is_none() {
+                let mut heads = state.view.layer_heads().iter().flat_map(|h| h.step_ids());
+                if let Some(head) = heads.next() {
+                    steps.push(super::graph::read_step(&reader, head)?);
+                }
             }
-        }
+            mutation
+        };
         let mut request = SyncTransactionRequest {
             protocol: SyncV3Protocol::V3,
             message_type: TransactionRequestType::Request,
@@ -265,15 +266,16 @@ impl NativeRemote {
 
 /// The references of `state`, unless they are those of the server already.
 /// Those that another folder of this Store published since are kept: none is
-/// removed, and no Layer is moved back to where this folder last saw it.
+/// removed, and no Layer is moved back to where this folder last saw it. The
+/// server has none of the Steps `unpublished`: a Layer that ends at one is not
+/// behind.
 fn moved_references(
-    workspace: &NativeWorkspace,
+    reader: &NativeScmReader<'_>,
     state: &WorkspaceState,
+    unpublished: &[Step],
     remote: &SpaceBootstrap,
     mode: LayerMutationMode,
 ) -> RemoteResult<Option<RepositoryViewMutation>> {
-    let store = workspace.open_store()?;
-    let reader = NativeScmReader::new(&store)?;
     let active = own_worktree(state)?.active_layer_id();
     let current = &remote.current_repository_view;
     let mut layer_heads = state.view.layer_heads().to_vec();
@@ -282,7 +284,11 @@ fn moved_references(
         match ours.find(|ours| ours.layer_id() == served.layer_id()) {
             None => layer_heads.push(served.clone()),
             Some(ours) => {
-                if Some(ours.layer_id()) != active && includes(&reader, served, ours)? {
+                let new = |step: &Step| ours.step_ids().contains(step.id());
+                if Some(ours.layer_id()) != active
+                    && !unpublished.iter().any(new)
+                    && includes(reader, served, ours)?
+                {
                     *ours = served.clone();
                 }
             }
