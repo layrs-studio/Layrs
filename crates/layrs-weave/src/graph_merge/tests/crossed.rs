@@ -49,7 +49,7 @@ impl History {
             .iter()
             .flat_map(|of| of.bases().iter().chain(of.sides()));
         for step in heads.iter().chain(bases.to_read()).chain(moved) {
-            self.trees_under(self.0.steps[step].root_tree_id(), &mut read.trees);
+            self.trees_under(self.0.steps[step].root_tree_id(), true, &mut read.trees);
         }
         let merged = plan(&read, &heads[..1], &heads[1..]);
         let reverse = plan(&read, &heads[1..], &heads[..1]);
@@ -59,19 +59,31 @@ impl History {
             assert!(origins.iter().all(|step| self.0.steps.contains_key(step)));
         }
         install(&mut self.0, &merged);
+        let open = merged.open_conflicts().into_iter().map(PlannedConflict::id);
+        assert_eq!(open.collect::<BTreeSet<_>>(), self.open(merged.step().id()));
         merged.step().id().clone()
     }
 
-    fn trees_under(&self, id: &TreeId, found: &mut BTreeMap<TreeId, Tree>) {
+    /// The Conflicts that a Step holds itself, not in a version of another one.
+    fn open(&self, step: &StepId) -> BTreeSet<ConflictId> {
+        let mut trees = BTreeMap::new();
+        self.trees_under(self.0.steps[step].root_tree_id(), false, &mut trees);
+        let entries = trees.values().flat_map(Tree::entries);
+        let open = entries.filter_map(|entry| entry.target().conflict_id());
+        open.cloned().collect()
+    }
+
+    /// Those in the versions of the Conflicts too, if asked.
+    fn trees_under(&self, id: &TreeId, versions: bool, found: &mut BTreeMap<TreeId, Tree>) {
         let tree = &self.0.trees[id];
         found.insert(id.clone(), tree.clone());
         for entry in tree.entries() {
             if let Some(id) = entry.target().tree_id() {
-                self.trees_under(id, found);
+                self.trees_under(id, versions, found);
             }
-            if let Some(id) = entry.target().conflict_id() {
+            if let Some(id) = entry.target().conflict_id().filter(|_| versions) {
                 for id in self.0.conflicts[id].references().unwrap().trees {
-                    self.trees_under(&id, found);
+                    self.trees_under(&id, versions, found);
                 }
             }
         }

@@ -103,6 +103,7 @@ pub fn resolve_conflicts(
         files: BTreeMap::new(),
         limits,
         applied: BTreeSet::new(),
+        open: BTreeSet::new(),
         trees: BTreeMap::new(),
         bytes: replacement_wire,
     };
@@ -122,6 +123,7 @@ pub fn resolve_conflicts(
         step,
         trees: resolution.trees.into_values().collect(),
         conflicts: conflicts.into_values().collect(),
+        open: resolution.open,
         chunks,
         file_manifests,
     };
@@ -139,6 +141,7 @@ struct Resolution<'a> {
     files: BTreeMap<FileId, std::borrow::Cow<'a, [u8]>>,
     limits: GraphMergeLimits,
     applied: BTreeSet<ConflictId>,
+    open: BTreeSet<ConflictId>,
     /// The folders a choice changed.
     trees: BTreeMap<TreeId, Tree>,
     bytes: usize,
@@ -192,6 +195,7 @@ impl Resolution<'_> {
                 };
                 entry = TreeEntry::new(entry.name().clone(), TreeEntryTarget::tree(folder), false);
             }
+            self.open.extend(entry.target().conflict_id().cloned());
             entries.push(entry);
         }
         if entries == tree.entries() {

@@ -548,14 +548,13 @@ impl Merge<'_> {
                 return Ok(refused);
             }
         }
-        let conflicts: Vec<_> = plan.plan().conflicts().values().collect();
-        let mut paths = Vec::new();
-        for conflict in &conflicts {
-            let places = conflict.document()["placements"].as_array();
-            let places = places.into_iter().flatten();
-            paths.extend(places.filter_map(|place| place["path"].as_str().map(str::to_owned)));
-        }
+        let conflicts = plan.plan().open_conflicts().into_iter();
+        let conflicts: Vec<_> = conflicts.map(|conflict| conflict.document()).collect();
+        let places = conflicts.iter().filter_map(|c| c["placements"].as_array());
+        let paths = places.flatten().filter_map(|place| place["path"].as_str());
+        let mut paths: Vec<_> = paths.map(str::to_owned).collect();
         paths.sort_unstable();
+        paths.dedup();
         let (source, target) = (&self.source, self.target_label());
         let mut what = format!("{} conflict(s) in {}", conflicts.len(), first_paths(&paths));
         let brought = self.folder.workspace.conflicts_at(&source.steps);
@@ -614,10 +613,6 @@ impl Merge<'_> {
                 source.name
             )
         };
-        let conflicts: Vec<_> = conflicts
-            .iter()
-            .map(|conflict| conflict.document())
-            .collect();
         let data = json!({ "merged": false, "conflicts": conflicts, "weave": recorded });
         Ok(self.rendered(room, human, data))
     }

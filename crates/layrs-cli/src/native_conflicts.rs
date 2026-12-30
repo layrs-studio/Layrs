@@ -88,7 +88,7 @@ fn resolved(
     if preview {
         workspace.check_resolution(plan).map_err(error)?;
         let bundle = plan.bundle();
-        return Ok(json!({"resultStep":bundle.step,"conflicts":bundle.conflicts}));
+        return Ok(json!({"resultStep":bundle.step,"conflicts":bundle.open_conflicts()}));
     }
     accept(workspace, plan)
 }

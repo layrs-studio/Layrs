@@ -238,19 +238,19 @@ impl Planner<'_> {
         ))
     }
 
-    /// Adds the Conflicts under a Tree of the result to the plan. `in_term` when a
-    /// side of another Conflict holds this Tree: to keep it or not would leave a
-    /// Conflict of moved files on a part of its paths.
+    /// Adds the Conflicts under a Tree of the result to the plan. `role` when a
+    /// version of another Conflict holds this Tree: to keep a side or not would
+    /// leave a Conflict of moved files on a part of its paths.
     pub(super) fn retain_conflicts(
         &mut self,
         id: &TreeId,
         depth: usize,
-        in_term: bool,
+        role: Option<&'static str>,
     ) -> MergeResult<()> {
         if depth > self.plan.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
         }
-        if !self.retained_trees.insert((id.clone(), in_term)) {
+        if !self.retained_trees.insert((id.clone(), role)) {
             return Ok(());
         }
         let tree = self
@@ -262,7 +262,7 @@ impl Planner<'_> {
             .clone();
         for entry in tree.entries() {
             if let Some(id) = entry.target().tree_id() {
-                self.retain_conflicts(id, depth + 1, in_term)?;
+                self.retain_conflicts(id, depth + 1, role)?;
             }
             if let Some(id) = entry.target().conflict_id() {
                 if !self.plan.conflicts.contains_key(id) {
@@ -277,13 +277,15 @@ impl Planner<'_> {
                     self.plan.conflicts.insert(id.clone(), conflict.clone());
                 }
                 let conflict = self.plan.conflicts[id].clone();
-                if in_term && conflict.is_multi_placement() {
+                if role.is_none() {
+                    self.plan.open.insert(id.clone());
+                } else if role == Some("sides") && conflict.is_multi_placement() {
                     return Err(would_split());
                 }
                 for role in ["bases", "sides"] {
                     for (_, retained) in conflict.placed_entries(role)? {
                         if let Some(tree) = retained.as_ref().and_then(|e| e.target().tree_id()) {
-                            self.retain_conflicts(tree, depth + 1, role == "sides")?;
+                            self.retain_conflicts(tree, depth + 1, Some(role))?;
                         }
                     }
                 }

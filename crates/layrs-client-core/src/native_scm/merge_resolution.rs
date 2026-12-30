@@ -31,8 +31,7 @@ impl NativeWorkspace {
             ));
         }
         let active = own_worktree(source)?.active_layer_id() == Some(&preview.target_layer);
-        let conflicts = preview.bundle.conflicts.iter();
-        let conflict_ids = conflicts.map(PlannedConflict::id).collect::<Vec<_>>();
+        let conflict_ids: Vec<_> = preview.bundle.open.iter().cloned().collect();
         let mut accepted = NativeAcceptedResolution {
             step_id: preview.bundle.step.id().clone(),
             operation_id: preview.stamp.operation_id.clone(),

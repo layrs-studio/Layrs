@@ -55,8 +55,8 @@ impl NativeRewritePlan {
     pub fn summary(&self) -> &NativeRewriteSummary {
         &self.summary
     }
-    pub fn conflicts(&self) -> &[PlannedConflict] {
-        &self.bundle.conflicts
+    pub fn conflicts(&self) -> Vec<&PlannedConflict> {
+        self.bundle.open_conflicts()
     }
 }
 fn reconciliation_error(error: impl std::fmt::Display) -> NativeClientError {
@@ -235,6 +235,7 @@ impl NativeWorkspace {
             step,
             trees: vec![],
             conflicts: vec![],
+            open: Default::default(),
             chunks: vec![],
             file_manifests: vec![],
         };
@@ -309,7 +310,7 @@ impl NativeWorkspace {
     ) -> Result<NativeRewritePlan> {
         let (layer, target) = active_head(&state)?;
         let before = self.read_step_projection_once_with(store, state.space.id(), &target)?;
-        let after = if bundle.conflicts.is_empty() {
+        let after = if bundle.open.is_empty() {
             let reader = NativeScmReader::new(store)?;
             Some(proposed_projection(&reader, &bundle, &target, &before)?)
         } else {
@@ -323,7 +324,7 @@ impl NativeWorkspace {
             target_layer_id: layer,
             proposed_step: bundle.step.clone(),
             rewrite_map: map,
-            conflict_count: bundle.conflicts.len(),
+            conflict_count: bundle.open.len(),
             markers_unchanged: state.view.marker_ids().to_vec(),
             releases_unchanged: state.view.release_ids().to_vec(),
         };
