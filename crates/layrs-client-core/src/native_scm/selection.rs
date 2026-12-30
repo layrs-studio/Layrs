@@ -1,4 +1,6 @@
-use super::{NativeClient, NativeClientError, NativeWorkspace, Result};
+use super::{
+    worktree_operations::own_worktree, NativeClient, NativeClientError, NativeWorkspace, Result,
+};
 use layrs_core::scm::{OperationId, RepositoryViewId, Step, StepId, WorktreeId};
 use layrs_graph::scm::{
     ReferenceKind, ReferenceSelector, SelectorError, SelectorSnapshot, StepDag, StepSelector,
@@ -18,7 +20,8 @@ pub struct ResolvedStep {
 
 impl NativeWorkspace {
     /// Exact Step ID, or a visible name: of a Marker or a Release with its kind,
-    /// else of a Layer. No prefix matching.
+    /// else of a Layer, for its last Step in the folder that follows it, or as this
+    /// one last saw it. No prefix matching.
     pub fn resolve_step_name(&self, input: &str) -> Result<ResolvedStep> {
         self.resolve_step_name_with(&*self.session_store()?, input)
     }
@@ -29,6 +32,7 @@ impl NativeWorkspace {
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
         input: &str,
     ) -> Result<ResolvedStep> {
+        let mut seen_by = self.worktree_id().clone();
         let selector = if input.starts_with("blake3:") {
             StepSelector::Step(StepId::parse(input)?)
         } else if let Some(name) = input.strip_prefix("@marker:") {
@@ -37,23 +41,25 @@ impl NativeWorkspace {
             StepSelector::Release(ReferenceSelector::Name(name.into()))
         } else {
             let name = input.strip_prefix("@layer:").unwrap_or(input);
+            let state = self.state_with(store)?;
+            let Some(layer) = state.layers.iter().find(|layer| layer.name() == name) else {
+                return Err(NativeClientError::Refused(format!(
+                    "no Layer is named `{name}`: another Step goes by @marker:NAME, @release:VERSION or its whole ID"
+                )));
+            };
+            // A folder whose files follow the Layer has its last Steps.
+            if own_worktree(&state)?.active_layer_id() != Some(layer.id()) {
+                if let Some((worktree, _)) = Self::following(store, layer.id())?.first() {
+                    seen_by = worktree.id().clone();
+                }
+            }
             StepSelector::Layer {
                 reference: ReferenceSelector::Name(name.into()),
                 head: None,
             }
         };
-        let found = self
-            .client()
-            .resolve_step(store, self.worktree_id(), &selector, 100_000);
-        found.map_err(|failure| match failure {
-            NativeClientError::Selector(SelectorError::Missing {
-                kind: ReferenceKind::Layer,
-                value,
-            }) => NativeClientError::Refused(format!(
-                "no Layer is named `{value}`: another Step goes by @marker:NAME, @release:VERSION or its whole ID"
-            )),
-            failure => failure,
-        })
+        self.client()
+            .resolve_step(store, &seen_by, &selector, 100_000)
     }
 }
 

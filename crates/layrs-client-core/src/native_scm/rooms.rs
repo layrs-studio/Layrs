@@ -344,7 +344,7 @@ impl NativeWorkspace {
 
     /// The Worktrees whose files follow `layer`, with what each sees: first those
     /// whose folder is there.
-    fn following(
+    pub(super) fn following(
         store: &NativeStoreOpen,
         layer: &LayerId,
     ) -> Result<Vec<(Worktree, RepositoryView)>> {

@@ -84,6 +84,20 @@ fn parents(folder: &Path) -> Vec<(String, Option<String>)> {
 }
 
 #[test]
+fn the_name_of_a_layer_is_its_last_step_in_the_project() {
+    let family = Family::new();
+    let lea = family.room(&family.project, "lea");
+    let main = step(&family.project, "main.txt", "since\n");
+    let own = step(&lea, "lea.txt", "since\n");
+    for folder in [&family.project, &lea] {
+        for (layer, last) in [("main", &main), ("room/lea", &own)] {
+            let history = run(folder, &["history", layer, "--limit", "1"], true);
+            assert_eq!(history["steps"][0]["stepId"], *last, "{layer}: {history}");
+        }
+    }
+}
+
+#[test]
 fn a_room_starts_from_its_parent_and_merges_into_it() {
     let family = Family::new();
     let lea = family.room(&family.project, "lea");

@@ -107,7 +107,7 @@ Commands:
     (for example in CI, so no pass outlives a job's cleanup).
   layrs identity [--actor ACTOR_ID [--device DEVICE_ID] [--name NAME]]
   layrs history STEP_OR_REFERENCE [--path PATH] [--actor ACTOR_ID] [--since RFC3339] [--until RFC3339] [--limit N] [--cursor JSON]
-    STEP_OR_REFERENCE: a Layer's name, @marker:NAME, @release:VERSION or a Step's ID.
+    STEP_OR_REFERENCE: a Layer's name (for its last Step), @marker:NAME, @release:VERSION or a Step's ID.
   layrs replay STEP_OR_REFERENCE [--mainline PARENT] [--preview]
   layrs revert STEP_OR_REFERENCE [--mainline PARENT] [--preview]
   layrs squash FIRST_STEP [--preview]
