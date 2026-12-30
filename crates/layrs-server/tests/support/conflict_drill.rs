@@ -64,12 +64,16 @@ pub fn conflicting_revert(
     save("base");
     let mut reverted = save("first");
     save("second");
-    for _ in 0..2 {
+    // Another side each time, for the copy to receive another file.
+    let mut received = Vec::new();
+    for side in 0..2 {
         let plan = a.prepare_revert(&reverted, None).unwrap();
         let [conflict] = plan.conflicts() else {
             panic!("one conflict expected")
         };
-        let kept = conflict.document()["sides"][0]["termId"].as_str().unwrap();
+        let kept = conflict.document()["sides"][side]["termId"]
+            .as_str()
+            .unwrap();
         let choice = (conflict.id(), ObjectId::parse(kept).unwrap());
         a.apply_rewrite(&plan).unwrap();
         applied(remote.publish(a, LayerMutationMode::Advance));
@@ -82,8 +86,9 @@ pub fn conflicting_revert(
         reverted = accepted.step_id;
         applied(remote.publish(a, LayerMutationMode::Advance));
         remote.receive(b).unwrap();
-        let received = std::fs::read(broot.join(file)).unwrap();
+        let before = std::mem::replace(&mut received, std::fs::read(broot.join(file)).unwrap());
         assert_eq!(received, std::fs::read(aroot.join(file)).unwrap());
+        assert_ne!(received, before);
     }
 }
 
