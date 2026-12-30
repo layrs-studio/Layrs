@@ -466,6 +466,22 @@ impl NativeWorkspace {
         self.stage_room_update(record)?.commit()
     }
 
+    /// Records the ticket of the new host of a virtual Room, alone: the drop of its
+    /// parent may have changed the rest since `room` was read.
+    pub fn record_room_ticket(
+        &self,
+        room: &mut RoomRecord,
+        ticket: serde_json::Value,
+    ) -> Result<()> {
+        let directory = self.rooms_registry();
+        let _lock = lock_registry(&directory)?;
+        let path = directory.join(record_name(&room.name));
+        check_same_room(&path, room)?;
+        *room = read_record(&path)?;
+        room.ticket = Some(ticket);
+        Ok(self.stage_record(room)?.replace()?)
+    }
+
     /// `update_room` in two halves: the new record is written and synced
     /// beside the old one now (e.g. while the operation it records runs),
     /// and replaces it only on `commit`; dropped uncommitted, it is removed.
@@ -935,6 +951,19 @@ mod tests {
 
         workspace.update_room(&merged(&second, 'd')).unwrap();
         assert_eq!(workspace.room("agent").unwrap(), merged(&second, 'd'));
+
+        // The ticket of a new host, asked for with an older record.
+        let mut read = second.clone();
+        let ticket = serde_json::json!("ticket");
+        workspace
+            .record_room_ticket(&mut read, ticket.clone())
+            .unwrap();
+        let mut expected = merged(&second, 'd');
+        expected.ticket = Some(ticket);
+        assert_eq!(
+            (&read, workspace.room("agent").unwrap()),
+            (&expected, expected.clone())
+        );
         drop(workspace);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -460,8 +460,9 @@ fn host_request(
             Some(live) => json!({ "ticket": live }),
             None => crate::native_vfs::start_room_host(cli, Path::new(&room.path))?,
         };
-        room.ticket = Some(data["ticket"].clone());
-        project.update_room(room).map_err(error)?;
+        project
+            .record_room_ticket(room, data["ticket"].clone())
+            .map_err(error)?;
         ticket = Some(
             serde_json::from_value(data["ticket"].clone())
                 .map_err(|_| CliError::runtime("VFS host returned an invalid ticket"))?,
