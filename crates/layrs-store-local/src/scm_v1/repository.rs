@@ -14,8 +14,8 @@ use layrs_core::scm::{
 };
 use layrs_store::scm::{
     ApplyBatchOutcome, CanonicalConflict, CanonicalObject, CurrentRepositoryView, EntityRecord,
-    FileAvailability, Result, ScmReader, ScmRepository, StoreError, StoreMutation, StoreObjectId,
-    WriteBatch,
+    FileAvailability, RequestDigest, Result, ScmReader, ScmRepository, StoreError, StoreMutation,
+    StoreObjectId, WriteBatch,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -77,6 +77,9 @@ fn wall_time_ms() -> i64 {
 /// neither.
 pub(crate) struct JournalPermit<'c> {
     pub lease: &'c RecoveryLease,
+    /// The batch that the journal names. The one applied may be this batch
+    /// prepared again on references that moved since.
+    pub batch: RequestDigest,
     /// The lease clock, read when the journal completes.
     pub clock: &'c dyn Fn() -> Result<i64>,
 }

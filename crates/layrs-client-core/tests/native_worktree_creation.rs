@@ -1,6 +1,7 @@
 mod worktree_support;
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::WorktreeStatus;
+use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::{
     self,
     checkout::CheckoutReader,
@@ -298,84 +299,90 @@ impl MaterializationFaults for FullCreationBarriers {
     }
 }
 
+/// Each writes its files while the other moves the references of the Space:
+/// both are recorded, on what the other left.
 #[test]
-fn concurrent_full_materializations_return_exact_cas_and_recover_both_roots() {
+fn concurrent_full_materializations_both_commit() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
     let base = own(&primary);
-    let a = fixture.directory("a");
-    let b = fixture.directory("b");
+    let roots = ["a", "b"].map(|name| fixture.directory(name));
     let barriers = FullCreationBarriers {
         registered: Barrier::new(2),
         metadata: Barrier::new(2),
     };
-    let (left, right) = std::thread::scope(|scope| {
-        let left = scope.spawn(|| {
-            primary.create_worktree_with_creation_faults(
-                &a,
-                base.active_layer_id().unwrap(),
-                base.base_step_id().unwrap(),
-                &barriers,
-                &barriers,
-            )
-        });
-        let right = scope.spawn(|| {
-            primary.create_worktree_with_creation_faults(
-                &b,
-                base.active_layer_id().unwrap(),
-                base.base_step_id().unwrap(),
-                &barriers,
-                &barriers,
-            )
-        });
-        (left.join().unwrap(), right.join().unwrap())
-    });
-    let errors = [&left, &right].map(|result| result.as_ref().err());
-    assert_ne!(
-        left.is_ok(),
-        right.is_ok(),
-        "one exact global CAS must lose: {errors:?}"
-    );
-    let error = errors.into_iter().flatten().next().unwrap();
-    let NativeClientError::Filesystem(error) = error else {
-        panic!("unexpected creation failure: {error:?}");
+    let create = |root: &Path| {
+        let (layer, step) = (base.active_layer_id(), base.base_step_id());
+        let (layer, step) = (layer.unwrap(), step.unwrap());
+        primary.create_worktree_with_creation_faults(root, layer, step, &barriers, &barriers)
     };
-    assert!(
-        matches!(
-            error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<layrs_store::scm::StoreError>()),
-            Some(layrs_store::scm::StoreError::CasMismatch { .. })
-        ),
-        "expected typed materialization CAS, not lock/admission fallback: {error:?}"
-    );
+    std::thread::scope(|scope| {
+        let creations = roots.each_ref().map(|root| scope.spawn(|| create(root)));
+        creations.map(|creation| creation.join().unwrap().unwrap());
+    });
     assert_eq!(primary.list_worktrees().unwrap().len(), 3);
-    let mut repairs = 0;
-    for root in [&a, &b] {
-        let locator = scm_v1::worktrees::read_locator(root).unwrap();
+    let store = primary.open_store().unwrap();
+    let reader = scm_v1::NativeScmReader::new(&store).unwrap();
+    let heads = reader
+        .operation_heads(primary.state().unwrap().space.id())
+        .unwrap();
+    for root in &roots {
         let workspace = NativeWorkspace::open(root).unwrap();
-        assert_eq!(workspace.worktree_id(), &locator.worktree_id);
-        if workspace.needs_repair().unwrap() {
-            repairs += 1;
-            assert_eq!(own(&workspace).status(), WorktreeStatus::Stale);
-            assert!(matches!(
-                NativeWorkspace::resume_worktree(root),
-                Err(NativeClientError::NeedsRepair)
-            ));
-            workspace.recover().unwrap();
-        }
-        let resumed = NativeWorkspace::resume_worktree(root).unwrap();
-        assert_eq!(resumed.worktree_id(), &locator.worktree_id);
-        assert_eq!(own(&resumed).status(), WorktreeStatus::Ready);
-        assert_eq!(own(&resumed).base_step_id(), base.base_step_id());
+        assert!(!workspace.needs_repair().unwrap());
+        assert_eq!(own(&workspace).status(), WorktreeStatus::Ready);
+        assert_eq!(own(&workspace).base_step_id(), base.base_step_id());
+        assert!(heads.contains(workspace.state().unwrap().operation.id()));
         assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"base\0bytes");
+        assert!(quarantines(root).is_empty());
     }
-    assert_eq!(
-        repairs, 1,
-        "only the rejected materialization retains a journal"
-    );
     assert_eq!(own(&primary), base);
     assert_clean(&primary, &[base.base_step_id().unwrap().clone()]);
+}
+
+/// Captures in another folder while this one is written.
+struct Overtake<'a>(&'a NativeWorkspace);
+impl MaterializationFaults for Overtake<'_> {
+    fn check(&self, point: MaterializationPoint) -> io::Result<()> {
+        if point == MaterializationPoint::BeforeMetadata {
+            let root = self.0.checkout_root().unwrap();
+            fs::write(root.join("same.txt"), b"overtaken").unwrap();
+            self.0.capture().unwrap();
+        }
+        Ok(())
+    }
+    fn held_session(&self) -> bool {
+        false
+    }
+}
+
+/// A restore whose files are written when another folder steps on the same
+/// Layer ends as one made after that Step: neither loses anything.
+#[test]
+fn a_restore_overtaken_by_a_step_is_recorded_after_it() {
+    let fixture = Fixture::new();
+    let primary = fixture.primary();
+    let base = own(&primary);
+    let step = base.base_step_id().unwrap();
+    let root = fixture.directory("secondary");
+    let secondary = primary
+        .create_worktree(&root, base.active_layer_id().unwrap(), step)
+        .unwrap();
+    fs::write(root.join("same.txt"), b"secondary").unwrap();
+    secondary.capture().unwrap();
+    let restored = secondary
+        .restore_step_with_faults(step, None, &Overtake(&primary))
+        .unwrap();
+    assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"base\0bytes");
+    assert_eq!(own(&secondary).base_step_id(), Some(&restored.step_id));
+    assert!(!secondary.is_dirty().unwrap() && !primary.is_dirty().unwrap());
+    assert_ne!(own(&primary).base_step_id(), Some(step));
+    let store = primary.open_store().unwrap();
+    let reader = scm_v1::NativeScmReader::new(&store).unwrap();
+    for workspace in [&primary, &secondary] {
+        let state = workspace.state().unwrap();
+        let heads = reader.operation_heads(state.space.id()).unwrap();
+        assert!(heads.contains(state.operation.id()));
+    }
 }
 
 struct StopAt(MaterializationPoint);

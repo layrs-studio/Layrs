@@ -1,5 +1,6 @@
 //! Full-store Worktree lifecycle. Registration precedes recoverable IO; only a
 //! completed materialization publishes a Ready checkout.
+use super::restore::retry_stale;
 use super::Result;
 use super::*;
 use crate::native_scm::worktree_operations::{next_view, own_worktree, ready_on, Frontier};
@@ -231,13 +232,13 @@ impl NativeWorkspace {
         {
             return Err(NativeClientError::InvalidState("creation locator changed"));
         }
-        Self::register_reserved_worktree(&locator, &lease, Some(source.operation.id()))?;
+        retry_stale(|| Self::register_reserved_worktree(&locator, &lease))?;
         creation_faults.after_registration()?;
         let created = Self::open(&root)?;
         drop(register);
         {
             let _finish = layrs_store_local::perf::span("worktree.finish");
-            created.finish_worktree_creation(faults, &lease)?;
+            retry_stale(|| created.finish_worktree_creation(faults, &lease))?;
         }
         Ok(created)
     }
@@ -279,22 +280,23 @@ impl NativeWorkspace {
         drop(reader);
         drop(store);
         if !registered {
-            Self::register_reserved_worktree(&locator, &lease, None)?;
+            retry_stale(|| Self::register_reserved_worktree(&locator, &lease))?;
         }
         let workspace = Self::open(root)?;
         let status = own_worktree(&workspace.state()?)?.status();
         if status == WorktreeStatus::Stale {
-            workspace.finish_worktree_creation(&NoMaterializationFaults, &lease)?;
+            retry_stale(|| workspace.finish_worktree_creation(&NoMaterializationFaults, &lease))?;
         } else if status != WorktreeStatus::Ready || workspace.needs_repair()? {
             return Err(NativeClientError::NeedsRepair);
         }
         Ok(workspace)
     }
 
+    /// Registers the reserved folder on the Operation it was reserved from: its
+    /// source Worktree may have moved on since.
     fn register_reserved_worktree(
         locator: &scm_v1::worktrees::WorktreeLocator,
         lease: &WorktreeCreationLease,
-        expected_source: Option<&OperationId>,
     ) -> Result<()> {
         let intent = &locator.creation;
         let client = NativeClient::open(&locator.store_root)?;
@@ -311,12 +313,6 @@ impl NativeWorkspace {
         let source = reader
             .get_worktree(&intent.source_worktree_id)?
             .ok_or(NativeClientError::Missing("reservation source Worktree"))?;
-        if expected_source.is_some_and(|expected| source.active_operation_id() != expected) {
-            return Err(StoreError::CasMismatch {
-                target: format!("worktree_active_operation:{}", source.id()),
-            }
-            .into());
-        }
         let parent = reader
             .get_operation(&intent.source_operation_id)?
             .ok_or(NativeClientError::Missing("reservation source Operation"))?;

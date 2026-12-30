@@ -4,7 +4,6 @@
 use super::repository::BatchSession;
 use super::staging::Staged;
 use super::*;
-use layrs_store::scm::StoreError;
 use rusqlite::Connection;
 use std::{cell::RefCell, sync::Mutex};
 

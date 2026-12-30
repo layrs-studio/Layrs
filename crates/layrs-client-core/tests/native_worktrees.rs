@@ -503,25 +503,33 @@ impl WorktreeCreationFaults for CaptureAfterLocator<'_> {
         Ok(())
     }
 }
+/// The folder holds the Step that was asked for, not the one that its source
+/// took meanwhile, which stays there.
 #[test]
-fn source_advance_between_preflight_and_registration_is_cas_rejected() {
+fn a_source_that_advances_meanwhile_leaves_the_asked_step() {
     let fixture = Fixture::new();
     let primary = fixture.primary();
     let state = own(&primary);
     let root = fixture.directory("secondary");
-    let result = primary.create_worktree_with_creation_faults(
-        &root,
-        state.active_layer_id().unwrap(),
-        state.base_step_id().unwrap(),
-        &scm_v1::materialize::NoMaterializationFaults,
-        &CaptureAfterLocator(&primary),
-    );
-    assert_eq!(result.err().unwrap().code(), "cas_mismatch");
-    assert_eq!(primary.list_worktrees().unwrap().len(), 1);
-    assert_ne!(own(&primary).base_step_id(), state.base_step_id());
-    let resumed = NativeWorkspace::resume_worktree(&root).unwrap();
-    assert_eq!(own(&resumed).base_step_id(), state.base_step_id());
+    let secondary = primary
+        .create_worktree_with_creation_faults(
+            &root,
+            state.active_layer_id().unwrap(),
+            state.base_step_id().unwrap(),
+            &scm_v1::materialize::NoMaterializationFaults,
+            &CaptureAfterLocator(&primary),
+        )
+        .unwrap();
+    assert_eq!(own(&secondary).status(), WorktreeStatus::Ready);
+    assert_eq!(own(&secondary).base_step_id(), state.base_step_id());
     assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"base\0bytes");
+    let raced = own(&primary).base_step_id().unwrap().clone();
+    assert_ne!(Some(&raced), state.base_step_id());
+    assert_eq!(
+        fs::read(primary.checkout_root().unwrap().join("same.txt")).unwrap(),
+        b"source raced"
+    );
+    assert_clean(&primary, &[raced, state.base_step_id().unwrap().clone()]);
 }
 
 struct RegistrationBarrier(Barrier);

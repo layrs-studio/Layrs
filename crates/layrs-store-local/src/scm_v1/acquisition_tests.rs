@@ -101,6 +101,7 @@ fn public_read_and_repository_callers_keep_ordinary_and_short_policies_distinct(
         };
         let permit = JournalPermit {
             lease: &lease,
+            batch: batch.request_digest(),
             clock: &|| unreachable!("the Store is never taken"),
         };
         NativeScmRepository::new(&root).apply_journaled_batch(&permit, None, &batch, &[], |_| {

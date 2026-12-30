@@ -54,6 +54,9 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   `weave` prend l'ID que le `drop` a donné.
 - Un `room new` tué entre l'enregistrement du dossier et celui de la Room laisse
   un dossier que `layrs worktree list` montre et qu'aucune Room ne peut reprendre.
+- `undo`, `redo`, `restore`, `layer use`, `marker create` et `release create`
+  refusent, sans rien changer, quand une autre commande enregistre au même
+  instant : il faut les relancer.
 - Un clone partiel demande ses fichiers un par un.
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et

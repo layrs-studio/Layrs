@@ -255,10 +255,10 @@ impl NativeWorkspace {
             Ok::<_, NativeClientError>((Self::layer_named_in(state, target)?, heads))
         };
         let after_capture = match capture {
-            Some(true) => Some(
-                self.capture_to_make(CaptureReason::BeforeOperation, named)?
-                    .1,
-            ),
+            Some(true) => {
+                let (_, named) = self.capture_to_make(CaptureReason::BeforeOperation, named)?;
+                Some(named)
+            }
             Some(false) if self.is_dirty()? => {
                 return Err(NativeClientError::InvalidState(
                     "capture pending edits before requesting a read-only preview",

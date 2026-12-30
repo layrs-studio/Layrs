@@ -45,7 +45,7 @@ impl BatchTransaction<'_> {
         self.write_rows(&guard)?;
         repository.hit(RepositoryFaultPoint::BeforeReceipt)?;
         receipts::insert(&guard, batch)?;
-        if let Some(JournalPermit { lease, clock }) = self.permit {
+        if let Some(JournalPermit { lease, clock, .. }) = self.permit {
             // Read now: a lease that expired while the batch was validated is
             // refused.
             recovery::complete(&guard, lease, clock()?)
@@ -57,8 +57,8 @@ impl BatchTransaction<'_> {
         })
     }
 
-    /// A Worktree with an unfinished journal moves only by that journal's own
-    /// batch, whose lease was live when this one took the exclusive Store.
+    /// A Worktree with an unfinished journal moves only by the batch that the
+    /// journal permits, whose lease was live when this one took the exclusive Store.
     /// Nothing could claim it since: it is extended from now, and the
     /// completion later in this transaction checks it at its own time.
     fn check_checkout_writes(&self) -> Result<()> {
@@ -76,7 +76,7 @@ impl BatchTransaction<'_> {
                     &guard,
                     permit.lease,
                     worktree,
-                    &self.batch.request_digest().to_string(),
+                    &permit.batch.to_string(),
                     self.locked_at_ms,
                     wall_time_ms(),
                 )

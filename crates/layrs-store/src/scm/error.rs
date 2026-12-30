@@ -216,7 +216,10 @@ impl fmt::Display for StoreError {
                 write!(formatter, "admission {resource} exceeds limit {limit}")
             }
             Self::CasMismatch { target } => {
-                write!(formatter, "compare-and-swap mismatch for {target}")
+                write!(
+                    formatter,
+                    "another command changed the project meanwhile ({target}): run this one again"
+                )
             }
             Self::TransactionReplayMismatch { transaction_id } => write!(
                 formatter,

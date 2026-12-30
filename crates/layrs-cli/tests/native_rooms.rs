@@ -856,32 +856,54 @@ fn room_names_and_folders_are_validated() {
     assert_eq!(run(&project, &["status"], true)["dirty"], true);
 }
 
-/// Rooms captured and merged into one Layer at once all reach it: a merge
-/// waits for the one before, and is prepared again when the Store moved.
+/// Agents open, step, merge and drop their Rooms at once: a merge waits for the
+/// one before, and what another command overtook is prepared again.
 #[test]
-fn rooms_merged_at_once_all_reach_the_layer() {
+fn agents_at_work_at_once_all_finish() {
     let fixture = Fixture::new();
     let project = init(&fixture);
+    let all_at_once = |commands: &[Vec<&str>]| {
+        let started: Vec<_> = commands
+            .iter()
+            .map(|args| {
+                let mut command = layrs(&project, args);
+                command.stdout(std::process::Stdio::piped());
+                (args, command.spawn().unwrap())
+            })
+            .collect();
+        for (args, command) in started {
+            let output = command.wait_with_output().unwrap();
+            let answer = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{args:?}: {answer}");
+        }
+    };
     let names = ["one", "two", "three", "four", "five", "six"];
-    for name in names {
-        let folder = fixture.room_dir(name);
-        run(&project, &["room", "new", name, "--dir", &folder], true);
-        fs::write(Path::new(&folder).join(format!("{name}.txt")), name).unwrap();
-    }
-    let merges = names.map(|name| {
-        let mut command = layrs(&project, &["room", "merge", name, "--capture"]);
-        command.stdout(std::process::Stdio::piped());
-        command.spawn().unwrap()
-    });
-    for merge in merges {
-        let output = merge.wait_with_output().unwrap();
-        let answer = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{answer}");
-    }
+    let folders = names.map(|name| fixture.room_dir(name));
+    let new: Vec<_> = names
+        .iter()
+        .zip(&folders)
+        .map(|(name, folder)| vec!["room", "new", *name, "--dir", folder.as_str()])
+        .collect();
+    let (first, late) = new.split_at(4);
+    all_at_once(first);
+    let edit = |names: &[&str], text: &str| {
+        for name in names {
+            let folder = PathBuf::from(fixture.room_dir(name));
+            fs::write(folder.join(format!("{name}.txt")), text).unwrap();
+        }
+    };
+    edit(&names[..4], "step");
+    let steps = names[..4].iter().map(|name| vec!["room", "step", *name]);
+    all_at_once(&steps.chain(late.to_vec()).collect::<Vec<_>>());
+    edit(&names, "merged");
+    all_at_once(&names.map(|name| vec!["room", "merge", name, "--capture"]));
     for name in names {
         let file = project.join(format!("{name}.txt"));
-        assert_eq!(fs::read_to_string(file).unwrap(), name);
+        assert_eq!(fs::read_to_string(file).unwrap(), "merged");
     }
+    all_at_once(&names.map(|name| vec!["room", "drop", name]));
+    assert!(folders.iter().all(|folder| !Path::new(folder).exists()));
+    assert_eq!(run(&project, &["status"], true)["dirty"], false);
 }
 
 /// Two agents that ask for the same Room at once: one gets it, and the other

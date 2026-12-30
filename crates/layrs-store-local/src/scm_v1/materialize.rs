@@ -19,7 +19,9 @@ use super::{
 };
 use crate::secure_fs::{PinnedDirectory, PinnedFile, PinnedLeaf};
 use layrs_core::scm::{Chunk, ChunkId, FileId, FileIdHasher, StepId, TreeId, Worktree, WorktreeId};
-use layrs_store::scm::{ApplyBatchOutcome, CanonicalObject, ScmReader, StoreMutation, WriteBatch};
+use layrs_store::scm::{
+    ApplyBatchOutcome, CanonicalObject, ScmReader, StoreError, StoreMutation, WriteBatch,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -36,6 +38,7 @@ mod lease;
 mod leaves;
 mod paths;
 mod quarantine;
+mod rebase;
 mod recover;
 mod replace;
 mod sources;
@@ -238,34 +241,46 @@ impl CheckoutWrite<'_> {
 
     /// Commits the metadata and the end of the journal in one transaction: a
     /// crash leaves the old state with an unfinished journal, or the new state.
+    /// A batch that other Worktrees overtook is prepared again (see `rebase`).
     /// `record` runs beside it.
     fn commit(
         &self,
         lease: &RecoveryLease,
-        session: Option<BatchSession>,
+        mut session: Option<BatchSession>,
         sources: &mut CheckoutSources<'_>,
         record: impl FnOnce() + Send,
     ) -> io::Result<ApplyBatchOutcome> {
         let _span = crate::perf::span("materialize.metadata_and_complete");
         let clock = || {
             let time = self.faults.lease_time_ms();
-            time.map_err(|failure| layrs_store::scm::StoreError::Backend {
+            time.map_err(|failure| StoreError::Backend {
                 message: format!("lease clock: {failure}"),
             })
         };
         let permit = JournalPermit {
             lease,
+            batch: self.batch.request_digest(),
             clock: &clock,
         };
-        let outcome = std::thread::scope(|scope| {
-            scope.spawn(record);
+        let mut apply = |batch: &WriteBatch| {
             self.store.repository().apply_journaled_batch(
                 &permit,
-                session,
-                self.batch,
+                session.take(),
+                batch,
                 sources.chunks,
                 &mut sources.read_chunk,
             )
+        };
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(record);
+            let mut outcome = apply(self.batch);
+            for _ in 0..8 {
+                if !matches!(outcome, Err(StoreError::CasMismatch { .. })) {
+                    break;
+                }
+                outcome = apply(&rebase::on_current_references(self)?);
+            }
+            outcome
         })
         .map_err(io::Error::other)?;
         match outcome {

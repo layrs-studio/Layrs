@@ -16,7 +16,6 @@ use super::attempt::AttemptFolder;
 use super::indexing::{PreparedIndex, Proven};
 use super::staging::Staged;
 use super::*;
-use layrs_store::scm::StoreError;
 use std::sync::mpsc::sync_channel;
 
 pub(super) fn apply(

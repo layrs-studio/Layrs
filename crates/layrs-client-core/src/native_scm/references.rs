@@ -1,5 +1,6 @@
 use super::{
     prepare,
+    restore::retry_stale,
     worktree_operations::{next_view, own_worktree, Frontier},
     MutationStamp, NativeClient, NativeClientError, NativeWorkspace, PreparedMutation, Result,
     WorkspaceState,
@@ -57,6 +58,10 @@ impl NativeClient {
 
 impl NativeWorkspace {
     pub fn create_layer(&self, name: &str) -> Result<Layer> {
+        retry_stale(|| self.create_layer_once(name))
+    }
+
+    fn create_layer_once(&self, name: &str) -> Result<Layer> {
         let stamp = MutationStamp::fresh()?;
         let id = LayerId::parse(format!("layer:{}", uuid::Uuid::new_v4()))?;
         let (source, layer) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
