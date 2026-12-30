@@ -1,5 +1,6 @@
 //! Shared immutable preparation and exact durable receipt completion.
 use super::*;
+use crate::native_scm::worktree_operations::own_worktree;
 impl NativeRemote {
     /// Publishes the captured state, moving references by `mode`, or the pending
     /// request of an earlier attempt.
@@ -84,7 +85,7 @@ impl NativeRemote {
             ));
         }
         let view_mutation = match mode {
-            Some(mode) => moved_references(state, &remote, mode)?,
+            Some(mode) => moved_references(workspace, state, &remote, mode)?,
             None => None,
         };
         // The protocol has no empty transaction: with nothing new, the server
@@ -262,15 +263,31 @@ impl NativeRemote {
     }
 }
 
-/// The references of `state`, unless they are those of the server already.
+/// The references of `state`, unless they are those of the server already. The
+/// Layer of another folder, which published it from this Store since, is not
+/// moved back to where this folder last saw it.
 fn moved_references(
+    workspace: &NativeWorkspace,
     state: &WorkspaceState,
     remote: &SpaceBootstrap,
     mode: LayerMutationMode,
 ) -> RemoteResult<Option<RepositoryViewMutation>> {
+    let store = workspace.open_store()?;
+    let reader = NativeScmReader::new(&store)?;
+    let active = own_worktree(state)?.active_layer_id();
+    let mut layer_heads = state.view.layer_heads().to_vec();
+    for local in &mut layer_heads {
+        let mut served = remote.current_repository_view.record.layer_heads().iter();
+        let Some(served) = served.find(|served| served.layer_id() == local.layer_id()) else {
+            continue;
+        };
+        if Some(local.layer_id()) != active && includes(&reader, served, local)? {
+            *local = served.clone();
+        }
+    }
     let view = RepositoryView::new(
         state.space.id().clone(),
-        state.view.layer_heads().to_vec(),
+        layer_heads,
         state.view.marker_ids().to_vec(),
         state.view.release_ids().to_vec(),
         vec![],
@@ -301,6 +318,24 @@ fn moved_references(
         )
         .map_err(|_| NativeRemoteError::Invalid("invalid policies"))?,
     }))
+}
+
+/// Whether every head of `earlier` is one of `later`, or an ancestor of one.
+fn includes(
+    reader: &NativeScmReader<'_>,
+    later: &LayerHeadSet,
+    earlier: &LayerHeadSet,
+) -> RemoteResult<bool> {
+    for head in earlier.step_ids() {
+        let mut included = later.step_ids().contains(head);
+        for descendant in later.step_ids() {
+            included = included || reader.is_step_ancestor(head, descendant)?;
+        }
+        if !included {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Moves `observed` to the state that `receipt` left on the server.

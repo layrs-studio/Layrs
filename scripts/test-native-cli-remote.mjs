@@ -61,6 +61,14 @@ async function everydayProject(run, name) {
   await save(original, "third.txt");
   await publish(original, 1);
   await receive(copy, "third.txt");
+  // The project and its Room publish in turn: neither moves the Layer of the other back.
+  const room = path.join(temporary, "room");
+  await run(["room", "new", "bob", "--physical", "--dir", room], { space: original, local: true });
+  for (const [folder, file] of [[room, "room.txt"], [original, "fourth.txt"], [room, "more.txt"]]) {
+    await save(folder, file);
+    await publish(folder, 1);
+  }
+  await receive(copy, "fourth.txt");
   // Both sides move: the original receives, and its head joins the other one.
   await save(copy, "theirs.txt");
   const [theirs] = await publish(copy, 1);
