@@ -262,21 +262,14 @@ impl NativeWorkspace {
         retry_stale(|| self.fast_forward_layer_once(target, expected_head, step))
     }
 
-    /// Whether `layer` already holds `step`: one of its heads is that Step or
-    /// descends from it.
-    pub fn layer_contains_step(&self, layer: &LayerId, step: &StepId) -> Result<bool> {
-        let store = self.session_store()?;
-        let state = self.state_with(&store)?;
-        let reader = NativeScmReader::new(&store)?;
-        Ok(reader.is_held(step, layer_heads(&state, layer)?)?)
-    }
-
-    /// Whether some Layer holds `step`.
-    pub fn is_on_a_layer(&self, step: &StepId) -> Result<bool> {
+    /// Whether `layer`, or some Layer when none is named, holds `step`: one of
+    /// its heads is that Step or descends from it.
+    pub fn is_held(&self, step: &StepId, layer: Option<&LayerId>) -> Result<bool> {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
         let layers = state.view.layer_heads().iter();
-        let heads = layers.flat_map(LayerHeadSet::step_ids);
+        let named = layers.filter(|heads| layer.is_none_or(|layer| heads.layer_id() == layer));
+        let heads = named.flat_map(LayerHeadSet::step_ids);
         Ok(NativeScmReader::new(&store)?.is_held(step, heads)?)
     }
 

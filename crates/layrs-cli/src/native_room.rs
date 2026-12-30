@@ -309,11 +309,12 @@ fn list(workspace: &NativeWorkspace) -> Result<Rendered, CliError> {
             .iter()
             .map(|room| {
                 format!(
-                    "{:<24} {:<8} {:<28} {}",
+                    "{:<24} {:<8} {:<28} {}{}",
                     room.name,
                     kind_text(room.kind),
                     room.layer_name,
-                    room.path
+                    room.path,
+                    if room.is_gone() { "  (gone)" } else { "" }
                 )
             })
             .collect::<Vec<_>>()
@@ -692,9 +693,9 @@ fn merge(
 struct RoomMerge<'a> {
     project: &'a NativeWorkspace,
     target: String,
-    target_id: LayerId,
     /// `target` as a command to copy takes it.
     label: String,
+    target_id: LayerId,
     head: StepId,
     /// `head` holds the Room's files as they are now.
     captured: bool,
@@ -720,7 +721,7 @@ impl RoomMerge<'_> {
 
     fn target_holds_head(&self) -> Result<bool, CliError> {
         self.project
-            .layer_contains_step(&self.target_id, &self.head)
+            .is_held(&self.head, Some(&self.target_id))
             .map_err(error)
     }
 
@@ -901,7 +902,8 @@ fn drop_room(
     // `--full` rereads every local byte. A virtual Room rechecks its
     // placeholders live.
     let span = layrs_store_local::perf::span("room.drop.capture");
-    let (head, identity, outside) = if room.kind == RoomKind::Physical && is_gone(&room) {
+    let gone = room.is_gone();
+    let (head, identity, outside) = if gone {
         (step_without_folder(project, &room, force)?, None, vec![])
     } else {
         capture_before_drop(cli, project, &mut room, full)?
@@ -909,7 +911,7 @@ fn drop_room(
     drop(span);
     let merged = room.merged_step_id.as_deref() == Some(head.as_str());
     let settled = head.as_str() == room.base_step_id
-        || (merged && project.is_on_a_layer(&head).map_err(error)?);
+        || (merged && project.is_held(&head, None).map_err(error)?);
     let name = &room.name;
     if !settled && !force {
         let why = if merged {
@@ -935,10 +937,14 @@ fn drop_room(
     } else {
         keep_on_layer(project, &room, &head)?
     };
-    let purging = match room.kind {
+    let purging = match identity {
+        Some(identity) => drop_physical_folder(project, &room, &identity, &head, discard_ignored)?,
         #[cfg(windows)]
-        RoomKind::Virtual => drop_virtual_folder(cli, project, &mut room)?,
-        _ => drop_physical_folder(project, &room, identity.as_deref(), &head, discard_ignored)?,
+        None if !gone => drop_virtual_folder(cli, project, &mut room)?,
+        None => {
+            retire(project, &room)?;
+            None
+        }
     };
     let _span = layrs_store_local::perf::span("room.drop.retire");
     forget_worktree_caches(project, &room);
@@ -957,12 +963,7 @@ fn drop_room(
     })
 }
 
-fn is_gone(room: &RoomRecord) -> bool {
-    let found = std::fs::symlink_metadata(&room.path);
-    found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// What is left of a Room whose folder was deleted, or moved, by hand.
+/// What is left of a Room without its folder.
 fn step_without_folder(
     project: &NativeWorkspace,
     room: &RoomRecord,
@@ -974,7 +975,7 @@ fn step_without_folder(
     }
     let (name, path) = (&room.name, &room.path);
     Err(CliError::usage(format!(
-        "The folder of Room {name} is no longer at {path}. If it was moved, move it back; if it was deleted, --force drops the Room: its last Step, {step}, stays in the history."
+        "The folder of Room {name} is no longer at {path}. If it was moved, move it back; if it was deleted, --force drops the Room without touching that path: its last Step, {step}, stays in the history."
     )))
 }
 
@@ -993,7 +994,7 @@ fn keep_on_layer(
     let moved = match seen.map(LayerHeadSet::step_ids) {
         // The project went back to before it made the Room.
         None => project.show_layer(&layer, head).map(|()| false),
-        Some(_) if project.layer_contains_step(&layer, head).map_err(error)? => Ok(false),
+        Some(_) if project.is_held(head, Some(&layer)).map_err(error)? => Ok(false),
         Some([seen]) => project.fast_forward_layer(&layer, seen, head),
         Some(_) => Err(NativeClientError::NeedsIntegration),
     };
@@ -1020,13 +1021,20 @@ fn finish_interrupted_drop(
     room: &RoomRecord,
     discard_ignored: bool,
 ) -> Result<Option<Rendered>, CliError> {
-    let Some(worktree) = room.worktree_id.as_deref().filter(|_| is_gone(room)) else {
+    let Some(worktree) = room.worktree_id.as_deref().filter(|_| room.is_gone()) else {
         return Ok(None);
     };
     let aside = set_aside_folder(project, room)?;
     if !project.worktree_retired(worktree).map_err(error)? {
         if let Some((aside, _)) = aside {
-            layrs_store_local::rename(&aside, Path::new(&room.path)).map_err(error)?;
+            layrs_store_local::rename(&aside, Path::new(&room.path)).map_err(|e| {
+                error(format!(
+                    "putting the folder of Room {} back from {} to {}: {e}",
+                    room.name,
+                    aside.display(),
+                    room.path
+                ))
+            })?;
         }
         return Ok(None);
     }
@@ -1082,21 +1090,17 @@ fn drop_virtual_folder(
 /// Undone until the Worktree is retired: the folder is set aside, read again
 /// there (it may have changed since the capture), the Worktree retired, and
 /// only then is the folder deleted. A refusal before the retirement puts the
-/// folder back. Without `identity` there is no folder.
+/// folder back.
 fn drop_physical_folder(
     project: &NativeWorkspace,
     room: &RoomRecord,
-    identity: Option<&str>,
+    identity: &str,
     head: &StepId,
     discard_ignored: bool,
 ) -> Result<Option<String>, CliError> {
     let _span = layrs_store_local::perf::span("room.drop.discard_folder");
     let path = Path::new(&room.path);
-    let aside = match identity {
-        Some(identity) => set_aside(path, identity)?.map(|aside| (aside, identity)),
-        None => None,
-    };
-    let Some((aside, identity)) = aside else {
+    let Some(aside) = set_aside(path, identity)? else {
         retire(project, room)?;
         return Ok(None);
     };

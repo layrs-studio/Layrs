@@ -39,6 +39,16 @@ pub struct RoomRecord {
     pub merged_step_id: Option<String>,
 }
 
+impl RoomRecord {
+    /// Whether the Room is no longer in its folder, deleted or moved by hand.
+    /// Something else may stand there.
+    pub fn is_gone(&self) -> bool {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let locator = std::fs::symlink_metadata(Path::new(&self.path).join(".layrs"));
+        locator.is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+    }
+}
+
 /// Paths that a Room's folder holds and its last Step does not.
 #[derive(Debug, Default)]
 pub struct LostWithFolder {
@@ -219,6 +229,11 @@ impl NativeWorkspace {
         &self,
         room: &RoomRecord,
     ) -> Result<(NativeWorkspace, NativeStoreOpen, WorkspaceState)> {
+        if room.is_gone() {
+            return Err(NativeClientError::Missing(
+                "Room at its path: its folder was moved or deleted",
+            ));
+        }
         let (workspace, session, state) = NativeWorkspace::open_session(&room.path)?;
         if room.worktree_id.as_deref() != Some(workspace.worktree_id().as_str())
             || workspace.store_identity() != self.store_identity()

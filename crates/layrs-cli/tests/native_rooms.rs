@@ -122,7 +122,7 @@ fn physical_room_new_step_merge_drop_and_recreate() {
 }
 
 /// The project may go back to before the Room, and the Room's folder may be
-/// deleted by hand: a drop still leaves its last Step on its Layer.
+/// deleted by hand, or replaced: a drop still leaves its last Step on its Layer.
 #[test]
 fn a_room_without_its_layer_nor_its_folder_drops() {
     let fixture = Fixture::new();
@@ -133,16 +133,27 @@ fn a_room_without_its_layer_nor_its_folder_drops() {
     let first = run(Path::new(&room), &["undo"], false);
     let message = first["message"].as_str().unwrap();
     assert!(message.contains("no earlier Operation"), "{message}");
-    fs::write(Path::new(&room).join("later.txt"), b"later\n").unwrap();
-    let step = run(&project, &["room", "step", "agent"], true)["step"]["stepId"].clone();
+    let later = Path::new(&room).join("later.txt");
+    fs::write(&later, b"later\n").unwrap();
+    run(Path::new(&room), &["undo"], true);
+    assert!(!later.exists());
+    run(Path::new(&room), &["redo"], true);
+    let step = run(&project, &["room", "status", "agent"], true)["status"]["stepId"].clone();
     run(&project, &["undo"], true);
     fs::remove_dir_all(&room).unwrap();
+    let other = Path::new(&room).join("other.txt");
+    fs::create_dir(&room).unwrap();
+    fs::write(&other, b"other\n").unwrap();
 
     let refused = run(&project, &["room", "drop", "agent"], false);
     let message = refused["message"].as_str().unwrap();
     assert!(message.contains("no longer at"), "{message}");
     let dropped = run(&project, &["room", "drop", "agent", "--force"], true);
     assert_eq!(dropped["stepId"], step);
+    assert!(
+        other.exists(),
+        "another folder took the place of the Room's"
+    );
     let woven = ["weave", "room/agent", "--target", "main"];
     run(&project, &woven, true);
     assert_eq!(fs::read(project.join("later.txt")).unwrap(), b"later\n");
@@ -556,7 +567,9 @@ fn room_merge_weaves_a_step_that_does_not_descend_from_the_target() {
 fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
     let fixture = Fixture::new();
     let project = init(&fixture);
+    let odd = "l'accueil";
     run(&project, &["layer", "create", "side"], true);
+    run(&project, &["layer", "create", odd], true);
     let dir = fixture.room_dir("agent");
     let created = run(&project, &["room", "new", "agent", "--dir", &dir], true);
     let room = PathBuf::from(created["room"]["path"].as_str().unwrap());
@@ -567,9 +580,7 @@ fn room_merge_reaches_each_destination_and_refuses_an_unknown_one() {
         &["room", "merge", "agent", "--into", "side"],
         true,
     );
-    let odd = "l'accueil";
     assert_eq!(side["merged"], true, "{side}");
-    run(&project, &["layer", "create", odd], true);
     run(
         &project,
         &["room", "merge", "agent", "--into", "missing"],
