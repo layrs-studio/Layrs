@@ -5,6 +5,12 @@ impl PlannedConflict {
         self.0["placements"].as_array().unwrap().len() > 1
     }
 
+    /// Whether a server takes this Conflict only with the receipt of the Weave
+    /// that made it, or from a parent Step that holds it.
+    pub fn needs_receipt(&self) -> bool {
+        !self.0["lensPin"].is_null() || self.is_multi_placement()
+    }
+
     /// Tree occurrences occupy the outermost declared paths. Descendant
     /// placements are masked by an ancestor Conflict entry and remain explicit
     /// values in its canonical document, not independent resolvable entries.

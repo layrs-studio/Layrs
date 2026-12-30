@@ -4,6 +4,7 @@ mod ahead;
 mod blocks;
 mod lazy;
 mod renames;
+mod replay;
 
 fn policy() -> FileMergePolicy {
     FileMergePolicy {

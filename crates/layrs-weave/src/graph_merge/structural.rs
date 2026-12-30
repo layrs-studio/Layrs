@@ -197,6 +197,7 @@ impl Planner<'_> {
             for (step, entry) in terms {
                 if let Some(id) = entry.as_ref().and_then(|e| e.target().conflict_id()) {
                     let stored = &self.objects.conflicts[id];
+                    self.require_vouched(stored)?;
                     if !stored.0["blocks"].as_array().unwrap().is_empty() {
                         return Err(GraphMergeError::Unsupported(
                             "resolve semantic blocks before reconciling this conflict again".into(),
@@ -229,6 +230,16 @@ impl Planner<'_> {
         )))
     }
 
+    /// Refuses a Conflict of the input that the result could not publish.
+    fn require_vouched(&self, conflict: &PlannedConflict) -> MergeResult<()> {
+        if self.receipt || !conflict.needs_receipt() {
+            return Ok(());
+        }
+        Err(GraphMergeError::Unsupported(
+            "this would bring back a conflict that only its Weave can record: edit the files, or go back with `layrs undo`".into(),
+        ))
+    }
+
     pub(super) fn retain_conflicts(&mut self, id: &TreeId, depth: usize) -> MergeResult<()> {
         if depth > self.plan.limits.max_depth {
             return Err(GraphMergeError::Limit("depth"));
@@ -255,6 +266,7 @@ impl Planner<'_> {
                         .get(id)
                         .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?
                         .clone();
+                    self.require_vouched(&conflict)?;
                     self.charge(conflict.canonical_bytes()?.len())?;
                     self.plan.conflicts.insert(id.clone(), conflict.clone());
                 }

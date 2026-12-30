@@ -91,7 +91,7 @@ layrs revert blake3:IDENTIFIANT
 layrs squash blake3:PREMIERE_CAPTURE --preview
 ```
 
-Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`. Squash accepte une plage linéaire contiguë de la première capture jusqu'à la tête active. Les points nommés existants conservent leurs cibles. Une réécriture conflictuelle crée un descendant qui conserve les variantes. Le checkout garde sa projection précédente avec un statut conflictuel jusqu'à résolution explicite, comme pour une fusion. Une réécriture ne laisse pas de reçu de Lens : un fichier que ses deux côtés changent au même endroit y reste un conflit entier, sans blocs.
+Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`. Squash accepte une plage linéaire contiguë de la première capture jusqu'à la tête active. Les points nommés existants conservent leurs cibles. Une réécriture conflictuelle crée un descendant qui conserve les variantes. Le checkout garde sa projection précédente avec un statut conflictuel jusqu'à résolution explicite, comme pour une fusion. Une réécriture ne laisse pas de reçu de Lens : un fichier que ses deux côtés changent au même endroit y reste un conflit entier, sans blocs. Pour la même raison, elle refuse de ramener un conflit de Lens ou de renommage : modifiez les fichiers, ou revenez en arrière avec `layrs undo`.
 
 ## Fusion et résolution
 

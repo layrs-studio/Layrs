@@ -728,8 +728,8 @@ struct Planner<'a> {
     retained_trees: BTreeSet<TreeId>,
     rename_overrides: BTreeMap<String, ConflictId>,
     ahead: Option<ahead::Ahead>,
-    /// Whether a receipt will vouch for the Lenses: a Conflict names one, with
-    /// its blocks, only then.
+    /// Whether a receipt will vouch for the Conflicts that need one: a Lens with
+    /// its blocks, or the placements of a rename.
     receipt: bool,
 }
 impl<'a> Planner<'a> {

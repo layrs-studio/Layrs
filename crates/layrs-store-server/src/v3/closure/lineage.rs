@@ -24,7 +24,7 @@ pub(crate) async fn validate(
         ..
     } = closure;
     let checked: BTreeMap<_, _> = (conflict_documents.iter())
-        .filter(|(_, c)| !c.document()["lensPin"].is_null() || c.is_multi_placement())
+        .filter(|(_, conflict)| conflict.needs_receipt())
         .collect();
     if checked.is_empty() {
         return Ok(());
