@@ -66,6 +66,13 @@ impl<'a> Timeline<'a> {
         self.done.push(operation);
     }
 
+    /// Whether what came before these Operations may say more. Such captures alone
+    /// leave an earlier undo to be redone.
+    fn is_cut(&self) -> bool {
+        let only_captures = self.done.iter().copied().all(is_captured_first);
+        self.incomplete || self.undone.is_empty() && only_captures
+    }
+
     /// The last Operation that showed something else than now.
     fn before_last_work(&self) -> Option<&'a Operation> {
         let shown = self.done.last()?.resulting_view_id();
@@ -89,7 +96,7 @@ impl NativeWorkspace {
             let operations = self.operations(limit)?;
             let timeline = Timeline::new(operations.iter().rev());
             let undo = timeline.before_last_work();
-            if operations.len() < limit || (undo.is_some() && !timeline.incomplete) {
+            if operations.len() < limit || (undo.is_some() && !timeline.is_cut()) {
                 let undo = match undo {
                     Some(target) if self.held_files_after(target)? => Some(target.id().clone()),
                     _ => None,
@@ -173,9 +180,11 @@ mod tests {
                         }
                         OperationKind::CaptureWorktree
                     }
-                    5 if !line[at..].iter().take(2).any(|view| *view == &views[2]) => {
+                    5 => {
+                        let near: Vec<_> = line[at..].iter().take(2).copied().collect();
+                        let edits = views.iter().find(|view| !near.contains(view)).unwrap();
                         at += 1;
-                        line.insert(at, &views[2]);
+                        line.insert(at, edits);
                         summary = CAPTURED_FIRST;
                         OperationKind::CaptureWorktree
                     }
@@ -188,7 +197,7 @@ mod tests {
             for first in 0..operations.len() {
                 let timeline = Timeline::new(operations[first..].iter());
                 let undo = timeline.before_last_work();
-                if first == 0 || (undo.is_some() && !timeline.incomplete) {
+                if first == 0 || (undo.is_some() && !timeline.is_cut()) {
                     assert_eq!(view(undo), earlier, "{first} {operations:?}");
                     assert_eq!(view(timeline.before_last_undo()), later, "{operations:?}");
                 }
