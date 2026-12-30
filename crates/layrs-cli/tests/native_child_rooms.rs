@@ -241,6 +241,26 @@ fn a_room_brings_the_work_of_its_parent_and_of_the_project() {
 }
 
 #[test]
+fn a_room_and_its_parent_that_each_brought_the_project_still_merge() {
+    let family = Family::new();
+    let dad = family.room(&family.project, "dad");
+    let kid = family.room(&dad, "kid");
+    for round in ["1", "2"] {
+        step(&family.project, "a.txt", round);
+        step(&dad, "dad.txt", round);
+        step(&kid, "kid.txt", round);
+        for room in [&dad, &kid] {
+            run(room, &["merge", "main"], true);
+        }
+        let changed = run(&kid, &["weave"], true);
+        assert_eq!(changed["conflicts"], Value::Array(vec![]));
+        for (file, text) in [("a.txt", round), ("dad.txt", round), ("kid.txt", round)] {
+            assert_eq!(read(&dad, file).as_deref(), Some(text), "{file}");
+        }
+    }
+}
+
+#[test]
 fn a_room_named_from_another_folder_goes_where_it_is_told() {
     let family = Family::new();
     let lea = family.room(&family.project, "lea");

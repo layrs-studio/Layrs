@@ -17,9 +17,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
 mod ahead;
+mod bases;
 mod canonical;
 mod conflict_layout;
 mod files;
+pub use bases::MergeBases;
+use bases::undecided;
 pub use conflict_layout::validate_conflict_layout;
 pub use files::MergeFileSource;
 use files::{FileBytes, Files};
@@ -83,13 +86,15 @@ impl MergeObjects {
     fn parents(&self, id: &StepId) -> MergeResult<Vec<StepId>> {
         Ok(self.step(id)?.parent_step_ids().to_vec())
     }
-    /// The root Trees of present Steps.
-    fn roots(&self, steps: &[StepId]) -> Vec<TermTree> {
-        let root = |id: &StepId| self.steps[id].root_tree_id().clone();
-        steps
-            .iter()
-            .map(|id| (id.clone(), Some(root(id))))
-            .collect()
+    /// What a present Step holds at `path`.
+    fn entry_at(&self, step: &StepId, path: &str) -> Option<&TreeEntry> {
+        let mut tree = Some(self.steps[step].root_tree_id());
+        let mut found = None;
+        for name in path.split('/') {
+            found = self.trees[tree?].entry_named(name);
+            tree = found.and_then(|entry| entry.target().tree_id());
+        }
+        found.filter(|entry| !matches!(entry.target(), TreeEntryTarget::Tombstone { .. }))
     }
 }
 
@@ -203,6 +208,31 @@ fn single_chunks<'f>(
 }
 
 impl GraphMergePlan {
+    /// A plan of these source and target heads that holds nothing yet: its Step
+    /// is a placeholder.
+    fn unmerged(
+        [source_heads, target_heads]: [Vec<StepId>; 2],
+        merge_bases: Vec<StepId>,
+        file_policy: FileMergePolicy,
+        limits: GraphMergeLimits,
+    ) -> MergeResult<Self> {
+        let empty = Tree::new(vec![]).map_err(invalid)?;
+        let step = Step::new(target_heads.clone(), empty.id().clone()).map_err(invalid)?;
+        Ok(Self {
+            source_heads,
+            target_heads,
+            merge_bases,
+            step,
+            trees: BTreeMap::new(),
+            files: BTreeMap::new(),
+            conflicts: BTreeMap::new(),
+            executions: vec![],
+            file_policy,
+            limits,
+            enforced_host: None,
+        })
+    }
+
     /// Canonical objects to install alongside the pre-existing immutable input
     /// closure. This transport-neutral bundle is not an acceptance transaction.
     pub fn installation_bundle(&self) -> MergeResult<InstallationBundle> {
@@ -449,39 +479,32 @@ fn plan_with(
     if bases.len() > 64 {
         return Err(GraphMergeError::Limit("conflict bases"));
     }
-    InputValidator::new(objects, &files, limits).steps(heads.iter().chain(&bases))?;
-    let empty = Tree::new(vec![]).map_err(invalid)?;
-    let placeholder = Step::new(heads.clone(), empty.id().clone()).map_err(invalid)?;
-    let plan = GraphMergePlan {
-        source_heads: sources,
-        target_heads: targets,
-        merge_bases: bases.clone(),
-        step: placeholder,
-        trees: BTreeMap::new(),
-        files: BTreeMap::new(),
-        conflicts: BTreeMap::new(),
-        executions: vec![],
-        file_policy,
-        limits,
-        enforced_host: executor.and_then(FileExecutor::profile),
-    };
+    let bases = MergeBases::of(bases, |id| objects.parents(id))?;
+    InputValidator::new(objects, &files, limits).steps(heads.iter().chain(bases.to_read()))?;
+    let joined = bases.merged(objects, &files, file_policy, limits)?;
+    let objects = joined.as_ref().unwrap_or(objects);
+    let mut plan =
+        GraphMergePlan::unmerged([sources, targets], bases.steps.clone(), file_policy, limits)?;
+    plan.enforced_host = executor.and_then(FileExecutor::profile);
+    // A receipt lets a Lens read one real base only.
+    let executor = executor.filter(|_| bases.steps.len() == 1);
+    let bases = &bases.walked[..];
     let mut planner = Planner::new(objects, &files, executor, plan);
-    planner.install_renames(&bases, &heads)?;
-    let lens_files = match (executor, &bases[..], &heads[..]) {
+    planner.install_renames(bases, &heads)?;
+    let lens_files = match (executor, bases, &heads[..]) {
         (Some(_), [base], [a, b]) => planner.lens_files([base, a, b]),
         _ => Default::default(),
     };
-    let (bases, sides) = (objects.roots(&bases), objects.roots(&heads));
+    let sides = &heads;
     // The walk owns the planner, so that a panic drops the calls ahead too.
     let (mut planner, root) = ahead::beside(executor, file_policy, lens_files, move |ahead| {
         planner.ahead = ahead;
-        let root = planner.tree("", &bases, &sides, 0);
+        let root = planner.root(bases, sides);
         planner.ahead = None;
         (planner, root)
     });
     let root = root?;
-    planner.plan.step = Step::new(heads, root).map_err(invalid)?;
-    let root = planner.plan.step.root_tree_id().clone();
+    planner.plan.step = Step::new(heads, root.clone()).map_err(invalid)?;
     planner.retain_conflicts(&root, 0)?;
     planner.charge(planner.plan.step.identity_bytes().len())?;
     if planner.plan.installation_bundle()?.canonical_len()? > limits.max_output_bytes {
@@ -694,7 +717,18 @@ impl<'a> InputValidator<'a> {
 }
 
 type TermEntry = (StepId, Option<TreeEntry>);
-type TermTree = (StepId, Option<TreeId>);
+/// A Tree of a side. One of a base goes without its Step: a Conflict names the
+/// real bases, and reads them itself.
+type SideTree = (StepId, Option<TreeId>);
+
+fn is_conflict(entry: &TreeEntry) -> bool {
+    entry.target().conflict_id().is_some()
+}
+
+fn is_undecided(entry: &TreeEntry) -> bool {
+    let conflict = entry.target().conflict_id();
+    conflict.is_some_and(|id| *id == undecided())
+}
 
 /// The one entry (or absence) that every side holds, or that every side which
 /// changed the only base holds. A retained Conflict is never settled.
@@ -702,8 +736,7 @@ fn settled<'a>(
     bases: &[Option<&'a TreeEntry>],
     sides: &[Option<&'a TreeEntry>],
 ) -> Option<Option<&'a TreeEntry>> {
-    let mut terms = bases.iter().chain(sides).flatten();
-    if terms.any(|entry| entry.target().conflict_id().is_some()) {
+    if bases.iter().chain(sides).flatten().any(|e| is_conflict(e)) {
         return None;
     }
     if sides.iter().all(|side| *side == sides[0]) {
@@ -726,8 +759,12 @@ struct Planner<'a> {
     paths: usize,
     output_bytes: usize,
     retained_trees: BTreeSet<TreeId>,
-    rename_overrides: BTreeMap<String, ConflictId>,
+    /// The paths that both sides changed around a move, with the Conflict that
+    /// joins them: `undecided` when no Conflict can name the base.
+    moved: BTreeMap<String, ConflictId>,
     ahead: Option<ahead::Ahead>,
+    /// Whether the result is only a base: what nothing merges is `undecided`.
+    join: bool,
     /// Whether a receipt will vouch for the Conflicts that need one: a Lens with
     /// its blocks, or the placements of a rename.
     receipt: bool,
@@ -747,8 +784,9 @@ impl<'a> Planner<'a> {
             paths: 0,
             output_bytes: 0,
             retained_trees: BTreeSet::new(),
-            rename_overrides: BTreeMap::new(),
+            moved: BTreeMap::new(),
             ahead: None,
+            join: false,
             receipt: true,
         }
     }
@@ -762,11 +800,18 @@ impl<'a> Planner<'a> {
         }
         Ok(())
     }
+    /// The merged root Tree of present Steps.
+    fn root(&mut self, bases: &[StepId], sides: &[StepId]) -> MergeResult<TreeId> {
+        let root = |id: &StepId| Some(self.objects.steps[id].root_tree_id().clone());
+        let bases: Vec<_> = bases.iter().map(root).collect();
+        let sides: Vec<_> = sides.iter().map(|id| (id.clone(), root(id))).collect();
+        self.tree("", &bases, &sides, 0)
+    }
     fn tree(
         &mut self,
         prefix: &str,
-        bases: &[TermTree],
-        sides: &[TermTree],
+        bases: &[Option<TreeId>],
+        sides: &[SideTree],
         depth: usize,
     ) -> MergeResult<TreeId> {
         if depth > self.plan.limits.max_depth {
@@ -776,8 +821,8 @@ impl<'a> Planner<'a> {
         // Entries are sorted by name: the lists of all terms are read in step.
         let mut lists: Vec<_> = bases
             .iter()
-            .chain(sides)
-            .map(|(_, id)| {
+            .chain(sides.iter().map(|(_, id)| id))
+            .map(|id| {
                 id.as_ref()
                     .map_or(&[][..], |id| objects.trees[id].entries())
             })
@@ -806,19 +851,30 @@ impl<'a> Planner<'a> {
                     }),
                 );
             }
-            let (b, s) = row.split_at(bases.len());
-            let renamed = !self.rename_overrides.is_empty()
-                && (self.rename_overrides).contains_key(&joined(prefix, name.as_str()));
-            if let Some(entry) = settled(b, s).filter(|_| !renamed) {
+            let (mut b, s) = row.split_at(bases.len());
+            let mut moved = None;
+            if !self.moved.is_empty() {
+                moved = self.moved.get(&joined(prefix, name.as_str()));
+            }
+            if let Some(id) = moved.filter(|id| self.join || **id != undecided()) {
+                let target = TreeEntryTarget::conflict(id.clone());
+                entries.push(TreeEntry::new(name.clone(), target, false));
+                continue;
+            }
+            let mut real = vec![];
+            if moved.is_some() || b.iter().flatten().any(|base| is_undecided(base)) {
+                let path = joined(prefix, name.as_str());
+                let steps = self.plan.merge_bases.iter();
+                real.extend(steps.map(|step| objects.entry_at(step, &path)));
+                b = &real;
+            }
+            if let Some(entry) = settled(b, s) {
                 entries.extend(entry.cloned());
                 continue;
             }
-            let terms = |trees: &[TermTree], row: &[Option<&TreeEntry>]| -> Vec<TermEntry> {
-                let steps = trees.iter().map(|(step, _)| step.clone());
-                steps.zip(row.iter().map(|entry| entry.cloned())).collect()
-            };
-            let (b, s) = (terms(bases, b), terms(sides, s));
-            entries.extend(self.entry(&joined(prefix, name.as_str()), name, &b, &s, depth)?);
+            let steps = sides.iter().map(|(step, _)| step.clone());
+            let s: Vec<_> = steps.zip(s.iter().map(|entry| entry.cloned())).collect();
+            entries.extend(self.entry(&joined(prefix, name.as_str()), name, b, &s, depth)?);
             self.files.release();
         }
         let tree = Tree::new(entries).map_err(invalid)?;
@@ -829,59 +885,40 @@ impl<'a> Planner<'a> {
         }
         Ok(id)
     }
-    /// The entry of a name that is not `settled`, or that a rename overrides.
+    /// The entry of a name that is not `settled`.
     fn entry(
         &mut self,
         path: &str,
         name: &RepoPathComponent,
-        bases: &[TermEntry],
+        bases: &[Option<&TreeEntry>],
         sides: &[TermEntry],
         depth: usize,
     ) -> MergeResult<Option<TreeEntry>> {
-        if let Some(id) = self.rename_overrides.get(path) {
-            return Ok(Some(TreeEntry::new(
-                name.clone(),
-                TreeEntryTarget::conflict(id.clone()),
-                false,
-            )));
-        }
-        if bases.iter().chain(sides).any(|(_, entry)| {
-            entry
-                .as_ref()
-                .is_some_and(|e| e.target().conflict_id().is_some())
-        }) {
-            return self.expanded_conflict(path, name, bases, sides);
-        }
-        if sides.iter().all(|(_, e)| {
-            e.as_ref()
-                .is_some_and(|e| matches!(e.target(), TreeEntryTarget::Tree { .. }))
-        }) && bases.iter().all(|(_, e)| {
-            e.as_ref()
-                .is_none_or(|e| matches!(e.target(), TreeEntryTarget::Tree { .. }))
-        }) {
-            let roots = |terms: &[TermEntry]| -> Vec<TermTree> {
-                let root = |entry: &TreeEntry| entry.target().tree_id().cloned();
-                let steps = terms.iter().map(|(step, _)| step.clone());
-                steps
-                    .zip(terms.iter().map(|(_, entry)| entry.as_ref().and_then(root)))
-                    .collect()
-            };
-            let id = self.tree(path, &roots(bases), &roots(sides), depth + 1)?;
+        let tree = |entry: &TreeEntry| entry.target().tree_id().cloned();
+        let below: Vec<_> = (sides.iter())
+            .map(|(step, entry)| (step.clone(), entry.as_ref().and_then(tree)))
+            .collect();
+        if below.iter().all(|(_, tree)| tree.is_some())
+            && (bases.iter().flatten()).all(|base| base.target().tree_id().is_some())
+        {
+            let bases: Vec<_> = bases.iter().map(|base| base.and_then(tree)).collect();
+            let id = self.tree(path, &bases, &below, depth + 1)?;
             return Ok(Some(TreeEntry::new(
                 name.clone(),
                 TreeEntryTarget::tree(id),
                 false,
             )));
         }
-        let merged = |file| {
-            let target = TreeEntryTarget::file(file);
-            let mode = merged_mode([&bases[0], &sides[0], &sides[1]]);
-            Ok(Some(TreeEntry::new(name.clone(), target, mode)))
-        };
-        let contents = match (bases, sides) {
-            ([base], [a, b]) => file_contents([base, a, b]),
+        let terms = match (bases, sides) {
+            ([base], [(_, a), (_, b)]) => Some([*base, a.as_ref(), b.as_ref()]),
             _ => None,
         };
+        let merged = |file| {
+            let mode = terms.is_some_and(merged_mode);
+            let target = TreeEntryTarget::file(file);
+            Ok(Some(TreeEntry::new(name.clone(), target, mode)))
+        };
+        let contents = terms.and_then(file_contents);
         if let Some(file) = contents.and_then(merged_content) {
             return merged(file.clone());
         }
@@ -889,20 +926,27 @@ impl<'a> Planner<'a> {
             Some(contents) => self.reconcile(path, contents, [&sides[0].0, &sides[1].0])?,
             None => None,
         };
+        let conflicted = |id| TreeEntry::new(name.clone(), TreeEntryTarget::conflict(id), false);
+        if self.join {
+            return Ok(Some(conflicted(undecided())));
+        }
+        let steps = self.plan.merge_bases.iter();
+        let bases: Vec<TermEntry> = steps
+            .map(|step| (step.clone(), self.objects.entry_at(step, path).cloned()))
+            .collect();
+        if (bases.iter().chain(sides)).any(|(_, entry)| entry.as_ref().is_some_and(is_conflict)) {
+            return self.expanded_conflict(path, name, &bases, sides);
+        }
         if let Some(bytes) = execution.as_ref().and_then(LensCall::merged) {
             let file = FileId::from_bytes(bytes);
             self.output_file(&file, bytes)?;
-            self.record_execution(path, bases, sides, execution.as_ref(), None)?;
+            self.record_execution(path, &bases, sides, execution.as_ref(), None)?;
             return merged(file);
         }
         let execution = execution.filter(|_| self.receipt);
-        let id = self.file_conflict(path, bases, sides, execution.as_ref())?;
-        self.record_execution(path, bases, sides, execution.as_ref(), Some(&id))?;
-        Ok(Some(TreeEntry::new(
-            name.clone(),
-            TreeEntryTarget::conflict(id),
-            false,
-        )))
+        let id = self.file_conflict(path, &bases, sides, execution.as_ref())?;
+        self.record_execution(path, &bases, sides, execution.as_ref(), Some(&id))?;
+        Ok(Some(conflicted(id)))
     }
     /// Hands a file whose content both sides changed to its Lens. `None` when no
     /// Lens reads it.
@@ -1061,8 +1105,8 @@ impl LensCall {
 }
 
 /// The contents of a base and its two sides, if all three are files.
-fn file_contents(terms: [&TermEntry; 3]) -> Option<[&FileId; 3]> {
-    let [base, a, b] = terms.map(|(_, entry)| entry.as_ref()?.target().file_id());
+fn file_contents(terms: [Option<&TreeEntry>; 3]) -> Option<[&FileId; 3]> {
+    let [base, a, b] = terms.map(|entry| entry?.target().file_id());
     Some([base?, a?, b?])
 }
 
@@ -1078,8 +1122,8 @@ fn merged_content([base, a, b]: [&FileId; 3]) -> Option<&FileId> {
 
 /// The executable bit of a base and its two sides once merged: the one a side
 /// changed.
-fn merged_mode(terms: [&TermEntry; 3]) -> bool {
-    let [base, a, b] = terms.map(|(_, entry)| entry.as_ref().is_some_and(TreeEntry::executable));
+fn merged_mode(terms: [Option<&TreeEntry>; 3]) -> bool {
+    let [base, a, b] = terms.map(|entry| entry.is_some_and(TreeEntry::executable));
     if b == base { a } else { b }
 }
 

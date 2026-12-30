@@ -186,8 +186,11 @@ Weave is planned, **then** every selected base is recorded. The engine either
 creates a deterministic virtual base or preserves all base terms. Database row
 order, timestamp, actor, device, and Layer name must not select a winner.
 
-A virtual base records its ASCII-sorted source Step IDs, exact algorithm ID and
-version, and resulting Tree or CAS object. Repeating derivation with the same
+Work that both sides took from the same Steps, in any order, is no conflict: only
+what both changed since then is one.
+
+A recorded virtual base has its ASCII-sorted source Step IDs, exact algorithm ID
+and version, and resulting Tree or CAS object. Repeating derivation with the same
 profile produces the same virtual provenance and base term ID.
 
 ## CF-014 — unsupported or unavailable Lens

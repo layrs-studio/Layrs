@@ -69,9 +69,15 @@ records that fact. If several minimal merge bases exist, the engine must either:
 - recursively reconcile them into a deterministic virtual base; or
 - retain all base terms in the resulting ConflictObjects.
 
-It must not choose one base using iteration, timestamp, Layer name, or database
-row order. Ambiguity that the configured algorithm cannot represent rejects the
-Weave before it mutates repository references.
+The native planner first reconciles them two by two, over their own merge bases
+and without a Lens. It uses the result only to tell what each side changed, and
+records no virtual base: the receipt and the ConflictObjects name the real ones,
+from which the same result is derived again. Where these bases conflict, all
+their terms are retained.
+
+The engine must not choose one base using iteration, timestamp, Layer name, or
+database row order. Ambiguity that the configured algorithm cannot represent
+rejects the Weave before it mutates repository references.
 
 ### Preview is pure
 

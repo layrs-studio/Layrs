@@ -5,7 +5,7 @@ use layrs_graph::scm::Ancestry;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::{
-    GraphMergeLimits, MergeFileSource, MergeObjects, PlannedConflict, RenameMerge,
+    GraphMergeLimits, MergeBases, MergeFileSource, MergeObjects, PlannedConflict, RenameMerge,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub(in crate::native_scm) enum TreeScope {
     /// Exactly the requested Steps (resolution parents, displays).
     Heads,
-    /// The requested Steps and their merge bases (Weave plan/acceptance), with
-    /// the Steps between them.
+    /// The requested Steps and the bases that a Weave of them reads
+    /// (plan/acceptance), with the Steps between them.
     HeadsAndMergeBases,
     /// The requested Steps and their parents (replay/revert delta bases).
     HeadsAndParents,
@@ -145,7 +145,10 @@ pub(in crate::native_scm) fn load_objects<'r>(
         }
         TreeScope::HeadsAndMergeBases => {
             let unique: BTreeSet<_> = heads.into_iter().collect();
-            roots.extend(loader.merge_bases(&unique.into_iter().collect::<Vec<_>>())?);
+            let unique: Vec<_> = unique.into_iter().collect();
+            let bases = loader.merge_bases(&unique)?;
+            let bases = MergeBases::of(bases, |id| loader.parents(id))?;
+            roots.extend(bases.to_read().into_iter().cloned());
         }
     }
     for step in roots {

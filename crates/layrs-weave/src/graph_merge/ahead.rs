@@ -182,7 +182,7 @@ impl Planner<'_> {
                 continue;
             };
             let path = joined(prefix, name);
-            if a == b || a == base || b == base || self.rename_overrides.contains_key(&path) {
+            if a == b || a == base || b == base || self.moved.contains_key(&path) {
                 continue;
             }
             let targets = [base, a, b].map(TreeEntry::target);

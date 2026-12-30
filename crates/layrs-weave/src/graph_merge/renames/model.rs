@@ -60,11 +60,10 @@ impl RenameMerge {
 /// The Conflict of the `paths` that moves join. A reader of its bytes must also
 /// validate its [`RenameMerge`] before it plans or resolves it.
 pub(super) fn conflict(
-    base: &Snapshot,
-    sides: &[Snapshot],
     paths: &BTreeSet<&RepoPath>,
     movements: &Movements,
 ) -> MergeResult<PlannedConflict> {
+    let Movements { base, sides, .. } = movements;
     let mut placements = vec![];
     for &path in paths {
         let source = movements.sources.contains(path);

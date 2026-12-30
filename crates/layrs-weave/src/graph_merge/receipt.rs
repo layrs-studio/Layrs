@@ -78,6 +78,7 @@ impl GraphMergePlan {
         };
         let implementation = [
             include_str!("../graph_merge.rs"),
+            include_str!("bases.rs"),
             include_str!("canonical.rs"),
             include_str!("conflict_layout.rs"),
             include_str!("structural.rs"),
