@@ -84,10 +84,9 @@ pub fn room_layer_name(name: &str) -> String {
 /// (`NativeWorkspace::rooms_location` applies the project's or the user's
 /// choice first):
 /// Windows `%LOCALAPPDATA%\Layrs\rooms\<space>`, Linux
-/// `$XDG_DATA_HOME/layrs/rooms/<space>`, macOS
-/// `~/Library/Application Support/Layrs/rooms/<space>`. A Room must share
-/// its Store's volume (journaled materialization renames), so when that user
-/// directory is on another volume the Rooms go next to the project instead:
+/// `$XDG_DATA_HOME/layrs/rooms/<space>`. A Room must share its Store's volume
+/// (journaled materialization renames), so when that user directory is on
+/// another volume the Rooms go next to the project instead:
 /// `<project parent>/<project>.rooms/`.
 pub fn default_rooms_parent(
     project_root: &Path,

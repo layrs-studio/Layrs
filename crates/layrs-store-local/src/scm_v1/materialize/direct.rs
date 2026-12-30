@@ -107,7 +107,7 @@ impl<'w> DirectWrite<'w> {
                     }
                 }
                 let message = format!(
-                    "{failure}. The folder is partly updated: run the operation again to finish it"
+                    "{failure}. The folder may be partly updated: run the operation again to finish it"
                 );
                 io::Error::new(failure.kind(), message)
             })

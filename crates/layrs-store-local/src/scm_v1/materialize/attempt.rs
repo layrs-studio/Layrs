@@ -154,19 +154,13 @@ impl AttemptFolder {
         self.sealed.retain(|(sealed, _)| sealed != name);
     }
 
-    /// Ends a failed attempt that has no journal. Best effort: what stays, an
-    /// original that did not go back included, is for the Worktree's next write.
-    pub fn discard(self) {
-        drop(self.folder);
-        discard(&self.backups, self.name.as_ref());
-    }
-
     /// Removes the originals that a write replaced, then their folder when only
     /// staged files are left there. The Store holds their content, proven
     /// before they moved: keeping them would double the disk use of every
     /// replaced file. Each is checked to be still the sealed one, untouched
-    /// since; any other entry stays, and so does the folder. Best effort.
-    /// `durable` for a folder that a journal names: no sweep will come for it.
+    /// since; any other entry stays, and so does the folder, for the Worktree's
+    /// next write. Best effort. `durable` for a folder that a journal names: no
+    /// sweep will come for it.
     pub fn purge(self, durable: bool) {
         for (name, seal) in &self.sealed {
             let _ = unlink_untouched(&self.folder, name.as_ref(), seal);

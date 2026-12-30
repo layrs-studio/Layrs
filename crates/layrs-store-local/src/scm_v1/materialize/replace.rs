@@ -22,7 +22,7 @@ pub(super) fn apply(
     let staged = match stage(write, &attempt, ordered, sources) {
         Ok(staged) => staged,
         Err(failure) => {
-            attempt.discard();
+            attempt.purge(false);
             return Err(failure);
         }
     };
@@ -36,7 +36,7 @@ pub(super) fn apply(
         // Without a journal nothing refers to the staged files.
         Err(failure) => {
             drop(staged);
-            attempt.discard();
+            attempt.purge(false);
             return Err(failure);
         }
     };
