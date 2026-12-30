@@ -747,7 +747,7 @@ pub(super) fn retry_stale<T>(attempt: impl Fn() -> Result<T>) -> Result<T> {
     for _ in 0..8 {
         match attempt() {
             Err(error) if is_stale(&error) => {
-                layrs_store_local::perf::count("room.merge_retry", 1);
+                layrs_store_local::perf::count("store.stale_retry", 1);
             }
             result => return result,
         }

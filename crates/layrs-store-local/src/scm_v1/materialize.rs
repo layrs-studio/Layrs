@@ -282,7 +282,13 @@ impl CheckoutWrite<'_> {
             }
             outcome
         })
-        .map_err(io::Error::other)?;
+        .map_err(|failure| match failure {
+            // The files are written: not a refusal to start again from.
+            StoreError::CasMismatch { target } => error(format!(
+                "other commands kept changing the project ({target}): run `layrs recover`"
+            )),
+            failure => io::Error::other(failure),
+        })?;
         match outcome {
             ApplyBatchOutcome::Applied { .. } => Ok(outcome),
             // The Worktree did not move: recovery puts the old content back.

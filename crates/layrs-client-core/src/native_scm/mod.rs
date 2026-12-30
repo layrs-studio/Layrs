@@ -177,11 +177,11 @@ impl fmt::Display for NativeClientError {
             Self::InvalidState(reason) => write!(f, "invalid Worktree state: {reason}"),
             Self::StaleCapture => write!(
                 f,
-                "Worktree or repository changed during capture; read a new base and recapture"
+                "the folder or the project changed while it was read: run the command again"
             ),
             Self::NeedsRepair => write!(
                 f,
-                "Worktree has an interrupted write; run layrs recover before continuing"
+                "another command is writing this folder, or stopped while it did: wait for it, or run `layrs recover`"
             ),
             Self::Selector(error) => error.fmt(f),
             Self::CreationStopped(cause) => {

@@ -441,6 +441,10 @@ fn interrupted_fresh_checkout_is_quarantined_then_resumed() {
     let secondary = NativeWorkspace::open(&root).unwrap();
     assert_eq!(own(&secondary).status(), WorktreeStatus::Stale);
     assert!(secondary.needs_repair().unwrap());
+    assert!(matches!(
+        NativeWorkspace::resume_worktree(&root),
+        Err(NativeClientError::NeedsRepair)
+    ));
     assert_eq!(secondary.recover().unwrap(), 1);
     assert!(!secondary.needs_repair().unwrap());
     let moved = quarantines(&root);
