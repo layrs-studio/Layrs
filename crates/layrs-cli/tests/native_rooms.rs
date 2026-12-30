@@ -107,7 +107,13 @@ fn physical_room_new_step_merge_drop_and_recreate() {
         true,
     );
     assert_eq!(again["room"]["layerName"], "room/agent-a-2");
-    run(&project, &["room", "drop", "agent-a"], true);
+    // Dropped with work that nothing merged: its Layer leads there still.
+    fs::write(room.join("later.txt"), b"later\n").unwrap();
+    let dropped = run(&project, &["room", "drop", "agent-a", "--force"], true);
+    assert_eq!(dropped["unmergedKept"], true);
+    let woven = ["weave", "room/agent-a-2", "--target", "main"];
+    run(&project, &woven, true);
+    assert_eq!(fs::read(project.join("later.txt")).unwrap(), b"later\n");
 }
 
 #[test]

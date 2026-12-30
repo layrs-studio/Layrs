@@ -343,7 +343,7 @@ impl NativeWorkspace {
                     view: next_view(&source, heads, worktree)?,
                     created: vec![],
                     kind: OperationKind::MoveLayerHeads,
-                    summary: "Fast-forward Room merge",
+                    summary: "Move Layer to a Step of a Room",
                     rewrite_map: vec![],
                 },
                 &NoMaterializationFaults,
@@ -357,7 +357,7 @@ impl NativeWorkspace {
             next,
             vec![],
             OperationKind::MoveLayerHeads,
-            "Fast-forward Room merge",
+            "Move Layer to a Step of a Room",
             MutationStamp::fresh()?,
         )?;
         self.client().accept(&change)?;
