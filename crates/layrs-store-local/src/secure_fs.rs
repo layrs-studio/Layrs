@@ -5,7 +5,11 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
-use std::{collections::BTreeMap, os::unix::fs::MetadataExt, time::Duration};
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::MetadataExt,
+    time::{Duration, SystemTime},
+};
 
 mod directory_move;
 mod leaf;
@@ -351,14 +355,17 @@ impl PinnedDirectory {
                     platform::remove_empty_directory_at(&self.file, &name)?;
                 } else {
                     let (id, changed) = ((found.dev(), found.ino()), changed_at(&found));
-                    let is_late = is_since(changed, since) && unlinked.get(&id) != Some(&changed);
+                    let written = found.modified()?;
+                    let is_ours = unlinked.get(&id) == Some(&(changed, written));
+                    let is_late = is_since(changed, since) && !is_ours;
                     let is_last_name = found.nlink() == 1;
                     if is_late && is_last_name {
                         return Ok(false);
                     }
                     self.unlink_file(&name)?;
                     if !is_late && !is_last_name {
-                        unlinked.insert(id, changed_at(&file.metadata()?));
+                        // `written` was read before: a write meanwhile is not ours.
+                        unlinked.insert(id, (changed_at(&file.metadata()?), written));
                     }
                 }
                 Ok(true)
@@ -657,9 +664,10 @@ pub(crate) fn basic_times(file: &File) -> io::Result<(i64, i64, u32)> {
     platform::basic_times(file)
 }
 
-/// Files by device and number, each with when it last changed.
+/// Files by device and number, each with when it last changed, and when its content
+/// did.
 #[cfg(unix)]
-type Unlinked = BTreeMap<(u64, u64), Duration>;
+type Unlinked = BTreeMap<(u64, u64), (Duration, SystemTime)>;
 
 /// No program can set this time back, as it can that of the content.
 #[cfg(unix)]
@@ -1004,9 +1012,12 @@ mod directory_capability_tests {
         fs::remove_file(&other).unwrap();
         let found = fs::metadata(&one).unwrap();
         let id = (found.dev(), found.ino());
-        let mut unlinked = Unlinked::from([(id, before)]);
-        assert!(!folder.empty(before, &mut unlinked).unwrap());
-        unlinked.insert(id, changed_at(&found));
+        let (changed, written) = (changed_at(&found), found.modified().unwrap());
+        for times in [(before, written), (changed, SystemTime::UNIX_EPOCH)] {
+            let mut unlinked = Unlinked::from([(id, times)]);
+            assert!(!folder.empty(before, &mut unlinked).unwrap());
+        }
+        let mut unlinked = Unlinked::from([(id, (changed, written))]);
         assert!(folder.empty(before, &mut unlinked).unwrap());
         fs::remove_dir_all(&root).unwrap();
     }
