@@ -42,13 +42,16 @@ impl NativeWorkspace {
         } else {
             let name = input.strip_prefix("@layer:").unwrap_or(input);
             let state = self.state_with(store)?;
-            let Some(layer) = state.layers.iter().find(|layer| layer.name() == name) else {
+            let mut named = state.layers.iter().filter(|layer| layer.name() == name);
+            let Some(layer) = named.next() else {
                 return Err(NativeClientError::Refused(format!(
                     "no Layer is named `{name}`: `layrs layers` lists them, and another Step goes by @marker:NAME, @release:VERSION or its whole ID"
                 )));
             };
             let mut heads = Vec::new();
-            if own_worktree(&state)?.active_layer_id() != Some(layer.id()) {
+            // A name that two Layers have, as after a `receive`, is refused below.
+            let is_alone = named.next().is_none();
+            if is_alone && own_worktree(&state)?.active_layer_id() != Some(layer.id()) {
                 heads = self.heads_elsewhere(store, layer.id())?;
             }
             match heads.as_slice() {
@@ -179,6 +182,38 @@ impl NativeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_scm::MutationStamp;
+    use layrs_core::scm::*;
+    use layrs_store::scm::EntityRecord;
+
+    #[test]
+    fn a_name_that_two_layers_have_is_refused() {
+        let root = std::env::temp_dir().join(format!("layrs-named-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let workspace = NativeWorkspace::initialize(&root, "Names").unwrap();
+        let (one, step) = workspace.start_layer("topic").unwrap();
+        assert_eq!(workspace.resolve_step_name("topic").unwrap().step_id, step);
+        let (stamp, id) = (MutationStamp::fresh().unwrap(), uuid::Uuid::new_v4());
+        let other = Layer::new(
+            LayerId::parse(format!("layer:{id}")).unwrap(),
+            one.space_id().clone(),
+            one.name(),
+            LayerKind::Exploration,
+            LayerStatus::Active,
+            vec![],
+            LayerSettings::new(true, 500).unwrap(),
+            stamp.timestamp.clone(),
+            Metadata::empty(),
+        );
+        let other = other.unwrap();
+        let (id, records) = (other.id(), vec![EntityRecord::Layer(other.clone())]);
+        let state = workspace.state().unwrap();
+        let added = workspace.add_layer(&state, id, &step, records, "Receive", stamp);
+        added.unwrap();
+        let refused = workspace.resolve_step_name("topic").unwrap_err();
+        assert!(refused.to_string().contains(id.as_str()), "{refused}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_name_is_not_resolved_past_the_step_limit() {
