@@ -228,26 +228,71 @@ fn a_side_that_two_layers_made_alike_has_the_name_of_its_step() {
         checkout.run(&["step"])
     };
     checkout.run(&["layer", "create", "early"]);
+    checkout.run(&["layer", "use", "early"]);
+    // Made from it, before the change.
     checkout.run(&["layer", "create", "late"]);
     let same = change("early", "same\n");
-    // Made from it, and where it is.
-    checkout.run(&["layer", "create", "copy"]);
     change("main", "other\n");
-    checkout.conflicted(&["weave", "copy", "--into", "main"]);
-    let last_marker = || {
+    let last_marker = |layer: &str| {
+        checkout.conflicted(&["weave", layer, "--into", "main"]);
         let list = checkout.run(&["weave", "conflicts"]);
         let conflict = list["conflicts"][0]["conflictId"].as_str().unwrap();
         let shown = checkout.run(&["conflict-variant", conflict, "--layer", "main"]);
         let text = shown["text"].as_str().unwrap().to_owned();
         text.lines().last().unwrap().to_owned()
     };
-    assert_eq!(last_marker(), ">>>>>>> early");
+    assert_eq!(last_marker("early"), ">>>>>>> early");
     checkout.run(&["undo"]);
     assert_eq!(change("late", "same\n")["stepId"], same["stepId"]);
     checkout.run(&["layer", "use", "main"]);
-    checkout.conflicted(&["weave", "late", "--into", "main"]);
     let step = &same["stepId"].as_str().unwrap()[7..19];
-    assert_eq!(last_marker(), format!(">>>>>>> Step {step}"));
+    assert_eq!(last_marker("late"), format!(">>>>>>> Step {step}"));
+}
+
+#[test]
+fn a_version_of_a_conflict_is_written_byte_for_byte() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("file");
+    fs::write(&file, b"start\0").unwrap();
+    checkout.run(&["init", "versions"]);
+    checkout.run(&["layer", "create", "topic"]);
+    fs::write(&file, b"main\0\xff\r\n").unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "topic"]);
+    fs::remove_file(&file).unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "main"]);
+    checkout.conflicted(&["weave", "topic", "--into", "main"]);
+    let list = checkout.run(&["weave", "conflicts"]);
+    let document = &list["conflicts"][0]["document"];
+    let conflict = document["conflictId"].as_str().unwrap();
+    let kept = std::env::temp_dir().join(format!("layrs-version-{}", std::process::id()));
+    let output = ["--output", kept.to_str().unwrap()];
+    for side in document["sides"].as_array().unwrap() {
+        let show = [
+            "conflict-variant",
+            conflict,
+            side["termId"].as_str().unwrap(),
+        ];
+        let show = [&show[..], &["--layer", "main"]].concat();
+        let shown = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .current_dir(&checkout.0)
+            .args(&show)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8(shown.stdout).unwrap();
+        let is_file = side["values"][0]["value"]["kind"] == "file";
+        assert_eq!(shown.contains("--output"), is_file, "{shown}");
+        outcome(
+            &mut layrs(&checkout.0, &[&show[..], &output].concat()),
+            is_file,
+        );
+        assert_eq!(kept.exists(), is_file);
+        if is_file {
+            assert_eq!(fs::read(&kept).unwrap(), b"main\0\xff\r\n");
+            fs::remove_file(&kept).unwrap();
+        }
+    }
 }
 
 #[test]

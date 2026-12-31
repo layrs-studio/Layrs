@@ -67,13 +67,13 @@ pub fn as_base(pieces: &[Piece], sides: [&[u8]; 2]) -> Vec<u8> {
     pieces.iter().map(text).collect::<Vec<_>>().concat()
 }
 
-/// Both `versions` of a block, between markers that have their `names` and this `end`.
-pub fn mark(versions: [&[u8]; 2], names: [&str; 2], end: &str) -> Vec<u8> {
+/// Adds both `versions` of a block to `text`, between markers that have their `names`
+/// and this `end`.
+pub fn mark(text: &mut Vec<u8>, versions: [&[u8]; 2], names: [&str; 2], end: &str) {
     let markers = [
         format!("<<<<<<< {}{end}", names[0]),
         format!("======={end}"),
     ];
-    let mut text = vec![];
     for (marker, version) in markers.iter().zip(versions) {
         text.extend_from_slice(marker.as_bytes());
         text.extend_from_slice(version);
@@ -82,7 +82,6 @@ pub fn mark(versions: [&[u8]; 2], names: [&str; 2], end: &str) -> Vec<u8> {
         }
     }
     text.extend_from_slice(format!(">>>>>>> {}{end}", names[1]).as_bytes());
-    text
 }
 
 /// How the markers end: as the first line of both sides.

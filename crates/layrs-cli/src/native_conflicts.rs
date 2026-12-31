@@ -1,7 +1,9 @@
 //! The conflicts of a Layer: listed, compared and resolved as whole files.
 use super::*;
 use crate::{input::read_bounded, render::quoted};
-use layrs_client_core::native_scm::{ConflictReplacement, NativeResolutionPreview};
+use layrs_client_core::native_scm::{
+    ConflictReplacement, NativeClientError, NativeResolutionPreview,
+};
 use layrs_core::scm::{ConflictId, LayerId, ObjectId};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,25 +50,33 @@ pub(super) fn merged_text(
     let mut data = workspace.conflict_text(&layer, &conflict).map_err(error)?;
     if let Some(output) = output {
         let text = data["text"].take();
-        save(workspace, output, text.as_str().unwrap_or("").as_bytes())?;
+        let text = text.as_str().unwrap_or("").as_bytes();
+        save(workspace, output, |file| Ok(file.write_all(text)?))?;
         data["output"] = json!(output);
     }
     Ok(data)
 }
 
-/// Writes `bytes` to the new file `output`.
-fn save(workspace: &NativeWorkspace, output: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    let failed = |cause| CliError::runtime(format!("write {}: {cause}", output.display()));
+/// Makes the new file `output` of what `write` puts in it, or none.
+fn save(
+    workspace: &NativeWorkspace,
+    output: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), NativeClientError>,
+) -> Result<(), CliError> {
+    let failed = |cause: NativeClientError| {
+        CliError::runtime(format!("write {}: {cause}", output.display()))
+    };
     let folder = output.parent().filter(|folder| *folder != Path::new(""));
     let folder = folder.unwrap_or(Path::new(".")).canonicalize();
+    let folder = folder.map_err(|cause| failed(cause.into()))?;
     let own = workspace.checkout_root().map_err(error)?.canonicalize();
-    if folder.map_err(failed)?.starts_with(own.map_err(failed)?) {
+    if folder.starts_with(own.map_err(error)?) {
         return Err(CliError::usage(
             "give a FILE outside of this folder, where it would stop the resolution",
         ));
     }
-    let mut file = File::create_new(output).map_err(failed)?;
-    let written = file.write_all(bytes);
+    let mut file = File::create_new(output).map_err(|cause| failed(cause.into()))?;
+    let written = write(&mut file);
     if written.is_err() {
         drop(file);
         let _ = std::fs::remove_file(output);
@@ -88,8 +98,9 @@ pub(super) fn variant(
     let conflict = ConflictId::parse(conflict).map_err(error)?;
     let term = ObjectId::parse(term).map_err(error)?;
     if let Some(output) = output {
-        let bytes = workspace.conflict_file(&layer, &conflict, &term);
-        save(workspace, output, &bytes.map_err(error)?)?;
+        save(workspace, output, |file| {
+            workspace.write_conflict_file(&layer, &conflict, &term, file)
+        })?;
         return Ok(json!({"conflictId":conflict, "termId":term, "output":output}));
     }
     match against {
@@ -126,8 +137,8 @@ pub(super) fn resolve_file(
     executable: Option<bool>,
     preview: bool,
 ) -> Result<Value, CliError> {
-    // As much as a resolution can write.
-    let bytes = read_bounded(file, 192 * 1024 * 1024, "replacement exceeds 192 MiB")?;
+    // What a merge can write, once encoded and with room for the folders of the file.
+    let bytes = read_bounded(file, 188 * 1024 * 1024, "replacement exceeds 188 MiB")?;
     let choices = BTreeMap::from([(
         ConflictId::parse(conflict).map_err(error)?,
         ConflictReplacement { bytes, executable },

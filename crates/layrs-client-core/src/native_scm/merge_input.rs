@@ -7,7 +7,8 @@ use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::{
     GraphMergeLimits, MergeBases, MergeFileSource, MergeObjects, PlannedConflict, RenameMerge,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
+use std::io::Write;
 
 /// Which Step root Trees the loader reads. So are, recursively, those of the
 /// Steps that a loaded rename Conflict comes from.
@@ -45,35 +46,36 @@ impl NativeFileSource<'_> {
             .ok_or(NativeClientError::Missing("merge File"))
     }
 
-    /// Reads, reconstructs and verifies exact content from an admitted
-    /// FileManifest whose chunks are admitted to the same Space.
+    /// Reads the exact content of a File, unless it is over the limit.
     pub(in crate::native_scm) fn read(&self, id: &FileId) -> Result<Vec<u8>> {
-        let (reader, space) = (self.reader, &self.space);
-        let manifest = admitted_manifest(reader, space, id)?;
-        if manifest.byte_length() > self.max_bytes as u64 {
+        if self.length(id)? > self.max_bytes as u64 {
             return Err(merge_error("File exceeds the input byte limit"));
         }
-        let mut chunks = BTreeMap::new();
-        for chunk in manifest.chunks() {
-            admitted(
-                reader,
-                space,
-                StoreObjectId::ChunkRaw(chunk.chunk_id().clone()),
-            )?;
-            chunks.insert(
-                chunk.chunk_id().clone(),
-                reader
-                    .get_chunk(chunk.chunk_id())?
-                    .ok_or(NativeClientError::Missing("merge Chunk"))?,
-            );
-        }
-        let bytes =
-            manifest.reconstruct(|id| chunks.get(id).map(|chunk| chunk.bytes().to_vec()))?;
-        if FileId::from_bytes(&bytes) != *id {
-            return Err(merge_error("File content mismatch"));
-        }
+        let mut bytes = vec![];
+        write_file(self.reader, &self.space, id, &mut bytes)?;
         Ok(bytes)
     }
+}
+
+/// Writes the exact content of a File, from an admitted FileManifest whose chunks are
+/// admitted to the same Space, and proves it.
+pub(in crate::native_scm) fn write_file(
+    reader: &NativeScmReader<'_>,
+    space: &SpaceId,
+    id: &FileId,
+    output: &mut impl Write,
+) -> Result<()> {
+    let manifest = admitted_manifest(reader, space, id)?;
+    let mut verifier = manifest.verifier();
+    for part in manifest.chunks() {
+        let id = part.chunk_id();
+        admitted(reader, space, StoreObjectId::ChunkRaw(id.clone()))?;
+        let chunk = reader.get_chunk(id)?;
+        let chunk = chunk.ok_or(NativeClientError::Missing("merge Chunk"))?;
+        verifier.push(chunk.bytes())?;
+        output.write_all(chunk.bytes())?;
+    }
+    Ok(verifier.finish()?)
 }
 
 impl MergeFileSource for NativeFileSource<'_> {

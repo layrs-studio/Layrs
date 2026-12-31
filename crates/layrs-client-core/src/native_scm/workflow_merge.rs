@@ -45,41 +45,6 @@ fn alone<'h>(heads: &'h [StepId], sides: &BTreeSet<StepId>) -> Option<&'h StepId
 }
 
 impl NativeWorkspace {
-    /// Bounded text comparison; omitted binary/large/structural content is never
-    /// represented as an empty file or a successful identical comparison.
-    pub fn compare_conflict_variants(
-        &self,
-        layer: &LayerId,
-        conflict: &ConflictId,
-        before: &ObjectId,
-        after: &ObjectId,
-    ) -> Result<serde_json::Value> {
-        let operation = self.state()?.operation.id().clone();
-        let left = self.conflict_variant(layer, conflict, before)?;
-        let right = self.conflict_variant(layer, conflict, after)?;
-        if self.state()?.operation.id() != &operation {
-            return Err(NativeClientError::StaleCapture);
-        }
-        fn entries(value: &serde_json::Value) -> Option<Vec<layrs_core::scm::DiffEntry<'_>>> {
-            match value["value"]["kind"].as_str()? {
-                "absent" => Some(vec![]),
-                "file" => Some(vec![layrs_core::scm::DiffEntry {
-                    path: value["path"].as_str()?,
-                    content: layrs_core::scm::DiffContent::File {
-                        bytes: value["text"].as_str()?.as_bytes(),
-                        executable: value["value"]["executable"].as_bool().unwrap_or(false),
-                    },
-                }]),
-                _ => None,
-            }
-        }
-        let changes = entries(&left)
-            .zip(entries(&right))
-            .map(|(left, right)| layrs_core::scm::diff_entries(&left, &right));
-        Ok(
-            serde_json::json!({"conflictId":conflict,"beforeTerm":before,"afterTerm":after,"available":changes.is_some(),"changes":changes,"before":left,"after":right}),
-        )
-    }
     pub fn layer_named(&self, name: &str) -> Result<LayerId> {
         Self::layer_named_in(&self.state()?, name)
     }

@@ -729,13 +729,18 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
         }
         CliCommand::ConflictVariant { against, .. } => {
             if against.is_none() {
+                let other = match data["value"]["kind"].as_str() {
+                    Some("file") => {
+                        "Not shown: it is no text, or is too long. `--output FILE` writes it as it is."
+                    }
+                    Some("absent") => "This version has nothing there.",
+                    _ => "This version has something else than a file there: `--json` tells what.",
+                };
                 format!(
                     "{}\n{}\n{}",
                     data["termId"].as_str().unwrap_or(""),
                     data["path"].as_str().unwrap_or(""),
-                    data["text"]
-                        .as_str()
-                        .unwrap_or("Not shown: it is no text, or is too long. `--output FILE` writes a file as it is.")
+                    data["text"].as_str().unwrap_or(other)
                 )
             } else if data["available"] != true {
                 "Text comparison unavailable (binary, structural value or size limit). Use --json to inspect exact variant identities.".into()

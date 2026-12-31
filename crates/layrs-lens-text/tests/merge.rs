@@ -71,15 +71,17 @@ enum Shown<'t> {
 
 /// The merged text, with both versions of a conflict between markers.
 fn marked(pieces: &[Piece], sides: [&[u8]; 2], names: [&str; 2]) -> Vec<u8> {
-    let end = marker_end(sides);
-    let text = |piece: &Piece| match piece {
-        Piece::Merged { side, lines } => sides[*side][lines.clone()].to_vec(),
-        Piece::Conflict(block) => {
-            let versions = [0, 1].map(|side| &sides[side][block.sides[side].clone()]);
-            mark(versions, names, end)
+    let mut text = vec![];
+    for piece in pieces {
+        match piece {
+            Piece::Merged { side, lines } => text.extend_from_slice(&sides[*side][lines.clone()]),
+            Piece::Conflict(block) => {
+                let versions = [0, 1].map(|side| &sides[side][block.sides[side].clone()]);
+                mark(&mut text, versions, names, marker_end(sides));
+            }
         }
-    };
-    pieces.iter().flat_map(text).collect()
+    }
+    text
 }
 
 /// Reads a marked text back: no line drawn is like a marker.

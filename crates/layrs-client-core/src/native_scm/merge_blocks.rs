@@ -1,5 +1,8 @@
 use super::*;
+use graph_merge::{Files, PlannedConflict};
+use layrs_core::scm::{diff_entries, DiffContent, DiffEntry};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(
@@ -97,36 +100,59 @@ impl NativeWorkspace {
         term: &ObjectId,
     ) -> Result<serde_json::Value> {
         self.with_conflict(layer, conflict, |planned, files| {
-            let (path, value, file) = version(planned.document(), term)?;
-            let mut variant = serde_json::json!({
-                "conflictId":conflict, "termId":term, "path":path, "value":value, "text":null
-            });
-            if let Some(file) = file {
-                let length = files.length(&file).map_err(merge_error)?;
-                variant["byteLength"] = length.into();
-                if length <= 1024 * 1024 {
-                    let bytes = files.get(&file, "version").map_err(merge_error)?;
-                    let text = std::str::from_utf8(&bytes).ok();
-                    variant["text"] = text.filter(|text| !text.contains('\0')).into();
-                }
-            }
-            Ok(variant)
+            variant(planned, files, term)
         })
     }
 
-    /// The bytes of the file that a term of a Conflict has.
-    pub fn conflict_file(
+    /// Bounded text comparison; omitted binary/large/structural content is never
+    /// represented as an empty file or a successful identical comparison.
+    pub fn compare_conflict_variants(
+        &self,
+        layer: &LayerId,
+        conflict: &ConflictId,
+        before: &ObjectId,
+        after: &ObjectId,
+    ) -> Result<serde_json::Value> {
+        fn entries(value: &serde_json::Value) -> Option<Vec<DiffEntry<'_>>> {
+            match value["value"]["kind"].as_str()? {
+                "absent" => Some(vec![]),
+                "file" => Some(vec![DiffEntry {
+                    path: value["path"].as_str()?,
+                    content: DiffContent::File {
+                        bytes: value["text"].as_str()?.as_bytes(),
+                        executable: value["value"]["executable"].as_bool().unwrap_or(false),
+                    },
+                }]),
+                _ => None,
+            }
+        }
+        self.with_conflict(layer, conflict, |planned, files| {
+            let left = variant(planned, files, before)?;
+            let right = variant(planned, files, after)?;
+            let changes = entries(&left)
+                .zip(entries(&right))
+                .map(|(left, right)| diff_entries(&left, &right));
+            Ok(
+                serde_json::json!({"conflictId":conflict,"beforeTerm":before,"afterTerm":after,"available":changes.is_some(),"changes":changes,"before":left,"after":right}),
+            )
+        })
+    }
+
+    /// Writes the file that a term of a Conflict has, whatever its size.
+    pub fn write_conflict_file(
         &self,
         layer: &LayerId,
         conflict: &ConflictId,
         term: &ObjectId,
-    ) -> Result<Vec<u8>> {
-        self.with_conflict(layer, conflict, |planned, files| {
-            let (.., file) = version(planned.document(), term)?;
-            let file =
-                file.ok_or_else(|| NativeClientError::Refused("this version is no file".into()))?;
-            Ok(files.get(&file, "version").map_err(merge_error)?.to_vec())
-        })
+        output: &mut impl Write,
+    ) -> Result<()> {
+        let version = |planned: &PlannedConflict, _: &Files| Ok(version(planned, term)?.2);
+        let file = self.with_conflict(layer, conflict, version)?;
+        let file =
+            file.ok_or_else(|| NativeClientError::Refused("this version is no file".into()))?;
+        let store = self.open_store()?;
+        let reader = NativeScmReader::new(&store)?;
+        write_file(&reader, self.state()?.space.id(), &file, output)
     }
 
     /// The merged text of a Conflict by blocks, with the versions of each open block
@@ -170,7 +196,7 @@ impl NativeWorkspace {
         &self,
         layer: &LayerId,
         conflict: &ConflictId,
-        read: impl FnOnce(&graph_merge::PlannedConflict, &graph_merge::Files) -> Result<T>,
+        read: impl FnOnce(&PlannedConflict, &Files) -> Result<T>,
     ) -> Result<T> {
         if !self
             .layer_conflicts(layer)?
@@ -194,17 +220,35 @@ impl NativeWorkspace {
             .conflicts
             .get(conflict)
             .ok_or(NativeClientError::Missing("Conflict"))?;
-        let files = graph_merge::Files::new(&objects.files, Some(&input.files), usize::MAX);
+        let files = Files::new(&objects.files, Some(&input.files), usize::MAX);
         conflict.validate_payload(&files).map_err(merge_error)?;
         read(conflict, &files)
     }
 }
 
+fn variant(planned: &PlannedConflict, files: &Files, term: &ObjectId) -> Result<serde_json::Value> {
+    let (path, value, file) = version(planned, term)?;
+    let mut variant = serde_json::json!({
+        "conflictId":planned.id(), "termId":term, "path":path, "value":value, "text":null
+    });
+    if let Some(file) = file {
+        let length = files.length(&file).map_err(merge_error)?;
+        variant["byteLength"] = length.into();
+        if length <= 1024 * 1024 {
+            let bytes = files.get(&file, "version").map_err(merge_error)?;
+            let text = std::str::from_utf8(&bytes).ok();
+            variant["text"] = text.filter(|text| !text.contains('\0')).into();
+        }
+    }
+    Ok(variant)
+}
+
 /// The path, the value and the file of the version that a term of a Conflict has.
 fn version<'d>(
-    document: &'d serde_json::Value,
+    planned: &'d PlannedConflict,
     term: &ObjectId,
 ) -> Result<(&'d serde_json::Value, &'d serde_json::Value, Option<FileId>)> {
+    let document = planned.document();
     let terms = ["bases", "sides"].iter();
     let mut terms = terms.flat_map(|kind| document[kind].as_array().into_iter().flatten());
     let version = terms.find(|version| version["termId"] == term.as_str());

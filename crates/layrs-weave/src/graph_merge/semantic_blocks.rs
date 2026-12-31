@@ -372,7 +372,10 @@ impl PlannedConflict {
         if array(&self.0, "blocks")?.is_empty() {
             return Ok(None);
         }
-        let open = |_: &Value| Ok(OPEN_LINE.to_vec());
+        let open = |_: &Value, text: &mut Vec<u8>| {
+            text.extend_from_slice(OPEN_LINE);
+            Ok(())
+        };
         match assembled(&self.0, files.room(), |id| files.text(id), open) {
             Err(GraphMergeError::Limit(_)) => Ok(None),
             text => text.map(Some),
@@ -392,14 +395,15 @@ impl PlannedConflict {
             )
         };
         let end = marker_end([&read(sides[0])?, &read(sides[1])?]);
-        let open = |block: &Value| {
+        let open = |block: &Value, text: &mut Vec<u8>| {
             let version = |(term, _)| {
                 let version = of_term(&block["sideValues"], term);
                 let version = version.ok_or_else(|| invalid("block term set"))?;
                 files.text(&file_id(&version["value"])?)
             };
             let versions = [&*version(sides[0])?, &*version(sides[1])?];
-            Ok(mark(versions, sides.map(|side| side.1), end))
+            mark(text, versions, sides.map(|side| side.1), end);
+            Ok(())
         };
         assembled(&self.0, MAX_PAYLOAD_BYTES, |id| files.text(id), open)
     }
@@ -416,13 +420,13 @@ fn file_id(value: &Value) -> MergeResult<FileId> {
     FileId::parse(text(&value["objectId"])?).map_err(invalid)
 }
 
-/// The text of a Conflict by blocks, up to `limit` bytes, with what `open` makes of
+/// The text of a Conflict by blocks, up to `limit` bytes, with what `open` adds for
 /// each open block.
 fn assembled<'a>(
     conflict: &Value,
     limit: usize,
     read: impl Fn(&FileId) -> MergeResult<FileBytes<'a>>,
-    open: impl Fn(&Value) -> MergeResult<Vec<u8>>,
+    open: impl Fn(&Value, &mut Vec<u8>) -> MergeResult<()>,
 ) -> MergeResult<Vec<u8>> {
     let blocks = array(conflict, "blocks")?.iter();
     let blocks: BTreeMap<_, _> = blocks.map(|b| (b["blockId"].as_str(), b)).collect();
@@ -430,7 +434,7 @@ fn assembled<'a>(
     for segment in array(conflict, "segments")? {
         let block = segment["blockId"].as_str().map(|id| blocks[&Some(id)]);
         match block {
-            Some(block) if block["resolution"].is_null() => output.extend(open(block)?),
+            Some(block) if block["resolution"].is_null() => open(block, &mut output)?,
             _ => {
                 let settled = block.map_or(segment, |block| &block["resolution"]["result"]);
                 output.extend_from_slice(&read(&file_id(settled)?)?);

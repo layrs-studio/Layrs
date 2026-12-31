@@ -395,25 +395,18 @@ impl NativeWorkspace {
         last_of(store, &heads)
     }
 
-    /// The Layer, but for `layer`, whose last Step is `step` as a folder sees it. Those
-    /// made from another one that is there too took it from that one. None when several
-    /// came to it by themselves.
+    /// The one Layer, but for `layer`, whose last Step is `step` as a folder sees it.
+    /// None when several are there: nothing tells which one made it.
     pub(super) fn other_layer_at(&self, step: &StepId, layer: &LayerId) -> Result<Option<LayerId>> {
         let store = self.session_store()?;
         let views = Self::views(&store)?;
-        let is_there = |other: &LayerId| {
+        let is_there = |other: &&LayerId| {
             let mut views = views.iter();
-            views.any(|(_, view)| view.heads_of(other).contains(step))
+            *other != layer && views.any(|(_, view)| view.heads_of(other).contains(step))
         };
-        let mut there = self.state_with(&store)?.layers;
-        there.retain(|other| other.id() != layer && is_there(other.id()));
-        let is_first = |other: &&Layer| {
-            let from = other.parent_layer_ids();
-            !there.iter().any(|layer| from.contains(layer.id()))
-        };
-        let mut first = there.iter().filter(is_first);
-        let only = first.next().filter(|_| first.next().is_none());
-        Ok(only.map(|other| other.id().clone()))
+        let layers = self.state_with(&store)?.layers;
+        let mut there = layers.iter().map(Layer::id).filter(is_there);
+        Ok(there.next().filter(|_| there.next().is_none()).cloned())
     }
 
     /// The identity of the project's own folder, which holds the Store.

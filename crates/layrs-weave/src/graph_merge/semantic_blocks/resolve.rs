@@ -55,8 +55,7 @@ pub(in crate::graph_merge) fn resolve_blocks(
                 source_term_ids,
             } => {
                 if bytes.len() > limit
-                    || std::str::from_utf8(bytes).is_err()
-                    || bytes.contains(&0)
+                    || !is_utf8_text(bytes)
                     || source_term_ids.is_empty()
                     || source_term_ids.len() > 3
                     || source_term_ids.windows(2).any(|w| w[0] >= w[1])
@@ -100,7 +99,7 @@ pub(in crate::graph_merge) fn resolve_blocks(
         Some(bytes) => Ok(FileBytes::Borrowed(bytes.as_slice())),
         None => files.text(id),
     };
-    let open = |_: &Value| Err(invalid("an open block"));
+    let open = |_: &Value, _: &mut Vec<u8>| Err(invalid("an open block"));
     let result = assembled(&value, limit - bytes_used, read, open)?;
     let id = FileId::from_bytes(&result);
     proposed.insert(id.clone(), result);
