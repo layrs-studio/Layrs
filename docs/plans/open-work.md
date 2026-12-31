@@ -83,7 +83,7 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Une fusion garde en mémoire au plus 256 Mio de fichiers à la fois, et en écrit
   autant : un fichier changé des deux côtés que ce qu'il en reste ne contient pas
   est en conflit entier, comme un texte dont les versions passent ensemble
-  16 millions de lignes. Un conflit de texte l'est aussi, sans blocs, si le texte
+  16 777 216 fins de ligne. Un conflit de texte l'est aussi, sans blocs, si le texte
   n'est pas en UTF-8, s'il a plus de 4 096 blocs ou si les textes en conflit de la
   fusion passent 64 Mio avec leurs parties : trois versions de 22 Mio, par exemple.
 - Le temps d'une fusion de textes n'est borné que fichier par fichier : 40 fichiers

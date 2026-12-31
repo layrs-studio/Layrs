@@ -106,9 +106,11 @@ answer: the file is more than a Lens may read, or its execution failed. What one
 side changed is taken, what both changed alike is taken once, and lines that both
 changed, or two different additions at one place, are a block of the conflict. So
 are changes that touch, and two blocks with three lines or fewer between them are
-one. The order of the sides changes nothing. Two sides that add the same path merge
-as over an empty base. With more than two sides, one is merged after the other, and
-a conflict between any two is one of the whole file.
+one. Lines that both wrote alike are out of a block, which then has no base to go
+back to: they may replace a part of it. The order of the sides changes nothing.
+Two sides that add the same path merge as over an empty base. With more than two
+sides, one is merged after the other, and a conflict between any two is one of the
+whole file.
 
 The `similar` library finds the lines that changed, with the algorithm of Myers.
 It is a published library with a permissive licence, at an exact version:
@@ -127,10 +129,11 @@ replay and a revert all make the same one.
 A conflict has no blocks when its texts are not UTF-8, when it would have more
 than 4,096 of them, when what its readers must check passes 64 MiB for one merge
 (the versions that its blocks come from, and the parts that they and the merged
-text make), or when the sides do not have the same executable bit and the bases
-do not have one either, which would tell the one that changed. A file whose
-versions do not fit in the budget of the merge, or have together more than 16
-million lines, is a conflict too, and never a failure.
+text make), or when the sides do not have the same executable bit and the bases do
+not have one either, which would tell the one that changed. A file that several
+sides changed, each in its own way, is a conflict too, and never a failure, when
+its versions do not fit in the budget of the merge or have together more than
+16,777,216 line ends.
 
 ### Preview is pure
 
