@@ -56,7 +56,10 @@ impl Differ {
         }
         let mut changes = vec![];
         let mut from = [head; 2];
-        let kept = kept.0.into_iter().map(|[line, other]| [a[line], b[other]]);
+        let kept = kept.0.into_iter().flat_map(|[from, other, count]| {
+            let pairs = a[from..].iter().zip(&b[other..]).take(count);
+            pairs.map(|(line, other)| [*line, *other])
+        });
         for lines in kept.chain([files.map(<[u32]>::len)]) {
             let to = lines.map(|line| head + line);
             if from != to {
@@ -77,15 +80,14 @@ impl Differ {
     }
 }
 
-/// The lines that stay, in each file.
-struct Kept(Vec<[usize; 2]>);
+/// The lines that stay: where they start in each file, and how many follow.
+struct Kept(Vec<[usize; 3]>);
 
 impl DiffHook for Kept {
     type Error = Infallible;
 
     fn equal(&mut self, before: usize, after: usize, count: usize) -> Result<(), Infallible> {
-        let lines = (0..count).map(|line| [before + line, after + line]);
-        self.0.extend(lines);
+        self.0.push([before, after, count]);
         Ok(())
     }
 }

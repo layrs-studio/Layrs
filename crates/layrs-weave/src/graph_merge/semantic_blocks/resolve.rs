@@ -22,7 +22,7 @@ pub(in crate::graph_merge) fn resolve_blocks(
     files: &Files,
     limit: usize,
 ) -> MergeResult<BlockResult> {
-    conflict.validate_payload_in(files)?;
+    conflict.validate_payload(files)?;
     let original = Originals::of(&conflict.0)?;
     let mode = original.executable;
     let mut value = conflict.0.clone();
@@ -96,15 +96,12 @@ pub(in crate::graph_merge) fn resolve_blocks(
             files: proposed,
         });
     }
-    let result = assembled(
-        &value,
-        &BTreeMap::new(),
-        limit - bytes_used,
-        |id| match proposed.get(id) {
+    let result = assembled(&value, None, limit - bytes_used, |id| {
+        match proposed.get(id) {
             Some(bytes) => Ok(FileBytes::Borrowed(bytes.as_slice())),
-            None => files.get(id, "block file hash/text"),
-        },
-    )?;
+            None => files.text(id),
+        }
+    })?;
     let id = FileId::from_bytes(&result);
     proposed.insert(id.clone(), result);
     Ok(BlockResult {

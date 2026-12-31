@@ -186,27 +186,23 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
         )
     };
     let mut names: Vec<_> = listed.lines().filter_map(names).collect();
-    let [one, other] = [0, 1].map(|side| names[side].trim_matches(['(', ')']).to_owned());
     names.sort_unstable();
     assert_eq!(names, ["(main)", "(topic)"]);
     let marked = human(&["conflict-variant", conflict, "--layer", "main"]);
-    // The same text goes to a new file, never over another one.
-    let save = [
-        "conflict-variant",
-        conflict,
-        "--output",
-        file,
-        "--layer",
-        "main",
-    ];
-    outcome(&mut layrs(&checkout.0, &save), false);
+    // The same text goes to a new file, never over another one or in the folder.
+    let save = |file| {
+        let layer = ["--layer", "main"];
+        [["conflict-variant", conflict], ["--output", file], layer].concat()
+    };
+    outcome(&mut layrs(&checkout.0, &save(file)), false);
+    outcome(&mut layrs(&checkout.0, &save("draft")), false);
+    assert!(!checkout.0.join("draft").exists());
     fs::remove_file(&manual).unwrap();
-    checkout.run(&save);
+    checkout.run(&save(file));
     assert_eq!(fs::read_to_string(&manual).unwrap(), marked);
-    let marked = marked.replace("\nA\r\n", "\n?\r\n");
-    let marked = marked.replace("\nB\r\n", "\n?\r\n");
-    let open = format!("<<<<<<< {one}\r\n?\r\n=======\r\n?\r\n>>>>>>> {other}");
-    let mut lines = [open.as_str(), "manuel 🦀"];
+    // The version of this folder is the first.
+    let open = "<<<<<<< main\r\nA\r\n=======\r\nB\r\n>>>>>>> topic";
+    let mut lines = [open, "manuel 🦀"];
     if marked.starts_with("manuel") {
         lines.reverse();
     }

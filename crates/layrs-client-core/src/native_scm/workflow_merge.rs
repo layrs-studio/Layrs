@@ -37,10 +37,6 @@ fn invalid<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> NativeClie
     move |error| NativeClientError::InvalidSnapshot(format!("{what}: {error}"))
 }
 
-/// Among how many operations of a folder its side of a merge is looked for: more than
-/// it takes to resolve the blocks of a file one by one.
-const MOST_OPERATIONS: usize = 5_000;
-
 /// Which of the `sides` of a merge was alone among the `heads` that a folder had: the
 /// last such one is its own, and a head beside it was received.
 fn alone<'h>(heads: &'h [StepId], sides: &BTreeSet<StepId>) -> Option<&'h StepId> {
@@ -339,7 +335,8 @@ impl NativeWorkspace {
     }
     /// The names of the Layers that the sides of conflicts in `layer` come from, by
     /// term: that of `layer` for the one that this folder had, which tells one
-    /// received beside it, and of another one for the Step where it still is.
+    /// received beside it, and of another one for the Step where it still is. None
+    /// when this folder had no side of its own: a guess could be wrong.
     pub fn conflict_side_names<'d>(
         &self,
         layer: &LayerId,
@@ -364,7 +361,7 @@ impl NativeWorkspace {
         let state = self.state()?;
         let mut had = vec![];
         let mut unknown: Vec<_> = merges.keys().collect();
-        self.visit_operations(MOST_OPERATIONS, |reader, operation| {
+        self.visit_operations(usize::MAX, |reader, operation| {
             let view = reader.get_repository_view(operation.resulting_view_id())?;
             let view = view.ok_or(NativeClientError::Missing("View"))?;
             let heads = view.heads_of(layer).to_vec();
@@ -374,13 +371,13 @@ impl NativeWorkspace {
         })?;
         let mut names = BTreeMap::new();
         for (steps, sides) in merges {
-            let own = had.iter().find_map(|heads| alone(heads, &steps));
-            let beside = |heads: &Vec<StepId>, step| {
-                own.is_some_and(|own| heads.contains(own)) && heads.contains(step)
+            let Some(own) = had.iter().find_map(|heads| alone(heads, &steps)) else {
+                continue;
             };
+            let beside = |heads: &Vec<StepId>, step| heads.contains(own) && heads.contains(step);
             let mut labels = BTreeMap::new();
             for step in &steps {
-                let label = if own == Some(step) {
+                let label = if own == step {
                     Some(state.layer_label(layer).to_owned())
                 } else if had.iter().any(|heads| beside(heads, step)) {
                     Some(format!("{}, received", state.layer_label(layer)))

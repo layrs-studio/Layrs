@@ -46,7 +46,8 @@ impl std::ops::Deref for FileBytes<'_> {
     }
 }
 
-pub(crate) struct Files<'a> {
+/// The contents that a call reads, each verified once.
+pub struct Files<'a> {
     memory: &'a BTreeMap<FileId, Vec<u8>>,
     source: Option<&'a dyn MergeFileSource>,
     loaded: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
@@ -56,12 +57,15 @@ pub(crate) struct Files<'a> {
     kept: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
     /// In-memory Files already verified and charged.
     resident: RefCell<BTreeSet<FileId>>,
+    /// Those that `text` proved to be texts.
+    texts: RefCell<BTreeSet<FileId>>,
     bytes: Cell<usize>,
     limit: usize,
 }
 
 impl<'a> Files<'a> {
-    pub(crate) fn new(
+    /// Of `memory` and of `source`, up to `limit` bytes at once.
+    pub fn new(
         memory: &'a BTreeMap<FileId, Vec<u8>>,
         source: Option<&'a dyn MergeFileSource>,
         limit: usize,
@@ -73,6 +77,7 @@ impl<'a> Files<'a> {
             early: RefCell::new(BTreeMap::new()),
             kept: RefCell::new(BTreeMap::new()),
             resident: RefCell::new(BTreeSet::new()),
+            texts: RefCell::new(BTreeSet::new()),
             bytes: Cell::new(0),
             limit,
         }
@@ -169,6 +174,11 @@ impl<'a> Files<'a> {
         true
     }
 
+    /// Whether only this merge has it.
+    pub(crate) fn is_kept(&self, id: &FileId) -> bool {
+        self.kept.borrow().contains_key(id)
+    }
+
     /// Lets go of the loaded content, once the file or the Conflict that needed
     /// it is settled: few share theirs.
     pub(crate) fn release(&self) {
@@ -207,6 +217,18 @@ impl<'a> Files<'a> {
         let bytes = Rc::new(bytes);
         self.loaded.borrow_mut().insert(id.clone(), bytes.clone());
         Ok(FileBytes::Shared(bytes))
+    }
+
+    /// The content of `id`, which has to be a UTF-8 text.
+    pub(crate) fn text(&self, id: &FileId) -> MergeResult<FileBytes<'a>> {
+        let bytes = self.get(id, "block file hash/text")?;
+        if !self.texts.borrow().contains(id) {
+            if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
+                return Err(invalid("block file hash/text"));
+            }
+            self.texts.borrow_mut().insert(id.clone());
+        }
+        Ok(bytes)
     }
 
     /// Content that `get` will be asked for later, which charges it then. `None`

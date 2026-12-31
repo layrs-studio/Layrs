@@ -48,10 +48,22 @@ pub(super) fn merged_text(
     let mut data = workspace.conflict_text(&layer, &conflict).map_err(error)?;
     if let Some(output) = output {
         let failed = |cause| CliError::runtime(format!("write {}: {cause}", output.display()));
+        let folder = output.parent().filter(|folder| *folder != Path::new(""));
+        let folder = folder.unwrap_or(Path::new(".")).canonicalize();
+        let own = workspace.checkout_root().map_err(error)?.canonicalize();
+        if folder.map_err(failed)?.starts_with(own.map_err(failed)?) {
+            return Err(CliError::usage(
+                "give a FILE outside of this folder, where it would stop the resolution",
+            ));
+        }
         let mut file = File::create_new(output).map_err(failed)?;
         let text = data["text"].take();
-        file.write_all(text.as_str().unwrap_or("").as_bytes())
-            .map_err(failed)?;
+        let written = file.write_all(text.as_str().unwrap_or("").as_bytes());
+        if written.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(output);
+        }
+        written.map_err(failed)?;
         data["output"] = json!(output);
     }
     Ok(data)

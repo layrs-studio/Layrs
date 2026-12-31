@@ -1,6 +1,6 @@
 //! Merges drawn at random: each result has what both sides did and nothing else, and
 //! is nearly always the one of `git merge-file`.
-use layrs_lens_text::{Piece, marked, merge};
+use layrs_lens_text::{Piece, marked, marker_end, merge};
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
@@ -56,75 +56,188 @@ impl Random {
     }
 }
 
-/// Whether `result` is the base with the changes of both sides. That is: it has each
-/// line that a side added, as many times and in the same order, but once what both
-/// added alike at one place; it has no line that a side removed, and none from
-/// elsewhere. The changes of a side are the fewest that make it out of the base, and
-/// those of two sides do not touch.
-fn has_both(texts: [&[u8]; 3], result: &[u8]) -> bool {
-    let lines = |text| <[u8]>::split_inclusive(text, |byte| *byte == b'\n').collect::<Vec<_>>();
-    let [base, ours, theirs] = texts.map(lines);
-    let result = lines(result);
-    // How many lines the rest of the base and of a side have in common, at most.
-    let common = [&ours, &theirs].map(|side| {
-        let mut common = vec![vec![0u32; side.len() + 1]; base.len() + 1];
-        for (b, line) in base.iter().enumerate().rev() {
-            for (s, other) in side.iter().enumerate().rev() {
-                common[b][s] = match line == other {
-                    true => common[b + 1][s + 1] + 1,
-                    false => common[b + 1][s].max(common[b][s + 1]),
-                };
+type Line<'t> = &'t [u8];
+
+fn lines(text: &[u8]) -> Vec<Line> {
+    text.split_inclusive(|byte| *byte == b'\n').collect()
+}
+
+/// What a result has at one place.
+enum Shown<'t> {
+    Line(Line<'t>),
+    /// The lines of each side in a conflict.
+    Block([Vec<Line<'t>>; 2]),
+}
+
+fn shown<'t>(pieces: &[Piece], sides: [&'t [u8]; 2]) -> Vec<Shown<'t>> {
+    let of_piece = |piece: &Piece| match piece {
+        Piece::Merged { side, lines: at } => {
+            let lines = lines(&sides[*side][at.clone()]).into_iter();
+            lines.map(Shown::Line).collect()
+        }
+        Piece::Conflict(block) => {
+            let lines = [0, 1].map(|side| lines(&sides[side][block.sides[side].clone()]));
+            vec![Shown::Block(lines)]
+        }
+    };
+    pieces.iter().flat_map(of_piece).collect()
+}
+
+/// Where the base, both sides and the result are read to.
+type Place = [usize; 4];
+
+/// A merge to explain.
+struct Merge<'t> {
+    /// The base, then the sides.
+    texts: [Vec<Line<'t>>; 3],
+    result: &'t [Shown<'t>],
+    /// How many lines the rest of the base and of a side have in common, at most.
+    common: [Vec<Vec<u32>>; 2],
+}
+
+impl<'t> Merge<'t> {
+    fn of(texts: [&'t [u8]; 3], result: &'t [Shown<'t>]) -> Self {
+        let texts = texts.map(lines);
+        let [base, sides @ ..] = &texts;
+        let common = sides.each_ref().map(|side| {
+            let mut common = vec![vec![0u32; side.len() + 1]; base.len() + 1];
+            for (b, line) in base.iter().enumerate().rev() {
+                for (s, other) in side.iter().enumerate().rev() {
+                    common[b][s] = match line == other {
+                        true => common[b + 1][s + 1] + 1,
+                        false => common[b + 1][s].max(common[b][s + 1]),
+                    };
+                }
             }
-        }
-        common
-    });
-    // Where each text is read to, and who changed what since the last line that
-    // everyone has: nobody (0), a side (1 or 2), or both alike (3).
-    let mut left = vec![([0; 4], 0)];
-    let mut seen = HashSet::new();
-    while let Some(state) = left.pop() {
-        let ([b, o, t, r], changed) = state;
-        if [b, o, t, r] == [base.len(), ours.len(), theirs.len(), result.len()] {
-            return true;
-        }
-        if !seen.insert(state) {
-            continue;
-        }
-        let mut read = |steps: [usize; 4], kept: [u32; 2], who: u8| {
-            let to = [b + steps[0], o + steps[1], t + steps[2], r + steps[3]];
-            let texts = [&base, &ours, &theirs, &result];
-            let next = |text: usize| texts[text].get([b, o, t, r][text]);
-            let mut read = (0..4).filter(|text| steps[*text] == 1).map(next);
-            let line = read.next().expect("a text to read");
-            let fewest = (0..2).all(|side| {
-                let [from, to] = [[b, [o, t][side]], [to[0], to[side + 1]]];
-                common[side][from[0]][from[1]]
-                    == kept[side]
-                        + common[side]
-                            .get(to[0])
-                            .and_then(|c| c.get(to[1]))
-                            .copied()
-                            .unwrap_or(0)
-            });
-            if line.is_some() && read.all(|other| other == line) && fewest {
-                left.push((to, who));
-            }
-        };
-        read([1, 1, 1, 1], [1, 1], 0);
-        if changed == 0 || changed == 1 {
-            read([1, 0, 1, 0], [0, 1], 1);
-            read([0, 1, 0, 1], [0, 0], 1);
-        }
-        if changed == 0 || changed == 2 {
-            read([1, 1, 0, 0], [1, 0], 2);
-            read([0, 0, 1, 1], [0, 0], 2);
-        }
-        if changed == 0 || changed == 3 {
-            read([1, 0, 0, 0], [0, 0], 3);
-            read([0, 1, 1, 1], [0, 0], 3);
+            common
+        });
+        Self {
+            texts,
+            result,
+            common,
         }
     }
-    false
+
+    /// Whether the result is the base with the changes of both sides. That is: it has
+    /// each line that a side added, as many times and in the same order, but once what
+    /// both added alike at one place; it has no line that a side removed, and none from
+    /// elsewhere. The changes of a side are the fewest that make it out of the base, and
+    /// those of two sides do not touch, but in a block, which has all the lines of both.
+    fn is_right(&self) -> bool {
+        let end = [0, 1, 2].map(|text| self.texts[text].len());
+        let end = [end[0], end[1], end[2], self.result.len()];
+        // Who changed what since the last line that everyone has: nobody (0), a side
+        // (1 or 2), or both, alike or in a block (3).
+        let mut left = vec![([0; 4], 0)];
+        // Where a block may start: tried once nothing else explains the lines.
+        let mut starts = vec![];
+        let mut seen = HashSet::new();
+        loop {
+            let Some((from, changed)) = left.pop() else {
+                let Some(start) = starts.pop() else {
+                    return false;
+                };
+                left.extend(self.ends_of_block(start).map(|end| (end, 3)));
+                continue;
+            };
+            if from == end {
+                return true;
+            }
+            if !seen.insert((from, changed)) {
+                continue;
+            }
+            // Reads one line, the same one in each text that has a step to take.
+            let mut read = |steps: [usize; 4], kept: [u32; 2], who: u8| {
+                let result = match self.result.get(from[3]) {
+                    Some(Shown::Line(line)) => Some(line),
+                    _ => None,
+                };
+                let next = |text: usize| match text {
+                    3 => result,
+                    _ => self.texts[text].get(from[text]),
+                };
+                let mut read = (0..4).filter(|text| steps[*text] == 1).map(next);
+                let line = read.next().expect("a text to read");
+                if line.is_some() && read.all(|other| other == line) {
+                    let to = [0, 1, 2, 3].map(|text| from[text] + steps[text]);
+                    left.extend(self.are_fewest(from, to, kept).then_some((to, who)));
+                }
+            };
+            read([1, 1, 1, 1], [1, 1], 0);
+            if changed == 0 || changed == 1 {
+                read([1, 0, 1, 0], [0, 1], 1);
+                read([0, 1, 0, 1], [0, 0], 1);
+            }
+            if changed == 0 || changed == 2 {
+                read([1, 1, 0, 0], [1, 0], 2);
+                read([0, 0, 1, 1], [0, 0], 2);
+            }
+            if changed == 0 || changed == 3 {
+                read([1, 0, 0, 0], [0, 0], 3);
+                read([0, 1, 1, 1], [0, 0], 3);
+                starts.push(from);
+            }
+        }
+    }
+
+    /// Whether the changes of the sides stay the fewest, with so many lines of the
+    /// base `kept` between two places.
+    fn are_fewest(&self, from: Place, to: Place, kept: [u32; 2]) -> bool {
+        (0..2).all(|side| {
+            let common = |at: Place| self.common[side][at[0]][at[side + 1]];
+            common(from) == kept[side] + common(to)
+        })
+    }
+
+    /// Where a block may end that starts at `from`, with the lines around it that both
+    /// sides have; the nearest is the last.
+    fn ends_of_block(&self, from: Place) -> impl Iterator<Item = Place> {
+        let (mut to, mut read) = (from, vec![]);
+        for shown in &self.result[from[3]..] {
+            let next = match shown {
+                Shown::Line(line) => [std::slice::from_ref(line); 2],
+                Shown::Block(block) => [&block[0][..], &block[1]],
+            };
+            let is_there = |side: usize| self.texts[side][to[side]..].starts_with(next[side - 1]);
+            if !(is_there(1) && is_there(2)) {
+                break;
+            }
+            to = [
+                to[0],
+                to[1] + next[0].len(),
+                to[2] + next[1].len(),
+                to[3] + 1,
+            ];
+            if !read.is_empty() || matches!(shown, Shown::Block(_)) {
+                read.push(to);
+            }
+        }
+        let mut ends = vec![];
+        // What the lines of the base up to there have in common with the first ones of
+        // each side.
+        let mut kept = [1, 2].map(|side| vec![0; to[side] - from[side] + 1]);
+        for base in from[0]..=self.texts[0].len() {
+            for to in &read {
+                let to = [base, to[1], to[2], to[3]];
+                let kept = [0, 1].map(|side| kept[side][to[side + 1] - from[side + 1]]);
+                ends.extend(self.are_fewest(from, to, kept).then_some(to));
+            }
+            let Some(line) = self.texts[0].get(base).filter(|_| !read.is_empty()) else {
+                break;
+            };
+            for (side, kept) in kept.iter_mut().enumerate() {
+                let mut before = 0;
+                for at in 1..kept.len() {
+                    let is_same = self.texts[side + 1][from[side + 1] + at - 1] == *line;
+                    let longer = if is_same { before + 1 } else { kept[at - 1] };
+                    before = kept[at];
+                    kept[at] = before.max(longer);
+                }
+            }
+        }
+        ends.sort_by_key(|end| std::cmp::Reverse(end[3]));
+        ends.into_iter()
+    }
 }
 
 /// How merges compare to those of `git`.
@@ -161,16 +274,20 @@ fn compare(name: &str, cases: usize, most: usize, edits: usize, runs: [usize; 3]
         }
         let merged = |sides: [&[u8]; 2], names| {
             let pieces = merge(&base, sides);
+            let result = shown(&pieces, sides);
+            let texts = [&base[..], sides[0], sides[1]];
+            assert!(Merge::of(texts, &result).is_right(), "case {case}");
             let blocks = pieces.iter().filter(|p| matches!(p, Piece::Conflict(_)));
-            (blocks.count(), marked(&pieces, sides, names))
+            (
+                blocks.count(),
+                marked(&pieces, sides, names, marker_end(sides)),
+            )
         };
         let (blocks, result) = merged([&ours, &theirs], ["ours", "theirs"]);
         let turned = merged([&theirs, &ours], ["theirs", "ours"]);
         assert_eq!(turned.0, blocks, "case {case}: the other way round");
         if blocks == 0 {
             assert!(turned.1 == result, "case {case}: the other way round");
-            let texts = [&base[..], &ours, &theirs];
-            assert!(has_both(texts, &result), "case {case}");
             count.clean += 1;
         }
         for side in [&ours, &theirs] {

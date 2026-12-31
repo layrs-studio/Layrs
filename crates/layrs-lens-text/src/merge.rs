@@ -54,9 +54,9 @@ pub fn merge(base: &[u8], sides: [&[u8]; 2]) -> Vec<Piece> {
 }
 
 /// The text of `pieces`, with both `sides` of each conflict between markers that
-/// have their `names`.
-pub fn marked(pieces: &[Piece], sides: [&[u8]; 2], names: [&str; 2]) -> Vec<u8> {
-    let (mut text, end) = (vec![], marker_end(sides));
+/// have their `names` and this `end`.
+pub fn marked(pieces: &[Piece], sides: [&[u8]; 2], names: [&str; 2], end: &str) -> Vec<u8> {
+    let mut text = vec![];
     for piece in pieces {
         match piece {
             Piece::Merged { side, lines } => text.extend_from_slice(&sides[*side][lines.clone()]),
@@ -85,7 +85,11 @@ pub fn mark(text: &mut Vec<u8>, versions: [&[u8]; 2], names: [&str; 2], end: &st
     text.extend_from_slice(format!(">>>>>>> {}{end}", names[1]).as_bytes());
 }
 
-/// How the markers end: as the first line of both sides.
+/// How a marker ends in what is only a base: a text has no NUL, so that none of its
+/// lines is taken for one that the base has.
+pub const BASE_MARKER_END: &str = "\0\n";
+
+/// How the other markers end: as the first line of both sides.
 pub fn marker_end(sides: [&[u8]; 2]) -> &'static str {
     let is_crlf = |side: &[u8]| {
         let mut lines = side.split_inclusive(|byte| *byte == b'\n');
@@ -254,7 +258,7 @@ mod tests {
 
     fn merged(base: &str, ours: &str, theirs: &str) -> String {
         let (base, sides) = (base.as_bytes(), [ours.as_bytes(), theirs.as_bytes()]);
-        let text = marked(&merge(base, sides), sides, ["ours", "theirs"]);
+        let text = marked(&merge(base, sides), sides, ["ours", "theirs"], "\n");
         String::from_utf8(text).unwrap()
     }
 

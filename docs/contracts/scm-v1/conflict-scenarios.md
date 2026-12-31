@@ -60,22 +60,24 @@ different occurrences have different anchors and therefore different
 ## CF-001 — clean text auto-merge
 
 **Given** a base text file for which the project selects no Lens, whose versions
-fit in the limits of the merge, and two heads
-that modify line ranges that neither overlap nor touch, **when** an accepted Weave reconciles those heads, **then** it creates one clean
-result Step with both modifications, a Weave receipt with outcome `clean`, no
-ConflictObject and no Lens execution record. The name of the file changes nothing.
+fit in the limits of the merge, and two heads that modify line ranges that
+neither overlap nor touch, **when** an accepted Weave reconciles those heads,
+**then** it creates one clean result Step with both modifications, a Weave
+receipt with outcome `clean`, no ConflictObject and no Lens execution record.
+The name of the file changes nothing.
 
 Repeating the pure reconciliation with identical inputs and resource profile
 must produce the same tree and Step IDs.
 
 ## CF-002 — overlapping text conflict
 
-**Given** two heads that modify the same base line differently, in a UTF-8 file for
-which the project selects no Lens and that fits in the limits of the merge, **when** they
-are Woven, **then** the accepted Weave creates a conflicted result Step. Its
-tree references a content ConflictObject containing the exact base and side
-file objects, conflict blocks, segments, and an optional rendered marker object.
-What either side changed elsewhere in the file is in the segments, merged.
+**Given** two heads that modify the same base line differently, in a UTF-8 file
+for which the project selects no Lens and that fits in the limits of the merge,
+**when** they are Woven, **then** the accepted Weave creates a conflicted result
+Step. Its tree references a content ConflictObject containing the exact base and
+side file objects, conflict blocks, segments, and an optional rendered marker
+object. What either side changed elsewhere in the file is in the segments,
+merged.
 
 The rendered marker object is not the authoritative tree value.
 

@@ -39,7 +39,8 @@ impl History {
             panic!("one conflict");
         };
         assert!(conflict.0["lensPin"].is_null());
-        conflict.validate_payload(&self.0.files, None).unwrap();
+        let files = Files::new(&self.0.files, None, usize::MAX);
+        conflict.validate_payload(&files).unwrap();
         let text = |id: &Value| {
             let id = FileId::parse(id.as_str().unwrap()).unwrap();
             String::from_utf8(self.0.files[&id].clone()).unwrap()
@@ -73,24 +74,25 @@ fn only_the_lines_that_both_sides_changed_are_in_conflict() {
     assert_eq!(history.shown(&merged), expected);
 
     let conflict = merged.open_conflicts()[0];
-    let names = BTreeMap::new();
-    let marked = conflict
-        .marked_text(&history.0.files, None, &names, 1_000)
-        .unwrap();
-    let marked = String::from_utf8(marked).unwrap();
-    let mut texts: Vec<_> = marked.split('\n').collect();
-    let terms = [texts.remove(2), texts.remove(5)];
     let sides = conflict.0["sides"].as_array().unwrap().iter();
-    let sides: Vec<_> = sides.map(|side| side["termId"].as_str()).collect();
-    assert_eq!(
-        terms.map(|line| line.split_once(' ').map(|line| line.1))[..],
-        sides
-    );
-    texts[2..5].sort_unstable();
-    assert_eq!(
-        texts.join("\n"),
-        "0\n1\n=======\none\nother\n3\n4\n5\n6\nseven\n8\nend\n"
-    );
+    let terms: Vec<_> = sides.map(|side| side["termId"].as_str().unwrap()).collect();
+    let files = Files::new(&history.0.files, None, usize::MAX);
+    // Only the lines in the blocks are compared.
+    let in_block = "2\none\nother\n".len() as u64;
+    assert_eq!(conflict.validate_payload(&files), Ok(in_block));
+    let marked = |sides| String::from_utf8(conflict.marked_text(&files, sides).unwrap()).unwrap();
+    let expected = |[(a, one), (b, other)]: [(&str, &str); 2]| {
+        let block = format!("<<<<<<< {a}\n{one}\n=======\n{other}\n>>>>>>> {b}\n");
+        format!("0\n1\n{block}3\n4\n5\n6\nseven\n8\nend\n")
+    };
+    let shown = marked([(terms[0], "a"), (terms[1], "b")]);
+    let mut lines = [("a", "one"), ("b", "other")];
+    if shown.contains("a\nother") {
+        lines = [("a", "other"), ("b", "one")];
+    }
+    assert_eq!(shown, expected(lines));
+    let shown = marked([(terms[1], "b"), (terms[0], "a")]);
+    assert_eq!(shown, expected([lines[1], lines[0]]));
 
     // Resolving the block gives the whole file.
     let block = &conflict.0["blocks"][0];
@@ -146,7 +148,8 @@ fn sides_that_crossed_merge_as_with_one_base() {
     assert_eq!(named.difference(&needed).count(), 2);
     let mut files = history.0.files.clone();
     files.retain(|id, _| needed.contains(id));
-    conflict.validate_payload(&files, None).unwrap();
+    let files = Files::new(&files, None, usize::MAX);
+    conflict.validate_payload(&files).unwrap();
 
     // The bases conflict: each side resolved it.
     let one = history.step(TEN.replace('1', "one"), &[&start]);
@@ -166,9 +169,30 @@ fn sides_that_crossed_merge_as_with_one_base() {
     assert_eq!(history.shown(&merged)[1], "|one\ntwo\n");
 }
 
-/// Nothing in the Conflict would tell which bit the result has.
+/// A line of the texts may be the same as a marker of `git`: here a title is
+/// underlined with one.
 #[test]
-fn a_conflict_over_two_bases_has_no_blocks_if_a_side_changed_the_executable_bit() {
+fn a_line_like_a_marker_is_not_taken_for_one_of_a_base_in_conflict() {
+    let mut history = History::default();
+    let text = |lines: &str| format!("# Tool\n{lines}End.\n");
+    let start = history.step(text(""), &[]);
+    let one = history.step(text("License\n"), &[&start]);
+    let other = history.step(text("See the file.\n"), &[&start]);
+    let recorded = history.merge(&one, &other).step().id().clone();
+    for parents in [&[&one, &other][..], &[&recorded]] {
+        let underlined = text("License\n=======\nSee the file.\n");
+        let left = history.step(&underlined, parents);
+        let right = history.step(text("License\nSee the file.\n"), parents);
+        let merged = history.merge(&left, &right);
+        if merged.open_conflicts().is_empty() {
+            assert_eq!(history.text(merged.step()), underlined);
+        }
+    }
+}
+
+/// Else nothing in the Conflict would tell which one the result has.
+#[test]
+fn blocks_over_two_bases_need_these_to_have_one_executable_bit() {
     let mut objects = MergeObjects::default();
     let mut step = |text: &str, executable: bool, parents: &[&StepId]| {
         let entry = file(&mut objects, "script", text.as_bytes());
@@ -178,13 +202,20 @@ fn a_conflict_over_two_bases_has_no_blocks_if_a_side_changed_the_executable_bit(
     };
     let start = step(TEN, false, &[]);
     let one = step(&TEN.replace('1', "one"), false, &[&start]);
-    let other = step(&TEN.replace('8', "other"), false, &[&start]);
-    let left = step(&TEN.replace('3', "left"), true, &[&one, &other]);
-    let right = step(&TEN.replace('3', "right"), false, &[&one, &other]);
-    let merged = plan(&objects, &[left], &[right]);
-    let conflict = merged.conflicts.values().next().unwrap();
-    assert_eq!(conflict.0["blocks"], json!([]));
-    assert_eq!(conflict.0["bases"].as_array().unwrap().len(), 2);
+    let others = [false, true].map(|bit| step(&TEN.replace('8', "other"), bit, &[&start]));
+    let sides = others.each_ref().map(|other| {
+        [("left", true), ("right", false)]
+            .map(|(text, bit)| [step(&TEN.replace('3', text), bit, &[&one, other])])
+    });
+    let blocks = sides.map(|[left, right]| {
+        let merged = plan(&objects, &left, &right);
+        let conflict = merged.conflicts.values().next().unwrap();
+        assert_eq!(conflict.0["bases"].as_array().unwrap().len(), 2);
+        conflict.0["blocks"].clone()
+    });
+    let value = &blocks[0][0]["sideValues"][0]["value"];
+    assert_eq!(value["executable"], json!(true));
+    assert_eq!(blocks[1], json!([]));
 }
 
 #[test]
@@ -378,16 +409,12 @@ fn the_markers_end_as_the_lines_of_the_file() {
     let conflict = merged.open_conflicts()[0];
     let terms = conflict.0["sides"].as_array().unwrap().iter();
     let terms: Vec<_> = terms.map(|side| side["termId"].as_str().unwrap()).collect();
-    let names = BTreeMap::from([(terms[0].into(), "a".into()), (terms[1].into(), "b".into())]);
-    let marked = |limit| conflict.marked_text(&history.0.files, None, &names, limit);
-    let shown = String::from_utf8(marked(1_000).unwrap()).unwrap();
+    let files = Files::new(&history.0.files, None, usize::MAX);
+    let shown = conflict.marked_text(&files, [(terms[0], "a"), (terms[1], "b")]);
+    let shown = String::from_utf8(shown.unwrap()).unwrap();
     assert!(shown.contains("4\r\n<<<<<<< a\r\no"));
     assert!(shown.contains("\r\n=======\r\no"));
     assert!(shown.contains("\r\n>>>>>>> b\r\n6\r\n"));
-    assert_eq!(
-        marked(shown.len() - 1),
-        Err(GraphMergeError::Limit("resolved file"))
-    );
 }
 
 /// What the Conflict names is counted as it is.

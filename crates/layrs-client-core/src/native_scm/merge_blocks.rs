@@ -1,9 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-/// The longest text shown with markers: what a resolution takes back.
-const MARKED_BYTES: usize = 64 * 1024 * 1024;
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(
     tag = "method",
@@ -92,8 +89,9 @@ impl NativeWorkspace {
         })
     }
 
-    /// The merged text of a Conflict by blocks, with the versions of each open
-    /// block between markers that name their Layers.
+    /// The merged text of a Conflict by blocks, with the versions of each open block
+    /// between markers that name their Layers, or else their Steps. That of the folder
+    /// is the first.
     pub fn conflict_text(
         &self,
         layer: &LayerId,
@@ -101,20 +99,28 @@ impl NativeWorkspace {
     ) -> Result<serde_json::Value> {
         self.with_conflict(layer, conflict, |planned, input| {
             let document = planned.document();
-            let names = self.conflict_side_names(layer, [document])?;
             if document["blocks"].as_array().is_none_or(Vec::is_empty) {
                 return Err(NativeClientError::Refused(
                     "this conflict has no blocks: name one of its versions".into(),
                 ));
             }
-            let text = planned
-                .marked_text(
-                    &input.objects.files,
-                    Some(&input.files),
-                    &names,
-                    MARKED_BYTES,
+            let names = self.conflict_side_names(layer, [document])?;
+            let state = self.state()?;
+            let mut sides = [0, 1].map(|side| {
+                let side = &document["sides"][side];
+                let term = side["termId"].as_str().unwrap_or_default();
+                let step = side["provenance"]["stepId"].as_str().unwrap_or_default();
+                let name = names.get(term).cloned();
+                (
+                    term,
+                    name.unwrap_or_else(|| format!("Step {}", step.get(7..19).unwrap_or(step))),
                 )
-                .map_err(merge_error)?;
+            });
+            sides.sort_by_key(|side| side.1 != state.layer_label(layer));
+            let sides = sides.each_ref().map(|(term, name)| (*term, &name[..]));
+            let files =
+                graph_merge::Files::new(&input.objects.files, Some(&input.files), usize::MAX);
+            let text = planned.marked_text(&files, sides).map_err(merge_error)?;
             let text = String::from_utf8(text).map_err(merge_error)?;
             let path = &document["placements"][0]["path"];
             Ok(serde_json::json!({"conflictId":conflict,"path":path,"text":text}))
@@ -150,9 +156,8 @@ impl NativeWorkspace {
             .conflicts
             .get(conflict)
             .ok_or(NativeClientError::Missing("Conflict"))?;
-        conflict
-            .validate_payload(&objects.files, Some(&input.files))
-            .map_err(merge_error)?;
+        let files = graph_merge::Files::new(&objects.files, Some(&input.files), usize::MAX);
+        conflict.validate_payload(&files).map_err(merge_error)?;
         read(conflict, &input)
     }
 }

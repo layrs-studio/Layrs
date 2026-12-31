@@ -23,8 +23,8 @@ mod files;
 pub use bases::MergeBases;
 use bases::undecided;
 pub use conflict_layout::validate_conflict_layout;
-pub use files::MergeFileSource;
-use files::{FileBytes, Files};
+use files::FileBytes;
+pub use files::{Files, MergeFileSource};
 mod receipt;
 use canonical::{conflict, term};
 use text::{Content, Versions};
@@ -645,7 +645,7 @@ impl<'a> InputValidator<'a> {
                             depth + 1,
                         )?;
                     }
-                    conflict.validate_payload_in(self.files)?;
+                    conflict.validate_payload(self.files)?;
                     self.files.release();
                     for (retained_path, retained) in conflict
                         .placed_entries("bases")?

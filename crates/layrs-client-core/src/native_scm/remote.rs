@@ -52,7 +52,7 @@ use layrs_store::scm::{
 use layrs_store_local::scm_v1::checkout::{CheckoutContent, CheckoutEntry, CheckoutReader};
 use layrs_store_local::scm_v1::{self, NativeScmReader};
 use layrs_sync::v3::*;
-use layrs_weave::graph_merge::{ConflictReferences, PlannedConflict};
+use layrs_weave::graph_merge::{ConflictReferences, Files, PlannedConflict};
 use reqwest::{
     blocking::{Client, Response},
     Certificate, Url,

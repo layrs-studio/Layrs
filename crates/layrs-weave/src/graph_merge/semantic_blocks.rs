@@ -2,8 +2,9 @@
 //! merged, and between that the blocks where the two sides conflict.
 //! Every fragment is a File object, including empty fragments. Original terms
 //! remain immutable and anchors are byte offsets in those original files.
+use super::text::MAX_PAYLOAD_BYTES;
 use super::*;
-use layrs_lens_text::{mark, marker_end};
+use layrs_lens_text::{BASE_MARKER_END, mark, marker_end};
 
 mod build;
 mod resolve;
@@ -67,13 +68,13 @@ impl Originals {
     /// `None` when the Conflict is not between two files, or does not tell which
     /// executable bit the result has.
     fn try_of(conflict: &Value) -> MergeResult<Option<Self>> {
-        let file = |term: &Value| -> MergeResult<Option<(String, FileId, bool)>> {
+        let file = |term: &Value| -> MergeResult<Option<(String, FileId)>> {
             let value = &term["values"][0]["value"];
             let Some(executable) = value["executable"].as_bool() else {
                 return Ok(None);
             };
             let id = file_value(value, executable)?;
-            Ok(Some((text(&term["termId"])?.to_owned(), id, executable)))
+            Ok(Some((text(&term["termId"])?.to_owned(), id)))
         };
         let base = match &array(conflict, "bases")?[..] {
             [base] => file(base)?,
@@ -83,17 +84,13 @@ impl Originals {
         let sides: Vec<_> = sides.collect::<MergeResult<_>>()?;
         let sides = sides.into_iter().collect::<Option<Vec<_>>>();
         let sides = sides.filter(|sides| sides.len() == 2);
-        let bits = sides.iter().flatten().map(|side| side.2);
-        let executable = merged_bit(bits, base.as_ref().map(|base| base.2));
-        let (Some(sides), Some(executable)) = (sides, executable) else {
+        let (Some(sides), Some(executable)) = (sides, executable(conflict)) else {
             return Ok(None);
         };
         Ok(Some(Self {
             executable,
             base: base.as_ref().map(|base| base.0.clone()),
-            files: (base.into_iter().chain(sides))
-                .map(|(term, file, _)| (term, file))
-                .collect(),
+            files: base.into_iter().chain(sides).collect(),
         }))
     }
 
@@ -105,6 +102,22 @@ impl Originals {
             GraphMergeError::Unsupported(reason.into())
         })
     }
+}
+
+/// The executable bit of what replaces the file of a Conflict: the merged one, over
+/// that of the bases when they have the same. `None` when nothing tells it.
+fn executable(conflict: &Value) -> Option<bool> {
+    let bits = |role: &str| {
+        let terms = conflict[role].as_array().into_iter().flatten();
+        let bits = terms.map(|term| term["values"][0]["value"]["executable"].as_bool());
+        bits.flatten().collect::<Vec<_>>()
+    };
+    let (bases, sides) = (bits("bases"), bits("sides"));
+    let base = bases.first().copied();
+    merged_bit(
+        sides,
+        base.filter(|bit| bases.iter().all(|base| base == bit)),
+    )
 }
 
 /// Validate exact shape and all intrinsic identities without loading file bytes.
@@ -304,27 +317,19 @@ impl PlannedConflict {
     }
 
     /// Checks that the versions in each block are what the originals have there,
-    /// each after those of the blocks before. The rest is the merged text.
-    pub fn validate_payload(
-        &self,
-        files: &BTreeMap<FileId, Vec<u8>>,
-        source: Option<&dyn MergeFileSource>,
-    ) -> MergeResult<()> {
-        self.validate_payload_in(&Files::new(files, source, usize::MAX))
-    }
-
-    /// [`PlannedConflict::validate_payload`] over resident and lazily loaded
-    /// content. Every File read is verified against its FileId.
-    pub(in crate::graph_merge) fn validate_payload_in(&self, files: &Files) -> MergeResult<()> {
+    /// each after those of the blocks before. The rest is the merged text. Returns how
+    /// many bytes it compared: `files` verifies each file once.
+    pub fn validate_payload(&self, files: &Files) -> MergeResult<u64> {
+        let mut compared = 0;
         if array(&self.0, "blocks")?.is_empty() {
-            return Ok(());
+            return Ok(compared);
         }
         let blocks: BTreeMap<_, _> = array(&self.0, "blocks")?
             .iter()
             .map(|b| (b["blockId"].as_str().unwrap(), b))
             .collect();
         for (term, id) in Originals::of(&self.0)?.files {
-            let original = file_bytes(files, &id)?;
+            let original = files.text(&id)?;
             let mut at = 0;
             for segment in array(&self.0, "segments")? {
                 let Some(id) = segment["blockId"].as_str() else {
@@ -344,83 +349,82 @@ impl PlannedConflict {
                 let position = |key: &str| span[key].as_u64().and_then(|at| at.try_into().ok());
                 let lines = position("startByte").zip(position("endByte"));
                 let (start, end): (usize, usize) = lines.ok_or_else(|| invalid("block anchor"))?;
-                if start < at || original.get(start..end) != Some(&*file_bytes(files, &id)?) {
+                if start < at || original.get(start..end) != Some(&*files.text(&id)?) {
                     return Err(invalid("block anchor position/content"));
                 }
+                compared += (end - start) as u64;
                 at = end;
             }
         }
         for id in self.payload_file_ids()? {
-            file_bytes(files, &id)?;
+            files.text(&id)?;
         }
-        Ok(())
+        Ok(compared)
     }
 
-    /// The executable bit of a text written for it: the merged one. `None` when its
-    /// versions do not agree on it.
+    /// The executable bit of a text written for it. `None` when its versions do not
+    /// agree on it.
     pub(super) fn executable(&self) -> Option<bool> {
-        let bits = |role: &str| {
-            let terms = self.0[role].as_array().into_iter().flatten();
-            let bits = terms.map(|term| term["values"][0]["value"]["executable"].as_bool());
-            bits.collect::<Vec<_>>()
-        };
-        let base = match bits("bases")[..] {
-            [base] => base,
-            _ => None,
-        };
-        let sides: Vec<_> = bits("sides").into_iter().flatten().collect();
-        if sides.is_empty() {
-            return Some(false);
+        let mut sides = self.0["sides"].as_array().into_iter().flatten();
+        let is_file = |side: &Value| side["values"][0]["value"]["kind"] == "file";
+        if sides.any(is_file) {
+            executable(&self.0)
+        } else {
+            Some(false)
         }
-        merged_bit(sides, base)
     }
 
-    /// Its text with markers, unless it has no blocks or there is no room for it.
+    /// Its text with the markers of a base, unless it has no blocks or there is no room
+    /// for it.
     pub(super) fn text_as_base(&self, files: &Files) -> MergeResult<Option<Vec<u8>>> {
         if array(&self.0, "blocks")?.is_empty() {
             return Ok(None);
         }
-        let read = |id: &FileId| file_bytes(files, id);
-        match assembled(&self.0, &BTreeMap::new(), files.room(), read) {
+        let sides = array(&self.0, "sides")?.iter();
+        let terms: Vec<_> = sides
+            .map(|side| text(&side["termId"]))
+            .collect::<MergeResult<_>>()?;
+        let [one, other] = terms[..] else {
+            return Err(invalid("block term set"));
+        };
+        let markers = ([(one, one), (other, other)], BASE_MARKER_END);
+        match assembled(&self.0, Some(markers), files.room(), |id| files.text(id)) {
             Err(GraphMergeError::Limit(_)) => Ok(None),
             text => text.map(Some),
         }
     }
 
-    /// The merged text of a Conflict by blocks whose payload is valid, up to
-    /// `limit` bytes, with the versions of each open block between markers: with
-    /// `names` for their terms, or the terms.
-    pub fn marked_text(
-        &self,
-        files: &BTreeMap<FileId, Vec<u8>>,
-        source: Option<&dyn MergeFileSource>,
-        names: &BTreeMap<String, String>,
-        limit: usize,
-    ) -> MergeResult<Vec<u8>> {
-        let files = Files::new(files, source, usize::MAX);
-        assembled(&self.0, names, limit, |id| file_bytes(&files, id))
+    /// The merged text of a Conflict by blocks whose payload is valid, with the
+    /// versions of each open block between markers: those of these two terms, in this
+    /// order, each with a name.
+    pub fn marked_text(&self, files: &Files, sides: [(&str, &str); 2]) -> MergeResult<Vec<u8>> {
+        let original = Originals::of(&self.0)?.files;
+        let read = |(term, _): (&str, &str)| {
+            files.text(
+                original
+                    .get(term)
+                    .ok_or_else(|| invalid("block term set"))?,
+            )
+        };
+        let end = marker_end([&read(sides[0])?, &read(sides[1])?]);
+        let markers = Some((sides, end));
+        assembled(&self.0, markers, MAX_PAYLOAD_BYTES, |id| files.text(id))
     }
 }
 
-/// The text of a Conflict by blocks, up to `limit` bytes, with the versions of
-/// each open block between markers.
+/// The terms of the versions of an open block, in their order, each with the name in
+/// its marker, and how the markers end.
+type Markers<'m> = ([(&'m str, &'m str); 2], &'m str);
+
+/// The text of a Conflict by blocks, up to `limit` bytes; without `markers`, when no
+/// block is open.
 fn assembled<'a>(
     conflict: &Value,
-    names: &BTreeMap<String, String>,
+    markers: Option<Markers>,
     limit: usize,
     read: impl Fn(&FileId) -> MergeResult<FileBytes<'a>>,
 ) -> MergeResult<Vec<u8>> {
-    let bytes = |file: &Value| read(&FileId::parse(text(&file["objectId"])?).map_err(invalid)?);
-    let original = Originals::of(conflict)?;
-    let [one, other] = &array(conflict, "sides")?[..] else {
-        return Err(invalid("block term set"));
-    };
-    let terms = [text(&one["termId"])?, text(&other["termId"])?];
-    let end = {
-        let sides = [&original.files[terms[0]], &original.files[terms[1]]];
-        marker_end([&read(sides[0])?, &read(sides[1])?])
-    };
-    let names = terms.map(|term| names.get(term).map_or(term, |name| name));
+    let read = |file: &Value| read(&FileId::parse(text(&file["objectId"])?).map_err(invalid)?);
     let blocks = array(conflict, "blocks")?.iter();
     let blocks: BTreeMap<_, _> = blocks.map(|b| (b["blockId"].as_str(), b)).collect();
     let mut output = vec![];
@@ -428,25 +432,21 @@ fn assembled<'a>(
         let block = segment["blockId"].as_str().map(|id| blocks[&Some(id)]);
         match block {
             Some(block) if block["resolution"].is_null() => {
-                // In the order of the sides.
-                let version = |side: usize| bytes(&block["sideValues"][side]["value"]);
-                mark(&mut output, [&version(0)?, &version(1)?], names, end);
+                let (sides, end) = markers.ok_or_else(|| invalid("an open block"))?;
+                let version = |(term, _): (&str, &str)| {
+                    let mut values = array(block, "sideValues")?.iter();
+                    let value = values.find(|value| value["termId"] == term);
+                    read(&value.ok_or_else(|| invalid("block term set"))?["value"])
+                };
+                let versions = [&*version(sides[0])?, &*version(sides[1])?];
+                mark(&mut output, versions, sides.map(|side| side.1), end);
             }
-            Some(block) => output.extend_from_slice(&bytes(&block["resolution"]["result"])?),
-            None => output.extend_from_slice(&bytes(segment)?),
+            Some(block) => output.extend_from_slice(&read(&block["resolution"]["result"])?),
+            None => output.extend_from_slice(&read(segment)?),
         }
         if output.len() > limit {
             return Err(GraphMergeError::Limit("resolved file"));
         }
     }
     Ok(output)
-}
-
-/// `Files::get` verifies the FileId of every resident or loaded value.
-fn file_bytes<'a>(files: &Files<'a>, id: &FileId) -> MergeResult<FileBytes<'a>> {
-    let bytes = files.get(id, "block file hash/text")?;
-    if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
-        return Err(invalid("block file hash/text"));
-    }
-    Ok(bytes)
 }

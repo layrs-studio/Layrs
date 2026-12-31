@@ -1,10 +1,10 @@
 //! What a merge makes of a file that the sides changed.
 use super::*;
-use layrs_lens_text::{Piece, is_text, marked, merge};
+use layrs_lens_text::{BASE_MARKER_END, Piece, is_text, marked, merge};
 use std::borrow::Cow;
 
 /// What the Conflicts of one merge may give to read, for who checks their blocks.
-const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// How many lines the versions of one text may have: each takes memory of its own,
 /// even an empty one.
 const MAX_LINES: usize = 1 << 24;
@@ -105,8 +105,9 @@ impl Planner<'_> {
         for id in base.iter().chain(changed) {
             let text = self.files.get(id, "File content ID mismatch")?;
             lines += text.iter().filter(|byte| **byte == b'\n').count();
-            // Nothing more is read for one that is not a text.
-            if !is_text(&text) || lines > MAX_LINES {
+            // Nothing more is read for one that is not a text, as one with the markers
+            // of a base is.
+            if lines > MAX_LINES || !(is_text(&text) || self.files.is_kept(id)) {
                 return Ok(Content::Whole);
             }
             texts.push(text);
@@ -128,7 +129,8 @@ impl Planner<'_> {
                     _ => Content::Whole,
                 });
             }
-            merged = marked(&pieces, both, ["one base", "another base"]).into();
+            let names = ["one base", "another base"];
+            merged = marked(&pieces, both, names, BASE_MARKER_END).into();
         }
         self.output_content(&merged)
     }

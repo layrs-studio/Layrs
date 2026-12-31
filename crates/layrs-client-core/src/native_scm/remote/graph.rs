@@ -135,7 +135,8 @@ impl GraphObjects {
             let bytes = self.file_bytes(&id)?;
             payload.insert(id, bytes);
         }
-        parsed.validate_payload(&payload, None).map_err(|_| {
+        let checked = parsed.validate_payload(&Files::new(&payload, None, usize::MAX));
+        checked.map(|_| ()).map_err(|_| {
             NativeRemoteError::Invalid("Conflict payload does not reconstruct its origins")
         })
     }
