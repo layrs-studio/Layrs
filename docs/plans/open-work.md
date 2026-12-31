@@ -64,8 +64,9 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   projet et `weave main` prend celui reçu ; après un `undo` du projet, `weave`
   ramène dans la Room le Step annulé si elle l'avait déjà vu. Quand plus aucun
   dossier ne suit la Layer, `history` y montre aussi ce Step annulé.
-- Un `redo` refusé garde les modifications du dossier dans l'historique sans le
-  dire : `undo` après le `redo` suivant les ramène.
+- Un `redo` refusé pour des fichiers qu'il écraserait a déjà mis les modifications
+  du dossier dans l'historique, sans le dire : `undo` après le `redo` suivant les
+  ramène.
 - Deux Rooms dont les fichiers sont des liens physiques entre elles seules, puis
   supprimées en même temps : un des dossiers peut revenir, entier, sans sa Room.
 - Une commande longue (`layer use` de milliers de fichiers) refuse après
