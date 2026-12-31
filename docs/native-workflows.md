@@ -113,7 +113,7 @@ Un texte changé des deux côtés est fusionné ligne par ligne, quels que soien
 
 Les aperçus de fusion et de réécriture sont sans écriture. Si le checkout contient des modifications, faites `layrs step` avant de demander l'aperçu d'une réécriture, ou celui d'une fusion dans Desktop. L'application d'un aperçu Desktop devenu périmé est refusée sans capturer de nouvel état.
 
-Desktop peut lire le texte d'une variante (UTF-8, sans NUL, au plus 1 MiB), le copier dans un brouillon et prévisualiser un contenu final manuel. Les brouillons restent dans l'écran, séparés du conflit immuable. `resolve-file` accepte les octets exacts d'un fichier texte ou binaire, jusqu'à 64 MiB et dans les budgets globaux de résolution. Enregistrez ce fichier hors du checkout conflictuel pour garder sa projection intacte ; l'application refuse les modifications concurrentes. Un remplacement vide crée un fichier vide ; la suppression se choisit via une variante absente. `--executable` s'applique aux plateformes Unix capables de matérialiser ce mode.
+Desktop peut lire le texte d'une variante (UTF-8, sans NUL, au plus 1 MiB), le copier dans un brouillon et prévisualiser un contenu final manuel. Les brouillons restent dans l'écran, séparés du conflit immuable. `resolve-file` accepte les octets exacts d'un fichier texte ou binaire, jusqu'à 188 MiB et dans les budgets globaux de résolution. Enregistrez ce fichier hors du checkout conflictuel pour garder sa projection intacte ; l'application refuse les modifications concurrentes. Un remplacement vide crée un fichier vide ; la suppression se choisit via une variante absente. `--executable` s'applique aux plateformes Unix capables de matérialiser ce mode.
 
 Desktop embarque son worker WASM et son empreinte figée à la compilation. Lors du clonage ou de la réception d'un projet, il récupère les lenses sélectionnées et les associations de fichiers, vérifie les empreintes des modules et les met en cache pour les fusions locales. Une version révoquée connue à la prochaine synchronisation est retirée de la sélection active ; hors ligne, seule la dernière sélection vérifiée localement est connue. Le binaire worker et ses parents restent épinglés pendant l'exécution ; mémoire, durée, carburant WASM et absence d'import sont imposés. Un module altéré bloque la fusion. Les checkouts partiels conservent les variantes en conflit lorsque la sélection du projet exige une lens : leur rebase ne charge pas encore les modules du projet.
 
@@ -390,12 +390,12 @@ retrouve la même trace. Les métriques sont réservées à l'administrateur de 
 
 ```text
 layrs weave conflicts
-layrs conflict-variant CONFLICT_ID --layer main --output ../fusion.txt
-# corrigez ../fusion.txt, puis :
-layrs resolve-file CONFLICT_ID ../fusion.txt --layer main
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main --output ../version
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main --against BASE_OR_OTHER_TERM_ID
+layrs conflict-variant CONFLICT_ID --layer main --output ../fusion.txt
+# corrigez ../fusion.txt, puis :
+layrs resolve-file CONFLICT_ID ../fusion.txt --layer main
 ```
 
 Dans un texte, seules les lignes changées des deux côtés sont en conflit, par
@@ -407,8 +407,9 @@ pas connue : enregistrez-le hors de ce dossier, corrigez-le, puis rendez-le avec
 `resolve-file`. Le fichier garde son mode exécutable ; `--executable` ou
 `--not-executable` le choisit, ce qu'il faut faire quand les versions ne
 s'accordent pas dessus. `resolve-block` garde une version d'un seul bloc ;
-`resolve-term` remplace tout le fichier par une version, que `--output` écrit telle
-quelle dans un nouveau fichier : une image, ou un texte trop long pour l'écran.
+`resolve-term` remplace tout le fichier par une version. Avec un `TERM_ID`,
+`conflict-variant --output` écrit cette version telle quelle dans un nouveau
+fichier : une image, ou un texte trop long pour l'écran.
 
 La comparaison est en lecture seule, avec IDs et diff textuel borné. Les contenus
 binaires, structurels ou dépassant les limites restent identifiés explicitement.

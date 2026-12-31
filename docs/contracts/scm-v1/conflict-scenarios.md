@@ -77,7 +77,8 @@ for which the project selects no Lens and that fits in the limits of the merge,
 Step. Its tree references a content ConflictObject containing the exact base and
 side file objects, conflict blocks, segments, and an optional rendered marker
 object. What either side changed elsewhere in the file is in the segments,
-merged; a change that touches those lines is in their block.
+merged; a change that touches those lines is in their block, unless both sides
+made it alike.
 
 The rendered marker object is not the authoritative tree value.
 

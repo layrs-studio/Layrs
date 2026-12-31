@@ -213,7 +213,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 let moved = conflicts.iter().any(|conflict| paths(conflict) > 1);
                 let but = if moved { ", unless it was moved," } else { "" };
                 lines.push(format!(
-                    "Or give the file to keep{but} with `layrs resolve-file CONFLICT_ID FILE --layer {layer}`; `layrs conflict-variant CONFLICT_ID TERM_ID --output FILE --layer {layer}` writes a version of it to a new FILE."
+                    "Or give the file to keep{but} with `layrs resolve-file CONFLICT_ID FILE --layer {layer}`; `layrs conflict-variant CONFLICT_ID TERM_ID --output FILE --layer {layer}` writes a version of it to a new FILE outside of this folder."
                 ));
             }
             return Some(lines.join("\n"));
