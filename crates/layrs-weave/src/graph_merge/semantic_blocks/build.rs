@@ -1,6 +1,6 @@
 use super::*;
 use layrs_lens_sdk::{LensConflictSegmentKind, LensReconcileResult};
-use layrs_lens_text::{Block, Piece, is_text};
+use layrs_lens_text::{Block, Piece};
 use std::ops::Range;
 
 /// A version of the file of a Conflict, under the ID of its term.
@@ -20,9 +20,8 @@ pub(in crate::graph_merge) fn in_blocks(
     most: usize,
 ) -> MergeResult<Option<(PlannedConflict, Fragments)>> {
     let conflicts = pieces.iter().filter(|p| matches!(p, Piece::Conflict(_)));
-    let is_utf8 =
-        |version: &Version| is_text(&version.text) && std::str::from_utf8(&version.text).is_ok();
-    if conflicts.count() > most || !base.iter().chain(&sides).all(is_utf8) {
+    let mut versions = base.iter().chain(&sides);
+    if conflicts.count() > most || !versions.all(|version| is_utf8_text(&version.text)) {
         return Ok(None);
     }
     let Some(Originals { executable, .. }) = Originals::try_of(&whole.0)? else {

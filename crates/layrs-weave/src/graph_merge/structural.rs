@@ -177,9 +177,8 @@ fn would_split() -> GraphMergeError {
 }
 
 impl Planner<'_> {
-    /// The text with markers of an entry that is a Conflict by blocks, as a file:
-    /// what a base is for `git` when its own bases conflict.
-    pub(super) fn marked(&self, entry: &TreeEntry) -> MergeResult<Option<TreeEntry>> {
+    /// The text of an entry that is a Conflict by blocks, as a file that is only a base.
+    pub(super) fn as_base(&self, entry: &TreeEntry) -> MergeResult<Option<TreeEntry>> {
         let conflict = entry.target().conflict_id();
         let conflict = conflict.and_then(|id| self.objects.conflicts.get(id));
         let Some(conflict) = conflict else {
@@ -189,10 +188,8 @@ impl Planner<'_> {
         let Some((text, executable)) = text.zip(conflict.executable()) else {
             return Ok(None);
         };
-        let id = FileId::from_bytes(&text);
-        let target = TreeEntryTarget::file(id.clone());
-        let file = TreeEntry::new(entry.name().clone(), target, executable);
-        Ok(self.files.keep(&id, &text).then_some(file))
+        let file = self.files.keep(text)?.map(TreeEntryTarget::file);
+        Ok(file.map(|file| TreeEntry::new(entry.name().clone(), file, executable)))
     }
 
     /// The terms of a Conflict between `sides`, with those of the Conflicts among

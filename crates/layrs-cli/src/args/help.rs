@@ -229,9 +229,9 @@ Commands:
   layrs undo
   layrs redo [OPERATION_ID]
   layrs recover
-  layrs conflict-variant CONFLICT_ID [--output FILE | TERM_ID [--against TERM_ID]] --layer LAYER
+  layrs conflict-variant CONFLICT_ID [TERM_ID] [--output FILE | --against TERM_ID] --layer LAYER
     Without TERM_ID, the merged text with its open blocks between markers.
-    --output writes it to a new FILE.
+    --output writes it, or this version whatever it is, to a new FILE.
   layrs markers
   layrs marker create NAME
   layrs marker hide MARKER_ID

@@ -1,7 +1,6 @@
 //! Files that several sides changed, merged by their lines.
 use super::lazy::snapshot;
 use super::*;
-use layrs_lens_text::{BASE_MARKER_END, mark};
 
 const TEN: &str = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n";
 
@@ -170,55 +169,102 @@ fn sides_that_crossed_merge_as_with_one_base() {
     assert_eq!(history.shown(&merged)[1], "|one\ntwo\n");
 }
 
-/// A line of the texts may be the same as a marker of `git`: here a title is
-/// underlined with one.
+/// Each version of the block has it, in another place, and so has each resolution: with
+/// both versions in the base, each side would remove one of two.
 #[test]
-fn a_line_like_a_marker_is_not_taken_for_one_of_a_base_in_conflict() {
+fn a_line_that_two_resolutions_of_a_conflict_keep_is_not_lost() {
     let mut history = History::default();
-    let text = |lines: &str| format!("# Tool\n{lines}End.\n");
+    let text = |lines: &str| format!("start\n1\n2\n{lines}end\n");
     let start = history.step(text(""), &[]);
-    let one = history.step(text("License\n"), &[&start]);
-    let other = history.step(text("See the file.\n"), &[&start]);
+    let one = history.step(text("a\nkept\nb\n"), &[&start]);
+    let other = history.step(text("c\nkept\nd\n"), &[&start]);
     let recorded = history.merge(&one, &other).step().id().clone();
     for parents in [&[&one, &other][..], &[&recorded]] {
-        let underlined = text("License\n=======\nSee the file.\n");
-        let left = history.step(&underlined, parents);
-        let right = history.step(text("License\nSee the file.\n"), parents);
+        let settled = text("a\nkept\nb\nc\nd\n");
+        let left = history.step(&settled, parents);
+        let right = history.step(text("a\nb\nc\nkept\nd\n"), parents);
         let merged = history.merge(&left, &right);
-        if merged.open_conflicts().is_empty() {
-            assert_eq!(history.text(merged.step()), underlined);
-        }
+        let shown = ["start\n1\n2\na\n", "|b\nc\nkept\nkept\nb\nc\n", "d\nend\n"];
+        assert_eq!(history.shown(&merged), shown);
+        // Settled alike, it is no conflict any more.
+        let edited = settled.replace("start", "edited");
+        let right = history.step(&edited, parents);
+        let merged = history.merge(&left, &right);
+        assert_eq!(history.text(merged.step()), edited);
     }
 }
 
-/// The markers of a base have a NUL: a file that is the same as one is no text.
+/// Whoever settles a conflict here keeps both versions, and one of the two copies of a
+/// line that both have: a merge of two such texts has all the lines, or is a conflict.
 #[test]
-fn a_file_like_a_base_in_conflict_is_not_a_text() {
+fn two_resolutions_drawn_at_random_lose_no_line() {
+    let mut state = 1u64;
+    let mut below = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % limit
+    };
+    let text = |[start, end]: [&str; 2], lines: &[String]| {
+        format!("{start}\n1\n2\n{}\n3\n4\n{end}\n", lines.join("\n"))
+    };
+    let mut clean = 0;
+    for case in 0..200 {
+        let mut history = History::default();
+        let start = history.step("0\n1\n2\n3\n4\n5\n", &[]);
+        let shared: Vec<_> = (0..=case % 3).map(|line| format!("both {line}")).collect();
+        let versions = ["one", "other"].map(|name| {
+            let mut lines = shared.clone();
+            for line in 0..=below(4) {
+                lines.insert(below(lines.len() + 1), format!("{name} {line}"));
+            }
+            lines
+        });
+        let bases = versions
+            .each_ref()
+            .map(|lines| history.step(text(["0", "5"], lines), &[&start]));
+        let recorded = history.merge(&bases[0], &bases[1]).step().id().clone();
+        let settled = [0, 1].map(|_| {
+            let mut lines = versions.concat();
+            for line in &shared {
+                let copies = (0..lines.len()).filter(|at| lines[*at] == *line);
+                let dropped = copies.collect::<Vec<_>>()[below(2)];
+                lines.remove(dropped);
+            }
+            lines
+        });
+        for parents in [&[&bases[0], &bases[1]][..], &[&recorded]] {
+            let left = history.step(text(["left", "5"], &settled[0]), parents);
+            let right = history.step(text(["0", "right"], &settled[1]), parents);
+            let merged = history.merge(&left, &right);
+            if merged.open_conflicts().is_empty() {
+                let result = history.text(merged.step());
+                let has = |line: &String| result.lines().any(|other| other == line);
+                assert!(settled[0].iter().all(has), "{case}: {settled:?} {result:?}");
+                clean += 1;
+            }
+        }
+    }
+    assert!(clean > 100, "only {clean} merges without a conflict");
+}
+
+/// A base in conflict has a NUL where they conflict, and an ID of its own: a file with
+/// the same bytes is no text, and is not one that nobody changed.
+#[test]
+fn a_file_like_a_base_in_conflict_is_another_one() {
     let mut objects = MergeObjects::default();
-    let mut step = |[text, one, other]: [&str; 3], parents: &[&StepId]| {
-        let files = [("text", text), ("one", one), ("other", other)];
+    let mut step = |[text, other]: [&str; 2], parents: &[&StepId]| {
+        let files = [("text", text), ("other", other)];
         let files = files.map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()));
         let parents: Vec<_> = parents.iter().map(|id| (*id).clone()).collect();
         snapshot(&mut objects, &BTreeMap::from(files), &parents)
     };
-    let start = step([TEN; 3], &[]);
-    let [a, b] = ["a", "b"].map(|line| TEN.replace('2', line));
-    let bases = [&a, &b].map(|text| step([text, TEN, TEN], &[&start]));
-    let [one, other] = [["a\n", "b\n"], ["b\n", "a\n"]].map(|versions| {
-        let names = ["one base", "another base"];
-        let mut lines = vec![];
-        mark(
-            &mut lines,
-            versions.map(str::as_bytes),
-            names,
-            BASE_MARKER_END,
-        );
-        TEN.replace("2\n", &String::from_utf8(lines).unwrap())
-    });
+    let start = step([TEN; 2], &[]);
+    let [a, b, base] = ["a", "b", "\0"].map(|line| TEN.replace('2', line));
+    let bases = [&a, &b].map(|text| step([text, TEN], &[&start]));
     let parents = [&bases[0], &bases[1]];
-    let left = step([&a, &one, &other], &parents);
-    let edited = TEN.replace('8', "edited");
-    let right = step([&a, &edited, &edited], &parents);
+    let left = step([&base, &base], &parents);
+    let right = step([&a, &TEN.replace('8', "edited")], &parents);
     let merged = plan(&objects, &[left], &[right]);
     let conflicts = merged.open_conflicts();
     assert_eq!(conflicts.len(), 2);

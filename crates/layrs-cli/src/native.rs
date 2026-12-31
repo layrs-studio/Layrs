@@ -279,8 +279,15 @@ fn execute(
             conflict,
             term: Some(term),
             against,
-            ..
-        } => conflicts::variant(workspace, layer, conflict, term, against.as_deref())?,
+            output,
+        } => conflicts::variant(
+            workspace,
+            layer,
+            conflict,
+            term,
+            against.as_deref(),
+            output.as_deref(),
+        )?,
         CliCommand::Conflicts { layer } => conflicts::list(workspace, layer.as_deref())?,
         CliCommand::OperationHistory {
             search,
@@ -728,7 +735,7 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
                     data["path"].as_str().unwrap_or(""),
                     data["text"]
                         .as_str()
-                        .unwrap_or("Text unavailable (binary, structural value or size limit).")
+                        .unwrap_or("Not shown: it is no text, or is too long. `--output FILE` writes a file as it is.")
                 )
             } else if data["available"] != true {
                 "Text comparison unavailable (binary, structural value or size limit). Use --json to inspect exact variant identities.".into()

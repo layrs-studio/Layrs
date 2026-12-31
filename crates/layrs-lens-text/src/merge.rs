@@ -54,28 +54,26 @@ pub fn merge(base: &[u8], sides: [&[u8]; 2]) -> Vec<Piece> {
     pieces(parts, &base, &sides)
 }
 
-/// The text of `pieces`, with both `sides` of each conflict between markers that
-/// have their `names` and this `end`.
-pub fn marked(pieces: &[Piece], sides: [&[u8]; 2], names: [&str; 2], end: &str) -> Vec<u8> {
-    let mut text = vec![];
-    for piece in pieces {
-        match piece {
-            Piece::Merged { side, lines } => text.extend_from_slice(&sides[*side][lines.clone()]),
-            Piece::Conflict(block) => {
-                let versions = [0, 1].map(|side| &sides[side][block.sides[side].clone()]);
-                mark(&mut text, versions, names, end);
-            }
-        }
-    }
-    text
+/// What a conflict is in a text that is only a base: a line that no text has, so that
+/// whatever a side put there is a change.
+pub const OPEN_LINE: &[u8] = b"\0\n";
+
+/// The text of `pieces` as a base: with `OPEN_LINE` for each conflict.
+pub fn as_base(pieces: &[Piece], sides: [&[u8]; 2]) -> Vec<u8> {
+    let text = |piece: &Piece| match piece {
+        Piece::Merged { side, lines } => &sides[*side][lines.clone()],
+        Piece::Conflict(_) => OPEN_LINE,
+    };
+    pieces.iter().map(text).collect::<Vec<_>>().concat()
 }
 
-/// Adds both `versions` of a block to `text`, between markers that end by `end`.
-pub fn mark(text: &mut Vec<u8>, versions: [&[u8]; 2], names: [&str; 2], end: &str) {
+/// Both `versions` of a block, between markers that have their `names` and this `end`.
+pub fn mark(versions: [&[u8]; 2], names: [&str; 2], end: &str) -> Vec<u8> {
     let markers = [
         format!("<<<<<<< {}{end}", names[0]),
         format!("======={end}"),
     ];
+    let mut text = vec![];
     for (marker, version) in markers.iter().zip(versions) {
         text.extend_from_slice(marker.as_bytes());
         text.extend_from_slice(version);
@@ -84,13 +82,10 @@ pub fn mark(text: &mut Vec<u8>, versions: [&[u8]; 2], names: [&str; 2], end: &st
         }
     }
     text.extend_from_slice(format!(">>>>>>> {}{end}", names[1]).as_bytes());
+    text
 }
 
-/// How a marker ends in what is only a base: a text has no NUL, so that none of its
-/// lines is taken for one that the base has.
-pub const BASE_MARKER_END: &str = "\0\n";
-
-/// How the other markers end: as the first line of both sides.
+/// How the markers end: as the first line of both sides.
 pub fn marker_end(sides: [&[u8]; 2]) -> &'static str {
     let is_crlf = |side: &[u8]| {
         let mut lines = side.split_inclusive(|byte| *byte == b'\n');
@@ -253,68 +248,4 @@ fn pieces(parts: Vec<Part>, base: &Text, sides: &[Text; 2]) -> Vec<Piece> {
     }
     pieces.extend(lines(0, at..sides[0].lines.len()));
     pieces
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn merged(base: &str, ours: &str, theirs: &str) -> String {
-        let (base, sides) = (base.as_bytes(), [ours.as_bytes(), theirs.as_bytes()]);
-        let text = marked(&merge(base, sides), sides, ["ours", "theirs"], "\n");
-        String::from_utf8(text).unwrap()
-    }
-
-    #[test]
-    fn a_line_that_both_sides_add_is_there_once() {
-        assert_eq!(
-            merged("a\nz\n", "a\nnew\nz\n", "a\nnew\nz\n"),
-            "a\nnew\nz\n"
-        );
-        let ours = "one\nb\nc\nd\nnew\nz\n";
-        assert_eq!(
-            merged("a\nb\nc\nd\nz\n", ours, "a\nb\nc\nd\nnew\nz\n"),
-            ours
-        );
-    }
-
-    #[test]
-    fn two_different_additions_at_one_place_conflict() {
-        assert_eq!(
-            merged("a\nz\n", "a\nours\nz\n", "a\ntheirs\nz\n"),
-            "a\n<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\nz\n"
-        );
-    }
-
-    #[test]
-    fn a_line_added_after_a_last_one_that_lost_its_end_conflicts() {
-        assert_eq!(
-            merged("a\n", "a", "a\nb\n"),
-            "<<<<<<< ours\na\n=======\na\nb\n>>>>>>> theirs\n"
-        );
-    }
-
-    #[test]
-    fn a_block_has_the_base_that_it_replaces_alone() {
-        let bases = |base: &str, ours: &str, theirs: &str| {
-            let pieces = merge(base.as_bytes(), [ours.as_bytes(), theirs.as_bytes()]);
-            let blocks = pieces.into_iter().filter_map(|piece| match piece {
-                Piece::Conflict(block) => Some(block.base.map(|lines| base[lines].to_owned())),
-                Piece::Merged { .. } => None,
-            });
-            blocks.collect::<Vec<_>>()
-        };
-        assert_eq!(
-            bases("a\nb\nc\n", "a\nx\nc\n", "a\ny\nc\n"),
-            [Some("b\n".into())]
-        );
-        // Both rewrote the line in five, four of them the same.
-        let common = "one\ntwo\nthree\nfour\n";
-        let rewritten = |n: u8| format!("first {n}\n{common}last {n}\n");
-        assert_eq!(bases("old\n", &rewritten(1), &rewritten(2)), [None, None]);
-        assert_eq!(bases("", "ours\n", "theirs\n"), [Some(String::new())]);
-        // Both rewrote the first line alike: with it back, it would be there twice.
-        assert_eq!(bases("a\nb\n", "A\nb\n", "A\nB\n"), [None]);
-        assert_eq!(bases("a\nb\n", "a\nB\n", "A\nB\n"), [None]);
-    }
 }

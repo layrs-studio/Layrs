@@ -47,39 +47,51 @@ pub(super) fn merged_text(
     let conflict = ConflictId::parse(conflict).map_err(error)?;
     let mut data = workspace.conflict_text(&layer, &conflict).map_err(error)?;
     if let Some(output) = output {
-        let failed = |cause| CliError::runtime(format!("write {}: {cause}", output.display()));
-        let folder = output.parent().filter(|folder| *folder != Path::new(""));
-        let folder = folder.unwrap_or(Path::new(".")).canonicalize();
-        let own = workspace.checkout_root().map_err(error)?.canonicalize();
-        if folder.map_err(failed)?.starts_with(own.map_err(failed)?) {
-            return Err(CliError::usage(
-                "give a FILE outside of this folder, where it would stop the resolution",
-            ));
-        }
-        let mut file = File::create_new(output).map_err(failed)?;
         let text = data["text"].take();
-        let written = file.write_all(text.as_str().unwrap_or("").as_bytes());
-        if written.is_err() {
-            drop(file);
-            let _ = std::fs::remove_file(output);
-        }
-        written.map_err(failed)?;
+        save(workspace, output, text.as_str().unwrap_or("").as_bytes())?;
         data["output"] = json!(output);
     }
     Ok(data)
 }
 
-/// One version of a conflict, or its difference from the version `against`.
+/// Writes `bytes` to the new file `output`.
+fn save(workspace: &NativeWorkspace, output: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let failed = |cause| CliError::runtime(format!("write {}: {cause}", output.display()));
+    let folder = output.parent().filter(|folder| *folder != Path::new(""));
+    let folder = folder.unwrap_or(Path::new(".")).canonicalize();
+    let own = workspace.checkout_root().map_err(error)?.canonicalize();
+    if folder.map_err(failed)?.starts_with(own.map_err(failed)?) {
+        return Err(CliError::usage(
+            "give a FILE outside of this folder, where it would stop the resolution",
+        ));
+    }
+    let mut file = File::create_new(output).map_err(failed)?;
+    let written = file.write_all(bytes);
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(output);
+    }
+    written.map_err(failed)
+}
+
+/// One version of a conflict, in the new file `output` when there is one, or its
+/// difference from the version `against`.
 pub(super) fn variant(
     workspace: &NativeWorkspace,
     layer: &str,
     conflict: &str,
     term: &str,
     against: Option<&str>,
+    output: Option<&Path>,
 ) -> Result<Value, CliError> {
     let layer = layer_named(workspace, layer)?;
     let conflict = ConflictId::parse(conflict).map_err(error)?;
     let term = ObjectId::parse(term).map_err(error)?;
+    if let Some(output) = output {
+        let bytes = workspace.conflict_file(&layer, &conflict, &term);
+        save(workspace, output, &bytes.map_err(error)?)?;
+        return Ok(json!({"conflictId":conflict, "termId":term, "output":output}));
+    }
     match against {
         Some(before) => {
             let before = ObjectId::parse(before).map_err(error)?;
@@ -114,7 +126,8 @@ pub(super) fn resolve_file(
     executable: Option<bool>,
     preview: bool,
 ) -> Result<Value, CliError> {
-    let bytes = read_bounded(file, 64 * 1024 * 1024, "replacement exceeds 64 MiB")?;
+    // As much as a resolution can write.
+    let bytes = read_bounded(file, 192 * 1024 * 1024, "replacement exceeds 192 MiB")?;
     let choices = BTreeMap::from([(
         ConflictId::parse(conflict).map_err(error)?,
         ConflictReplacement { bytes, executable },
@@ -189,7 +202,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 let moved = conflicts.iter().any(|conflict| paths(conflict) > 1);
                 let but = if moved { ", unless it was moved," } else { "" };
                 lines.push(format!(
-                    "Or give the file to keep{but} with `layrs resolve-file CONFLICT_ID FILE --layer {layer}`."
+                    "Or give the file to keep{but} with `layrs resolve-file CONFLICT_ID FILE --layer {layer}`; `layrs conflict-variant CONFLICT_ID TERM_ID --output FILE --layer {layer}` writes a version of it to a new FILE."
                 ));
             }
             return Some(lines.join("\n"));
@@ -260,6 +273,10 @@ fn listed(conflict: &Value, names: &Value) -> String {
             ));
             if !absent.is_empty() {
                 output.push_str(&format!("  without {}", absent.join(", ")));
+            }
+            let mut values = term["values"].as_array().into_iter().flatten();
+            if values.any(|value| value["value"]["executable"] == true) {
+                output.push_str("  executable");
             }
             let name = term["termId"].as_str().map(|id| &names[id]);
             if let Some(name) = name.and_then(Value::as_str) {

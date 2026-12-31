@@ -85,7 +85,7 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   est en conflit entier, comme un texte dont les versions passent ensemble
   16 777 216 fins de ligne. Un conflit de texte l'est aussi, sans blocs, si le texte
   n'est pas en UTF-8, s'il a plus de 4 096 blocs ou si les textes en conflit de la
-  fusion passent 64 Mio avec leurs parties : trois versions de 22 Mio, par exemple.
+  fusion passent 64 Mio avec leurs parties : un texte de plus de 16 Mio, par exemple.
 - Le temps d'une fusion de textes n'est borné que fichier par fichier : 40 fichiers
   de 20 000 lignes presque toutes répétées, dont une sur cinq change de chaque
   côté, prennent environ 20 secondes.

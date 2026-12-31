@@ -1,6 +1,6 @@
 //! What a merge makes of a file that the sides changed.
 use super::*;
-use layrs_lens_text::{BASE_MARKER_END, Piece, is_text, marked, merge};
+use layrs_lens_text::{Piece, as_base, is_text, merge};
 use std::borrow::Cow;
 
 /// What the Conflicts of one merge may give to read, for who checks their blocks.
@@ -13,8 +13,6 @@ const MAX_LINES: usize = 1 << 24;
 pub(super) struct Versions<'e> {
     /// None when the sides have no version in common.
     base: Option<&'e FileId>,
-    /// Whether the base is a file, that a Lens can read.
-    is_real: bool,
     sides: Vec<&'e FileId>,
     /// The executable bit, once merged.
     pub(super) executable: bool,
@@ -45,18 +43,9 @@ impl<'e> Versions<'e> {
         let executable = merged_bit(bits, base.map(|base| base.1))?;
         Some(Self {
             base: base.map(|base| base.0),
-            is_real: true,
             sides: sides.iter().map(|side| side.0).collect(),
             executable,
         })
-    }
-
-    /// These, whose base is a text with markers.
-    pub(super) fn over_marked(self) -> Self {
-        Self {
-            is_real: false,
-            ..self
-        }
     }
 }
 
@@ -85,7 +74,8 @@ impl Planner<'_> {
         if !self.files.has_room_for(read)? {
             return Ok((Content::Whole, None));
         }
-        if let (Some(base), [(a, _), (b, _)]) = (base.filter(|_| versions.is_real), sides) {
+        let real = base.filter(|id| !self.files.is_kept(id));
+        if let (Some(base), [(a, _), (b, _)]) = (real, sides) {
             let answer = self.reconcile(path, [base, changed[0], changed[1]], [a, b])?;
             if let Some((content, lens)) = answer {
                 return Ok((content, Some(lens)));
@@ -102,20 +92,17 @@ impl Planner<'_> {
         sides: usize,
     ) -> MergeResult<Content> {
         let (mut texts, mut lines) = (vec![], 0);
-        let bases = base.iter().len();
-        for (at, id) in base.iter().chain(changed).enumerate() {
+        for id in base.iter().chain(changed) {
             let text = self.files.get(id, "File content ID mismatch")?;
             lines += text.iter().filter(|byte| **byte == b'\n').count();
-            // Nothing more is read for one that is not a text. Only what is a base, or
-            // makes one, is a text with the markers of a base.
-            let is_marked = (self.join || at < bases) && self.files.is_kept(id);
-            if lines > MAX_LINES || !(is_text(&text) || is_marked) {
+            // Nothing more is read for one that is not a text.
+            if lines > MAX_LINES || !(is_text(&text) || self.files.is_kept(id)) {
                 return Ok(Content::Whole);
             }
             texts.push(text);
         }
         let texts: Vec<_> = texts.iter().map(|text| &text[..]).collect();
-        let (base, texts) = texts.split_at(bases);
+        let (base, texts) = texts.split_at(base.iter().len());
         let base = base.first().copied();
         let mut merged = Cow::Borrowed(texts[0]);
         for text in &texts[1..] {
@@ -124,27 +111,25 @@ impl Planner<'_> {
             let conflicts = pieces
                 .iter()
                 .any(|piece| matches!(piece, Piece::Conflict(_)));
-            // What is only a base keeps both sides of a conflict.
             if conflicts && !self.join {
                 return Ok(match sides {
                     2 => Content::Blocks(pieces),
                     _ => Content::Whole,
                 });
             }
-            let names = ["one base", "another base"];
-            merged = marked(&pieces, both, names, BASE_MARKER_END).into();
+            merged = as_base(&pieces, both).into();
         }
         self.output_content(&merged)
     }
 
     /// Adds a merged content to the result, unless it has no room for it.
     pub(super) fn output_content(&mut self, bytes: &[u8]) -> MergeResult<Content> {
-        let id = FileId::from_bytes(bytes);
         if self.join {
-            if !self.files.keep(&id, bytes) {
-                return Ok(Content::Whole);
-            }
-        } else if self.plan.files.contains_key(&id) || self.has_room(bytes.len()) {
+            let id = self.files.keep(bytes.to_vec())?;
+            return Ok(id.map_or(Content::Whole, Content::Merged));
+        }
+        let id = FileId::from_bytes(bytes);
+        if self.plan.files.contains_key(&id) || self.has_room(bytes.len()) {
             self.output_file(&id, bytes)?;
         } else {
             return Ok(Content::Whole);

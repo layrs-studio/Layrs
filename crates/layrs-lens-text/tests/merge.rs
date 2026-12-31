@@ -1,6 +1,6 @@
 //! Merges drawn at random: each result has what both sides did and nothing else, and
 //! is nearly always the one of `git merge-file`.
-use layrs_lens_text::{Piece, marked, marker_end, merge};
+use layrs_lens_text::{Piece, as_base, mark, marker_end, merge};
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
@@ -69,18 +69,46 @@ enum Shown<'t> {
     Block([Vec<Line<'t>>; 2]),
 }
 
-fn shown<'t>(pieces: &[Piece], sides: [&'t [u8]; 2]) -> Vec<Shown<'t>> {
-    let of_piece = |piece: &Piece| match piece {
-        Piece::Merged { side, lines: at } => {
-            let lines = lines(&sides[*side][at.clone()]).into_iter();
-            lines.map(Shown::Line).collect()
-        }
+/// The merged text, with both versions of a conflict between markers.
+fn marked(pieces: &[Piece], sides: [&[u8]; 2], names: [&str; 2]) -> Vec<u8> {
+    let end = marker_end(sides);
+    let text = |piece: &Piece| match piece {
+        Piece::Merged { side, lines } => sides[*side][lines.clone()].to_vec(),
         Piece::Conflict(block) => {
-            let lines = [0, 1].map(|side| lines(&sides[side][block.sides[side].clone()]));
-            vec![Shown::Block(lines)]
+            let versions = [0, 1].map(|side| &sides[side][block.sides[side].clone()]);
+            mark(versions, names, end)
         }
     };
-    pieces.iter().flat_map(of_piece).collect()
+    pieces.iter().flat_map(text).collect()
+}
+
+/// Reads a marked text back: no line drawn is like a marker.
+fn shown<'t>(text: &'t [u8], sides: [&[u8]; 2]) -> Vec<Shown<'t>> {
+    let mut lines = lines(text).into_iter().peekable();
+    let mut shown = vec![];
+    while let Some(line) = lines.next() {
+        if !line.starts_with(b"<<<<<<< ") {
+            shown.push(Shown::Line(line));
+            continue;
+        }
+        let mut version = |marker: &[u8]| {
+            let lines = lines.by_ref();
+            let version = lines.take_while(|line| !line.starts_with(marker));
+            version.collect::<Vec<_>>()
+        };
+        let mut versions = [version(b"======="), version(b">>>>>>> ")];
+        // A side that ends without a line end has one before the marker.
+        let is_last = lines.peek().is_none();
+        for (version, side) in versions.iter_mut().zip(sides) {
+            if let Some(last) = version.last_mut() {
+                if is_last && !side.ends_with(b"\n") {
+                    *last = last.strip_suffix(marker_end(sides).as_bytes()).unwrap();
+                }
+            }
+        }
+        shown.push(Shown::Block(versions));
+    }
+    shown
 }
 
 /// Where the base, both sides and the result are read to.
@@ -274,14 +302,12 @@ fn compare(name: &str, cases: usize, most: usize, edits: usize, runs: [usize; 3]
         }
         let merged = |sides: [&[u8]; 2], names| {
             let pieces = merge(&base, sides);
-            let result = shown(&pieces, sides);
+            let text = marked(&pieces, sides, names);
+            let result = shown(&text, sides);
             let texts = [&base[..], sides[0], sides[1]];
             assert!(Merge::of(texts, &result).is_right(), "case {case}");
             let blocks = pieces.iter().filter(|p| matches!(p, Piece::Conflict(_)));
-            (
-                blocks.count(),
-                marked(&pieces, sides, names, marker_end(sides)),
-            )
+            (blocks.count(), text)
         };
         let (blocks, result) = merged([&ours, &theirs], ["ours", "theirs"]);
         let turned = merged([&theirs, &ours], ["theirs", "ours"]);
@@ -326,4 +352,75 @@ fn texts_have_what_both_sides_did() {
         count.clean > 50 && count.same > 300 && count.other < 5,
         "{count:?}"
     );
+}
+
+fn merged(base: &str, ours: &str, theirs: &str) -> String {
+    let (base, sides) = (base.as_bytes(), [ours.as_bytes(), theirs.as_bytes()]);
+    let text = marked(&merge(base, sides), sides, ["ours", "theirs"]);
+    String::from_utf8(text).unwrap()
+}
+
+#[test]
+fn a_line_that_both_sides_add_is_there_once() {
+    assert_eq!(
+        merged("a\nz\n", "a\nnew\nz\n", "a\nnew\nz\n"),
+        "a\nnew\nz\n"
+    );
+    let ours = "one\nb\nc\nd\nnew\nz\n";
+    assert_eq!(
+        merged("a\nb\nc\nd\nz\n", ours, "a\nb\nc\nd\nnew\nz\n"),
+        ours
+    );
+}
+
+#[test]
+fn two_different_additions_at_one_place_conflict() {
+    assert_eq!(
+        merged("a\nz\n", "a\nours\nz\n", "a\ntheirs\nz\n"),
+        "a\n<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\nz\n"
+    );
+}
+
+#[test]
+fn a_line_added_after_a_last_one_that_lost_its_end_conflicts() {
+    assert_eq!(
+        merged("a\n", "a", "a\nb\n"),
+        "<<<<<<< ours\na\n=======\na\nb\n>>>>>>> theirs\n"
+    );
+}
+
+#[test]
+fn a_block_has_the_base_that_it_replaces_alone() {
+    let bases = |base: &str, ours: &str, theirs: &str| {
+        let pieces = merge(base.as_bytes(), [ours.as_bytes(), theirs.as_bytes()]);
+        let blocks = pieces.into_iter().filter_map(|piece| match piece {
+            Piece::Conflict(block) => Some(block.base.map(|lines| base[lines].to_owned())),
+            Piece::Merged { .. } => None,
+        });
+        blocks.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bases("a\nb\nc\n", "a\nx\nc\n", "a\ny\nc\n"),
+        [Some("b\n".into())]
+    );
+    // Both rewrote the line in five, four of them the same.
+    let common = "one\ntwo\nthree\nfour\n";
+    let rewritten = |n: u8| format!("first {n}\n{common}last {n}\n");
+    assert_eq!(bases("old\n", &rewritten(1), &rewritten(2)), [None, None]);
+    assert_eq!(bases("", "ours\n", "theirs\n"), [Some(String::new())]);
+    // Both rewrote the first line alike: with it back, it would be there twice.
+    assert_eq!(bases("a\nb\n", "A\nb\n", "A\nB\n"), [None]);
+    assert_eq!(bases("a\nb\n", "a\nB\n", "A\nB\n"), [None]);
+}
+
+/// Whoever changed a base where it has a conflict is not alone: the line that both
+/// kept, each where another version had it, is not lost.
+#[test]
+fn a_base_has_one_line_for_a_conflict() {
+    let sides: [&[u8]; 2] = [b"a\nkept\none\nz\n", b"a\nother\nkept\nz\n"];
+    let base = as_base(&merge(b"a\nz\n", sides), sides);
+    assert_eq!(base, b"a\n\0\nz\n");
+    let settled: [&[u8]; 2] = [b"a\none\nother\nkept\nz\n", b"a\nkept\none\nother\nz\n"];
+    let text = marked(&merge(&base, settled), settled, ["ours", "theirs"]);
+    assert!(text.windows(5).any(|line| line == b"kept\n"));
 }

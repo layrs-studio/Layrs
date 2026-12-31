@@ -83,7 +83,7 @@ pub enum CliCommand {
         /// The merged text with its open blocks when there is none.
         term: Option<String>,
         against: Option<String>,
-        /// Where that text goes, rather than on the screen.
+        /// Where it goes, rather than on the screen.
         output: Option<PathBuf>,
     },
     ResolveFile {
@@ -409,10 +409,10 @@ fn parse_conflict_variant(mut args: Vec<String>) -> Result<CliCommand, CliParseE
     let output = take_string_option(&mut args, "--output")?;
     let (conflict, term) = match args.as_slice() {
         [conflict] if against.is_none() => (conflict, None),
-        [conflict, term] if output.is_none() => (conflict, Some(term)),
+        [conflict, term] if output.is_none() || against.is_none() => (conflict, Some(term)),
         _ => {
             return Err(CliParseError::new(
-                "usage: conflict-variant CONFLICT_ID [--output FILE | TERM_ID [--against TERM_ID]] --layer LAYER",
+                "usage: conflict-variant CONFLICT_ID [TERM_ID] [--output FILE | --against TERM_ID] --layer LAYER",
             ));
         }
     };

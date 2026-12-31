@@ -4,7 +4,7 @@
 //! remain immutable and anchors are byte offsets in those original files.
 use super::text::MAX_PAYLOAD_BYTES;
 use super::*;
-use layrs_lens_text::{BASE_MARKER_END, mark, marker_end};
+use layrs_lens_text::{OPEN_LINE, mark, marker_end};
 
 mod build;
 mod resolve;
@@ -261,18 +261,15 @@ impl PlannedConflict {
                 .iter()
                 .chain(array(block, "sideValues")?)
             {
-                ids.insert(FileId::parse(text(&fragment["value"]["objectId"])?).map_err(invalid)?);
+                ids.insert(file_id(&fragment["value"])?);
             }
             if !block["resolution"].is_null() {
-                ids.insert(
-                    FileId::parse(text(&block["resolution"]["result"]["objectId"])?)
-                        .map_err(invalid)?,
-                );
+                ids.insert(file_id(&block["resolution"]["result"])?);
             }
         }
         for segment in array(&self.0, "segments")? {
             if segment["kind"] == "content" {
-                ids.insert(FileId::parse(text(&segment["objectId"])?).map_err(invalid)?);
+                ids.insert(file_id(segment)?);
             }
         }
         Ok(ids)
@@ -341,8 +338,7 @@ impl PlannedConflict {
                 };
                 let value = of_term(&block["baseValues"], &term)
                     .or_else(|| of_term(&block["sideValues"], &term));
-                let id = &value.expect("a value for each span")["value"]["objectId"];
-                let id = FileId::parse(text(id)?).map_err(invalid)?;
+                let id = file_id(&value.expect("a value for each span")["value"])?;
                 let position = |key: &str| span[key].as_u64().and_then(|at| at.try_into().ok());
                 let lines = position("startByte").zip(position("endByte"));
                 let (start, end): (usize, usize) = lines.ok_or_else(|| invalid("block anchor"))?;
@@ -371,21 +367,13 @@ impl PlannedConflict {
         }
     }
 
-    /// Its text with the markers of a base, unless it has no blocks or there is no room
-    /// for it.
+    /// Its text as a base, unless it has no blocks or there is no room for it.
     pub(super) fn text_as_base(&self, files: &Files) -> MergeResult<Option<Vec<u8>>> {
         if array(&self.0, "blocks")?.is_empty() {
             return Ok(None);
         }
-        let sides = array(&self.0, "sides")?.iter();
-        let terms: Vec<_> = sides
-            .map(|side| text(&side["termId"]))
-            .collect::<MergeResult<_>>()?;
-        let [one, other] = terms[..] else {
-            return Err(invalid("block term set"));
-        };
-        let markers = ([(one, one), (other, other)], BASE_MARKER_END);
-        match assembled(&self.0, Some(markers), files.room(), |id| files.text(id)) {
+        let open = |_: &Value| Ok(OPEN_LINE.to_vec());
+        match assembled(&self.0, files.room(), |id| files.text(id), open) {
             Err(GraphMergeError::Limit(_)) => Ok(None),
             text => text.map(Some),
         }
@@ -404,8 +392,16 @@ impl PlannedConflict {
             )
         };
         let end = marker_end([&read(sides[0])?, &read(sides[1])?]);
-        let markers = Some((sides, end));
-        assembled(&self.0, markers, MAX_PAYLOAD_BYTES, |id| files.text(id))
+        let open = |block: &Value| {
+            let version = |(term, _)| {
+                let version = of_term(&block["sideValues"], term);
+                let version = version.ok_or_else(|| invalid("block term set"))?;
+                files.text(&file_id(&version["value"])?)
+            };
+            let versions = [&*version(sides[0])?, &*version(sides[1])?];
+            Ok(mark(versions, sides.map(|side| side.1), end))
+        };
+        assembled(&self.0, MAX_PAYLOAD_BYTES, |id| files.text(id), open)
     }
 }
 
@@ -415,36 +411,30 @@ fn of_term<'v>(values: &'v Value, term: &str) -> Option<&'v Value> {
     values.find(|value| value["termId"] == term)
 }
 
-/// The terms of the versions of an open block, in their order, each with the name in
-/// its marker, and how the markers end.
-type Markers<'m> = ([(&'m str, &'m str); 2], &'m str);
+/// The File that a value or a segment names.
+fn file_id(value: &Value) -> MergeResult<FileId> {
+    FileId::parse(text(&value["objectId"])?).map_err(invalid)
+}
 
-/// The text of a Conflict by blocks, up to `limit` bytes; without `markers`, when no
-/// block is open.
+/// The text of a Conflict by blocks, up to `limit` bytes, with what `open` makes of
+/// each open block.
 fn assembled<'a>(
     conflict: &Value,
-    markers: Option<Markers>,
     limit: usize,
     read: impl Fn(&FileId) -> MergeResult<FileBytes<'a>>,
+    open: impl Fn(&Value) -> MergeResult<Vec<u8>>,
 ) -> MergeResult<Vec<u8>> {
-    let read = |file: &Value| read(&FileId::parse(text(&file["objectId"])?).map_err(invalid)?);
     let blocks = array(conflict, "blocks")?.iter();
     let blocks: BTreeMap<_, _> = blocks.map(|b| (b["blockId"].as_str(), b)).collect();
     let mut output = vec![];
     for segment in array(conflict, "segments")? {
         let block = segment["blockId"].as_str().map(|id| blocks[&Some(id)]);
         match block {
-            Some(block) if block["resolution"].is_null() => {
-                let (sides, end) = markers.ok_or_else(|| invalid("an open block"))?;
-                let version = |(term, _): (&str, &str)| {
-                    let value = of_term(&block["sideValues"], term);
-                    read(&value.ok_or_else(|| invalid("block term set"))?["value"])
-                };
-                let versions = [&*version(sides[0])?, &*version(sides[1])?];
-                mark(&mut output, versions, sides.map(|side| side.1), end);
+            Some(block) if block["resolution"].is_null() => output.extend(open(block)?),
+            _ => {
+                let settled = block.map_or(segment, |block| &block["resolution"]["result"]);
+                output.extend_from_slice(&read(&file_id(settled)?)?);
             }
-            Some(block) => output.extend_from_slice(&read(&block["resolution"]["result"])?),
-            None => output.extend_from_slice(&read(segment)?),
         }
         if output.len() > limit {
             return Err(GraphMergeError::Limit("resolved file"));

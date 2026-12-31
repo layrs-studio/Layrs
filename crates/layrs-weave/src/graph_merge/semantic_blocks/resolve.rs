@@ -96,12 +96,12 @@ pub(in crate::graph_merge) fn resolve_blocks(
             files: proposed,
         });
     }
-    let result = assembled(&value, None, limit - bytes_used, |id| {
-        match proposed.get(id) {
-            Some(bytes) => Ok(FileBytes::Borrowed(bytes.as_slice())),
-            None => files.text(id),
-        }
-    })?;
+    let read = |id: &FileId| match proposed.get(id) {
+        Some(bytes) => Ok(FileBytes::Borrowed(bytes.as_slice())),
+        None => files.text(id),
+    };
+    let open = |_: &Value| Err(invalid("an open block"));
+    let result = assembled(&value, limit - bytes_used, read, open)?;
     let id = FileId::from_bytes(&result);
     proposed.insert(id.clone(), result);
     Ok(BlockResult {

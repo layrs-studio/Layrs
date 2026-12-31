@@ -14,6 +14,7 @@
 //! `max_input_bytes` therefore bounds resident bytes, never unread closure Files.
 //! Texts that were merged into one base stay until the end (`keep`).
 use super::*;
+use layrs_lens_text::is_text;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -28,6 +29,11 @@ pub trait MergeFileSource {
     /// Exact content bytes. The planner re-derives and checks the FileId of
     /// every loaded value; a mismatch rejects the plan.
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String>;
+}
+
+/// Whether a block can have `bytes`.
+pub(super) fn is_utf8_text(bytes: &[u8]) -> bool {
+    is_text(bytes) && std::str::from_utf8(bytes).is_ok()
 }
 
 /// Borrowed in-memory bytes or a shared lazily loaded value.
@@ -53,7 +59,7 @@ pub struct Files<'a> {
     loaded: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
     /// Verified content that planning has not asked for yet, not charged.
     early: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
-    /// Content that only this merge has.
+    /// Texts that are only bases.
     kept: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
     /// In-memory Files already verified and charged.
     resident: RefCell<BTreeSet<FileId>>,
@@ -122,7 +128,7 @@ impl<'a> Files<'a> {
     }
 
     /// The length of content that `require` proved present.
-    pub(crate) fn length(&self, id: &FileId) -> MergeResult<usize> {
+    pub fn length(&self, id: &FileId) -> MergeResult<usize> {
         if let Some(bytes) = self.memory.get(id) {
             return Ok(bytes.len());
         }
@@ -161,17 +167,21 @@ impl<'a> Files<'a> {
         Ok(true)
     }
 
-    /// Adds `bytes` to what `get` answers, unless there is no room for them.
-    pub(crate) fn keep(&self, id: &FileId, bytes: &[u8]) -> bool {
-        let is_new = !self.kept.borrow().contains_key(id);
-        if is_new {
-            if self.charge(bytes.len()).is_err() {
-                return false;
-            }
-            let bytes = Rc::new(bytes.to_vec());
-            self.kept.borrow_mut().insert(id.clone(), bytes);
+    /// Adds a text that is only a base to what `get` answers, unless there is no room
+    /// for it. The ID of one with an open conflict is that of no file.
+    pub(crate) fn keep(&self, bytes: Vec<u8>) -> MergeResult<Option<FileId>> {
+        let mut id = FileId::from_bytes(&bytes);
+        if !is_text(&bytes) {
+            let open = digest("layrs-open-base-v1", &json!(id))?;
+            id = FileId::parse(open.as_str()).map_err(invalid)?;
         }
-        true
+        if !self.is_kept(&id) {
+            if self.charge(bytes.len()).is_err() {
+                return Ok(None);
+            }
+            self.kept.borrow_mut().insert(id.clone(), Rc::new(bytes));
+        }
+        Ok(Some(id))
     }
 
     /// Whether only this merge has it.
@@ -188,7 +198,7 @@ impl<'a> Files<'a> {
     }
 
     /// Verified content, loaded from the source unless it still is.
-    pub(crate) fn get(&self, id: &FileId, mismatch: &'static str) -> MergeResult<FileBytes<'a>> {
+    pub fn get(&self, id: &FileId, mismatch: &'static str) -> MergeResult<FileBytes<'a>> {
         if let Some(bytes) = self.memory.get(id) {
             self.admit_memory(id, bytes, mismatch)?;
             return Ok(FileBytes::Borrowed(bytes));
@@ -223,7 +233,7 @@ impl<'a> Files<'a> {
     pub fn text(&self, id: &FileId) -> MergeResult<FileBytes<'a>> {
         let bytes = self.get(id, "block file hash/text")?;
         if !self.texts.borrow().contains(id) {
-            if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
+            if !is_utf8_text(&bytes) {
                 return Err(invalid("block file hash/text"));
             }
             self.texts.borrow_mut().insert(id.clone());

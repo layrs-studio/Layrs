@@ -1,6 +1,6 @@
 mod diff;
 mod merge;
-pub use merge::{BASE_MARKER_END, Block, Piece, is_text, mark, marked, marker_end, merge};
+pub use merge::{Block, OPEN_LINE, Piece, as_base, is_text, mark, marker_end, merge};
 
 /// The sources of `merge`, for who records what merged a text: the manifest has the
 /// exact version of the library that it calls.

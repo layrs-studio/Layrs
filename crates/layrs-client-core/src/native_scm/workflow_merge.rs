@@ -45,69 +45,6 @@ fn alone<'h>(heads: &'h [StepId], sides: &BTreeSet<StepId>) -> Option<&'h StepId
 }
 
 impl NativeWorkspace {
-    /// Reads only a term reachable from the selected Layer's canonical conflicts.
-    pub fn conflict_variant(
-        &self,
-        layer: &LayerId,
-        conflict: &ConflictId,
-        term: &ObjectId,
-    ) -> Result<serde_json::Value> {
-        let documents = self.layer_conflicts(layer)?;
-        let document = documents
-            .iter()
-            .find(|c| c["conflictId"].as_str() == Some(conflict.as_str()))
-            .ok_or(NativeClientError::Missing(
-                "conflict reachable from selected Layer",
-            ))?;
-        let variant = ["bases", "sides"]
-            .iter()
-            .flat_map(|k| document["document"][k].as_array().into_iter().flatten())
-            .find(|v| v["termId"].as_str() == Some(term.as_str()))
-            .ok_or(NativeClientError::Missing("term in conflict"))?;
-        let value = &variant["values"][0]["value"];
-        if variant["values"]
-            .as_array()
-            .is_none_or(|values| values.len() != 1)
-            || document["document"]["placements"]
-                .as_array()
-                .is_none_or(|placements| placements.len() != 1)
-        {
-            return Err(NativeClientError::InvalidState(
-                "variant preview requires one canonical placement",
-            ));
-        }
-        let path = &document["document"]["placements"][0]["path"];
-        if value["kind"] != "file" {
-            return Ok(
-                serde_json::json!({"conflictId":conflict,"termId":term,"path":path,"value":value,"text":null}),
-            );
-        }
-        let state = self.state()?;
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let input = super::merge::load_objects(
-            &reader,
-            state.space.id(),
-            layer_heads(&state, layer)?.to_vec(),
-            super::merge::TreeScope::Heads,
-            GraphMergeLimits::default(),
-        )?;
-        let file = FileId::parse(
-            value["objectId"]
-                .as_str()
-                .ok_or(NativeClientError::Missing("variant File ID"))?,
-        )?;
-        let length = input.files.length(&file)?;
-        let text = if length <= 1024 * 1024 {
-            let text = String::from_utf8(input.files.read(&file)?).ok();
-            text.filter(|text| !text.contains('\0'))
-        } else {
-            None
-        };
-        Ok(
-            serde_json::json!({"conflictId":conflict,"termId":term,"path":path,"value":value,"byteLength":length,"text":text}),
-        )
-    }
     /// Bounded text comparison; omitted binary/large/structural content is never
     /// represented as an empty file or a successful identical comparison.
     pub fn compare_conflict_variants(

@@ -88,6 +88,47 @@ impl NativeWorkspace {
         })
     }
 
+    /// The version that a term of a Conflict has, with its text unless it is too long
+    /// to show, or is none.
+    pub fn conflict_variant(
+        &self,
+        layer: &LayerId,
+        conflict: &ConflictId,
+        term: &ObjectId,
+    ) -> Result<serde_json::Value> {
+        self.with_conflict(layer, conflict, |planned, files| {
+            let (path, value, file) = version(planned.document(), term)?;
+            let mut variant = serde_json::json!({
+                "conflictId":conflict, "termId":term, "path":path, "value":value, "text":null
+            });
+            if let Some(file) = file {
+                let length = files.length(&file).map_err(merge_error)?;
+                variant["byteLength"] = length.into();
+                if length <= 1024 * 1024 {
+                    let bytes = files.get(&file, "version").map_err(merge_error)?;
+                    let text = std::str::from_utf8(&bytes).ok();
+                    variant["text"] = text.filter(|text| !text.contains('\0')).into();
+                }
+            }
+            Ok(variant)
+        })
+    }
+
+    /// The bytes of the file that a term of a Conflict has.
+    pub fn conflict_file(
+        &self,
+        layer: &LayerId,
+        conflict: &ConflictId,
+        term: &ObjectId,
+    ) -> Result<Vec<u8>> {
+        self.with_conflict(layer, conflict, |planned, files| {
+            let (.., file) = version(planned.document(), term)?;
+            let file =
+                file.ok_or_else(|| NativeClientError::Refused("this version is no file".into()))?;
+            Ok(files.get(&file, "version").map_err(merge_error)?.to_vec())
+        })
+    }
+
     /// The merged text of a Conflict by blocks, with the versions of each open block
     /// between markers that name their Layers, or else their Steps. That of the folder
     /// is the first.
@@ -157,4 +198,28 @@ impl NativeWorkspace {
         conflict.validate_payload(&files).map_err(merge_error)?;
         read(conflict, &files)
     }
+}
+
+/// The path, the value and the file of the version that a term of a Conflict has.
+fn version<'d>(
+    document: &'d serde_json::Value,
+    term: &ObjectId,
+) -> Result<(&'d serde_json::Value, &'d serde_json::Value, Option<FileId>)> {
+    let terms = ["bases", "sides"].iter();
+    let mut terms = terms.flat_map(|kind| document[kind].as_array().into_iter().flatten());
+    let version = terms.find(|version| version["termId"] == term.as_str());
+    let version = version.ok_or(NativeClientError::Missing("term in conflict"))?;
+    let count = |list: &serde_json::Value| list.as_array().map(Vec::len);
+    let placements = &document["placements"];
+    if (count(placements), count(&version["values"])) != (Some(1), Some(1)) {
+        return Err(NativeClientError::InvalidState(
+            "variant preview requires one canonical placement",
+        ));
+    }
+    let value = &version["values"][0]["value"];
+    let file = value["objectId"]
+        .as_str()
+        .filter(|_| value["kind"] == "file");
+    let file = file.map(FileId::parse).transpose()?;
+    Ok((&placements[0]["path"], value, file))
 }

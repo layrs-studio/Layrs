@@ -73,12 +73,13 @@ The native planner first reconciles them two by two, over their own merge bases
 and without a Lens. It uses the result only to tell what each side changed, and
 records no virtual base: the receipt and the ConflictObjects name the real ones,
 from which the same result is derived again. Where two texts of these bases
-conflict, the result keeps both between markers, as `git` does, but each marker
-has a NUL byte: no line of a text is taken for one. A base in which such a
-conflict was recorded is read the same way. Where anything else conflicts, all
-the terms are retained; when a side made that path a folder, for each file in
-it. When two sides resolved one Conflict of moved files each in its own way,
-each of its paths is a Conflict.
+conflict, the result has one line with a NUL byte, which no line of a text is
+equal to. What a side has there is then its own change: a line that two
+resolutions kept, each in its place, is never taken for one that a side removed.
+A base in which such a conflict was recorded is read the same way. Where anything
+else conflicts, all the terms are retained; when a side made that path a folder,
+for each file in it. When two sides resolved one Conflict of moved files each in
+its own way, each of its paths is a Conflict.
 
 With several merge bases, the result is then compared with each pair of sides. A
 file that both keep, each at places of its own, and that the result has at none,

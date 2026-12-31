@@ -23,7 +23,7 @@ mod files;
 pub use bases::MergeBases;
 use bases::undecided;
 pub use conflict_layout::validate_conflict_layout;
-use files::FileBytes;
+use files::{FileBytes, is_utf8_text};
 pub use files::{Files, MergeFileSource};
 mod receipt;
 use canonical::{conflict, term};
@@ -883,8 +883,8 @@ impl<'a> Planner<'a> {
             let mut s: Vec<_> = steps.zip(s.iter().map(|entry| entry.cloned())).collect();
             if self.join {
                 for (_, side) in &mut s {
-                    let marked = side.as_ref().map(|side| self.marked(side)).transpose()?;
-                    *side = marked.flatten().or(side.take());
+                    let text = side.as_ref().map(|side| self.as_base(side)).transpose()?;
+                    *side = text.flatten().or(side.take());
                 }
             }
             let path = joined(prefix, name.as_str());
@@ -931,12 +931,12 @@ impl<'a> Planner<'a> {
             let folder = folder.map(TreeEntryTarget::tree);
             return Ok(folder.map(|target| TreeEntry::new(name.clone(), target, false)));
         }
-        let marked = match bases {
-            [Some(base)] if !is_moved => self.marked(base)?,
+        let base = match bases {
+            [Some(base)] if !is_moved => self.as_base(base)?,
             _ => None,
         };
-        let versions = match &marked {
-            Some(text) => Versions::of(&[Some(text)], sides).map(Versions::over_marked),
+        let versions = match &base {
+            Some(text) => Versions::of(&[Some(text)], sides),
             None => Versions::of(bases, sides).filter(|_| !is_moved),
         };
         let (content, lens) = match &versions {

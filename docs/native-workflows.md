@@ -394,6 +394,7 @@ layrs conflict-variant CONFLICT_ID --layer main --output ../fusion.txt
 # corrigez ../fusion.txt, puis :
 layrs resolve-file CONFLICT_ID ../fusion.txt --layer main
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main
+layrs conflict-variant CONFLICT_ID TERM_ID --layer main --output ../version
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main --against BASE_OR_OTHER_TERM_ID
 ```
 
@@ -406,7 +407,8 @@ pas connue : enregistrez-le hors de ce dossier, corrigez-le, puis rendez-le avec
 `resolve-file`. Le fichier garde son mode exécutable ; `--executable` ou
 `--not-executable` le choisit, ce qu'il faut faire quand les versions ne
 s'accordent pas dessus. `resolve-block` garde une version d'un seul bloc ;
-`resolve-term` remplace tout le fichier par une version.
+`resolve-term` remplace tout le fichier par une version, que `--output` écrit telle
+quelle dans un nouveau fichier : une image, ou un texte trop long pour l'écran.
 
 La comparaison est en lecture seule, avec IDs et diff textuel borné. Les contenus
 binaires, structurels ou dépassant les limites restent identifiés explicitement.
