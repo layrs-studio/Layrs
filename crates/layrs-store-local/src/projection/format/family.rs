@@ -49,7 +49,7 @@ pub(in crate::projection) fn create(
             .to_owned(),
     );
     let marker = Marker {
-        schema_version: "layrs.projection-store-format.v1".into(),
+        schema_version: PARTIAL_SCHEMA.into(),
         magic: "LAYRS_NATIVE_STORE".into(),
         format_version: 4,
         min_reader_version: 4,

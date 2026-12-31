@@ -7,10 +7,7 @@
 //! - `direct`: a fast-forward replaces files as git does, without a journal;
 //! - `replace`: any other write moves the originals into a durable backup, and
 //!   keeps a journal from which `recover` puts them back.
-use super::repository::{
-    self, BatchSession, JournalPermit, open_exclusive_retry as open_exclusive,
-    open_read_retry as open,
-};
+use super::repository::{self, BatchSession, JournalPermit};
 use super::{
     checkout::{CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader},
     layout::REPAIR_BACKUPS_DIR_NAME as BACKUPS,
@@ -27,6 +24,7 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 
 mod attempt;
@@ -38,7 +36,6 @@ mod lease;
 mod leaves;
 mod paths;
 mod quarantine;
-mod rebase;
 mod recover;
 mod replace;
 mod sources;
@@ -52,7 +49,8 @@ use leaves::{matches_content, set_executable, split};
 use paths::{ByPath, Change, left_folders};
 pub use recover::recover_checkout;
 pub use sources::{CheckoutSources, FileSource, SharedSource, StageContent, WriteContent};
-use store::{BoundStore, checkout_lock_name, lock_checkout};
+pub use store::is_interrupted;
+use store::{BoundStore, await_checkout, checkout_lock_name, lock_checkout};
 
 /// The Worktree whose checkout is written, in the very Store directories the
 /// caller saw.
@@ -130,14 +128,17 @@ pub fn apply_checkout(
         Some(session) => store.bind(session)?,
         None => store.open()?,
     };
-    let _checkout_lock = lock_checkout(&session, target.worktree_id)?;
+    let _checkout_lock = lock_checkout(&store.metadata, target.worktree_id)?;
     if recovery_pending(&session, target.worktree_id)? {
         return Err(error(
             "an interrupted checkout write must be recovered first",
         ));
     }
-    let worktree = NativeScmReader::new(&session)
-        .and_then(|reader| reader.get_worktree(target.worktree_id))
+    let reader = NativeScmReader::new(&session).map_err(error)?;
+    // What another command wrote since the batch was prepared is no local change.
+    rebase::left_operation(batch, &reader).map_err(io::Error::other)?;
+    let worktree = reader
+        .get_worktree(target.worktree_id)
         .map_err(error)?
         .ok_or_else(|| error("missing Worktree"))?;
     let attempt = Attempt::next(&store, &session, target.worktree_id, batch)?;
@@ -164,9 +165,8 @@ pub fn apply_checkout(
     };
     if write.change.paths.is_empty() {
         drop(session);
-        return write
-            .store
-            .repository()
+        let mut repository = write.store.repository().following_others();
+        return repository
             .apply_batch_with_chunks(batch, sources.chunks, &mut sources.read_chunk)
             .map_err(io::Error::other);
     }
@@ -246,7 +246,7 @@ impl CheckoutWrite<'_> {
     fn commit(
         &self,
         lease: &RecoveryLease,
-        mut session: Option<BatchSession>,
+        session: Option<BatchSession>,
         sources: &mut CheckoutSources<'_>,
         record: impl FnOnce() + Send,
     ) -> io::Result<ApplyBatchOutcome> {
@@ -262,33 +262,18 @@ impl CheckoutWrite<'_> {
             batch: self.batch.request_digest(),
             clock: &clock,
         };
-        let mut apply = |batch: &WriteBatch| {
-            self.store.repository().apply_journaled_batch(
+        let mut repository = self.store.repository().following_others();
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(record);
+            repository.apply_journaled_batch(
                 &permit,
-                session.take(),
-                batch,
+                session,
+                self.batch,
                 sources.chunks,
                 &mut sources.read_chunk,
             )
-        };
-        let outcome = std::thread::scope(|scope| {
-            scope.spawn(record);
-            let mut outcome = apply(self.batch);
-            for _ in 0..8 {
-                if !matches!(outcome, Err(StoreError::CasMismatch { .. })) {
-                    break;
-                }
-                outcome = apply(&rebase::on_current_references(self)?);
-            }
-            outcome
         })
-        .map_err(|failure| match failure {
-            // The files are written: not a refusal to start again from.
-            StoreError::CasMismatch { target } => error(format!(
-                "other commands kept changing the project ({target}): run `layrs recover`"
-            )),
-            failure => io::Error::other(failure),
-        })?;
+        .map_err(io::Error::other)?;
         match outcome {
             ApplyBatchOutcome::Applied { .. } => Ok(outcome),
             // The Worktree did not move: recovery puts the old content back.

@@ -5,6 +5,9 @@ pub(super) struct BatchTransaction<'t> {
     pub repository: &'t NativeScmRepository,
     pub connection: &'t Mutex<Connection>,
     pub cas: &'t NativeCasWriter<'t>,
+    /// The batch asked for, which the receipt names.
+    pub submitted: &'t WriteBatch,
+    /// The same, on the references as they are now.
     pub batch: &'t WriteBatch,
     pub permit: Option<&'t JournalPermit<'t>>,
     /// When the exclusive Store was taken, on the lease clock.
@@ -25,7 +28,7 @@ impl BatchTransaction<'_> {
         admission: Option<String>,
     ) -> Result<ApplyBatchOutcome> {
         let (repository, batch) = (self.repository, self.batch);
-        if let Some(outcome) = receipts::replay(self.connection, batch)? {
+        if let Some(outcome) = receipts::replay(self.connection, self.submitted)? {
             return Ok(outcome);
         }
         repository.hit(RepositoryFaultPoint::AfterReplayCheck)?;
@@ -44,7 +47,7 @@ impl BatchTransaction<'_> {
         let guard = self.connection.lock().map_err(|_| poisoned())?;
         self.write_rows(&guard)?;
         repository.hit(RepositoryFaultPoint::BeforeReceipt)?;
-        receipts::insert(&guard, batch)?;
+        receipts::insert(&guard, self.submitted)?;
         if let Some(JournalPermit { lease, clock, .. }) = self.permit {
             // Read now: a lease that expired while the batch was validated is
             // refused.
@@ -53,7 +56,7 @@ impl BatchTransaction<'_> {
         }
         repository.hit(RepositoryFaultPoint::AfterReceiptBeforeCommit)?;
         Ok(ApplyBatchOutcome::Applied {
-            request_digest: batch.request_digest(),
+            request_digest: self.submitted.request_digest(),
         })
     }
 
@@ -84,8 +87,8 @@ impl BatchTransaction<'_> {
                 None => false,
             };
             if !permitted {
-                return Err(StoreError::Backend {
-                    message: format!("worktree_needs_repair: unfinished checkout of {worktree}"),
+                return Err(StoreError::UnfinishedWrite {
+                    worktree_id: worktree.clone(),
                 });
             }
         }

@@ -68,7 +68,8 @@ particulier une par agent :
   fusion, d'un `replay` ou d'un `revert`. Rien à fusionner : une phrase et 0.
 - **Un conflit à résoudre arrête les fusions suivantes** vers la même Layer, la
   même fusion redemandée comprise, qu'un dossier suive cette Layer ou non : elle
-  n'est faite qu'une fois résolue.
+  n'est faite qu'une fois résolue. Une Room arrêtée sur un conflit n'est pas
+  fusionnée non plus (code 3). Une Layer sans dossier l'est, avec ses conflits.
 - **Ce qui est fusionné.** `room drop` laisse partir une Room sans `--force` quand
   la Layer de son parent tient son dernier Step, ou quand la Room a été
   fusionnée ailleurs et que ce travail y est encore.
@@ -292,10 +293,12 @@ Garde-fous :
   tient ouvert sans partage de suppression : le dossier ne peut être ni
   renommé ni remplacé. Unix ne permet pas de retenir le nom d'un dossier : le
   contenu y est effacé par le descripteur vérifié (`openat`, `unlinkat`),
-  jamais par son chemin, et un dossier mis à sa place garde le sien. Dans les
-  deux cas, seul un dossier vide est ensuite retiré par son chemin. Si un
-  handle ouvert empêche le renommage, rien n'est effacé et le `drop` échoue.
-  Un `drop` interrompu
+  jamais par son chemin, et un dossier mis à sa place garde le sien. Un
+  programme resté dans le dossier peut encore y écrire : un fichier changé
+  depuis le renommage est gardé, sauf s'il a un autre nom (lien physique), et
+  revient au chemin de la Room si rien ne l'a pris. Dans les deux cas, seul un
+  dossier vide est ensuite retiré par son chemin. Si un handle ouvert empêche le
+  renommage, rien n'est effacé et le `drop` échoue. Un `drop` interrompu
   se reprend en le relançant : un dossier resté à côté revient à sa place ;
   si le Worktree est déjà retiré, le dossier resté à côté qui porte son
   identité est effacé, puis la Room oubliée. Deux `drop` d'une même Room ne

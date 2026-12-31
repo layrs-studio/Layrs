@@ -54,12 +54,24 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   `weave` prend l'ID que le `drop` a donné.
 - Un `room new` tué entre l'enregistrement du dossier et celui de la Room laisse
   un dossier que `layrs worktree list` montre et qu'aucune Room ne peut reprendre.
-- `undo`, `redo`, `restore`, `layer use`, `marker create` et `release create`
-  refusent quand une autre commande enregistre au même instant : il faut les
-  relancer. Aucun fichier n'a changé ; les modifications du dossier ont pu être
-  capturées.
-- Une commande refuse au lieu d'attendre quand une autre écrit le même dossier :
-  un `room new` pendant qu'une fusion de plus de 64 fichiers s'écrit.
+- Un `room new` qui renonce laisse aussi son dossier si le projet est occupé plus
+  de deux minutes de suite : supprimer ce dossier, puis relancer la commande. Si
+  elle dit alors que le dossier en recouvre un autre, donner un autre `--dir`.
+- Un `room new` refusé après la création de sa Layer la laisse vide, et la Room
+  suivante du même nom en prend une autre (`room/NOM-2`).
+- Depuis un dossier qui ne suit pas une Layer, son nom et `weave` peuvent désigner
+  deux Steps : après un `receive` dans une Room, `history main` montre celui du
+  projet et `weave main` prend celui reçu ; après un `undo` du projet, `weave`
+  ramène dans la Room le Step annulé si elle l'avait déjà vu. Quand plus aucun
+  dossier ne suit la Layer, `history` y montre aussi ce Step annulé.
+- Un `redo` refusé pour des fichiers qu'il écraserait a déjà mis les modifications
+  du dossier dans l'historique, sans le dire : `undo` après le `redo` suivant les
+  ramène.
+- Deux Rooms dont les fichiers sont des liens physiques entre elles seules, puis
+  supprimées en même temps : un des dossiers peut revenir, entier, sans sa Room.
+- Une commande longue (`layer use` de milliers de fichiers) refuse après
+  quelques secondes si d'autres enregistrent sans arrêt dans le même dossier. Une
+  Room par agent l'évite.
 - Rien ne se fusionne dans une Room virtuelle : seul son hôte écrit ses fichiers.
 - Une fusion vers une Layer dont le dossier a été supprimé à la main part de ce
   que le projet en voit. Le travail capturé là-bas depuis reste à part :
@@ -68,9 +80,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
   sans compression.
-- Quand un fichier déplacé a le même contenu que d'autres restés en place (des
-  `__init__.py` vides), un conflit sur l'un les prend tous. Après deux ancêtres
-  communs, un fichier égal que l'autre côté ajoute suffit à faire ce conflit.
+- Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
+  un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par
   exemple des milliers de fichiers vides déplacés d'un côté, l'un d'eux modifié de
   l'autre.

@@ -4,7 +4,7 @@
 //! deletes or rewrites a Store it does not support.
 
 mod acquisition;
-pub use acquisition::{open_for_read_with_retry, open_for_registration_with_retry};
+pub use acquisition::open_for_read_with_retry;
 mod admission;
 pub mod cas;
 pub mod change_index;
@@ -26,6 +26,7 @@ pub use identity::{LocalIdentity, configure_local_identity, local_identity};
 pub mod materialize;
 pub mod projection_cache;
 mod read;
+mod rebase;
 pub mod recovery;
 mod references;
 mod repository;
@@ -66,6 +67,7 @@ pub use fsck::{
     ProjectionAction, ProjectionRebuildPlan, fsck, fsck_existing,
 };
 
+pub(crate) use format::PARTIAL_SCHEMA;
 pub use format::{
     FORMAT_MAGIC, FORMAT_SCHEMA, FORMAT_VERSION, FormatMarker, FormatState, INTERRUPTED_CREATION,
     NativeStoreError, NativeStoreInspection, abandon_creation, init, inspect, open, open_audit,

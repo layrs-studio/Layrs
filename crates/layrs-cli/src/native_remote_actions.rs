@@ -18,7 +18,7 @@ pub(super) fn parse(words: &[&str], options: &Options) -> Result<Action, CliErro
         }
     }
     Err(CliError::usage(
-        "usage: layrs remote login | whoami | logout | contexts | projects [--context WORKSPACE_ID] | metrics | storage-budget [SPACE_ID] | provision WORKSPACE_SLUG SPACE_SLUG [--context WORKSPACE_ID] | publish [--integrate] | receive | clone SPACE_ID EMPTY_DIRECTORY --endpoint HTTPS_URL [--ca FILE]",
+        "usage: layrs remote login | whoami | logout | contexts | projects [--context WORKSPACE_ID] | metrics | storage-budget [SPACE_ID] | provision WORKSPACE_SLUG SPACE_SLUG [--context WORKSPACE_ID] | publish [--integrate] | receive | clone SPACE_ID NEW_OR_EMPTY_DIRECTORY --endpoint HTTPS_URL [--ca FILE]",
     ))
 }
 
@@ -53,9 +53,12 @@ fn project(words: &[&str], options: &Options) -> Result<Option<Action>, CliError
         ["publish", "--integrate"] => Action::Publish { integrate: true },
         ["publish-candidates"] => Action::PublishCandidates,
         ["receive"] => Action::Receive,
-        ["clone", space, _] => Action::Clone {
+        // Named after its folder, as with `git clone`.
+        ["clone", space, folder] => Action::Clone {
             space: SpaceId::parse(*space).map_err(error)?,
-            name: (*space).into(),
+            name: absolute(folder.as_ref())?
+                .file_name()
+                .map_or_else(|| (*space).into(), |name| name.to_string_lossy().into()),
         },
         _ => return Ok(None),
     }))

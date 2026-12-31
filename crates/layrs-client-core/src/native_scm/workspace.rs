@@ -294,8 +294,10 @@ impl NativeWorkspace {
         };
         let pinned = scm_v1::checkout::CheckoutReader::open(directory, None)?;
         for root in start.ancestors() {
-            if root.join(".layrs").try_exists()? {
-                return Self::open_session_pinned(root, Some(pinned));
+            match std::fs::symlink_metadata(root.join(".layrs")) {
+                Ok(_) => return Self::open_session_pinned(root, Some(pinned)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Err(NativeClientError::Missing("checkout .layrs directory"))
@@ -433,12 +435,12 @@ impl NativeWorkspace {
         self.working_tree_changed()
     }
 
+    /// Whether a write to this folder stopped part way. Waits for one that another
+    /// command makes.
     pub fn needs_repair(&self) -> Result<bool> {
-        let store = self.open_store()?;
-        Ok(scm_v1::materialize::recovery_pending(
-            &store,
-            self.worktree_id(),
-        )?)
+        let id = self.worktree_id();
+        let is_pending = scm_v1::materialize::recovery_pending(&*self.session_store()?, id)?;
+        Ok(is_pending && self.is_interrupted(id)?)
     }
 
     /// Walks Operation ancestry, preserving concurrent parents up to the requested

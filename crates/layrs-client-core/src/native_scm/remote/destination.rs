@@ -294,6 +294,9 @@ fn inspect_local(root: &Path) -> std::result::Result<Option<LocalInspection>, &'
         Ok("projection") => "projection",
         _ => "invalidLayrsStore",
     })?;
+    if workspace.needs_repair().map_err(|_| "invalidLayrsStore")? {
+        return Err("repairRequired");
+    }
     let state = workspace.state().map_err(|_| "invalidLayrsStore")?;
     if state.view.space_id() != state.space.id()
         || state
@@ -307,9 +310,6 @@ fn inspect_local(root: &Path) -> std::result::Result<Option<LocalInspection>, &'
         || state.worktree.space_id() != state.space.id()
     {
         return Err("projectRootMismatch");
-    }
-    if workspace.needs_repair().map_err(|_| "invalidLayrsStore")? {
-        return Err("repairRequired");
     }
     let binding = binding_bytes(&workspace)
         .and_then(|bytes| {

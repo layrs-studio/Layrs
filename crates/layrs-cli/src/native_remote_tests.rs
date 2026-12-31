@@ -6,7 +6,7 @@ use serde_json::json;
 fn request(args: &[&str]) -> Result<PreparedRequest, CliError> {
     let cli = Cli {
         globals: GlobalFlags::default(),
-        command: CliCommand::Help,
+        command: CliCommand::Help { topic: vec![] },
     };
     let args = args
         .iter()

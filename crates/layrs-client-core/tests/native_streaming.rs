@@ -214,6 +214,21 @@ fn exercise(count: usize) {
         peak < 64 * 1024 * 1024,
         "streaming heap unexpectedly accumulated content: {peak}"
     );
+    // What another command wrote since the batch was prepared is no local change.
+    fs::write(fixture.0.join("large.bin"), b"later").unwrap();
+    reopened.capture().unwrap();
+    let late = materialize::apply_checkout(
+        &target,
+        &before,
+        &after,
+        prepared.batch(),
+        None,
+        &NoMaterializationFaults,
+        &mut sources,
+    );
+    let late = late.unwrap_err();
+    let late = late.get_ref().and_then(|late| late.downcast_ref());
+    assert!(matches!(late, Some(StoreError::CasMismatch { .. })));
     let report =
         scm_v1::fsck_existing(workspace.store_root(), scm_v1::FsckOptions::default()).unwrap();
     assert!(report.is_clean(), "{:?}", report.findings);

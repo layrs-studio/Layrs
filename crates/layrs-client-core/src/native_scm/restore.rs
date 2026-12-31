@@ -2,6 +2,7 @@ use super::Result;
 use super::{
     prepare,
     references::{admitted_step, base_step, layer_heads},
+    undo::is_captured_first,
     worktree_operations::{
         moved_heads, next_view, own_worktree, ready_on, view_on_step, Frontier, EDITS_ON_A_CONFLICT,
     },
@@ -15,7 +16,10 @@ use layrs_store_local::scm_v1::{
     materialize::{FileSource, MaterializationFaults, NoMaterializationFaults, StageContent},
     NativeScmReader,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 
 /// What an Operation does to the folder and to the View.
 pub(super) struct Transition<'a> {
@@ -53,6 +57,36 @@ pub struct RestoredStep {
 }
 
 impl NativeWorkspace {
+    /// Makes `attempt` again as `retry_stale` does, and once another command has
+    /// ended its write to this folder.
+    pub(super) fn retry<T>(&self, attempt: impl Fn() -> Result<T>) -> Result<T> {
+        retry_if(attempt, |failure| self.is_overtaken(failure))
+    }
+
+    /// Whether a command failed because of another one, whose write to this folder
+    /// has then ended.
+    pub(super) fn is_overtaken(&self, failure: &NativeClientError) -> Result<bool> {
+        if !is_being_written(failure) {
+            return Ok(is_stale(failure));
+        }
+        if self.is_interrupted(self.worktree_id())? {
+            return Err(NativeClientError::NeedsRepair);
+        }
+        Ok(true)
+    }
+
+    /// Whether a write to the folder of the Worktree `id` stopped part way. Waits
+    /// for one that another command makes.
+    pub(super) fn is_interrupted(&self, id: &WorktreeId) -> Result<bool> {
+        self.release_session();
+        Ok(scm_v1::materialize::is_interrupted(
+            &scm_v1::materialize::CheckoutTarget {
+                worktree_id: id,
+                ..self.checkout_target()
+            },
+        )?)
+    }
+
     pub fn recover(&self) -> Result<usize> {
         self.recover_with_faults(&NoMaterializationFaults)
     }
@@ -70,62 +104,96 @@ impl NativeWorkspace {
     /// folder if it has any. An undo is not such work: the next one goes
     /// further back.
     pub fn undo(&self) -> Result<RestoredView> {
-        let target = match self.undo_targets()?.undo {
-            Some(target) => target,
-            // Only edits, if any, are left to take back.
-            None => {
-                let state = self.state()?;
-                if state.conflicted() || !self.is_dirty()? {
-                    return Err(NativeClientError::InvalidState(
-                        "no earlier Operation to go back to",
-                    ));
-                }
-                state.operation.id().clone()
-            }
+        // No merge comes between the capture of the edits and their undo.
+        let _turn = self.lock_merges()?;
+        // Captured once, whatever overtakes the rest. A conflict has no edits.
+        let edits = match self.state()?.conflicted() {
+            true => None,
+            false => match self.capture_with_reason(CaptureReason::BeforeOperation)? {
+                CapturePlan::Change(edits) => Some(edits.step_id().clone()),
+                CapturePlan::Unchanged { .. } => None,
+            },
         };
-        self.go_to(&target, OperationKind::Undo)
+        self.retry(|| self.undo_last(edits.as_ref()))
+    }
+
+    /// Takes back the `edits` that this command captured, or else the last work.
+    fn undo_last(&self, edits: Option<&StepId>) -> Result<RestoredView> {
+        let shown = self.state()?;
+        let step = base_step(&shown)?;
+        if let Some(edits) = edits {
+            if !is_captured_first(&shown.operation) || step != *edits {
+                return Err(NativeClientError::Refused(format!(
+                    "another command recorded its work after your edits, now in Step {edits}: `layrs undo` takes that work back, and once more your edits"
+                )));
+            }
+        }
+        let target = self.undo_targets()?.undo;
+        let target = target.ok_or(NativeClientError::InvalidState(
+            "no earlier Operation to go back to",
+        ))?;
+        if shown.conflicted() {
+            return self.go_to(&shown, &target, OperationKind::Undo);
+        }
+        let after = self.view_after(&shown, &target)?;
+        let restored = self.show_view(&step, &shown, after, OperationKind::Undo)?;
+        Ok(RestoredView {
+            captured_step_id: edits.cloned(),
+            ..restored
+        })
     }
 
     /// Goes to `target`, or back to before the last undo not redone yet.
     pub fn redo(&self, target: Option<&OperationId>) -> Result<RestoredView> {
-        let target = match target {
-            Some(target) => Some(target.clone()),
-            None => self.undo_targets()?.redo,
-        };
-        let target = target.ok_or(NativeClientError::InvalidState(
-            "nothing to redo since the last work; name an Operation",
-        ))?;
-        self.go_to(&target, OperationKind::Redo)
+        self.retry(|| {
+            let shown = self.state()?;
+            let target = match target {
+                Some(target) => Some(target.clone()),
+                None => self.undo_targets()?.redo,
+            };
+            let target = target.ok_or(NativeClientError::InvalidState(
+                "nothing to redo since the last work; name an Operation",
+            ))?;
+            self.go_to(&shown, &target, OperationKind::Redo)
+        })
     }
 
     /// Shows the project as it was after `target`.
     pub fn restore_operation(&self, target: &OperationId) -> Result<RestoredView> {
-        self.go_to(target, OperationKind::Restore)
+        self.retry(|| self.go_to(&self.state()?, target, OperationKind::Restore))
     }
 
-    fn go_to(&self, target: &OperationId, kind: OperationKind) -> Result<RestoredView> {
-        let initial = self.state()?;
-        let current = own_worktree(&initial)?;
-        let before = base_step(&initial)?;
+    /// Goes to `target`, chosen while the project was as `initial`.
+    fn go_to(
+        &self,
+        initial: &WorkspaceState,
+        target: &OperationId,
+        kind: OperationKind,
+    ) -> Result<RestoredView> {
+        let current = own_worktree(initial)?;
+        let before = base_step(initial)?;
         if current.status() == WorktreeStatus::Conflicted {
             // Edits cannot be captured on a conflict. They stay in the folder
             // when it goes back to the Step whose files it holds, as after the
             // undo of that conflict; no other Step may replace them.
-            let after = self.view_after(&initial, target)?;
+            let after = self.view_after(initial, target)?;
             if before != after.1 {
                 let snapshot =
-                    self.capture_projection_streaming(&initial, SnapshotLimits::streaming())?;
+                    self.capture_projection_streaming(initial, SnapshotLimits::streaming())?;
                 if current.materialized_tree_id() != Some(snapshot.root_tree_id()) {
-                    return Err(NativeClientError::InvalidState(EDITS_ON_A_CONFLICT));
+                    return Err(NativeClientError::Refused(EDITS_ON_A_CONFLICT.into()));
                 }
             }
-            return self.show_view(&before, &initial, after, kind);
+            return self.show_view(&before, initial, after, kind);
         }
         let (source, after) = self.capture_to_make(CaptureReason::BeforeOperation, |state| {
-            // An undo takes back the edits just captured, and only them.
-            let shown = initial.operation.id();
-            let edited = kind == OperationKind::Undo && state.operation.id() != shown;
-            self.view_after(state, if edited { shown } else { target })
+            let (now, shown) = (&state.operation, initial.operation.id());
+            let edited = is_captured_first(now) && now.parent_operation_ids() == [shown.clone()];
+            if now.id() != shown && !edited {
+                // The work of another command.
+                return Err(NativeClientError::StaleCapture);
+            }
+            self.view_after(state, target)
         })?;
         self.show_view(&before, &source, after, kind)
     }
@@ -203,6 +271,10 @@ impl NativeWorkspace {
     pub fn switch_layer(&self, name_or_id: &str) -> Result<StepId> {
         let _total = layrs_store_local::perf::span("switch.total");
         self.check_stays_on_layer(name_or_id)?;
+        self.retry(|| self.switch_layer_once(name_or_id))
+    }
+
+    fn switch_layer_once(&self, name_or_id: &str) -> Result<StepId> {
         let span = layrs_store_local::perf::span("switch.capture_before");
         let (source, (layer, step)) =
             self.capture_to_make(CaptureReason::BeforeLayerSwitch, |state| {
@@ -263,13 +335,13 @@ impl NativeWorkspace {
         step: &StepId,
     ) -> Result<bool> {
         let _total = layrs_store_local::perf::span("room.fast_forward");
-        retry_stale(|| self.fast_forward_layer_once(target, expected_head, step))
+        self.retry(|| self.fast_forward_layer_once(target, expected_head, step))
     }
 
     /// Shows `layer` again, on `step`: this folder went back to before it had
     /// that Layer.
     pub fn show_layer(&self, layer: &LayerId, step: &StepId) -> Result<()> {
-        retry_stale(|| {
+        self.retry(|| {
             let (source, stamp) = (self.state()?, MutationStamp::fresh()?);
             self.add_layer(&source, layer, step, vec![], "Show Layer again", stamp)
         })
@@ -346,7 +418,7 @@ impl NativeWorkspace {
             "Move Layer to a later Step",
             MutationStamp::fresh()?,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(false)
     }
 
@@ -365,7 +437,8 @@ impl NativeWorkspace {
             CapturePlan::Change(change) => Some(change.step_id().clone()),
             CapturePlan::Unchanged { .. } => None,
         };
-        let step_id = self.restore_step_from_state(&self.state()?, step, path, faults)?;
+        let step_id =
+            self.retry(|| self.restore_step_from_state(&self.state()?, step, path, faults))?;
         Ok(RestoredStep {
             step_id,
             captured_step_id: captured,
@@ -524,10 +597,13 @@ impl NativeWorkspace {
         // handed over for its first reads and the staging, and released
         // before that.
         let session = self.take_held_session();
+        #[cfg(test)]
+        let session = super::overtaken_tests::before_write_in(session);
         let _span = layrs_store_local::perf::span("transition.materialize");
         let Some((before, after)) = files else {
             drop(session);
-            self.client().repository().apply_batch(&batch)?;
+            let mut repository = self.client().repository().following_others();
+            repository.apply_batch(&batch)?;
             return Ok(());
         };
         self.materialize_projection(before, after, &batch, fast_forward, faults, session)
@@ -737,15 +813,41 @@ fn read_file(reader: &NativeScmReader<'_>, id: &FileId) -> Result<Vec<u8>> {
 /// Makes `attempt` again when another Store write came between its reads and
 /// its commit: it was refused before it wrote any file.
 pub(super) fn retry_stale<T>(attempt: impl Fn() -> Result<T>) -> Result<T> {
-    for _ in 0..8 {
-        match attempt() {
-            Err(error) if is_stale(&error) => {
-                layrs_store_local::perf::count("store.stale_retry", 1);
-            }
+    retry_if(attempt, |failure| Ok(is_stale(failure)))
+}
+
+/// Makes `attempt` again while `again` says that something else came between: for
+/// five seconds, and longer to make eight, but not after a minute. The waits of
+/// `again` do not count.
+pub(super) fn retry_if<T>(
+    mut attempt: impl FnMut() -> Result<T>,
+    again: impl Fn(&NativeClientError) -> Result<bool>,
+) -> Result<T> {
+    let (mut made, mut spent) = (0, Duration::ZERO);
+    loop {
+        let started = Instant::now();
+        let result = attempt();
+        (made, spent) = (made + 1, spent + started.elapsed());
+        match result {
+            Err(failure) if again(&failure)? => {}
             result => return result,
         }
+        if spent > Duration::from_secs(if made < 8 { 60 } else { 5 }) {
+            return Err(NativeClientError::Overtaken);
+        }
+        layrs_store_local::perf::count("store.stale_retry", 1);
     }
-    attempt()
+}
+
+/// Whether another command was writing the folder, or stopped while it did. A
+/// program that writes a file while it is read looks the same: it is read again.
+fn is_being_written(error: &NativeClientError) -> bool {
+    match error {
+        NativeClientError::NeedsRepair
+        | NativeClientError::Store(StoreError::UnfinishedWrite { .. }) => true,
+        NativeClientError::Filesystem(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+        _ => false,
+    }
 }
 
 /// Whether the Worktree or the Store (its CAS, reported directly or through
@@ -759,5 +861,67 @@ fn is_stale(error: &NativeClientError) -> bool {
             .and_then(|inner| inner.downcast_ref::<StoreError>())
             .is_some_and(|inner| matches!(inner, StoreError::CasMismatch { .. })),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layrs_store_local::scm_v1::materialize::MaterializationPoint;
+    use std::{cell::Cell, sync::mpsc};
+
+    /// A write that tells when its journal is there, and stays there for a while.
+    struct Slow(mpsc::Sender<()>);
+    impl MaterializationFaults for Slow {
+        fn check(&self, point: MaterializationPoint) -> std::io::Result<()> {
+            if point == MaterializationPoint::AfterJournal {
+                self.0.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(())
+        }
+        fn held_session(&self) -> bool {
+            false
+        }
+    }
+
+    /// Another command writes the folder between the preparation of a change and
+    /// its commit: the change waits, and is prepared again.
+    #[test]
+    fn a_change_that_another_write_overtakes_is_made_again() {
+        let root = std::env::temp_dir().join(format!("layrs-overtaken-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let workspace = NativeWorkspace::initialize(&root, "Overtaken").unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, "one").unwrap();
+        workspace.capture().unwrap();
+        let step = base_step(&workspace.state().unwrap()).unwrap();
+        let side = workspace.create_layer("side").unwrap();
+        workspace.undo().unwrap();
+        std::fs::write(&file, "two").unwrap();
+        workspace.capture().unwrap();
+
+        let prepared = workspace.state().unwrap();
+        let (started, has_journal) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let writer = NativeWorkspace::open(&root).unwrap();
+                writer.restore_step_with_faults(&step, None, &Slow(started))
+            });
+            has_journal.recv().unwrap();
+            let is_first = Cell::new(true);
+            let add = |source: &WorkspaceState| {
+                let stamp = MutationStamp::fresh()?;
+                workspace.add_layer(source, side.id(), &step, vec![], "Show Layer again", stamp)
+            };
+            let added = workspace.retry(|| match is_first.replace(false) {
+                true => add(&prepared),
+                false => add(&workspace.state()?),
+            });
+            added.unwrap();
+        });
+        assert_eq!(std::fs::read(&file).unwrap(), b"one");
+        drop(workspace);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

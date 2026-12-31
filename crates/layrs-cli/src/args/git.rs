@@ -100,8 +100,6 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<CliCommand, CliParseError> 
                 references,
             })
         }
-        _ => Err(CliParseError::new(
-            "usage: layrs git import SOURCE [--ref FULL_REF ...] [--dry-run] | export DESTINATION [--ref FULL_REF ... | --snapshot STEP_ID] [--resume] | scan-cache SOURCE --output NEW_FILE [--ref FULL_REF ...] | import-cache FILE --digest sha256:HEX [--dry-run] [--timeout-seconds N]",
-        )),
+        _ => Err(CliParseError::misused("git")),
     }
 }

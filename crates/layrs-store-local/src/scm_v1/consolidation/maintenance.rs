@@ -83,7 +83,7 @@ fn run(
     explicit: bool,
 ) -> Result<MaintenanceOutcome, String> {
     let _span = crate::perf::span("store.maintenance");
-    let store = acquire_unless_busy("maintenance read", SHORT_WAIT, || open(root));
+    let store = acquire_unless_busy(SHORT_WAIT, || open(root));
     let Some(store) = store.map_err(|error| error.to_string())? else {
         return Ok(MaintenanceOutcome::Busy);
     };
@@ -210,7 +210,7 @@ impl Group {
         root: &Path,
         failure: ConsolidationFailure,
     ) -> Result<MaintenanceOutcome, String> {
-        let store = acquire_unless_busy("maintenance read", SHORT_WAIT, || open(root));
+        let store = acquire_unless_busy(SHORT_WAIT, || open(root));
         let Some(store) = store.map_err(|error| error.to_string())? else {
             return Ok(MaintenanceOutcome::Busy);
         };
@@ -239,7 +239,7 @@ impl Group {
         if self.damaged.is_empty() {
             return Ok(());
         }
-        let store = acquire_unless_busy("maintenance skip record", wait, || open_exclusive(root))
+        let store = acquire_unless_busy(wait, || open_exclusive(root))
             .map_err(|error| error.to_string())?;
         if let Some(store) = store {
             left_out::remember(&store, &self.catalog, &self.damaged);
@@ -251,9 +251,7 @@ impl Group {
     /// the Store as a batch waits: the built pack is kept meanwhile.
     fn publish(self, root: &Path, built: BuiltPack) -> Result<MaintenanceOutcome, String> {
         let registrations = self.registrations();
-        let store = acquire_unless_busy("maintenance publication", ORDINARY_WAIT, || {
-            open_exclusive(root)
-        });
+        let store = acquire_unless_busy(ORDINARY_WAIT, || open_exclusive(root));
         let Some(store) = store.map_err(|error| error.to_string())? else {
             return Ok(MaintenanceOutcome::Busy);
         };

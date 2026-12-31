@@ -25,8 +25,8 @@ pub(super) fn open_store_for_read(
 }
 
 #[cfg(test)]
-#[path = "registration_read_tests.rs"]
-mod registration_read_tests;
+#[path = "open_store_tests.rs"]
+mod open_store_tests;
 
 /// Generated once by the caller and retained with a prepared batch for retries.
 /// Time and observations never participate in Step identity.
@@ -50,6 +50,16 @@ impl PreparedMutation {
     }
     pub fn step_id(&self) -> &StepId {
         &self.step_id
+    }
+
+    fn apply(&self, mut repository: NativeScmRepository) -> Result<ApplyBatchOutcome> {
+        Ok(match &self.chunks {
+            None => repository.apply_batch(&self.batch)?,
+            Some(chunks) => {
+                let read = |id: &_| chunks.read(id);
+                repository.apply_batch_with_chunks(&self.batch, &chunks.descriptors(), read)?
+            }
+        })
     }
 }
 
@@ -211,26 +221,10 @@ impl NativeClient {
     }
 
     /// Check the original binding on the acquired shared capability. Acquisition
-    /// may wait up to sixty seconds for an ordinary reader.
+    /// may wait up to sixty seconds.
     pub fn open_store(&self) -> Result<layrs_store_local::scm_v1::NativeStoreOpen> {
-        self.bind_open_store(open_store_for_read(&self.root)?)
-    }
-
-    /// Registration holds the namespace gate and keeps a five-second read wait.
-    /// Its acquired capability receives exactly the ordinary reader's checks.
-    pub(super) fn open_store_for_registration(
-        &self,
-    ) -> Result<layrs_store_local::scm_v1::NativeStoreOpen> {
-        self.bind_open_store(layrs_store_local::scm_v1::open_for_registration_with_retry(
-            &self.root,
-        )?)
-    }
-
-    fn bind_open_store(
-        &self,
-        store: layrs_store_local::scm_v1::NativeStoreOpen,
-    ) -> Result<layrs_store_local::scm_v1::NativeStoreOpen> {
-        let store = store.with_identities(&self.store_identity, &self.metadata_identity)?;
+        let store = open_store_for_read(&self.root)?
+            .with_identities(&self.store_identity, &self.metadata_identity)?;
         if store.store_id() != &self.store_id {
             return Err(NativeClientError::InvalidState("Store identity changed"));
         }
@@ -243,16 +237,17 @@ impl NativeClient {
             .with_store_id(self.store_id.clone())
     }
 
+    /// Applies exactly `change`: refuses once any Worktree has moved.
     pub fn accept(&self, change: &PreparedMutation) -> Result<ApplyBatchOutcome> {
-        let mut repository = self.repository();
-        Ok(match &change.chunks {
-            Some(chunks) => {
-                repository.apply_batch_with_chunks(change.batch(), &chunks.descriptors(), |id| {
-                    chunks.read(id)
-                })?
-            }
-            None => repository.apply_batch(change.batch())?,
-        })
+        change.apply(self.repository())
+    }
+
+    /// Applies `change`, on the references as other Worktrees left them if they
+    /// overtook it.
+    pub(super) fn record(&self, change: &PreparedMutation) -> Result<ApplyBatchOutcome> {
+        #[cfg(test)]
+        super::overtaken_tests::before_write();
+        change.apply(self.repository().following_others())
     }
 
     pub fn capture_base(&self, worktree_id: &WorktreeId) -> Result<CaptureBase> {
@@ -386,13 +381,17 @@ impl NativeClient {
         let step = Step::new(vec![base.id().clone()], snapshot.root_tree_id().clone())?;
         let next = view_on_capture(&reader, &view, &frontier, &layer, &step)?;
         let identity = layrs_store_local::scm_v1::local_identity(&store)?;
+        let summary = match reason {
+            CaptureReason::BeforeOperation => super::undo::CAPTURED_FIRST,
+            _ => "Capture Worktree",
+        };
         let operation = operation_with_identity(
             &stamp,
             worktree.space_id().clone(),
             vec![active.id().clone()],
             &next,
             OperationKind::CaptureWorktree,
-            "Capture Worktree",
+            summary,
             identity.as_ref(),
         )?;
         let observation =

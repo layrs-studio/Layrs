@@ -161,8 +161,8 @@ jobs:
 
       - name: Desktop keyring
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends dbus gnome-keyring libsecret-1-0
+          scripts/ci-root.sh 60 apt-get update
+          scripts/ci-root.sh 180 apt-get install --yes --no-install-recommends dbus gnome-keyring libsecret-1-0
           cargo nextest run --locked --workspace --profile ci --run-ignored only -E 'binary(=secret_store)'
 
   native-postgres:
@@ -210,8 +210,8 @@ jobs:
 
       - name: Install PostgreSQL client
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes postgresql-client
+          scripts/ci-root.sh 60 apt-get update
+          scripts/ci-root.sh 180 apt-get install --yes postgresql-client
 
       # Starts its own container, from the image the service above already pulled.
       - name: Published schema baseline on a fresh database, refusals and drift
@@ -337,9 +337,10 @@ jobs:
 
       - name: Install PostgreSQL and browser prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes postgresql-client
-          ./node_modules/.bin/playwright install --with-deps chromium
+          scripts/ci-root.sh 60 apt-get update
+          scripts/ci-root.sh 180 apt-get install --yes postgresql-client
+          scripts/ci-root.sh 300 ./node_modules/.bin/playwright install-deps chromium
+          ./node_modules/.bin/playwright install chromium
 
       - name: Renderer UI suites
         run: pnpm test:e2e:renderer

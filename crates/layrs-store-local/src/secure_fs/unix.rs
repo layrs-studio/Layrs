@@ -145,6 +145,27 @@ pub(super) fn open_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
     open_at(parent.as_raw_fd(), &name, FILE_OPEN_FLAGS, 0)
 }
 
+/// Opens what has this name, whatever it is, only to ask about it: a link itself,
+/// and a file that this user may not read.
+pub(super) fn open_any_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    open_at(parent.as_raw_fd(), &c_name(name)?, flags, 0)
+}
+
+/// `rename` that refuses a name already taken: the call of the standard library
+/// puts a folder in place of an empty one.
+pub(crate) fn rename_to_free(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+    let [from, to] = [from, to].map(|path| c_name(path.as_os_str()));
+    let (from, to) = (from?, to?);
+    let (here, flags) = (libc::AT_FDCWD, libc::RENAME_NOREPLACE);
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    if unsafe { libc::renameat2(here, from.as_ptr(), here, to.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 pub(super) fn rename_at(source: &PinnedFile, destination: &File, name: &OsStr) -> io::Result<bool> {
     let existing = open_file_at(&source.parent, &source.name)?;
     if FileIdentity::from_metadata(&existing.metadata()?)? != source.identity {

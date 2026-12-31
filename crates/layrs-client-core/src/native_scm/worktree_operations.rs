@@ -67,8 +67,11 @@ impl<'s> Frontier<'s> {
 pub(super) fn check_ready(state: &WorktreeViewState) -> Result<()> {
     match state.status() {
         WorktreeStatus::Ready => Ok(()),
-        WorktreeStatus::Conflicted => Err(NativeClientError::InvalidState(ON_A_CONFLICT)),
-        _ => Err(NativeClientError::NeedsRepair),
+        WorktreeStatus::Conflicted => Err(NativeClientError::Refused(ON_A_CONFLICT.into())),
+        WorktreeStatus::Stale => Err(NativeClientError::Refused(
+            "this folder is still being made: if that stopped, `layrs room resume` ends it".into(),
+        )),
+        WorktreeStatus::NeedsRepair => Err(NativeClientError::NeedsRepair),
     }
 }
 

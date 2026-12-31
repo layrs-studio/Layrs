@@ -84,6 +84,52 @@ fn parents(folder: &Path) -> Vec<(String, Option<String>)> {
 }
 
 #[test]
+fn the_name_of_a_layer_is_its_last_step_in_the_project() {
+    let family = Family::new();
+    let lea = family.room(&family.project, "lea");
+    let main = step(&family.project, "main.txt", "since\n");
+    let own = step(&lea, "lea.txt", "since\n");
+    for folder in [&family.project, &lea] {
+        for (layer, last) in [("main", &main), ("room/lea", &own)] {
+            let history = run(folder, &["history", layer, "--limit", "1"], true);
+            assert_eq!(history["steps"][0]["stepId"], *last, "{layer}: {history}");
+        }
+    }
+    // No folder is on `main` any more: the project has what is merged there.
+    run(&family.project, &["layer", "create", "side"], true);
+    run(&family.project, &["layer", "use", "side"], true);
+    let merged = run(&lea, &["weave"], true)["weave"]["stepId"].take();
+    for folder in [&family.project, &lea] {
+        let history = run(folder, &["history", "main", "--limit", "1"], true);
+        assert_eq!(history["steps"][0]["stepId"], merged, "{history}");
+    }
+    // Another folder on `side`, which goes on, then the project does.
+    let (one, kim) = (family.on_side("one"), family.room(&family.project, "kim"));
+    let last = |ok| run(&kim, &["history", "side", "--limit", "1"], ok);
+    let since = step(&one, "one.txt", "since\n");
+    assert_eq!(last(true)["steps"][0]["stepId"], since);
+    let other = step(&family.project, "other.txt", "since\n");
+    let refused = last(false)["message"].take();
+    for step in [&since, &other] {
+        let step = step.as_str().unwrap();
+        assert!(refused.as_str().unwrap().contains(step), "{refused}");
+    }
+}
+
+#[test]
+fn a_step_that_the_project_took_back_is_not_the_last_of_its_layer() {
+    let family = Family::new();
+    let main = step(&family.project, "main.txt", "one\n");
+    step(&family.project, "main.txt", "two\n");
+    let lea = family.room(&family.project, "lea");
+    while read(&family.project, "main.txt").unwrap() != "one\n" {
+        run(&family.project, &["undo"], true);
+    }
+    let history = run(&lea, &["history", "main", "--limit", "1"], true);
+    assert_eq!(history["steps"][0]["stepId"], main, "{history}");
+}
+
+#[test]
 fn a_room_starts_from_its_parent_and_merges_into_it() {
     let family = Family::new();
     let lea = family.room(&family.project, "lea");
@@ -160,6 +206,8 @@ fn a_conflict_with_the_parent_is_resolved_in_the_room() {
     assert_eq!(run(&tom, &["status"], true)["conflicted"], false);
 
     let brought = conflicted(&mut layrs(&tom, &["merge", "room/lea"]));
+    let stopped = conflicted(&mut layrs(&lea, &["merge", "tom"]));
+    assert_eq!(stopped["conflicts"], brought["conflicts"]);
     keep(&tom, &brought, &own);
     assert_eq!(run(&tom, &["weave"], true)["merged"], true);
     assert_eq!(read(&lea, "a.txt").unwrap(), "tom\n");

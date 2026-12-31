@@ -78,3 +78,38 @@ fn parses_compact() {
     );
     assert!(parse_args(["maintenance", "extra"]).is_err());
 }
+
+/// The command that a refused merge gives to record its conflicts.
+#[test]
+fn a_layer_named_as_a_command_of_weave_is_merged() {
+    for name in ["status", "conflicts", "abort"] {
+        let merge = parse_args(["weave", name, "--into", "main"]).unwrap();
+        let CliCommand::Weave(merge) = merge.command else {
+            panic!("{name}");
+        };
+        assert_eq!(merge.source.as_deref(), Some(name));
+    }
+}
+
+#[test]
+fn the_help_of_a_command_is_its_own_lines() {
+    for asked in [
+        &["help", "weave"][..],
+        &["weave", "--help"],
+        &["weave", "lea", "-h"],
+        &["weave", "status", "--into", "main", "--help"],
+        &["loom", "merge", "lea", "--into", "main", "--help"],
+    ] {
+        let CliCommand::Help { topic } = parse_args(asked.iter().copied()).unwrap().command else {
+            panic!("{asked:?}");
+        };
+        let told = usage_of(&topic).unwrap();
+        assert!(told.contains("layrs weave [ROOM]"), "{told}");
+        assert!(!told.contains("layrs init"), "{told}");
+    }
+    let wrong = |args: &[&str]| usage_for(args.iter().map(|arg| arg.to_string()).collect());
+    let told = wrong(&["--space", "DIR", "loom", "drop", "--wrong"]).unwrap();
+    assert!(told.starts_with("Usage:\n  layrs room drop"), "{told}");
+    assert!(!told.contains("layrs room new"), "{told}");
+    assert_eq!(wrong(&["nothing"]), None);
+}

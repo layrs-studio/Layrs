@@ -11,7 +11,9 @@ pub const POLICY_ID: &str = "layrs.exact-value-rename.v1";
 /// Paths one conflict may place.
 const MAX_PLACEMENTS: usize = 4096;
 type Inventory = BTreeMap<RepoPath, TreeEntry>;
-type Identity = (u8, String, bool);
+/// What a file or a link holds, whatever its mode.
+type Content = (u8, String);
+type Identity = (Content, bool);
 
 /// A Step and every path it holds.
 struct Snapshot {
@@ -102,19 +104,22 @@ impl Planner<'_> {
     ) -> MergeResult<()> {
         let (objects, limits) = (self.objects, self.plan.limits);
         let [a, b] = [one, other].map(|side| objects.steps[side].root_tree_id());
-        let apart = &values_only_in(objects, a, b, true, limits)?
-            & &values_only_in(objects, b, a, true, limits)?;
+        let apart = &values_only_in(objects, a, b, true, content, limits)?
+            & &values_only_in(objects, b, a, true, content, limits)?;
         if apart.is_empty() {
             return Ok(());
         }
-        let read = |step| Ok(occurrences(&Snapshot::read(objects, step, limits)?.entries));
+        let read = |step| {
+            let files = Snapshot::read(objects, step, limits)?.entries;
+            Ok(occurrences(&files, content))
+        };
         let bases = self.plan.merge_bases.iter().map(read);
         let bases = bases.collect::<MergeResult<Vec<_>>>()?;
         let (in_one, in_other) = (read(one)?, read(other)?);
         let placed = |path: &RepoPath| self.placed(root, path);
         let wrote = |side, path: &RepoPath| {
             let entry = objects.entry_at(side, path.as_str());
-            entry.and_then(identity).is_some()
+            entry.and_then(content).is_some()
         };
         // One that this merge made has what both sides hold there.
         let is_open = |entry: &TreeEntry| {
@@ -132,7 +137,7 @@ impl Planner<'_> {
             };
             let has = |places: &[RepoPath]| {
                 let mut placed = places.iter().filter_map(placed);
-                placed.any(|entry| identity(entry).as_ref() == Some(value))
+                placed.any(|entry| content(entry).as_ref() == Some(value))
             };
             let is_misplaced = match (has(a), has(b)) {
                 (false, false) => {
@@ -168,18 +173,25 @@ impl Planner<'_> {
     }
 }
 
-fn identity(entry: &TreeEntry) -> Option<Identity> {
+fn content(entry: &TreeEntry) -> Option<Content> {
     match entry.target() {
-        TreeEntryTarget::File { file_id } => Some((0, file_id.to_string(), entry.executable())),
-        TreeEntryTarget::Symlink { symlink_id } => Some((1, symlink_id.to_string(), false)),
+        TreeEntryTarget::File { file_id } => Some((0, file_id.to_string())),
+        TreeEntryTarget::Symlink { symlink_id } => Some((1, symlink_id.to_string())),
         _ => None,
     }
 }
 
-fn occurrences(inventory: &Inventory) -> BTreeMap<Identity, Vec<RepoPath>> {
+fn identity(entry: &TreeEntry) -> Option<Identity> {
+    Some((content(entry)?, entry.executable()))
+}
+
+fn occurrences<Value: Ord>(
+    inventory: &Inventory,
+    value: fn(&TreeEntry) -> Option<Value>,
+) -> BTreeMap<Value, Vec<RepoPath>> {
     let mut index = BTreeMap::<_, Vec<_>>::new();
     for (path, entry) in inventory {
-        if let Some(id) = identity(entry) {
+        if let Some(id) = value(entry) {
             index.entry(id).or_default().push(path.clone());
         }
     }
@@ -208,8 +220,8 @@ fn moves_a_value(
 ) -> MergeResult<bool> {
     for side in sides {
         let [base, side] = [base, side].map(|id| objects.steps[id].root_tree_id());
-        let removed = values_only_in(objects, base, side, false, limits)?;
-        let added = values_only_in(objects, side, base, false, limits)?;
+        let removed = values_only_in(objects, base, side, false, identity, limits)?;
+        let added = values_only_in(objects, side, base, false, identity, limits)?;
         if !removed.is_disjoint(&added) {
             return Ok(true);
         }
@@ -241,7 +253,7 @@ impl Movements {
             sources: BTreeSet::new(),
             destinations: BTreeSet::new(),
         };
-        let before = occurrences(&movements.base.entries);
+        let before = occurrences(&movements.base.entries, identity);
         for side in &sides {
             movements.add(&before, &side.entries);
         }
@@ -251,25 +263,24 @@ impl Movements {
     }
 
     /// Joins the paths of every value that `side` moved. Equal values are not
-    /// told apart: all their paths in the base may be the source.
+    /// told apart: all those that it left may be the source.
     fn add(&mut self, before: &BTreeMap<Identity, Vec<RepoPath>>, side: &Inventory) {
-        let after = occurrences(side);
+        let after = occurrences(side, identity);
         for (value, originals) in before {
-            if originals.iter().all(|path| side.contains_key(path)) {
-                continue;
-            }
-            let added = after.get(value).into_iter().flatten();
+            let gone = originals.iter().filter(|path| !side.contains_key(path));
+            let gone: Vec<_> = gone.collect();
             let base = &self.base.entries;
+            let added = after.get(value).into_iter().flatten();
             let added: Vec<_> = added.filter(|path| !base.contains_key(*path)).collect();
-            if added.is_empty() {
+            if gone.is_empty() || added.is_empty() {
                 continue;
             }
-            self.sources.extend(originals.iter().cloned());
+            self.sources.extend(gone.iter().copied().cloned());
             self.destinations.extend(added.iter().copied().cloned());
             // A star connects the component in linear space, including repeated
             // originals. Shared destinations unite competing value identities.
-            for path in originals.iter().chain(added) {
-                self.join(&originals[0], path);
+            for path in gone.iter().chain(&added) {
+                self.join(gone[0], path);
             }
         }
     }
@@ -375,13 +386,14 @@ fn diverge(paths: &BTreeSet<&RepoPath>, base: &Snapshot, sides: &[Snapshot]) -> 
 /// Values of the leaves of `tree` at the paths that `other` does not have, and, if
 /// `or_edited`, at those where it has something else. A pair of Trees is compared
 /// once, wherever its paths are, and an equal one never.
-fn values_only_in(
+fn values_only_in<Value: Ord>(
     objects: &MergeObjects,
     tree: &TreeId,
     other: &TreeId,
     or_edited: bool,
+    value: fn(&TreeEntry) -> Option<Value>,
     limits: GraphMergeLimits,
-) -> MergeResult<BTreeSet<Identity>> {
+) -> MergeResult<BTreeSet<Value>> {
     let load = |id: &TreeId| {
         let tree = objects.trees.get(id);
         tree.ok_or_else(|| GraphMergeError::Missing(id.to_string()))
@@ -414,7 +426,7 @@ fn values_only_in(
                     let other = same_path.and_then(|entry| entry.target().tree_id());
                     level.insert((tree, other));
                 } else if same_path.is_none() || or_edited && same_path != Some(entry) {
-                    values.extend(identity(entry));
+                    values.extend(value(entry));
                 }
             }
         }

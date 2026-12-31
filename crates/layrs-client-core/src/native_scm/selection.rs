@@ -1,4 +1,6 @@
-use super::{NativeClient, NativeClientError, NativeWorkspace, Result};
+use super::{
+    worktree_operations::own_worktree, NativeClient, NativeClientError, NativeWorkspace, Result,
+};
 use layrs_core::scm::{OperationId, RepositoryViewId, Step, StepId, WorktreeId};
 use layrs_graph::scm::{
     ReferenceKind, ReferenceSelector, SelectorError, SelectorSnapshot, StepDag, StepSelector,
@@ -17,8 +19,10 @@ pub struct ResolvedStep {
 }
 
 impl NativeWorkspace {
-    /// Exact Step ID, or an explicitly typed visible name. No prefix matching
-    /// and no precedence that might silently pick one kind of reference.
+    /// Exact Step ID, or a visible name: of a Marker or a Release with its kind,
+    /// else of a Layer, for its last Step here if this folder follows it, or in those
+    /// that do, or, when none does, in the project or here. No prefix matching, and
+    /// no choice between several last Steps.
     pub fn resolve_step_name(&self, input: &str) -> Result<ResolvedStep> {
         self.resolve_step_name_with(&*self.session_store()?, input)
     }
@@ -29,17 +33,41 @@ impl NativeWorkspace {
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
         input: &str,
     ) -> Result<ResolvedStep> {
-        let selector = if let Some(name) = input.strip_prefix("@layer:") {
-            StepSelector::Layer {
-                reference: ReferenceSelector::Name(name.into()),
-                head: None,
-            }
+        let selector = if input.starts_with("blake3:") {
+            StepSelector::Step(StepId::parse(input)?)
         } else if let Some(name) = input.strip_prefix("@marker:") {
             StepSelector::Marker(ReferenceSelector::Name(name.into()))
         } else if let Some(name) = input.strip_prefix("@release:") {
             StepSelector::Release(ReferenceSelector::Name(name.into()))
         } else {
-            StepSelector::Step(StepId::parse(input)?)
+            let name = input.strip_prefix("@layer:").unwrap_or(input);
+            let state = self.state_with(store)?;
+            let mut named = state.layers.iter().filter(|layer| layer.name() == name);
+            let Some(layer) = named.next() else {
+                return Err(NativeClientError::Refused(format!(
+                    "no Layer is named `{name}`: `layrs layers` lists them, and another Step goes by @marker:NAME, @release:VERSION or its whole ID"
+                )));
+            };
+            let mut heads = Vec::new();
+            // A name that two Layers have, as after a `receive`, is refused below.
+            let is_alone = named.next().is_none();
+            if is_alone && own_worktree(&state)?.active_layer_id() != Some(layer.id()) {
+                heads = self.heads_elsewhere(store, layer.id())?;
+            }
+            match heads.as_slice() {
+                [] => StepSelector::Layer {
+                    reference: ReferenceSelector::Name(name.into()),
+                    head: None,
+                },
+                [last] => StepSelector::Step(last.clone()),
+                several => {
+                    let several = several.iter().map(StepId::as_str).collect::<Vec<_>>();
+                    return Err(NativeClientError::Refused(format!(
+                        "Layer `{name}` has several last Steps: give the ID of one of them\n  {}",
+                        several.join("\n  ")
+                    )));
+                }
+            }
         };
         self.client()
             .resolve_step(store, self.worktree_id(), &selector, 100_000)
@@ -154,6 +182,38 @@ impl NativeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_scm::MutationStamp;
+    use layrs_core::scm::*;
+    use layrs_store::scm::EntityRecord;
+
+    #[test]
+    fn a_name_that_two_layers_have_is_refused() {
+        let root = std::env::temp_dir().join(format!("layrs-named-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let workspace = NativeWorkspace::initialize(&root, "Names").unwrap();
+        let (one, step) = workspace.start_layer("topic").unwrap();
+        assert_eq!(workspace.resolve_step_name("topic").unwrap().step_id, step);
+        let (stamp, id) = (MutationStamp::fresh().unwrap(), uuid::Uuid::new_v4());
+        let other = Layer::new(
+            LayerId::parse(format!("layer:{id}")).unwrap(),
+            one.space_id().clone(),
+            one.name(),
+            LayerKind::Exploration,
+            LayerStatus::Active,
+            vec![],
+            LayerSettings::new(true, 500).unwrap(),
+            stamp.timestamp.clone(),
+            Metadata::empty(),
+        );
+        let other = other.unwrap();
+        let (id, records) = (other.id(), vec![EntityRecord::Layer(other.clone())]);
+        let state = workspace.state().unwrap();
+        let added = workspace.add_layer(&state, id, &step, records, "Receive", stamp);
+        added.unwrap();
+        let refused = workspace.resolve_step_name("topic").unwrap_err();
+        assert!(refused.to_string().contains(id.as_str()), "{refused}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_name_is_not_resolved_past_the_step_limit() {

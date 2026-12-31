@@ -68,7 +68,7 @@ pub(super) fn execute(
     }
     if *preview {
         Ok(
-            json!({"expectedOperation":plan.expected_state().operation.id(),"expectedStep":plan.bundle().step.id(),"conflicts":plan.bundle().conflicts}),
+            json!({"expectedOperation":plan.expected_state().operation.id(),"expectedStep":plan.bundle().step.id(),"conflicts":plan.bundle().open_conflicts()}),
         )
     } else {
         conflicts::accept(workspace, &plan)

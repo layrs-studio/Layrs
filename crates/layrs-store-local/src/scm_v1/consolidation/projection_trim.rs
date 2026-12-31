@@ -33,7 +33,7 @@ pub enum ProjectionTrim {
 /// in.
 pub fn trim_projections(root: impl AsRef<Path>) -> Result<ProjectionTrim, String> {
     let root = root.as_ref();
-    let store = acquire_unless_busy("projection trim", SHORT_WAIT, || open(root));
+    let store = acquire_unless_busy(SHORT_WAIT, || open(root));
     let Some(store) = store.map_err(|error| error.to_string())? else {
         return Ok(ProjectionTrim::Skipped);
     };

@@ -1,6 +1,7 @@
 use crate::{
     args::Cli,
     error::{CliError, error},
+    folders::NewFolder,
     input::{absolute, read_bounded},
     render::{Rendered, divergent},
 };
@@ -213,6 +214,14 @@ fn execute(prepared: PreparedRequest) -> Result<Rendered, CliError> {
         expected_principal_id: None,
         action,
     };
+    let clones = matches!(
+        action,
+        Action::Clone { .. }
+            | Action::CloneProjection { .. }
+            | Action::CloneProjectionSelected { .. }
+    );
+    let new_folder = clones.then(|| NewFolder::make(&root));
+    let _new_folder = new_folder.transpose()?;
     let mut data = crate::native_interrupt::run_remote(&root, request(action)).map_err(error)?;
     if partial_publication {
         return present_partial_publication(data);

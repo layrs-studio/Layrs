@@ -339,11 +339,12 @@ fn concurrent_full_materializations_both_commit() {
     assert_clean(&primary, &[base.base_step_id().unwrap().clone()]);
 }
 
-/// Captures in another folder while this one is written.
-struct Overtake<'a>(&'a NativeWorkspace);
+/// Captures in another folder while this one is written, at one point of a write
+/// that holds the Store from its journal on, or not.
+struct Overtake<'a>(&'a NativeWorkspace, MaterializationPoint, bool);
 impl MaterializationFaults for Overtake<'_> {
     fn check(&self, point: MaterializationPoint) -> io::Result<()> {
-        if point == MaterializationPoint::BeforeMetadata {
+        if point == self.1 {
             let root = self.0.checkout_root().unwrap();
             fs::write(root.join("same.txt"), b"overtaken").unwrap();
             self.0.capture().unwrap();
@@ -351,14 +352,19 @@ impl MaterializationFaults for Overtake<'_> {
         Ok(())
     }
     fn held_session(&self) -> bool {
-        false
+        self.2
     }
 }
 
-/// A restore whose files are written when another folder steps on the same
-/// Layer ends as one made after that Step: neither loses anything.
+/// A restore whose files are staged, or written, when another folder steps on the
+/// same Layer ends as one made after that Step: neither loses anything.
 #[test]
 fn a_restore_overtaken_by_a_step_is_recorded_after_it() {
+    overtaken_restore(MaterializationPoint::AfterStaging, true);
+    overtaken_restore(MaterializationPoint::BeforeMetadata, false);
+}
+
+fn overtaken_restore(at: MaterializationPoint, held: bool) {
     let fixture = Fixture::new();
     let primary = fixture.primary();
     let base = own(&primary);
@@ -370,7 +376,7 @@ fn a_restore_overtaken_by_a_step_is_recorded_after_it() {
     fs::write(root.join("same.txt"), b"secondary").unwrap();
     secondary.capture().unwrap();
     let restored = secondary
-        .restore_step_with_faults(step, None, &Overtake(&primary))
+        .restore_step_with_faults(step, None, &Overtake(&primary, at, held))
         .unwrap();
     assert_eq!(fs::read(root.join("same.txt")).unwrap(), b"base\0bytes");
     assert_eq!(own(&secondary).base_step_id(), Some(&restored.step_id));

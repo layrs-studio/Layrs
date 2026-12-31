@@ -11,7 +11,7 @@ use layrs_store_local::scm_v1::open;
 use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::{
     self, ConflictChoices, GraphMergeError, GraphMergeLimits, GraphMergePlan, InstallationBundle,
-    MergeMode, PlannedConflict,
+    MergeMode,
 };
 use layrs_weave::reconciliation::FileMergePolicy;
 use std::collections::BTreeMap;

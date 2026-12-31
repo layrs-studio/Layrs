@@ -311,7 +311,7 @@ fn run(workspace: &NativeWorkspace, action: WorkspaceAction) -> Result<Option<Va
         WorkspaceAction::PreviewWeave { source, target } => {
             let merge = workspace.preview_named_weave(&source, &target)?;
             let plan = merge.plan();
-            json!({"expectedOperation":merge.expected_state().operation.id(),"expectedStep":plan.step().id(),"conflicts":plan.conflicts().values().collect::<Vec<_>>(),"sourceHeads":plan.source_heads(),"targetHeads":plan.target_heads()})
+            json!({"expectedOperation":merge.expected_state().operation.id(),"expectedStep":plan.step().id(),"conflicts":plan.open_conflicts(),"sourceHeads":plan.source_heads(),"targetHeads":plan.target_heads()})
         }
         WorkspaceAction::ApplyWeave {
             source,
@@ -423,7 +423,7 @@ fn unless_stale(as_previewed: bool) -> Result<()> {
 }
 
 fn resolution(plan: &NativeResolutionPreview) -> Value {
-    json!({"expectedOperation":plan.expected_state().operation.id(),"expectedStep":plan.bundle().step.id(),"conflicts":plan.bundle().conflicts})
+    json!({"expectedOperation":plan.expected_state().operation.id(),"expectedStep":plan.bundle().step.id(),"conflicts":plan.bundle().open_conflicts()})
 }
 
 /// Makes a resolution again and accepts it if it is still the one previewed.
@@ -467,8 +467,8 @@ fn preview_view(workspace: &NativeWorkspace, operation: &OperationId) -> Result<
 /// The state of the folder and its history. With `known`, only that nothing
 /// changed since the status of that digest, if so.
 fn status(workspace: &NativeWorkspace, known: Option<String>) -> Result<Value> {
-    let state = workspace.state()?;
     let needs_repair = workspace.needs_repair()?;
+    let state = workspace.state()?;
     let changed = if needs_repair {
         None
     } else {

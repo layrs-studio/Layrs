@@ -8,7 +8,7 @@ pub fn diagnose_checkout(root: impl AsRef<Path>) -> Result<Value> {
     let root = std::path::absolute(root)?;
     let checkout = root
         .ancestors()
-        .find(|path| path.join(".layrs").exists())
+        .find(|path| path.join(".layrs").symlink_metadata().is_ok())
         .ok_or(NativeClientError::Missing("checkout .layrs directory"))?;
     scm_v1::checkout::CheckoutReader::open(checkout, None)?;
     let metadata = std::fs::symlink_metadata(checkout.join(".layrs"))?;

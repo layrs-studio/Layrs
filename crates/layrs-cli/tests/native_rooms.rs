@@ -688,7 +688,11 @@ fn an_interrupted_room_drop_finishes_again() {
     };
     let room = new();
     let registry = project.join(".layrs/metadata/retired-worktrees.json");
-    let aside = room.with_file_name(".agent.dropped-1");
+    // Named after the time of the drop: a file written since is kept.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let later = later.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let mark = format!("dropped-{}", later.as_millis());
+    let aside = room.with_file_name(format!(".agent.{mark}"));
     fs::rename(&room, &aside).unwrap();
     // The detached deletion acts only on the folder of the identity it is
     // given: without one, or under another, it deletes nothing.
@@ -717,7 +721,7 @@ fn an_interrupted_room_drop_finishes_again() {
         .as_str()
         .unwrap()
         .to_owned();
-    let aside = room.with_file_name(".agent.dropped-2");
+    let aside = room.with_file_name(format!(".agent.{mark}"));
     fs::rename(&room, &aside).unwrap();
     let mut retired: Vec<String> = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
     retired.push(worktree);
@@ -726,7 +730,7 @@ fn an_interrupted_room_drop_finishes_again() {
     fs::write(aside.join("late.txt"), b"late").unwrap();
     let refused = run(&project, &["room", "drop", "agent"], false).to_string();
     assert!(
-        refused.contains("late.txt") && refused.contains("dropped-2"),
+        refused.contains("late.txt") && refused.contains(&mark),
         "{refused}"
     );
     assert_eq!(fs::read(aside.join("late.txt")).unwrap(), b"late");
@@ -872,6 +876,7 @@ fn room_names_and_folders_are_validated() {
     let message = refused["message"].as_str().unwrap();
     assert!(message.contains("layrs room drop a"), "{message}");
     run(&project, &new("b", "src/b"), false);
+    assert!(!project.join("src/b").exists());
     assert_eq!(run(&project, &["layers"], true), layers);
     assert_eq!(run(&project, &["status"], true)["dirty"], true);
 }
@@ -949,6 +954,40 @@ fn a_room_asked_for_twice_at_once_is_created_once() {
     assert_eq!(layers(&project), before + 1);
     let folders = dirs.map(|dir| Path::new(&dir).exists());
     assert_eq!(folders, created);
+}
+
+/// A command that gives up says to run it again: nothing that it left stops that.
+#[test]
+fn a_room_that_waited_too_long_can_be_asked_for_again() {
+    let fixture = Fixture::new();
+    let project = init(&fixture);
+    let dir = fixture.room_dir("agent");
+    let mut new = layrs(
+        &project,
+        &["room", "new", "agent", "--physical", "--dir", &dir],
+    );
+    new.env("LAYRS_TEST_ACQUISITION_MS", "100");
+    // The first creation makes the file.
+    run(
+        &project,
+        &["room", "new", "other", "--dir", &fixture.room_dir("other")],
+        true,
+    );
+    let gate = project.join(".layrs/metadata/worktree-creation-v1/namespace.lease");
+    let gate = fs::File::open(gate).unwrap();
+    fs2::FileExt::lock_exclusive(&gate).unwrap();
+    let refused = outcome(&mut new, false);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.ends_with("run this one again"), "{message}");
+    assert!(!Path::new(&dir).exists());
+    drop(gate);
+    outcome(&mut new, true);
+    // Nor does a folder that cannot be made leave the ones above it.
+    let above = fixture.0.join("above");
+    let dir = above.join("x".repeat(300));
+    let new = ["room", "new", "last", "--dir", dir.to_str().unwrap()];
+    run(&project, &new, false);
+    assert!(!above.exists());
 }
 
 /// As `run`, with the user's configuration folder redirected to `config`.

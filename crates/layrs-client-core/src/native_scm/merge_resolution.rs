@@ -31,8 +31,7 @@ impl NativeWorkspace {
             ));
         }
         let active = own_worktree(source)?.active_layer_id() == Some(&preview.target_layer);
-        let conflicts = preview.bundle.conflicts.iter();
-        let conflict_ids = conflicts.map(PlannedConflict::id).collect::<Vec<_>>();
+        let conflict_ids: Vec<_> = preview.bundle.open.iter().cloned().collect();
         let mut accepted = NativeAcceptedResolution {
             step_id: preview.bundle.step.id().clone(),
             operation_id: preview.stamp.operation_id.clone(),
@@ -102,7 +101,7 @@ impl NativeWorkspace {
         }
         let folder = self.capture_projection_streaming(source, SnapshotLimits::streaming())?;
         if worktree.materialized_tree_id() != Some(folder.root_tree_id()) {
-            return Err(NativeClientError::InvalidState(EDITS_ON_A_CONFLICT));
+            return Err(NativeClientError::Refused(EDITS_ON_A_CONFLICT.into()));
         }
         Ok(())
     }

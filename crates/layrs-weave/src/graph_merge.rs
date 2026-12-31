@@ -173,6 +173,9 @@ pub struct GraphMergePlan {
     pub(crate) trees: BTreeMap<TreeId, Tree>,
     pub(crate) files: BTreeMap<FileId, Vec<u8>>,
     pub(crate) conflicts: BTreeMap<ConflictId, PlannedConflict>,
+    /// Those that the Tree of the result holds itself: any other is inside a
+    /// version of one of them.
+    pub(crate) open: BTreeSet<ConflictId>,
     pub(crate) executions: Vec<PendingExecution>,
     pub(crate) file_policy: FileMergePolicy,
     pub(crate) limits: GraphMergeLimits,
@@ -226,6 +229,7 @@ impl GraphMergePlan {
             trees: BTreeMap::new(),
             files: BTreeMap::new(),
             conflicts: BTreeMap::new(),
+            open: BTreeSet::new(),
             executions: vec![],
             file_policy,
             limits,
@@ -242,6 +246,7 @@ impl GraphMergePlan {
             step: self.step.clone(),
             trees: self.trees.values().cloned().collect(),
             conflicts: self.conflicts.values().cloned().collect(),
+            open: self.open.clone(),
             chunks,
             file_manifests,
         })
@@ -261,6 +266,10 @@ impl GraphMergePlan {
     pub fn conflicts(&self) -> &BTreeMap<ConflictId, PlannedConflict> {
         &self.conflicts
     }
+    /// Those to resolve in the result, not the ones inside their versions.
+    pub fn open_conflicts(&self) -> Vec<&PlannedConflict> {
+        self.open.iter().map(|id| &self.conflicts[id]).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -269,11 +278,18 @@ pub struct InstallationBundle {
     pub step: Step,
     pub trees: Vec<Tree>,
     pub conflicts: Vec<PlannedConflict>,
+    #[serde(skip)]
+    pub open: BTreeSet<ConflictId>,
     pub chunks: Vec<Chunk>,
     pub file_manifests: Vec<FileManifest>,
 }
 
 impl InstallationBundle {
+    /// As `GraphMergePlan::open_conflicts`.
+    pub fn open_conflicts(&self) -> Vec<&PlannedConflict> {
+        let conflicts = self.conflicts.iter();
+        conflicts.filter(|c| self.open.contains(&c.id())).collect()
+    }
     /// The length of its canonical JSON, which only orders the same tokens.
     pub(crate) fn canonical_len(&self) -> MergeResult<usize> {
         struct Length(usize);
@@ -524,7 +540,7 @@ fn plan_with(
         ));
     }
     planner.plan.step = Step::new(heads, root.clone()).map_err(invalid)?;
-    planner.retain_conflicts(&root, 0, false)?;
+    planner.retain_conflicts(&root, 0, None)?;
     planner.charge(planner.plan.step.identity_bytes().len())?;
     if planner.plan.installation_bundle()?.canonical_len()? > limits.max_output_bytes {
         return Err(GraphMergeError::Limit("serialized output bytes"));
@@ -776,7 +792,7 @@ struct Planner<'a> {
     plan: GraphMergePlan,
     paths: usize,
     output_bytes: usize,
-    retained_trees: BTreeSet<(TreeId, bool)>,
+    retained_trees: BTreeSet<(TreeId, Option<&'static str>)>,
     /// The paths still to walk that both sides changed around a move, with the
     /// Conflict to place there: none when it could not name the bases.
     moved: BTreeMap<String, Option<ConflictId>>,

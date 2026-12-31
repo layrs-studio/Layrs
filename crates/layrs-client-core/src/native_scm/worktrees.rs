@@ -232,7 +232,12 @@ impl NativeWorkspace {
         {
             return Err(NativeClientError::InvalidState("creation locator changed"));
         }
-        retry_stale(|| Self::register_reserved_worktree(&locator, &lease))?;
+        let registered = retry_stale(|| Self::register_reserved_worktree(&locator, &lease));
+        if registered.is_err() && matches!(self.is_registered(worktree.id()), Ok(false)) {
+            // The folder is empty again: the same command can be run again.
+            let _ = scm_v1::worktrees::remove_locator(&creation);
+        }
+        registered?;
         creation_faults.after_registration()?;
         let created = Self::open(&root)?;
         drop(register);
@@ -241,6 +246,12 @@ impl NativeWorkspace {
             retry_stale(|| created.finish_worktree_creation(faults, &lease))?;
         }
         Ok(created)
+    }
+
+    fn is_registered(&self, id: &WorktreeId) -> Result<bool> {
+        let store = self.open_store()?;
+        let found = NativeScmReader::new(&store)?.get_worktree(id)?;
+        Ok(found.is_some())
     }
 
     /// Explicitly resumes durable creation intent, including a locator written
@@ -308,7 +319,7 @@ impl NativeWorkspace {
             ));
         }
         let gate = lease.registration_gate()?;
-        let store = client.open_store_for_registration()?;
+        let store = client.open_store()?;
         let reader = NativeScmReader::new(&store)?;
         let source = reader
             .get_worktree(&intent.source_worktree_id)?
@@ -476,7 +487,7 @@ impl NativeWorkspace {
     }
 }
 
-fn ordinary_identity(root: &Path) -> std::io::Result<String> {
+pub(super) fn ordinary_identity(root: &Path) -> std::io::Result<String> {
     Ok(CheckoutReader::open(root, None)?.identity())
 }
 

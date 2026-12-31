@@ -1,7 +1,7 @@
 //! Creation coordination without a long-lived Store capability. The per-root
-//! lease precedes the short registration gate, which in turn precedes Store IO.
+//! lease precedes the registration gate, which in turn precedes Store IO.
 use crate::{
-    scm_v1::{NativeStoreError, NativeStoreOpen},
+    scm_v1::{acquisition::ordinary_wait, open_for_read_with_retry},
     secure_fs::{PinnedDirectory, PinnedFile},
 };
 use layrs_core::scm::StoreId;
@@ -12,10 +12,6 @@ use std::{
 };
 
 const PRIVATE_DIRECTORY: &str = "worktree-creation-v1";
-// A root reservation spans physical population, unlike the short namespace
-// transaction. Even a small journaled Windows checkout can exceed five seconds.
-const CREATION_WAIT: Duration = Duration::from_secs(60);
-const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 
 /// Serializes reservation and physical creation of one filesystem directory.
 /// Dropping it releases the OS lock, retaining all lock files and recovery data.
@@ -47,8 +43,9 @@ impl WorktreeCreationLease {
             return Err(invalid("creation checkout identity changed"));
         }
         let (store, metadata, private) = {
-            let capability =
-                open_store(store_root)?.with_identities(store_identity, metadata_identity)?;
+            let capability = open_for_read_with_retry(store_root)
+                .map_err(io::Error::other)?
+                .with_identities(store_identity, metadata_identity)?;
             if capability.store_id() != store_id {
                 return Err(invalid("creation lease Store ID changed"));
             }
@@ -67,7 +64,7 @@ impl WorktreeCreationLease {
             "{}.lease",
             blake3::hash(checkout_identity.as_bytes()).to_hex()
         );
-        let file = lock_file(&private, &name, CREATION_WAIT)?;
+        let file = lock_file(&private, &name)?;
         let lease = Self {
             store,
             metadata,
@@ -88,7 +85,7 @@ impl WorktreeCreationLease {
     /// Retain through acceptance, then drop before physical materialization.
     pub fn registration_gate(&self) -> io::Result<WorktreeRegistrationGate<'_>> {
         self.verify()?;
-        let file = lock_file(&self.private, "namespace.lease", REGISTRATION_WAIT)?;
+        let file = lock_file(&self.private, "namespace.lease")?;
         let gate = WorktreeRegistrationGate {
             creation: self,
             file,
@@ -118,7 +115,7 @@ impl WorktreeCreationLease {
     }
 }
 
-/// A short Store-wide namespace gate shared across Spaces and checkout backends.
+/// A Store-wide namespace gate shared across Spaces and checkout backends.
 /// It holds no SQLite connection or Store lock. Lock order is creation lease,
 /// optional per-Worktree journal/checkout lease, this gate, then Store capability.
 pub struct WorktreeRegistrationGate<'a> {
@@ -142,7 +139,7 @@ impl WorktreeRegistrationGate<'_> {
     }
 }
 
-fn lock_file(directory: &PinnedDirectory, name: &str, wait: Duration) -> io::Result<PinnedFile> {
+fn lock_file(directory: &PinnedDirectory, name: &str) -> io::Result<PinnedFile> {
     directory.verify_path_identity()?;
     let file = match directory.create_file(name.as_ref()) {
         Ok(file) => {
@@ -155,7 +152,7 @@ fn lock_file(directory: &PinnedDirectory, name: &str, wait: Duration) -> io::Res
         }
         Err(error) => return Err(error),
     };
-    let deadline = Instant::now() + wait;
+    let deadline = Instant::now() + ordinary_wait();
     loop {
         match fs2::FileExt::try_lock_exclusive(file.file()) {
             Ok(()) => break,
@@ -164,8 +161,8 @@ fn lock_file(directory: &PinnedDirectory, name: &str, wait: Duration) -> io::Res
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
-                            "Worktree lease {name} remained busy for {} seconds: {error}",
-                            wait.as_secs()
+                            "other commands have kept the project busy for {} seconds: run this one again",
+                            ordinary_wait().as_secs()
                         ),
                     ));
                 }
@@ -184,19 +181,6 @@ fn lock_file(directory: &PinnedDirectory, name: &str, wait: Duration) -> io::Res
 fn contended(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
         || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
-}
-
-fn open_store(root: &Path) -> io::Result<NativeStoreOpen> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match crate::scm_v1::open(root) {
-            Ok(store) => return Ok(store),
-            Err(NativeStoreError::Lock(
-                crate::StoreError::LockBusy(_) | crate::StoreError::ReentrantLock(_),
-            )) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
-            Err(error) => return Err(io::Error::other(error)),
-        }
-    }
 }
 
 fn invalid(message: &str) -> io::Error {

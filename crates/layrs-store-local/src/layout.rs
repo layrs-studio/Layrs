@@ -187,7 +187,7 @@ fn reparse_error<T>(path: &Path) -> io::Result<T> {
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "store path crosses a symlink or reparse point: {}",
+            "{} is a link or a reparse point, which Layrs does not follow: put what it leads to in its place",
             path.display()
         ),
     ))

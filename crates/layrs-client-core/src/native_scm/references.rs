@@ -1,6 +1,5 @@
 use super::{
     prepare,
-    restore::retry_stale,
     worktree_operations::{next_view, own_worktree, Frontier},
     MutationStamp, NativeClient, NativeClientError, NativeWorkspace, PreparedMutation, Result,
     WorkspaceState,
@@ -58,10 +57,15 @@ impl NativeClient {
 
 impl NativeWorkspace {
     pub fn create_layer(&self, name: &str) -> Result<Layer> {
-        retry_stale(|| self.create_layer_once(name))
+        self.start_layer(name).map(|(layer, _)| layer)
     }
 
-    fn create_layer_once(&self, name: &str) -> Result<Layer> {
+    /// Creates a Layer, and answers the Step it starts on.
+    pub fn start_layer(&self, name: &str) -> Result<(Layer, StepId)> {
+        self.retry(|| self.start_layer_once(name))
+    }
+
+    fn start_layer_once(&self, name: &str) -> Result<(Layer, StepId)> {
         let stamp = MutationStamp::fresh()?;
         let id = LayerId::parse(format!("layer:{}", uuid::Uuid::new_v4()))?;
         let (source, layer) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
@@ -88,7 +92,7 @@ impl NativeWorkspace {
             vec![EntityRecord::Layer(layer.clone())],
         );
         self.add_layer(&source, layer.id(), &step, records, "Create Layer", stamp)?;
-        Ok(layer)
+        Ok((layer, step))
     }
 
     /// Adds `layer`, on `step`, to those this folder sees.
@@ -111,7 +115,7 @@ impl NativeWorkspace {
             summary,
             stamp,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(())
     }
 
@@ -148,6 +152,10 @@ impl NativeWorkspace {
     }
 
     pub fn create_marker(&self, name: &str, notes: &str) -> Result<Marker> {
+        self.retry(|| self.create_marker_once(name, notes))
+    }
+
+    fn create_marker_once(&self, name: &str, notes: &str) -> Result<Marker> {
         let stamp = MutationStamp::fresh()?;
         let id = MarkerId::parse(format!("marker:{}", uuid::Uuid::new_v4()))?;
         let (source, marker) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
@@ -182,11 +190,15 @@ impl NativeWorkspace {
             "Create Marker",
             stamp,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(marker)
     }
 
     pub fn hide_marker(&self, id: &MarkerId) -> Result<()> {
+        self.retry(|| self.hide_marker_once(id))
+    }
+
+    fn hide_marker_once(&self, id: &MarkerId) -> Result<()> {
         let source = self.state()?;
         if !source.view.marker_ids().contains(id) {
             return Err(NativeClientError::Missing("visible Marker"));
@@ -212,13 +224,17 @@ impl NativeWorkspace {
             "Hide Marker",
             MutationStamp::fresh()?,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(())
     }
 
     /// Restore visibility of this exact immutable Marker without moving any
     /// Layer, restoring an old View, or capturing the current worktree.
     pub fn show_marker(&self, id: &MarkerId) -> Result<Marker> {
+        self.retry(|| self.show_marker_once(id))
+    }
+
+    fn show_marker_once(&self, id: &MarkerId) -> Result<Marker> {
         let source = self.state()?;
         let store = self.open_store()?;
         let reader = NativeScmReader::new(&store)?;
@@ -255,19 +271,23 @@ impl NativeWorkspace {
             "Restore Marker visibility",
             MutationStamp::fresh()?,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(marker)
     }
 
     pub fn create_release(&self, version: &str, notes: &str) -> Result<Release> {
-        if self.releases()?.iter().any(|r| r.version() == version) {
-            return Err(NativeClientError::InvalidState(
-                "Release version already visible",
-            ));
-        }
+        self.retry(|| self.create_release_once(version, notes))
+    }
+
+    fn create_release_once(&self, version: &str, notes: &str) -> Result<Release> {
         let stamp = MutationStamp::fresh()?;
         let id = ReleaseId::parse(format!("release:{}", uuid::Uuid::new_v4()))?;
         let (source, release) = self.capture_to_make(CaptureReason::ManualSnapshot, |source| {
+            if self.releases()?.iter().any(|r| r.version() == version) {
+                return Err(NativeClientError::InvalidState(
+                    "Release version already visible",
+                ));
+            }
             Ok(Release::new(
                 id.clone(),
                 source.space.id().clone(),
@@ -281,11 +301,6 @@ impl NativeWorkspace {
                 Metadata::empty(),
             )?)
         })?;
-        if self.releases()?.iter().any(|r| r.version() == version) {
-            return Err(NativeClientError::InvalidState(
-                "Release version already visible",
-            ));
-        }
         let mut ids = source.view.release_ids().to_vec();
         ids.push(release.id().clone());
         let next = RepositoryView::new(
@@ -303,7 +318,7 @@ impl NativeWorkspace {
             "Create Release",
             stamp,
         )?;
-        self.client().accept(&change)?;
+        self.client().record(&change)?;
         Ok(release)
     }
 }

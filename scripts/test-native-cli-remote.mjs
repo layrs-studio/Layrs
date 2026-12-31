@@ -35,7 +35,7 @@ function noCredentialFields(value) {
 async function everydayProject(run, name) {
   const original = path.join(temporary, "original");
   const copy = path.join(temporary, "copy");
-  for (const folder of [original, copy]) await mkdir(folder);
+  await mkdir(original);
   const save = async (space, file, content = file) => {
     await writeFile(path.join(space, file), content);
     await run(["step"], { space, local: true });
@@ -55,6 +55,7 @@ async function everydayProject(run, name) {
   await publish(original, 2);
   await run(["clone", spaceId, copy], { space: original });
   ensure(await readFile(path.join(copy, "first.txt"), "utf8") === "first.txt", "The clone lacks the published file");
+  ensure((await run(["status"], { space: copy, local: true })).state.space.name === "copy", "The clone is not named after its folder");
   await save(copy, "second.txt");
   await publish(copy, 1);
   await receive(original, "second.txt");

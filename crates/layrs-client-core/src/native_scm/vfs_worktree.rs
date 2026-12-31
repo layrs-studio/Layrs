@@ -782,7 +782,7 @@ impl VfsWorktreeLocator {
     ) -> Result<()> {
         for _ in 0..8 {
             let gate = creation_lease.registration_gate()?;
-            let store = client.open_store_for_registration()?;
+            let store = client.open_store()?;
             let reader = NativeScmReader::new(&store)?;
             if reader.get_worktree(self.worktree_id())?.is_some() {
                 self.current(&reader)?;

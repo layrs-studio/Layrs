@@ -68,7 +68,7 @@ pub fn conflicting_revert(
     let mut received = Vec::new();
     for side in 0..2 {
         let plan = a.prepare_revert(&reverted, None).unwrap();
-        let [conflict] = plan.conflicts() else {
+        let [conflict] = plan.conflicts()[..] else {
             panic!("one conflict expected")
         };
         let kept = conflict.document()["sides"][side]["termId"]

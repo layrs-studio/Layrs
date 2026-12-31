@@ -15,6 +15,7 @@ layrs-store-local = { path = "../layrs-store-local" }
 serde_json = "1"
 
 [dev-dependencies]
+fs2 = "0.4"
 layrs-client-core = { path = "../layrs-client-core", features = ["test-support"] }
 layrs-lens-sdk = { path = "../layrs-lens-sdk" }
 layrs-store = { path = "../layrs-store" }

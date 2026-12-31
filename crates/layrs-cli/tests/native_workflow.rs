@@ -477,7 +477,7 @@ fn cli_weave_conflict_resolution_and_history_keep_both_parents() {
             .unwrap()
             .is_empty()
     );
-    let history = checkout.run(&["history", "@layer:main", "--limit", "2"]);
+    let history = checkout.run(&["history", "main", "--limit", "2"]);
     assert_eq!(history["steps"].as_array().unwrap().len(), 2);
     assert!(history["next"].is_object());
     checkout.run(&["undo"]);

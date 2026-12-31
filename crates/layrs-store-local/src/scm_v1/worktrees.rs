@@ -1,6 +1,6 @@
 //! Local checkout locators are hints until their complete binding is validated.
 use super::{NativeScmReader, NativeStoreOpen};
-use crate::secure_fs::PinnedDirectory;
+use crate::secure_fs::{PinnedDirectory, unopened};
 use layrs_core::scm::{LayerId, OperationId, StepId, StoreId, Worktree, WorktreeId};
 use layrs_store::scm::{ScmReader, StoreError};
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,7 @@ pub fn retire_worktree(
     metadata_identity: &str,
     id: &WorktreeId,
 ) -> io::Result<()> {
-    let store = super::repository::open_exclusive_retry(store_root)
+    let store = super::acquisition::open_exclusive_with_retry(store_root)
         .map_err(io::Error::other)?
         .with_identities(store_identity, metadata_identity)?;
     let metadata = store.layout().metadata_dir().to_path_buf();
@@ -142,7 +142,7 @@ pub fn write_locator_bound_metadata(
     faults: &dyn LocatorPublicationFaults,
 ) -> io::Result<()> {
     let worktree = &creation.worktree;
-    let capability = super::repository::open_read_retry(store_root)
+    let capability = super::open_for_read_with_retry(store_root)
         .map_err(io::Error::other)?
         .with_identities(store_identity, metadata_identity)?;
     if capability.store_id() != worktree.store_id() {
@@ -217,6 +217,20 @@ pub fn read_locator(root: &Path) -> io::Result<WorktreeLocator> {
     read_locator_named(root, ".layrs")
 }
 
+/// Takes back the locator of `creation`, which was not registered: not that of
+/// another folder which took its place.
+pub fn remove_locator(creation: &WorktreeCreation) -> io::Result<()> {
+    let directory = PinnedDirectory::open(Path::new(creation.worktree.checkout_root()))?;
+    let locator = {
+        let file = directory.open_file(".layrs".as_ref())?;
+        read_locator_file(&directory, &file, ".layrs")?
+    };
+    if &locator.worktree_id != creation.worktree.id() {
+        return Err(invalid("another folder took the place of this one"));
+    }
+    directory.unlink_file(".layrs".as_ref())
+}
+
 /// Explicit recovery accepts only a complete, identity-bound staged intent.
 /// A colliding final marker is never replaced, even if it is malformed.
 pub fn resume_locator(root: &Path) -> io::Result<WorktreeLocator> {
@@ -270,7 +284,9 @@ fn publish_reservation(root: &Path) -> io::Result<WorktreeLocator> {
 fn read_locator_named(root: &Path, name: &str) -> io::Result<WorktreeLocator> {
     let root = std::path::absolute(root)?;
     let directory = PinnedDirectory::open(&root)?;
-    let file = directory.open_file(name.as_ref())?;
+    let file = directory
+        .open_file(name.as_ref())
+        .map_err(|error| unopened(&root.join(name), error))?;
     read_locator_file(&directory, &file, name)
 }
 

@@ -4,10 +4,18 @@ use layrs_core::scm::{Operation, OperationId, OperationKind, WorktreeStatus};
 use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::NativeScmReader;
 
+/// The summary of the capture that a command makes before it writes the folder.
+/// The Operations of a project keep it: another text would hide them from `undo`.
+pub(super) const CAPTURED_FIRST: &str = "Capture Worktree before an Operation";
+
 /// The Operations whose View the next undo and the next redo show again.
 pub(super) struct UndoTargets {
     pub undo: Option<OperationId>,
     pub redo: Option<OperationId>,
+}
+
+pub(super) fn is_captured_first(operation: &Operation) -> bool {
+    operation.summary() == CAPTURED_FIRST
 }
 
 /// Operations as the undos and redos among them left them.
@@ -47,12 +55,22 @@ impl<'a> Timeline<'a> {
                     self.done.extend(redone.into_iter().rev().flatten());
                     return;
                 }
-                self.incomplete |= self.done.is_empty();
+                self.incomplete |= self.done.iter().copied().all(is_captured_first);
             }
             _ => {}
         }
-        self.undone.clear();
+        // A redo that is refused after such a capture can be asked again.
+        if !is_captured_first(operation) {
+            self.undone.clear();
+        }
         self.done.push(operation);
+    }
+
+    /// Whether what came before these Operations may say more. Such captures alone
+    /// leave an earlier undo to be redone.
+    fn is_cut(&self) -> bool {
+        let only_captures = self.done.iter().copied().all(is_captured_first);
+        self.incomplete || self.undone.is_empty() && only_captures
     }
 
     /// The last Operation that showed something else than now.
@@ -78,7 +96,7 @@ impl NativeWorkspace {
             let operations = self.operations(limit)?;
             let timeline = Timeline::new(operations.iter().rev());
             let undo = timeline.before_last_work();
-            if operations.len() < limit || (undo.is_some() && !timeline.incomplete) {
+            if operations.len() < limit || (undo.is_some() && !timeline.is_cut()) {
                 let undo = match undo {
                     Some(target) if self.held_files_after(target)? => Some(target.id().clone()),
                     _ => None,
@@ -109,14 +127,19 @@ mod tests {
     use super::*;
     use layrs_core::scm::{Metadata, RepositoryViewId, SpaceId, Timestamp};
 
-    fn operation(at: usize, kind: OperationKind, view: &RepositoryViewId) -> Operation {
+    fn operation(
+        at: usize,
+        kind: OperationKind,
+        summary: &str,
+        view: &RepositoryViewId,
+    ) -> Operation {
         Operation::new(
             OperationId::parse(format!("operation:{at}")).unwrap(),
             SpaceId::parse("space:test").unwrap(),
             vec![],
             view.clone(),
             kind,
-            "test",
+            summary,
             vec![],
             None,
             None,
@@ -127,17 +150,19 @@ mod tests {
     }
 
     /// Every short run of works (among three Views, so that some come back),
-    /// undos and redos moves along one line of Views, as in any editor.
+    /// undos and redos moves along one line of Views, as in any editor. The edits
+    /// that a command captured first take their place on it.
     #[test]
     fn undos_and_redos_move_along_one_line_of_views() {
         let views = ["a", "b", "c"]
             .map(|digit| RepositoryViewId::parse(format!("blake3:{}", digit.repeat(64))).unwrap());
         let view = |target: Option<&Operation>| target.map(|o| o.resulting_view_id().clone());
-        for run in 0..5_usize.pow(7) {
-            let mut operations = vec![operation(0, OperationKind::Initialize, &views[0])];
+        for run in 0..6_usize.pow(7) {
+            let mut operations = vec![operation(0, OperationKind::Initialize, "test", &views[0])];
             let (mut line, mut at) = (vec![&views[0]], 0);
             for place in 0..7 {
-                let step = run / 5_usize.pow(place) % 5;
+                let step = run / 6_usize.pow(place) % 6;
+                let mut summary = "test";
                 let kind = match step {
                     3 if at > 0 => {
                         at -= 1;
@@ -155,16 +180,24 @@ mod tests {
                         }
                         OperationKind::CaptureWorktree
                     }
+                    5 => {
+                        let near: Vec<_> = line[at..].iter().take(2).copied().collect();
+                        let edits = views.iter().find(|view| !near.contains(view)).unwrap();
+                        at += 1;
+                        line.insert(at, edits);
+                        summary = CAPTURED_FIRST;
+                        OperationKind::CaptureWorktree
+                    }
                     _ => continue,
                 };
-                operations.push(operation(operations.len(), kind, line[at]));
+                operations.push(operation(operations.len(), kind, summary, line[at]));
             }
             let earlier = at.checked_sub(1).map(|before| line[before].clone());
             let later = line.get(at + 1).map(|view| (*view).clone());
             for first in 0..operations.len() {
                 let timeline = Timeline::new(operations[first..].iter());
                 let undo = timeline.before_last_work();
-                if first == 0 || (undo.is_some() && !timeline.incomplete) {
+                if first == 0 || (undo.is_some() && !timeline.is_cut()) {
                     assert_eq!(view(undo), earlier, "{first} {operations:?}");
                     assert_eq!(view(timeline.before_last_undo()), later, "{operations:?}");
                 }

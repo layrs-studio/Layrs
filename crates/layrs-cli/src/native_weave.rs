@@ -30,12 +30,13 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
     let root = cli.root()?;
     let mut here = Here::find(&root)?;
     drop(span);
-    // One merge at a time, until its end: after a wait, what was read is old.
+    // One merge at a time, until its end: what was read before that may be old.
     let _turn = if asked.preview {
         None
     } else {
-        let (turn, waited) = here.folder.workspace.lock_merges().map_err(error)?;
-        if waited {
+        let workspace = &here.folder.workspace;
+        let (turn, waited) = workspace.lock_merges().map_err(error)?;
+        if waited || workspace.rooms().map_err(error)? != here.rooms {
             here = Here::find(&root)?;
         }
         Some(turn)
@@ -123,6 +124,7 @@ fn usual_target(here: &Here, room: &RoomRecord) -> Result<LayerId, CliError> {
     )))
 }
 
+#[derive(Default)]
 struct Source {
     /// In a sentence.
     name: String,
@@ -172,7 +174,7 @@ impl Source {
                 let (steps, stopped) = match last_step() {
                     Ok(step) => (vec![step], None),
                     Err(failed) => {
-                        let heads = workspace.latest_heads(&room.layer_id, &[]);
+                        let heads = workspace.latest_heads(&room.layer_id);
                         let heads = heads.map_err(error)?;
                         if workspace.conflicts_at(&heads).map_err(error)?.is_empty() {
                             return Err(failed);
@@ -191,11 +193,7 @@ impl Source {
                 }
             }
             Named::Layer(layer) => {
-                let project = here.project()?;
-                let there = project.as_ref().map(|project| project.heads(&layer));
-                let there = there.unwrap_or_default();
-                let steps = workspace.latest_heads(&layer, there);
-                let steps = steps.map_err(error)?;
+                let steps = workspace.latest_heads(&layer).map_err(error)?;
                 let label = here.layer_label(&layer);
                 if steps.is_empty() {
                     let missing = format!("Layer {label} is not visible from here");
@@ -207,19 +205,13 @@ impl Source {
                     layer: Some(layer),
                     steps,
                     unread: room.and_then(unread),
-                    captured: false,
-                    stopped: None,
-                    room: None,
+                    ..Self::default()
                 }
             }
             Named::Step(step) => Self {
                 name: format!("Step {step}"),
-                layer: None,
                 steps: vec![step],
-                unread: None,
-                captured: false,
-                stopped: None,
-                room: None,
+                ..Self::default()
             },
         })
     }
@@ -491,9 +483,12 @@ impl Merge<'_> {
             Some((layer, Ok(elsewhere))) => {
                 self.to_resolve(layer, elsewhere.as_ref().unwrap_or(&self.here.folder))
             }
-            // A Step, or a folder that cannot be opened.
-            _ => format!(
-                "{} has conflicts to resolve first ({rule})",
+            // Its folder is gone, say: what to do about it.
+            Some((_, Err(failed))) => {
+                format!("there are conflicts to resolve first. {}", failed.message)
+            }
+            None => format!(
+                "{} has conflicts to resolve first: {rule}",
                 self.source.name
             ),
         };
@@ -548,14 +543,13 @@ impl Merge<'_> {
                 return Ok(refused);
             }
         }
-        let conflicts: Vec<_> = plan.plan().conflicts().values().collect();
-        let mut paths = Vec::new();
-        for conflict in &conflicts {
-            let places = conflict.document()["placements"].as_array();
-            let places = places.into_iter().flatten();
-            paths.extend(places.filter_map(|place| place["path"].as_str().map(str::to_owned)));
-        }
+        let conflicts = plan.plan().open_conflicts().into_iter();
+        let conflicts: Vec<_> = conflicts.map(|conflict| conflict.document()).collect();
+        let places = conflicts.iter().filter_map(|c| c["placements"].as_array());
+        let paths = places.flatten().filter_map(|place| place["path"].as_str());
+        let mut paths: Vec<_> = paths.map(str::to_owned).collect();
         paths.sort_unstable();
+        paths.dedup();
         let (source, target) = (&self.source, self.target_label());
         let mut what = format!("{} conflict(s) in {}", conflicts.len(), first_paths(&paths));
         let brought = self.folder.workspace.conflicts_at(&source.steps);
@@ -614,10 +608,6 @@ impl Merge<'_> {
                 source.name
             )
         };
-        let conflicts: Vec<_> = conflicts
-            .iter()
-            .map(|conflict| conflict.document())
-            .collect();
         let data = json!({ "merged": false, "conflicts": conflicts, "weave": recorded });
         Ok(self.rendered(room, human, data))
     }

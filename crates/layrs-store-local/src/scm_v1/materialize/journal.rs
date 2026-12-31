@@ -159,15 +159,13 @@ fn validate_batch(
     writer: &Mutex<Connection>,
     sources: &mut CheckoutSources<'_>,
 ) -> io::Result<()> {
-    let batch = write.batch;
     let cas = NativeCas::open_exclusive(store).map_err(error)?;
     // A writer's reads: positive evidence only.
     let reader = NativeTransactionalScmReader::new(writer, &cas)
         .map_err(error)?
         .with_positive_evidence();
-    // A compare-and-swap failure keeps its type: a batch prepared against
-    // former heads is never admitted against new ones.
-    repository::precheck_mutations(writer, batch).map_err(io::Error::other)?;
+    // A compare-and-swap failure keeps its type.
+    let batch = &*rebase::after_others(write.batch, &cas, writer).map_err(io::Error::other)?;
     let worktree = reader.get_worktree(write.worktree.id()).map_err(error)?;
     let place = |worktree: &Worktree| {
         (

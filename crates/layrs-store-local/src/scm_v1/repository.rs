@@ -1,9 +1,9 @@
 //! The native repository: each batch is applied in one exclusive Store session
 //! and one transaction, and each read opens the Store for itself.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use layrs_core::scm::{
     ActorId, Chunk, ChunkId, ConflictId, DeviceId, FileId, FileManifest, FileManifestId, Layer,
@@ -20,7 +20,7 @@ use layrs_store::scm::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
-use super::acquisition::{SHORT_WAIT, acquire};
+use super::acquisition::{open_exclusive_with_retry, open_for_read_with_retry};
 
 use super::cas::{
     CasFaultInjector, DurableHorizon, NativeCasWriter, NoFaults, PackPublication, PutItem,
@@ -32,7 +32,7 @@ use super::write_batch::{
 };
 use super::{
     CompositeAdmissionResolver, InstallOutcome, NativeCas, NativeScmReader, NativeStoreExclusive,
-    NativeStoreOpen, NativeTransactionalScmReader, open, open_exclusive, write_batch,
+    NativeTransactionalScmReader, rebase, write_batch,
 };
 
 mod entities;
@@ -61,7 +61,7 @@ pub struct NativeScmRepository {
     /// The identities of the Store root and of its `metadata`.
     expected_identities: Option<(String, String)>,
     expected_store_id: Option<StoreId>,
-    acquisition_budget: Duration,
+    follows_others: bool,
 }
 
 fn wall_time_ms() -> i64 {
@@ -131,7 +131,7 @@ impl NativeScmRepository {
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
         mut guard: impl FnMut() -> Result<()>,
     ) -> Result<ApplyBatchOutcome> {
-        self.apply_chunked(batch, chunks, read_chunk, |_| guard(), SHORT_WAIT, None)
+        self.apply_chunked(batch, chunks, read_chunk, |_| guard(), None)
     }
 
     pub fn new(root: impl AsRef<Path>) -> Self {
@@ -141,7 +141,7 @@ impl NativeScmRepository {
             cas_faults: Arc::new(NoFaults),
             expected_identities: None,
             expected_store_id: None,
-            acquisition_budget: super::acquisition::ordinary_wait(),
+            follows_others: false,
         }
     }
 
@@ -149,6 +149,13 @@ impl NativeScmRepository {
     /// identities.
     pub fn with_identities(mut self, store: &str, metadata: &str) -> Self {
         self.expected_identities = Some((store.to_owned(), metadata.to_owned()));
+        self
+    }
+
+    /// Puts a batch that other Worktrees overtook on the references as they left
+    /// them (see `rebase`), in place of a refusal.
+    pub fn following_others(mut self) -> Self {
+        self.follows_others = true;
         self
     }
 
@@ -179,14 +186,7 @@ impl NativeScmRepository {
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
     ) -> Result<ApplyBatchOutcome> {
         let Some(session) = session else {
-            return self.apply_chunked(
-                batch,
-                chunks,
-                read_chunk,
-                |_| Ok(()),
-                SHORT_WAIT,
-                Some(permit),
-            );
+            return self.apply_chunked(batch, chunks, read_chunk, |_| Ok(()), Some(permit));
         };
         Self::preflight_batch(batch, chunks)?;
         self.validate_store_id(session.store.store_id())?;
@@ -219,14 +219,8 @@ impl NativeScmRepository {
                     Ok(())
                 }
             },
-            self.acquisition_budget,
             None,
         )
-    }
-
-    pub(crate) fn with_short_acquisition(mut self) -> Self {
-        self.acquisition_budget = SHORT_WAIT;
-        self
     }
 
     fn hit(&self, point: RepositoryFaultPoint) -> Result<()> {
@@ -238,7 +232,7 @@ impl NativeScmRepository {
     }
 
     fn with_reader<T>(&self, f: impl FnOnce(&NativeScmReader<'_>) -> Result<T>) -> Result<T> {
-        let store = open_read_retry(&self.root)?;
+        let store = open_for_read_with_retry(&self.root).map_err(native_backend)?;
         let store = match &self.expected_identities {
             Some((store_root, metadata)) => store
                 .with_identities(store_root, metadata)
@@ -271,14 +265,7 @@ impl NativeScmRepository {
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
     ) -> Result<ApplyBatchOutcome> {
-        self.apply_chunked(
-            batch,
-            chunks,
-            read_chunk,
-            |_| Ok(()),
-            self.acquisition_budget,
-            None,
-        )
+        self.apply_chunked(batch, chunks, read_chunk, |_| Ok(()), None)
     }
 
     fn apply_chunked(
@@ -287,14 +274,10 @@ impl NativeScmRepository {
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
         mut guard: impl FnMut(GuardPoint) -> Result<()>,
-        acquisition_budget: Duration,
         permit: Option<&JournalPermit<'_>>,
     ) -> Result<ApplyBatchOutcome> {
         Self::preflight_batch(batch, chunks)?;
-        let store = acquire("repository acceptance", acquisition_budget, || {
-            open_exclusive(&self.root)
-        })
-        .map_err(native_backend)?;
+        let store = open_exclusive_with_retry(&self.root).map_err(native_backend)?;
         // From here until COMMIT no other process can take this Store, so
         // none can claim a materialization lease: one valid now stays ours
         // however long the import below takes (a receive of any size).
@@ -334,7 +317,7 @@ impl NativeScmRepository {
     fn apply_in_session(
         &self,
         session: BatchSession,
-        batch: &WriteBatch,
+        submitted: &WriteBatch,
         chunks: &[(ChunkId, u64)],
         read_chunk: impl FnMut(&ChunkId) -> Result<Vec<u8>>,
         mut guard: impl FnMut(GuardPoint) -> Result<()>,
@@ -346,22 +329,32 @@ impl NativeScmRepository {
             validated,
             writer,
         } = session;
-        // A batch that is stale already installs nothing. A replay goes on
-        // whatever the current heads: its receipt decides.
-        let writer = Mutex::new(writer);
-        let replayed = {
-            let _span = crate::perf::span("batch.precheck");
-            let replayed = receipts::exists(&writer, batch)?;
-            if !replayed {
-                mutations::precheck(&writer, batch)?;
-            }
-            store.verify_filesystem_identity().map_err(native_backend)?;
-            replayed
-        };
-        let writer = writer.into_inner().map_err(|_| poisoned())?;
         let cas =
             NativeCasWriter::with_session_writer(&store, Arc::clone(&self.cas_faults), &writer)
                 .map_err(cas_backend)?;
+        // A batch that is stale already installs nothing. A replay goes on
+        // whatever the current heads: its receipt decides.
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(sql_backend)?;
+        let writer = Mutex::new(writer);
+        let (replayed, batch) = {
+            let _span = crate::perf::span("batch.precheck");
+            let replayed = receipts::exists(&writer, submitted)?;
+            let batch = if replayed {
+                Cow::Borrowed(submitted)
+            } else if self.follows_others {
+                rebase::after_others(submitted, &cas, &writer)?
+            } else {
+                mutations::precheck(&writer, submitted)?;
+                Cow::Borrowed(submitted)
+            };
+            store.verify_filesystem_identity().map_err(native_backend)?;
+            (replayed, batch)
+        };
+        let batch = &*batch;
+        let writer = writer.into_inner().map_err(|_| poisoned())?;
+        writer.execute_batch("ROLLBACK").map_err(sql_backend)?;
         let catalog = Arc::clone(cas.catalog().map_err(cas_backend)?);
         let installed = {
             let _span = crate::perf::span("batch.cas_writer");
@@ -386,6 +379,7 @@ impl NativeScmRepository {
             repository: self,
             connection: &writer,
             cas: &cas,
+            submitted,
             batch,
             permit,
             locked_at_ms,
@@ -520,16 +514,6 @@ fn corruption(e: impl std::fmt::Display) -> StoreError {
     StoreError::Corruption {
         message: e.to_string(),
     }
-}
-pub(super) fn open_read_retry(root: &Path) -> Result<NativeStoreOpen> {
-    acquire("short repository read", SHORT_WAIT, || open(root)).map_err(native_backend)
-}
-
-pub(super) fn open_exclusive_retry(root: &Path) -> Result<NativeStoreExclusive> {
-    acquire("short repository write", SHORT_WAIT, || {
-        open_exclusive(root)
-    })
-    .map_err(native_backend)
 }
 fn cas_backend(e: super::CasError) -> StoreError {
     let message = e.to_string();

@@ -1,4 +1,4 @@
-use layrs_cli::args::{CliCommand, parse_args, usage};
+use layrs_cli::args::{CliCommand, parse_args, usage_for};
 use layrs_cli::error::ExitCode;
 use layrs_cli::render;
 use layrs_client_core::native_scm::{
@@ -24,15 +24,16 @@ fn main() {
         ));
     }
     let wants_json = raw_args.iter().any(|arg| arg == "--json");
-
-    let cli = match parse_args(raw_args) {
+    let cli = match parse_args(raw_args.clone()) {
         Ok(cli) => cli,
         Err(error) => {
             if wants_json {
                 say(&render::error_json(error.message()));
             } else {
                 eprintln!("{error}");
-                eprintln!("{}", usage());
+                if let Some(usage) = usage_for(raw_args) {
+                    eprintln!("{usage}");
+                }
             }
             std::process::exit(ExitCode::Usage.as_i32());
         }

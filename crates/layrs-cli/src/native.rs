@@ -1,5 +1,5 @@
 use crate::{
-    args::{Cli, CliCommand, usage},
+    args::{Cli, CliCommand, usage_of},
     error::{CliError, error, not_found},
     input::{absolute, optional},
     render::{Rendered, divergent},
@@ -32,10 +32,14 @@ type Opening = Option<(NativeStoreOpen, WorkspaceState)>;
 
 pub fn run(cli: &Cli) -> Result<Rendered, CliError> {
     match &cli.command {
-        CliCommand::Help => Ok(Rendered {
-            human: usage().to_string(),
-            data: json!({ "usage": usage() }),
-        }),
+        CliCommand::Help { topic } => {
+            let human = usage_of(topic).ok_or_else(|| {
+                let name = topic.join(" ");
+                CliError::usage(format!("unknown command `{name}`: `layrs help` lists them"))
+            })?;
+            let data = json!({ "usage": human });
+            Ok(Rendered { human, data })
+        }
         CliCommand::Offline(command) => crate::native_offline::run(cli, command),
         CliCommand::Vfs(command) => crate::native_vfs::run(cli, command),
         CliCommand::Room(command) => crate::native_room::run(cli, command),
@@ -438,7 +442,7 @@ fn execute(
         CliCommand::ReleaseCreate { version } => {
             json!({"release":workspace.create_release(version,"").map_err(error)?})
         }
-        CliCommand::Help
+        CliCommand::Help { .. }
         | CliCommand::Offline(_)
         | CliCommand::Vfs(_)
         | CliCommand::Room(_)
@@ -470,7 +474,7 @@ fn rewrite(
     };
     let source = step(source)?;
     let mainline = mainline.map(step).transpose()?;
-    let plan = match kind {
+    let plan = || match kind {
         "replay" if preview => workspace.preview_replay(&source, mainline.as_ref()),
         "revert" if preview => workspace.preview_revert(&source, mainline.as_ref()),
         "squash" if preview => workspace.preview_squash(&source),
@@ -478,13 +482,13 @@ fn rewrite(
         "revert" => workspace.prepare_revert(&source, mainline.as_ref()),
         "squash" => workspace.prepare_squash(&source),
         _ => unreachable!(),
+    };
+    if preview {
+        let plan = plan().map_err(error)?;
+        return Ok(json!({"preview":plan.summary(),"conflicts":plan.conflicts()}));
     }
-    .map_err(error)?;
-    Ok(if preview {
-        json!({"preview":plan.summary(),"conflicts":plan.conflicts()})
-    } else {
-        json!({"stepId":workspace.apply_rewrite(&plan).map_err(error)?,"rewrite":plan.summary()})
-    })
+    let (plan, step) = workspace.rewrite(plan).map_err(error)?;
+    Ok(json!({"stepId":step,"rewrite":plan.summary()}))
 }
 
 fn restore_view(

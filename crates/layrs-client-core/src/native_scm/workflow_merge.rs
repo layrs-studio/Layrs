@@ -1,6 +1,6 @@
 use super::{
-    references::layer_heads, restore::retry_stale, worktree_operations::own_worktree, CapturePlan,
-    NativeAcceptedMerge, NativeClientError, NativeMergePreview, NativeWorkspace, Result,
+    references::layer_heads, worktree_operations::own_worktree, CapturePlan, NativeAcceptedMerge,
+    NativeClientError, NativeMergePreview, NativeWorkspace, Result,
 };
 use layrs_core::scm::*;
 use layrs_store::scm::{ScmReader, StoreObjectId};
@@ -211,7 +211,7 @@ impl NativeWorkspace {
         target: &LayerId,
         record_conflicts: bool,
     ) -> Result<NativeMerge> {
-        retry_stale(|| {
+        self.retry(|| {
             let span = layrs_store_local::perf::span("weave.prepare");
             let plan = self.plan_merge_steps(sources, target)?;
             drop(span);

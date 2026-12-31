@@ -106,7 +106,10 @@ pub enum CliCommand {
     Partial {
         args: Vec<String>,
     },
-    Help,
+    /// `topic`: the command asked about, or nothing.
+    Help {
+        topic: Vec<String>,
+    },
     Init {
         name: String,
         path: Option<PathBuf>,
@@ -227,6 +230,13 @@ impl CliParseError {
         }
     }
 
+    /// The help of `command`, printed below it, says the rest.
+    fn misused(command: &str) -> Self {
+        Self::new(format!(
+            "missing or wrong arguments: see `layrs help {command}`"
+        ))
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -248,11 +258,23 @@ where
     let mut args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let globals = take_global_flags(&mut args)?;
 
-    if args.is_empty() || take_help_flag(&mut args) {
-        reject_remaining_help_context(&args)?;
+    let is_merge = is_merge(&args);
+    let asked = args.first().is_none_or(|first| first == "help");
+    if asked || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let topic = args.into_iter().skip(usize::from(asked));
+        let topic = topic.filter(|word| !word.starts_with('-') && word != "help");
+        let is_room = |word: &str| matches!(word, "loom" | "worktree");
+        let topic = topic.map(|word| if is_room(&word) { "room".into() } else { word });
+        let mut topic: Vec<String> = topic.collect();
+        if topic.starts_with(&["room".into(), "merge".into()]) {
+            topic.remove(0);
+        }
+        if is_merge {
+            topic.truncate(1); // what it takes is no command of its own
+        }
         return Ok(Cli {
             globals,
-            command: CliCommand::Help,
+            command: CliCommand::Help { topic },
         });
     }
 
@@ -309,7 +331,7 @@ where
             [operation] => CliCommand::Redo {
                 operation: Some(operation.clone()),
             },
-            _ => return Err(CliParseError::new("usage: layrs redo [OPERATION_ID]")),
+            _ => return Err(CliParseError::misused("redo")),
         },
         "recover" => parse_no_extra(args, CliCommand::Recover)?,
         "markers" => parse_no_extra(args, CliCommand::Markers)?,
@@ -317,18 +339,14 @@ where
             [action, name] if action == "create" => CliCommand::MarkerCreate { name: name.clone() },
             [action, id] if action == "hide" => CliCommand::MarkerHide { id: id.clone() },
             [action, id] if action == "show" => CliCommand::MarkerShow { id: id.clone() },
-            _ => {
-                return Err(CliParseError::new(
-                    "usage: layrs marker create NAME | hide MARKER_ID | show MARKER_ID",
-                ));
-            }
+            _ => return Err(CliParseError::misused("marker")),
         },
         "releases" => parse_no_extra(args, CliCommand::Releases)?,
         "release" => match args.as_slice() {
             [action, version] if action == "create" => CliCommand::ReleaseCreate {
                 version: version.clone(),
             },
-            _ => return Err(CliParseError::new("usage: layrs release create VERSION")),
+            _ => return Err(CliParseError::misused("release")),
         },
         "diff" => parse_diff(args)?,
         "timeline" => parse_timeline(args)?,
@@ -346,7 +364,7 @@ where
         "conflict" => parse_conflict(args)?,
         _ => {
             return Err(CliParseError::new(format!(
-                "unknown command `{command_name}`; run `layrs --help`"
+                "unknown command `{command_name}`: `layrs help` lists them"
             )));
         }
     };
@@ -355,7 +373,7 @@ where
 }
 
 mod help;
-pub use help::usage;
+pub use help::{usage, usage_for, usage_of};
 
 fn take_layer(args: &mut Vec<String>, command: &str) -> Result<String, CliParseError> {
     take_string_option(args, "--layer")?
@@ -489,7 +507,7 @@ const NO_CONFLICT_SESSION: &str = "A conflict is a Step, not a session to contin
 
 fn parse_conflict(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let Some(subcommand) = args.first().cloned() else {
-        return Err(CliParseError::new("usage: layrs conflict list | status"));
+        return Err(CliParseError::misused("conflict"));
     };
     args.remove(0);
 
@@ -507,8 +525,14 @@ fn parse_conflicts(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     parse_no_extra(args, CliCommand::Conflicts { layer })
 }
 
+/// A Layer may be named `status`: only its merge takes `--into`.
+fn is_merge(args: &[String]) -> bool {
+    args.iter().any(|arg| arg.starts_with("--into"))
+}
+
 fn parse_weave(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
-    match args.first().map(String::as_str) {
+    let is_merge = is_merge(&args);
+    match args.first().map(String::as_str).filter(|_| !is_merge) {
         Some("status" | "conflicts") => {
             args.remove(0);
             parse_conflicts(args)
@@ -567,9 +591,7 @@ fn parse_timeline(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
 
 fn parse_layer(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let Some(subcommand) = args.first().cloned() else {
-        return Err(CliParseError::new(
-            "usage: layrs layer use NAME_OR_ID | create NAME",
-        ));
+        return Err(CliParseError::misused("layer"));
     };
     args.remove(0);
 
@@ -613,21 +635,6 @@ fn take_global_flags(args: &mut Vec<String>) -> Result<GlobalFlags, CliParseErro
         space: take_path_option(args, "--space")?,
         json: take_bool_flag(args, "--json")?,
     })
-}
-
-fn take_help_flag(args: &mut Vec<String>) -> bool {
-    take_flag_anywhere(args, "--help") || take_flag_anywhere(args, "-h")
-}
-
-fn reject_remaining_help_context(args: &[String]) -> Result<(), CliParseError> {
-    if args.is_empty() {
-        Ok(())
-    } else {
-        Err(CliParseError::new(format!(
-            "unexpected argument `{}` before help flag",
-            args[0]
-        )))
-    }
 }
 
 fn take_optional_positional(
@@ -687,15 +694,6 @@ fn take_bool_flag(args: &mut Vec<String>, flag: &str) -> Result<bool, CliParseEr
     }
 
     Ok(found)
-}
-
-fn take_flag_anywhere(args: &mut Vec<String>, flag: &str) -> bool {
-    if let Some(index) = args.iter().position(|arg| arg == flag) {
-        args.remove(index);
-        true
-    } else {
-        false
-    }
 }
 
 fn take_path_option(args: &mut Vec<String>, flag: &str) -> Result<Option<PathBuf>, CliParseError> {

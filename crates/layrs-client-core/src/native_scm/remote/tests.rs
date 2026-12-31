@@ -36,6 +36,8 @@ fn remote_dirty_check_streams_files_above_legacy_limit_without_mutation() {
     };
     change(255);
     assert!(is_edited(&workspace, &state).unwrap());
+    let refused = |state| require_unedited(&workspace, state).unwrap_err().to_string();
+    assert!(refused(&state).contains("checkout has edits"));
     change(64);
     assert!(!is_edited(&workspace, &state).unwrap());
     let current = workspace.state().unwrap();
@@ -51,6 +53,10 @@ fn remote_dirty_check_streams_files_above_legacy_limit_without_mutation() {
             "materialization file limit exceeded"
         ))
     ));
+    // Another command captured since: no edit is to be looked for.
+    change(255);
+    workspace.capture().unwrap();
+    assert!(refused(&state).contains("changed while it was read"));
 }
 #[test]
 fn error_responses_expose_only_bounded_machine_codes() {

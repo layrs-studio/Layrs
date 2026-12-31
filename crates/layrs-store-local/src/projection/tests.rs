@@ -249,10 +249,7 @@ fn partial_format_isolated_and_generation_cas_preserves_physical_reserved_files(
             .unwrap();
     assert!(matches!(
         crate::scm_v1::inspect(f.0.join(".layrs")).unwrap(),
-        crate::scm_v1::NativeStoreInspection::OtherFormat {
-            found_version: 3,
-            ..
-        }
+        crate::scm_v1::NativeStoreInspection::Partial { .. }
     ));
     assert!(crate::scm_v1::open(f.0.join(".layrs")).is_err());
     let original = store.state().unwrap();

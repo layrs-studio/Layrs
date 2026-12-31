@@ -64,7 +64,7 @@ pub fn rewrite_metadata(
     if !due(root, layout.metadata_dir(), automatic, length / PAGE_SIZE) {
         return Ok(MetadataRewrite::NotDue);
     }
-    let store = acquire_unless_busy("metadata rewrite", SHORT_WAIT, || open_exclusive(root));
+    let store = acquire_unless_busy(SHORT_WAIT, || open_exclusive(root));
     let Some(store) = store.map_err(|error| error.to_string())? else {
         return Ok(MetadataRewrite::Busy);
     };

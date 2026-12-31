@@ -3,7 +3,7 @@
 use crate::{
     args::{Cli, RoomCommand, RoomLocationAction},
     error::{CliError, error},
-    folders::{Folder, Here, in_room, room_at},
+    folders::{Folder, Here, NewFolder, in_room, room_at},
     input::absolute,
     render::Rendered,
 };
@@ -16,7 +16,10 @@ use layrs_core::scm::{LayerId, StepId, WorktreeId};
 #[cfg(unix)]
 use layrs_store_local::empty_folder;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// `layrs room location`: applies a change to this project's or the user's
 /// choice, then shows where new Rooms go and every level's setting.
@@ -83,10 +86,19 @@ fn location(
     })
 }
 
+fn found(name: &str, room: Result<RoomRecord, NativeClientError>) -> Result<RoomRecord, CliError> {
+    room.map_err(|e| match e {
+        NativeClientError::Missing(_) => CliError::usage(format!(
+            "no Room is named {name}: `layrs room list` shows them"
+        )),
+        e => error(e),
+    })
+}
+
 /// The Room named, or the one the command runs in.
 fn selected(here: &Here, name: Option<&String>) -> Result<RoomRecord, CliError> {
     match (name, &here.room) {
-        (Some(name), _) => here.folder.workspace.room(name).map_err(error),
+        (Some(name), _) => found(name, here.folder.workspace.room(name)),
         (None, Some(room)) => Ok(room.clone()),
         (None, None) => Err(CliError::usage(
             "name the Room, or run this command from inside it",
@@ -119,7 +131,7 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
         RoomCommand::Location { action, global } => location(Some(workspace), action, *global),
         RoomCommand::List => Ok(list(&here.rooms)),
         RoomCommand::Path { name } => {
-            let room = workspace.room(name).map_err(error)?;
+            let room = found(name, workspace.room(name))?;
             Ok(Rendered {
                 human: room.path.clone(),
                 data: json!({ "room": room }),
@@ -179,13 +191,8 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
             let project = &project.as_ref().unwrap_or(&here.folder).workspace;
             project.release_session();
             let _lock = project.lock_room(&room.name).map_err(error)?;
-            let room = project.room(&room.name).map_err(error)?;
-            // No Room is made from it meanwhile either.
-            let rooms = project.rooms().map_err(error)?;
-            let above = room.source_layer_id.clone();
-            let above = above.map(|layer| (here.layer_label(&layer), layer));
-            let family = Family { rooms, above };
-            drop_room(cli, project, &family, room, *force, *full, *discard_ignored)
+            let room = found(&room.name, project.room_again(&room))?;
+            drop_room(cli, &here, project, room, *force, *full, *discard_ignored)
         }
     }
 }
@@ -266,7 +273,13 @@ fn new(
             path.display()
         )));
     }
-    prepare_empty_folder(&path)?;
+    if std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_some()) {
+        return Err(CliError::usage(format!(
+            "Room folder {} already exists and is not empty",
+            path.display()
+        )));
+    }
+    let _new_folder = NewFolder::make(&path)?;
     workspace.check_worktree_root(&path).map_err(error)?;
     let path_text = path
         .to_str()
@@ -275,8 +288,7 @@ fn new(
     let layer_name = free_layer_name(here, name)?;
     // The Room's Layer starts at this folder's current Step (unsaved work is
     // captured first, as for any Layer creation).
-    let layer = workspace.create_layer(&layer_name).map_err(error)?;
-    let base_step_id = own_base_step(&workspace.state().map_err(error)?)?;
+    let (layer, base_step_id) = workspace.start_layer(&layer_name).map_err(error)?;
     let virtual_room = !physical && cfg!(windows);
     let (kind, worktree_id, ticket) = if virtual_room {
         let data = crate::native_vfs::create_room_host(
@@ -308,7 +320,7 @@ fn new(
         path: path_text.clone(),
         layer_id: layer.id().clone(),
         layer_name: layer_name.clone(),
-        source_layer_id: here.layer(),
+        source_layer_id: layer.parent_layer_ids().first().cloned(),
         base_step_id,
         worktree_id,
         ticket,
@@ -394,7 +406,7 @@ fn host_request(
             .and_then(|client| {
                 client.request_with_timeout(
                     VfsHostCommand::Status {},
-                    std::time::Duration::from_secs(3),
+                    Duration::from_secs(3),
                 )
             })
             .is_ok_and(|response| {
@@ -448,8 +460,9 @@ fn host_request(
             Some(live) => json!({ "ticket": live }),
             None => crate::native_vfs::start_room_host(cli, Path::new(&room.path))?,
         };
-        room.ticket = Some(data["ticket"].clone());
-        project.update_room(room).map_err(error)?;
+        project
+            .record_room_ticket(room, data["ticket"].clone())
+            .map_err(error)?;
         ticket = Some(
             serde_json::from_value(data["ticket"].clone())
                 .map_err(|_| CliError::runtime("VFS host returned an invalid ticket"))?,
@@ -478,7 +491,7 @@ fn status(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result
         }
         RoomKind::Physical => {
             let _ = cli;
-            let (room_workspace, session, _) = project.open_room(room).map_err(error)?;
+            let (room_workspace, session, _) = project.open_room(room).map_err(in_room(room))?;
             drop(session);
             let dirty = room_workspace.is_dirty().map_err(error)?;
             let state = room_workspace.state().map_err(error)?;
@@ -537,29 +550,44 @@ pub(crate) fn step(
 
 fn drop_room(
     cli: &Cli,
+    here: &Here,
     project: &NativeWorkspace,
-    family: &Family,
     mut room: RoomRecord,
     force: bool,
     full: bool,
     discard_ignored: bool,
 ) -> Result<Rendered, CliError> {
-    if let Some(finished) = finish_interrupted_drop(project, family, &room, discard_ignored)? {
-        return Ok(finished);
-    }
     // Whatever the folder holds is captured first: dropping never loses work
     // that the capture sees, it stays on the Room's Layer. Two equal passes; a
     // physical Room trusts its change index as git trusts its index, unless
     // `--full` rereads every local byte. A virtual Room rechecks its
     // placeholders live.
     let span = layrs_store_local::perf::span("room.drop.capture");
-    let gone = room.is_gone();
-    let (head, identity, outside) = if gone {
-        (step_without_folder(project, &room, force)?, None, vec![])
-    } else {
-        capture_before_drop(cli, project, &mut room, full)?
-    };
+    let mut captured = None;
+    if !room.is_gone() {
+        captured = Some(capture_before_drop(cli, project, &mut room, full)?);
+    }
     drop(span);
+    // Then no Room is made from it, and none merges into it, until the end. If one
+    // did since the capture, its folder is read again.
+    let _turn = project.lock_merges().map_err(error)?;
+    room = project.room(&room.name).map_err(error)?;
+    captured =
+        captured.filter(|(head, ..)| step_to_merge(project, &room).is_ok_and(|last| last == *head));
+    let above = room.source_layer_id.clone();
+    let family = &Family {
+        rooms: project.rooms().map_err(error)?,
+        above: above.map(|layer| (here.layer_label(&layer), layer)),
+    };
+    if let Some(finished) = finish_interrupted_drop(project, family, &room, discard_ignored)? {
+        return Ok(finished);
+    }
+    let gone = room.is_gone();
+    let (head, identity, outside) = match captured {
+        Some(captured) => captured,
+        None if gone => (step_without_folder(project, &room, force)?, None, vec![]),
+        None => capture_before_drop(cli, project, &mut room, full)?,
+    };
     let above_keeps_it = family.above_keeps(project, &head).map_err(error)?;
     // So does the Layer it was last merged into, whichever that is.
     let settled = match &room.merged_layer_id {
@@ -689,16 +717,8 @@ fn let_go(
     forget_worktree_caches(project, room);
     let (mut human, mut moved) = (String::new(), Vec::new());
     let is_dropped = |layer: &Option<LayerId>| layer.as_ref() == Some(&room.layer_id);
-    let others = family
-        .rooms
-        .iter()
-        .filter(|other| is_dropped(&other.source_layer_id) || is_dropped(&other.merged_layer_id));
-    let others: Vec<_> = others.collect();
-    // No merge replaces their records meanwhile.
-    let turn = (!others.is_empty()).then(|| project.lock_merges());
-    let _turn = turn.transpose().map_err(error)?;
     let above_layer = family.above.as_ref().map(|(_, layer)| layer.clone());
-    for other in others {
+    for other in family.rooms.iter().filter(|other| other.goes_to(room)) {
         let mut other = match project.room(&other.name) {
             Ok(other) => other,
             // Dropped meanwhile.
@@ -835,7 +855,7 @@ fn finish_interrupted_drop(
     let aside = set_aside_folder(project, room)?;
     if !project.worktree_retired(worktree).map_err(error)? {
         if let Some((aside, _)) = aside {
-            layrs_store_local::rename(&aside, Path::new(&room.path)).map_err(|e| {
+            layrs_store_local::rename_to_free(&aside, Path::new(&room.path)).map_err(|e| {
                 error(format!(
                     "putting the folder of Room {} back from {} to {}: {e}",
                     room.name,
@@ -911,7 +931,7 @@ fn drop_physical_folder(
         retire(project, room)?;
         return Ok(None);
     };
-    let put_back = |e: CliError| match layrs_store_local::rename(&aside, path) {
+    let put_back = |e: CliError| match layrs_store_local::rename_to_free(&aside, path) {
         Ok(()) => e,
         Err(_) => CliError::runtime(format!(
             "{}; the Room's folder was left at {} (rename it back to {})",
@@ -1146,7 +1166,7 @@ fn set_aside(path: &Path, identity: &str) -> Result<Option<PathBuf>, CliError> {
         }
     }
     if !same_folder(&aside, identity) {
-        let _ = layrs_store_local::rename(&aside, path);
+        let _ = layrs_store_local::rename_to_free(&aside, path);
         return Err(CliError::runtime(format!(
             "Room folder {} changed before it was deleted (another folder took its place). Nothing was deleted.",
             path.display()
@@ -1248,48 +1268,57 @@ fn same_folder(path: &Path, identity: &str) -> bool {
 
 /// The detached deletion. It only ever deletes a folder renamed aside by
 /// `set_aside` (its name says so), retrying briefly while handles close,
-/// and only what is inside the folder of the given identity: anything else is
-/// left for recovery.
+/// and only what is inside the folder of the given identity, as old as its new
+/// name: anything else is left.
 pub fn purge_dropped(args: &[String]) -> i32 {
     let [path, identity] = args else {
         return 2;
     };
     let path = PathBuf::from(path);
-    let marked = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with('.') && name.contains(DROPPED_MARK));
-    if !marked || !path.is_absolute() {
+    let marked = path.file_name().and_then(|name| name.to_str());
+    let marked = marked.and_then(|name| name.strip_prefix('.')?.rsplit_once(DROPPED_MARK));
+    let Some((name, Ok(aside_at))) = marked.map(|(name, at)| (name, at.parse::<u64>())) else {
+        return 2;
+    };
+    if !path.is_absolute() {
         return 2;
     }
+    // The clock of the files may be a tick late.
+    let since = Duration::from_millis(aside_at.saturating_sub(10));
     for attempt in 0..20 {
         if !path.exists() {
             return 0;
         }
-        let removed = match empty_folder(&path, identity) {
+        let removed = match empty_folder(&path, identity, since) {
             // Only an empty folder is removed by path: one that took this name
             // since then keeps its content.
-            Ok(true) => std::fs::remove_dir(&path),
-            Ok(false) => return 2,
+            Ok(Some(true)) => std::fs::remove_dir(&path),
+            // A program at work there wrote since: its files go back to where
+            // the folder was, if nothing took that place.
+            Ok(Some(false)) => {
+                let _ = layrs_store_local::rename_to_free(&path, &path.with_file_name(name));
+                return 0;
+            }
+            Ok(None) => return 2,
             Err(error) => Err(error),
         };
         if removed.is_ok() {
             return 0;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
+        std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
     }
     1
 }
 
 /// Deletes everything inside the folder of `identity` at `path`, which stays,
-/// never following a link. `false`, with nothing deleted, if another folder is
-/// there.
+/// never following a link. No program was at work in a folder that Windows
+/// renamed. `None`, with nothing deleted, if another folder is there.
 #[cfg(windows)]
-fn empty_folder(path: &Path, identity: &str) -> std::io::Result<bool> {
+fn empty_folder(path: &Path, identity: &str, _: Duration) -> std::io::Result<Option<bool>> {
     // Held in place from the identity check until its content is gone.
     let _pin = pin_folder(path)?;
     if !same_folder(path, identity) {
-        return Ok(false);
+        return Ok(None);
     }
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
@@ -1304,7 +1333,7 @@ fn empty_folder(path: &Path, identity: &str) -> std::io::Result<bool> {
             std::fs::remove_file(path)?;
         }
     }
-    Ok(true)
+    Ok(Some(true))
 }
 
 /// Holds a folder in place: a handle that does not share deletion keeps it
@@ -1406,25 +1435,6 @@ fn free_room_folder(parent: &Path, name: &str) -> PathBuf {
         .map(|n| parent.join(format!("{name}-{n}")))
         .find(|path| !taken(path))
         .unwrap_or(first)
-}
-
-/// A Room never adopts an existing non-empty folder.
-fn prepare_empty_folder(path: &PathBuf) -> Result<(), CliError> {
-    match std::fs::read_dir(path) {
-        Ok(mut entries) => {
-            if entries.next().is_some() {
-                return Err(CliError::usage(format!(
-                    "Room folder {} already exists and is not empty",
-                    path.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path).map_err(error)
-        }
-        Err(e) => Err(error(e)),
-    }
 }
 
 fn kind_text(kind: RoomKind) -> &'static str {

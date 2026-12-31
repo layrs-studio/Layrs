@@ -1,5 +1,6 @@
 //! Captures the folder of a Workspace as a new Step.
 use super::filesystem::{IndexedCapture, NextIndex, PendingProjection};
+use super::restore::retry_if;
 use super::*;
 use layrs_core::scm::{CaptureReason, StepId, TreeId, Worktree};
 use layrs_store::scm::{ScmReader, StoreError};
@@ -255,17 +256,10 @@ impl Capture<'_> {
     /// opens its own session.
     fn run(mut self, mut opened: Option<OpenedSession>) -> Result<CapturePlan> {
         let _span = perf::span("capture.total");
-        for _ in 0..8 {
-            match self.attempt(opened.take()) {
-                Err(
-                    NativeClientError::StaleCapture
-                    | NativeClientError::Store(StoreError::CasMismatch { .. }),
-                ) => {}
-                Err(error) => return Err(self.workspace.explain_unreadable(error)),
-                Ok(plan) => return Ok(plan),
-            }
-        }
-        Err(NativeClientError::StaleCapture)
+        let workspace = self.workspace;
+        let attempt = || self.attempt(opened.take());
+        retry_if(attempt, |failure| workspace.is_overtaken(failure))
+            .map_err(|failure| workspace.explain_unreadable(failure))
     }
 
     fn attempt(&mut self, opened: Option<OpenedSession>) -> Result<CapturePlan> {
@@ -441,7 +435,7 @@ impl Capture<'_> {
             if next.is_some() {
                 scope.spawn(|| self.record_index(next, pending, change.step_id()));
             }
-            self.workspace.client.accept(change)
+            self.workspace.client.record(change)
         })?;
         Ok(())
     }

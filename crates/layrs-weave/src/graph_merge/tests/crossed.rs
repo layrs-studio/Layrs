@@ -34,6 +34,20 @@ impl History {
         self.step(&files, &[from])
     }
 
+    /// `step` with every file of its root executable.
+    fn executable(&mut self, step: &StepId) -> StepId {
+        let step = self.0.steps[step].clone();
+        let entries = self.0.trees[step.root_tree_id()].entries().iter();
+        let entries =
+            entries.map(|entry| TreeEntry::new(entry.name().clone(), entry.target().clone(), true));
+        let tree = Tree::new(entries.collect()).unwrap();
+        let parents = step.parent_step_ids().to_vec();
+        let step = Step::new(parents, tree.id().clone()).unwrap();
+        self.0.trees.insert(tree.id().clone(), tree);
+        self.0.steps.insert(step.id().clone(), step.clone());
+        step.id().clone()
+    }
+
     /// Merges with only what `MergeBases` and `RenameMerge` say that a merge reads.
     fn merge(&mut self, one: &StepId, other: &StepId) -> StepId {
         let mut heads = vec![one.clone(), other.clone()];
@@ -49,7 +63,7 @@ impl History {
             .iter()
             .flat_map(|of| of.bases().iter().chain(of.sides()));
         for step in heads.iter().chain(bases.to_read()).chain(moved) {
-            self.trees_under(self.0.steps[step].root_tree_id(), &mut read.trees);
+            self.trees_under(self.0.steps[step].root_tree_id(), true, &mut read.trees);
         }
         let merged = plan(&read, &heads[..1], &heads[1..]);
         let reverse = plan(&read, &heads[1..], &heads[..1]);
@@ -59,19 +73,31 @@ impl History {
             assert!(origins.iter().all(|step| self.0.steps.contains_key(step)));
         }
         install(&mut self.0, &merged);
+        let open = merged.open_conflicts().into_iter().map(PlannedConflict::id);
+        assert_eq!(open.collect::<BTreeSet<_>>(), self.open(merged.step().id()));
         merged.step().id().clone()
     }
 
-    fn trees_under(&self, id: &TreeId, found: &mut BTreeMap<TreeId, Tree>) {
+    /// The Conflicts that a Step holds itself, not in a version of another one.
+    fn open(&self, step: &StepId) -> BTreeSet<ConflictId> {
+        let mut trees = BTreeMap::new();
+        self.trees_under(self.0.steps[step].root_tree_id(), false, &mut trees);
+        let entries = trees.values().flat_map(Tree::entries);
+        let open = entries.filter_map(|entry| entry.target().conflict_id());
+        open.cloned().collect()
+    }
+
+    /// Those in the versions of the Conflicts too, if asked.
+    fn trees_under(&self, id: &TreeId, versions: bool, found: &mut BTreeMap<TreeId, Tree>) {
         let tree = &self.0.trees[id];
         found.insert(id.clone(), tree.clone());
         for entry in tree.entries() {
             if let Some(id) = entry.target().tree_id() {
-                self.trees_under(id, found);
+                self.trees_under(id, versions, found);
             }
-            if let Some(id) = entry.target().conflict_id() {
+            if let Some(id) = entry.target().conflict_id().filter(|_| versions) {
                 for id in self.0.conflicts[id].references().unwrap().trees {
-                    self.trees_under(&id, found);
+                    self.trees_under(&id, versions, found);
                 }
             }
         }
@@ -139,7 +165,7 @@ fn sides_that_resolved_a_conflict_of_moved_files_apart_are_still_merged() {
 /// A folder that one side alone changed holds its part of the Conflict too.
 #[test]
 fn a_file_moved_to_another_folder_and_changed_is_resolved_by_either_side() {
-    for from in ["a/same", "b/same"] {
+    for sources in [&["a/same"][..], &["a/same", "b/same"]] {
         let mut history = History::default();
         let start = [
             ("a/one", "1"),
@@ -148,8 +174,10 @@ fn a_file_moved_to_another_folder_and_changed_is_resolved_by_either_side() {
             ("b/two", "2"),
         ];
         let start = history.start(&start);
-        let moved = history.write(&start, from, None);
-        let moved = history.write(&moved, "b/new", Some("text"));
+        let mut moved = history.write(&start, "b/new", Some("text"));
+        for source in sources {
+            moved = history.write(&moved, source, None);
+        }
         let changed = history.write(&start, "a/same", Some("changed"));
         let merged = history.merge(&moved, &changed);
         let conflict = history.0.conflicts.values().next().unwrap();
@@ -524,6 +552,13 @@ fn a_file_that_each_side_keeps_elsewhere_is_in_a_conflict() {
     let open = history.merge(&open[0], &open[1]);
     let open = history.merge(&open, &bases[1]);
     let merged = history.merge(&one, &open);
+    assert_eq!(history.files(&merged), in_conflict(&["one", "two"]));
+    // It is the same file if one of them is executable.
+    let base = history.executable(&bases[1]);
+    let [plain, other] =
+        ["one", "two"].map(|path| step(&mut history, &[(path, "1")], &[&bases[0], &base]));
+    let other = history.executable(&other);
+    let merged = history.merge(&plain, &other);
     assert_eq!(history.files(&merged), in_conflict(&["one", "two"]));
     // Two of three heads keep it.
     let two = step(&mut history, &[("two", "1")], &parents);

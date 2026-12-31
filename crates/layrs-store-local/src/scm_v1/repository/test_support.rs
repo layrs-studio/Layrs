@@ -39,7 +39,7 @@ impl NativeScmRepository {
 /// without validating what they reference, for tests of what a reader or an
 /// audit answers about them. Moves no head and adds no GC root.
 pub fn plant_records(root: impl AsRef<Path>, batch: &WriteBatch) -> Result<Vec<InstallOutcome>> {
-    let store = open_exclusive(root).map_err(native_backend)?;
+    let store = crate::scm_v1::open_exclusive(root).map_err(native_backend)?;
     let held = store.begin_session_writer().map_err(corruption)?;
     let cas = NativeCasWriter::with_session_writer(&store, Arc::new(NoFaults), &held)
         .map_err(cas_backend)?;

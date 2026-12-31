@@ -31,7 +31,7 @@ impl<'a> BoundStore<'a> {
     }
 
     pub fn open(&self) -> io::Result<NativeStoreOpen> {
-        self.bind(open(self.root).map_err(error)?)
+        self.bind(open_for_read_with_retry(self.root).map_err(error)?)
     }
 
     /// `store`, opened by the caller, bound to these directories.
@@ -43,7 +43,8 @@ impl<'a> BoundStore<'a> {
     }
 
     pub fn open_exclusive(&self) -> io::Result<NativeStoreExclusive> {
-        open_exclusive(self.root).map_err(error)?.with_identities(
+        let store = acquisition::open_exclusive_with_retry(self.root).map_err(error)?;
+        store.with_identities(
             &self.directory.identity_token(),
             &self.metadata.identity_token(),
         )
@@ -52,12 +53,10 @@ impl<'a> BoundStore<'a> {
     /// A repository, which opens the Store by itself, bound to these
     /// directories.
     pub fn repository(&self) -> NativeScmRepository {
-        NativeScmRepository::new(self.root)
-            .with_short_acquisition()
-            .with_identities(
-                &self.directory.identity_token(),
-                &self.metadata.identity_token(),
-            )
+        NativeScmRepository::new(self.root).with_identities(
+            &self.directory.identity_token(),
+            &self.metadata.identity_token(),
+        )
     }
 }
 
@@ -69,12 +68,12 @@ pub(super) fn checkout_lock_name(worktree: &WorktreeId) -> String {
     )
 }
 
-/// Held until the returned file drops; refused while another write holds it.
+/// Held until the returned file drops; refused as `WouldBlock` while another
+/// write holds it.
 pub(super) fn lock_checkout(
-    store: &NativeStoreOpen,
+    metadata: &PinnedDirectory,
     worktree: &WorktreeId,
 ) -> io::Result<PinnedFile> {
-    let metadata = PinnedDirectory::open(store.layout().metadata_dir())?;
     let name = checkout_lock_name(worktree);
     let file = match metadata.create_file(name.as_ref()) {
         Ok(file) => {
@@ -87,6 +86,44 @@ pub(super) fn lock_checkout(
         }
         Err(failure) => return Err(failure),
     };
-    fs2::FileExt::try_lock_exclusive(file.file())?;
-    Ok(file)
+    let held_elsewhere = fs2::lock_contended_error().raw_os_error();
+    match fs2::FileExt::try_lock_exclusive(file.file()) {
+        Err(failure) if failure.raw_os_error() == held_elsewhere => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another command is still writing this folder: run this one again once it ends",
+        )),
+        locked => locked.map(|()| file),
+    }
+}
+
+/// How long a command waits for the write of another one to its folder, which
+/// lasts minutes when the folder is very large.
+const WRITER_WAIT: Duration = Duration::from_secs(600);
+
+/// `lock_checkout`, once the write that another process makes to that folder has
+/// ended. The caller holds no session of the Store: that write needs it alone.
+pub(super) fn await_checkout(
+    metadata: &PinnedDirectory,
+    worktree: &WorktreeId,
+) -> io::Result<PinnedFile> {
+    let started = Instant::now();
+    loop {
+        match lock_checkout(metadata, worktree) {
+            Err(failure)
+                if failure.kind() == io::ErrorKind::WouldBlock
+                    && started.elapsed() < WRITER_WAIT =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            lock => return lock,
+        }
+    }
+}
+
+/// Whether a write to the folder of `target` stopped part way. Waits as
+/// `await_checkout` does.
+pub fn is_interrupted(target: &CheckoutTarget<'_>) -> io::Result<bool> {
+    let store = BoundStore::pin(target)?;
+    let _checkout_lock = await_checkout(&store.metadata, target.worktree_id)?;
+    recovery_pending(&store.open()?, target.worktree_id)
 }
