@@ -1,16 +1,22 @@
-//! Read-only restore previews and optimistic guards. A verified capture is
-//! prepared once; checkout writes still pass the materializer's lock and CAS.
+//! Read-only restore previews and optimistic guards. The folder is captured once
+//! it is known to hold what the preview saw; checkout writes still pass the
+//! materializer's lock and CAS.
 use super::Result;
 use super::*;
 use crate::native_scm::{
+    filesystem::{file_ids, open_folder, tracked},
+    projection::verify_changed_content,
     references::base_step,
+    restore::read_entries,
     worktree_operations::{own_worktree, EDITS_ON_A_CONFLICT},
 };
 use layrs_core::scm::*;
-use layrs_store::scm::{CanonicalObject, EntityRecord, ScmReader};
+use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::{
     self,
-    checkout::{CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader},
+    checkout::{
+        CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader, Passes, TrustedCapture,
+    },
     NativeScmReader,
 };
 use std::collections::BTreeSet;
@@ -45,17 +51,17 @@ enum Target<'a> {
     Step(&'a StepId, Option<&'a str>),
     View(&'a OperationId),
 }
-/// The files a target names, and what the digest of its plan says of it.
+/// What a target names, and what the digest of its plan says of it.
 struct Selection {
     step: StepId,
     path: Option<RepoPath>,
     scope: serde_json::Value,
 }
+/// A restore checked in the folder, and what this one will hold.
 struct Checked {
-    preview: NativeRestorePreview,
-    state: WorkspaceState,
-    base: CaptureBase,
-    snapshot: PreparedSnapshot,
+    after: Vec<CheckoutProjectionEntry>,
+    collisions: Vec<RestoreCollision>,
+    expected: RestoreExpectation,
 }
 
 impl NativeWorkspace {
@@ -64,13 +70,28 @@ impl NativeWorkspace {
         step: &StepId,
         path: Option<&str>,
     ) -> Result<NativeRestorePreview> {
-        Ok(self.check_restore(Target::Step(step, path))?.preview)
+        self.preview_restore(Target::Step(step, path))
     }
     pub fn preview_restore_operation(
         &self,
         operation: &OperationId,
     ) -> Result<NativeRestorePreview> {
-        Ok(self.check_restore(Target::View(operation))?.preview)
+        self.preview_restore(Target::View(operation))
+    }
+    fn preview_restore(&self, target: Target<'_>) -> Result<NativeRestorePreview> {
+        self.retry(|| {
+            let (base, state) = self.start_restore()?;
+            let (files, selection) = self.select(&state, &target)?;
+            let before = self.observe_folder(&state, Passes::Single)?;
+            let checked = self.check_restore(&base, &state, &before, files, &selection)?;
+            Ok(NativeRestorePreview {
+                changes: self.preview_changes(&state, &before, &checked.after)?,
+                step_id: selection.step,
+                path: selection.path.map(|path| path.to_string()),
+                collisions: checked.collisions,
+                expected: checked.expected,
+            })
+        })
     }
     pub fn restore_step_guarded(
         &self,
@@ -78,9 +99,8 @@ impl NativeWorkspace {
         path: Option<&str>,
         expected: &RestoreExpectation,
     ) -> Result<RestoredStep> {
-        let checked = self.check_restore(Target::Step(step, path))?;
-        let before = base_step(&checked.state)?;
-        let source = self.accept_restore_capture(checked, expected, false)?;
+        let target = Target::Step(step, path);
+        let (before, source) = self.capture_to_restore(target, expected)?;
         let captured = base_step(&source)?;
         let faults = &scm_v1::materialize::NoMaterializationFaults;
         Ok(RestoredStep {
@@ -93,68 +113,75 @@ impl NativeWorkspace {
         operation: &OperationId,
         expected: &RestoreExpectation,
     ) -> Result<RestoredView> {
-        let checked = self.check_restore(Target::View(operation))?;
-        let before = base_step(&checked.state)?;
-        let source = self.accept_restore_capture(checked, expected, true)?;
+        let target = Target::View(operation);
+        let (before, source) = self.capture_to_restore(target, expected)?;
         let after = self.view_after(&source, operation)?;
         self.show_view(&before, &source, after, OperationKind::Restore)
     }
 
-    fn check_restore(&self, target: Target<'_>) -> Result<Checked> {
-        self.retry(|| self.check_restore_once(&target))
+    /// What a restore starts from, read before the folder.
+    fn start_restore(&self) -> Result<(CaptureBase, WorkspaceState)> {
+        let store = self.session_store()?;
+        let base = self
+            .client()
+            .capture_base_with(&store, self.worktree_id())?;
+        Ok((base, self.state_with(&store)?))
     }
 
-    fn check_restore_once(&self, target: &Target<'_>) -> Result<Checked> {
-        let base = self.client().capture_base(self.worktree_id())?;
-        let state = self.state()?;
-        let selection = match target {
+    /// The files that `target` names: a wrong one is refused before the folder is
+    /// read.
+    fn select(
+        &self,
+        state: &WorkspaceState,
+        target: &Target<'_>,
+    ) -> Result<(Vec<CheckoutProjectionEntry>, Selection)> {
+        let (step, path, scope) = match target {
             Target::Step(step, path) => {
                 let path = path.map(RepoPath::parse).transpose()?;
-                Selection {
-                    step: (*step).clone(),
-                    scope: serde_json::json!({"step":step,"path":path}),
-                    path,
-                }
+                let scope = serde_json::json!({"step":step,"path":path});
+                ((*step).clone(), path, scope)
             }
             Target::View(operation) => {
-                let (view, step) = self.view_after(&state, operation)?;
-                Selection {
-                    step,
-                    path: None,
-                    scope: serde_json::json!({"operation":operation,"view":view.id()}),
-                }
+                let (view, step) = self.view_after(state, operation)?;
+                let scope = serde_json::json!({"operation":operation,"view":view.id()});
+                (step, None, scope)
             }
         };
-        let checkout = CheckoutReader::open(
-            state.worktree.checkout_root(),
-            Some(state.worktree.filesystem_identity()),
-        )?;
-        let snapshot = self.capture_projection_streaming(&state, SnapshotLimits::streaming())?;
-        let before = restore_projection::captured(&snapshot)?;
-        let target = self.read_step_projection(&selection.step)?;
-        let after = restore_projection::selected(&before, target, selection.path.as_ref())?;
-        scm_v1::checkout::validate_streaming_projection(&after)?;
-        // Refuse a damaged target, or a damaged Store copy of a displaced base
-        // file, before any automatic capture. Only files the Store does not
-        // hold yet are supplied by that capture instead.
-        self.verify_changed_content(&before, &after, &self.files_to_store(&snapshot)?)?;
+        let files = self.read_step_projection(&step)?;
+        Ok((files, Selection { step, path, scope }))
+    }
+
+    /// Checks a restore of `selection`, a Step of `files`, in the folder, which
+    /// holds `before`: it is read again.
+    fn check_restore(
+        &self,
+        base: &CaptureBase,
+        state: &WorkspaceState,
+        before: &[CheckoutProjectionEntry],
+        files: Vec<CheckoutProjectionEntry>,
+        selection: &Selection,
+    ) -> Result<Checked> {
+        let checkout = open_folder(state)?;
+        let after = restore_projection::selected(before, files, selection.path.as_ref())?;
         let after_tree = scm_v1::checkout::projection_tree_id(&after)?;
-        let paths: BTreeSet<_> = before
-            .iter()
-            .chain(&after)
-            .map(|e| e.path.clone())
-            .collect();
-        let (physical, _) = checkout.capture_streaming(
-            SnapshotLimits::streaming().into(),
-            &paths,
-            &mut |_| Ok(()),
-            &mut || Ok(()),
+        // Refused before any automatic capture.
+        verify_content(&self.open_store()?, before, &after)?;
+        let TrustedCapture { entries, .. } = checkout.observe(
+            &[&*tracked(before), &*tracked(&after)],
+            Some(before),
+            None,
+            Passes::Equal,
         )?;
-        let collisions = collisions(&checkout, &before, &after, &physical)?;
-        // Ignore extra target collisions for this equality, but reject changes
-        // to any file participating in the original projection during preview.
-        let captured = physical.iter().filter(|e| at(&before, &e.path).is_some());
-        if captured.ne(before.iter()) || self.client().capture_base(self.worktree_id())? != base {
+        // Only where `after` alone has a file may the folder hold more.
+        let mut untracked = BTreeSet::new();
+        for change in diff::changes(before, &entries) {
+            let (None, Some(found)) = change else {
+                return Err(NativeClientError::StaleCapture);
+            };
+            untracked.insert(found.path.as_str());
+        }
+        let collisions = collisions(&checkout, before, &after, &untracked)?;
+        if &self.client().capture_base(self.worktree_id())? != base {
             return Err(NativeClientError::StaleCapture);
         }
         let digest = canonical_json(
@@ -164,89 +191,96 @@ impl NativeWorkspace {
         let expected = RestoreExpectation {
             operation_id: state.operation.id().clone(),
             worktree_id: self.worktree_id().clone(),
-            projection: snapshot.root_tree_id().clone(),
+            projection: scm_v1::checkout::projection_tree_id(before)?,
             plan_digest: blake3::hash(&digest).to_hex().to_string(),
         };
         Ok(Checked {
-            preview: NativeRestorePreview {
-                step_id: selection.step,
-                path: selection.path.map(|path| path.to_string()),
-                changes: restore_projection::preview_changes(self, &snapshot, &before, &after)?,
-                collisions,
-                expected,
-            },
-            state,
-            base,
-            snapshot,
+            after,
+            collisions,
+            expected,
         })
     }
 
-    /// The Files of `snapshot` that the Store does not hold yet.
-    fn files_to_store(&self, snapshot: &PreparedSnapshot) -> Result<BTreeSet<FileId>> {
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let mut files = BTreeSet::new();
-        for object in snapshot.objects() {
-            if let CanonicalObject::FileManifest(manifest) = object {
-                if !reader.file_present_metadata(manifest.file_id())? {
-                    files.insert(manifest.file_id().clone());
-                }
-            }
+    /// What a restore to `after` changes in the folder, which holds `before`, with
+    /// the text if that is few files: read again there, and in the Store.
+    fn preview_changes(
+        &self,
+        state: &WorkspaceState,
+        before: &[CheckoutProjectionEntry],
+        after: &[CheckoutProjectionEntry],
+    ) -> Result<Vec<NativeFileChange>> {
+        let (before, after) = &diff::differing(before, after);
+        if !diff::text_is_shown(before, after) {
+            return Ok(diff::diff_projection_entries(before, after));
         }
-        Ok(files)
+        let restored = read_entries(&*self.session_store()?, after)?;
+        let current = open_folder(state)?.read_observed(before)?;
+        Ok(diff::diff_entries(&current, &restored))
     }
 
-    fn accept_restore_capture(
+    /// Captures the folder before a restore of `target`, if both are still as
+    /// `expected`: nothing is stored before that is known. Returns the Step the
+    /// folder stood on, and the state after the capture.
+    fn capture_to_restore(
         &self,
-        checked: Checked,
+        target: Target<'_>,
         expected: &RestoreExpectation,
-        allow_conflicted: bool,
-    ) -> Result<WorkspaceState> {
-        if &checked.preview.expected != expected {
+    ) -> Result<(StepId, WorkspaceState)> {
+        if self.worktree_id() != &expected.worktree_id {
             return Err(NativeClientError::StaleCapture);
         }
-        if !checked.preview.collisions.is_empty() {
+        let captured = self.retry(|| {
+            let Some((base, state)) = self.check_expected(&target, expected)? else {
+                return Ok(None);
+            };
+            let worktree = own_worktree(&state)?;
+            // On a conflict there is nothing to capture: the folder must be as the
+            // conflict left it.
+            if worktree.status() == WorktreeStatus::Conflicted && matches!(target, Target::View(_))
+            {
+                if worktree.materialized_tree_id() != Some(&expected.projection) {
+                    return Err(NativeClientError::Refused(EDITS_ON_A_CONFLICT.into()));
+                }
+                return Ok(Some((state, false)));
+            }
+            let plan = self.capture_expected(&base, &expected.projection)?;
+            Ok(Some((state, matches!(plan, CapturePlan::Change(_)))))
+        })?;
+        let (state, is_captured) = captured.ok_or(NativeClientError::StaleCapture)?;
+        let before = base_step(&state)?;
+        if !is_captured {
+            return Ok((before, state));
+        }
+        let source = self.state()?;
+        if source.operation.parent_operation_ids().first() != Some(state.operation.id()) {
+            return Err(NativeClientError::StaleCapture);
+        }
+        Ok((before, source))
+    }
+
+    /// What a restore of `target` starts from, `None` once it is no longer as
+    /// `expected`.
+    fn check_expected(
+        &self,
+        target: &Target<'_>,
+        expected: &RestoreExpectation,
+    ) -> Result<Option<(CaptureBase, WorkspaceState)>> {
+        let (base, state) = self.start_restore()?;
+        if state.operation.id() != &expected.operation_id {
+            return Ok(None);
+        }
+        let (files, selection) = self.select(&state, target)?;
+        let folder = self.observe_folder(&state, Passes::Single)?;
+        let checked = self.check_restore(&base, &state, &folder, files, &selection)?;
+        if &checked.expected != expected {
+            return Ok(None);
+        }
+        if !checked.collisions.is_empty() {
             return Err(NativeClientError::InvalidState(
                 "restore has checkout collisions; preserve these paths before retrying",
             ));
         }
-        let worktree = own_worktree(&checked.state)?;
-        let operation = if allow_conflicted && worktree.status() == WorktreeStatus::Conflicted {
-            if worktree.materialized_tree_id() != Some(checked.snapshot.root_tree_id()) {
-                return Err(NativeClientError::Refused(EDITS_ON_A_CONFLICT.into()));
-            }
-            checked.state.operation.id().clone()
-        } else {
-            // Crucially, never rescan here: only the bytes bound by the preview
-            // may be captured. The Store checks this exact CaptureBase by CAS.
-            let capture = self.client().prepare_capture_with_reason(
-                &checked.base,
-                checked.snapshot,
-                MutationStamp::fresh()?,
-                CaptureReason::BeforeOperation,
-            )?;
-            match capture {
-                CapturePlan::Unchanged { .. } => checked.state.operation.id().clone(),
-                CapturePlan::Change(change) => {
-                    let operation = change
-                        .batch()
-                        .entity_records()
-                        .iter()
-                        .find_map(|e| match e {
-                            EntityRecord::Operation(operation) => Some(operation.id().clone()),
-                            _ => None,
-                        })
-                        .ok_or(NativeClientError::Missing("prepared capture Operation"))?;
-                    self.client().accept(&change)?;
-                    operation
-                }
-            }
-        };
-        let source = self.state()?;
-        if source.operation.id() != &operation {
-            return Err(NativeClientError::StaleCapture);
-        }
-        Ok(source)
+        Ok(Some((base, state)))
     }
 }
 
@@ -259,38 +293,34 @@ impl RestoreCollision {
     }
 }
 
-/// The entry of `path` in a projection, which is sorted.
-fn at<'e>(
-    projection: &'e [CheckoutProjectionEntry],
-    path: &str,
-) -> Option<&'e CheckoutProjectionEntry> {
-    let found = projection.binary_search_by(|entry| entry.path.as_str().cmp(path));
-    found.ok().map(|index| &projection[index])
+/// Refuses a damaged target, or a damaged Store copy of a file of `before` that
+/// `after` displaces. One that the Store does not hold yet is left to the
+/// capture which stores it.
+fn verify_content(
+    store: &scm_v1::NativeStoreOpen,
+    before: &[CheckoutProjectionEntry],
+    after: &[CheckoutProjectionEntry],
+) -> Result<()> {
+    let reader = NativeScmReader::new(store)?;
+    let displaced = diff::changes(before, after).filter_map(|(old, _)| old);
+    let files: Vec<_> = file_ids(displaced).collect();
+    let held = reader.files_present_metadata(&files)?;
+    let missing = files.into_iter().filter(|id| !held.contains(*id));
+    verify_changed_content(&reader, before, after, &missing.cloned().collect(), true)
 }
 
-/// What stands in the folder where only `after` has a file, `physical` being
+/// What stands in the folder where only `after` has a file, `untracked` being
 /// the files found there, and what this platform cannot write.
 fn collisions(
     checkout: &CheckoutReader,
     before: &[CheckoutProjectionEntry],
     after: &[CheckoutProjectionEntry],
-    physical: &[CheckoutProjectionEntry],
+    untracked: &BTreeSet<&str>,
 ) -> Result<Vec<RestoreCollision>> {
-    let untracked: BTreeSet<&str> = physical
-        .iter()
-        .map(|entry| entry.path.as_str())
-        .filter(|path| at(before, path).is_none())
-        .collect();
-    let inside = checkout.untracked_obstructions_projection(
-        before,
-        after,
-        SnapshotLimits::streaming().into(),
-    )?;
+    let inside = checkout.untracked_obstructions(&*tracked(before), after)?;
     let named = |reason| move |path: &str| RestoreCollision::new(path, reason);
     let inside = inside.iter().map(String::as_str);
-    let changed = after
-        .iter()
-        .filter(|entry| at(before, &entry.path) != Some(entry));
+    let changed = diff::changes(before, after).filter_map(|(_, new)| new);
     Ok(untracked
         .iter()
         .copied()

@@ -17,10 +17,16 @@ export type Explained = {
   cancelled?: boolean;
 };
 
+/** What the creation of a project adds to the reason that stopped it. */
+const INTERRUPTED = "; the creation of this Layrs Store was interrupted, and it holds nothing yet: run `layrs init` again (before a new clone, delete its `.layrs` folder)";
+
 export function explainError(cause: unknown, context: ErrorContext = "local"): Explained {
-  const detail = String(cause instanceof Error ? cause.message : cause).replace(/^Error:\s*/, "");
+  const message = String(cause instanceof Error ? cause.message : cause).replace(/^Error:\s*/, "");
+  const reason = message.endsWith(INTERRUPTED) ? message.slice(0, -INTERRUPTED.length) : message;
+  // What is said of a file begins with its name, which may hold any word: only one such reason is explained.
+  const detail = reason.replace(/^(checkout_unavailable_or_unstable|invalid_snapshot): (?:.*: (changed while it was read): run the command again, or stop what writes it|.*: .*)$/s, "$1: $2");
   const publication = context === "publish" || context === "candidates";
-  const make = (title: string, body: string, extra: Partial<Explained> = {}): Explained => ({ title, body, detail, ...extra });
+  const make = (title: string, body: string, extra: Partial<Explained> = {}): Explained => ({ title, body, detail: message, ...extra });
 
   if (detail.includes("remote_transfer_cancelled"))
     return publication
@@ -85,9 +91,9 @@ export function explainError(cause: unknown, context: ErrorContext = "local"): E
       "Rien n’a été reçu ni modifié. Ouvrez le diagnostic ; s’il signale un dommage, récupérez de nouveau le projet dans un autre dossier et copiez-y vos fichiers non publiés.",
     );
   // A limited checkout says it without a code.
-  if (/stale_capture_base|changed during capture/.test(detail))
+  if (/stale_capture_base|changed (during capture|while it was read)/.test(detail))
     return make("Le dossier a changé pendant la capture.", "Rien n’a été enregistré. Recommencez ; vos fichiers sont conservés.");
-  if (/stale|cas_mismatch|changed since|projection_stale/i.test(detail))
+  if (/stale|cas_mismatch|changed since/i.test(detail))
     return make(
       "Le projet a changé depuis l’aperçu.",
       "Rien n’a été appliqué. Actualisez l’aperçu avant d’appliquer ; votre travail est conservé.",

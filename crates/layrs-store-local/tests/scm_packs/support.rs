@@ -364,12 +364,9 @@ pub fn assert_answers(root: &Path, files: &[File], space: &SpaceId) {
         assert_eq!(stored, manifests.iter().cloned().collect::<Vec<_>>());
         let admitted = NativeScmReader::admitted_manifests_metadata(&reader, [id], space).unwrap();
         assert!(manifests.contains(&admitted[id]), "{}", file.name);
-        assert_eq!(
-            reader
-                .admitted_chunk_ids_of_files(space, [id], 100)
-                .unwrap(),
-            Some(chunks)
-        );
+        let held = reader.space_content(space).unwrap();
+        assert!(held.has_file(id).unwrap(), "{}", file.name);
+        assert!(chunks.iter().all(|chunk| held.has_chunk(chunk).unwrap()));
         let FileAvailability::Present(present) = reader.file_availability(id).unwrap() else {
             panic!("{} is absent", file.name);
         };

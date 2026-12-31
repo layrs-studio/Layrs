@@ -124,6 +124,34 @@ test("a local failure met by a server operation keeps its explanation", async ({
   expect(titles).toEqual(failures.map(([, , title]) => title));
 });
 
+test("the name of a file is not the reason of a failure", async ({ page }) => {
+  const unstable = "changed while it was read: run the command again, or stop what writes it";
+  const special = "neither a file, a folder nor a link";
+  const interrupted = "the creation of this Layrs Store was interrupted, and it holds nothing yet: run `layrs init` again (before a new clone, delete its `.layrs` folder)";
+  const checkout = "crates/layrs-store-local/src/scm_v1/checkout";
+  expect(readFileSync(`${checkout}.rs`, "utf8")).toContain(`"${unstable}"`);
+  expect(readFileSync(`${checkout}/streaming/scan.rs`, "utf8")).toContain(`: ${special}"`);
+  const format = readFileSync("crates/layrs-store-local/src/scm_v1/format.rs", "utf8");
+  expect(format.replace(/\\\r?\n\s*/g, "")).toContain(`"${interrupted}"`);
+  await page.goto(projectPath("sync"));
+  const failures = [
+    ["stale: notes.txt: Permission denied (os error 13)", "L’opération n’a pas abouti."],
+    [`changed while it was read: ${special}`, "L’opération n’a pas abouti."],
+    [`a: changed while it was read: ${special}`, "L’opération n’a pas abouti."],
+    [`a: ${unstable}/b: ${special}`, "L’opération n’a pas abouti."],
+    [`stale: notes.txt: ${unstable}`, "Le dossier a changé pendant la capture."],
+    [`notes.txt: ${unstable}; ${interrupted}`, "Le dossier a changé pendant la capture."],
+    [`a: ${unstable}; ${interrupted}/b: ${special}`, "L’opération n’a pas abouti."],
+    ["restore preview is stale", "Le projet a changé depuis l’aperçu."],
+  ];
+  const shown = await page.evaluate(async (reasons) => {
+    const { explainError } = await import("/src/app/errors.ts");
+    return reasons.map((reason) => explainError(`checkout_unavailable_or_unstable: ${reason}`));
+  }, failures.map(([reason]) => reason));
+  expect(shown.map(({ title }) => title)).toEqual(failures.map(([, title]) => title));
+  expect(shown[0].detail).toContain("stale: notes.txt");
+});
+
 test("a lost policy response stays uncertain for the exact native intent after reopening", async ({ page }) => {
   await page.goto(projectPath("team"));
   const intent = {

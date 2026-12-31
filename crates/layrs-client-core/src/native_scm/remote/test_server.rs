@@ -12,9 +12,7 @@ use std::{
     thread,
 };
 
-#[path = "../../../tests/temp_dir/mod.rs"]
-mod temp_dir;
-pub(super) use temp_dir::TempDir;
+pub(super) use crate::native_scm::temp_dir::TempDir;
 
 pub(super) type Pause = Box<dyn Fn() + Send>;
 pub(super) struct Request {

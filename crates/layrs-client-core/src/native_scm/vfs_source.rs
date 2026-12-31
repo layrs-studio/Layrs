@@ -201,50 +201,29 @@ impl VerifiedVfsSnapshot {
         })
     }
 
-    /// Chunk ids of a source File's admitted manifest: content the Space
-    /// already has, which a capture of an edited copy need not spool again.
+    /// What its Space holds: a capture of an edited copy need not keep it.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(super) fn source_chunk_ids(
-        &self,
-        id: &FileId,
-    ) -> Result<std::collections::BTreeSet<layrs_core::scm::ChunkId>> {
-        Ok(self
-            .manifest(id, &Cancellation::default())?
-            .chunks()
-            .iter()
-            .map(|chunk| chunk.chunk_id().clone())
-            .collect())
+    pub(super) fn space_content(&self) -> Result<scm_v1::SpaceContent> {
+        let store = open_for_range(
+            &self.store_root,
+            &self.store_identity,
+            &self.store_metadata_identity,
+            &Cancellation::default(),
+        )?;
+        Ok(NativeScmReader::new(&store)?.space_content(&self.space_id)?)
     }
 
     /// The admitted manifest of `id`, read from the CAS (proven against its
     /// object id) on first use and checked against this file's identity and
-    /// catalog length.
+    /// catalog length. The caller holds the Store's shared lock, as for every
+    /// range.
     fn manifest(&self, id: &FileId, cancel: &Cancellation) -> Result<std::sync::Arc<FileManifest>> {
-        if let Some(manifest) = self.cached_manifest(id)? {
-            return Ok(manifest);
-        }
-        // Read under the Store's shared lock, as every range is.
-        let _lock = shared_read_lock(&self.read_lock, cancel)?;
-        self.manifest_locked(id, cancel)
-    }
-
-    fn cached_manifest(&self, id: &FileId) -> Result<Option<std::sync::Arc<FileManifest>>> {
-        Ok(self
-            .manifests
-            .lock()
-            .map_err(|_| NativeClientError::InvalidState("VFS manifest cache poisoned"))?
-            .get(id)
-            .cloned())
-    }
-
-    /// `manifest` while the caller holds the Store's shared lock.
-    fn manifest_locked(
-        &self,
-        id: &FileId,
-        cancel: &Cancellation,
-    ) -> Result<std::sync::Arc<FileManifest>> {
-        if let Some(manifest) = self.cached_manifest(id)? {
-            return Ok(manifest);
+        let cached = || {
+            let cached = self.manifests.lock();
+            cached.map_err(|_| NativeClientError::InvalidState("VFS manifest cache poisoned"))
+        };
+        if let Some(manifest) = cached()?.get(id) {
+            return Ok(manifest.clone());
         }
         let (manifest_id, length) = self
             .manifest_ids
@@ -263,10 +242,7 @@ impl VerifiedVfsSnapshot {
             ));
         }
         let manifest = std::sync::Arc::new(manifest);
-        self.manifests
-            .lock()
-            .map_err(|_| NativeClientError::InvalidState("VFS manifest cache poisoned"))?
-            .insert(id.clone(), manifest.clone());
+        cached()?.insert(id.clone(), manifest.clone());
         Ok(manifest)
     }
 
@@ -527,17 +503,15 @@ impl SnapshotSource for VerifiedVfsSnapshot {
         })?;
         drop(lock_span);
         let manifest_span = layrs_store_local::perf::span("vfs.read_manifest");
-        let manifest = self
-            .manifest_locked(id, cancel)
-            .map_err(|error| match error {
-                _ if cancel.is_cancelled() => layrs_vfs::Error::Cancelled,
-                NativeClientError::Missing(_) => layrs_vfs::Error::MissingBytes {
-                    file_id: id.clone(),
-                    offset,
-                    length: output.len(),
-                },
-                error => layrs_vfs::Error::Io(io::Error::other(error.to_string())),
-            })?;
+        let manifest = self.manifest(id, cancel).map_err(|error| match error {
+            _ if cancel.is_cancelled() => layrs_vfs::Error::Cancelled,
+            NativeClientError::Missing(_) => layrs_vfs::Error::MissingBytes {
+                file_id: id.clone(),
+                offset,
+                length: output.len(),
+            },
+            error => layrs_vfs::Error::Io(io::Error::other(error.to_string())),
+        })?;
         drop(manifest_span);
         let end = offset
             .checked_add(output.len() as u64)

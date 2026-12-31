@@ -132,6 +132,24 @@ fn a_clone_takes_one_answer() {
 }
 
 #[test]
+fn a_clone_refuses_a_folder_filled_while_it_downloads() {
+    let fixture = ahead(0);
+    let target = fixture.root.directory("clone");
+    let space = fixture.bootstrap().space_id;
+    let file = target.join("another program's");
+    let filled = file.clone();
+    let mut state = fixture.state.lock().unwrap();
+    state.step_closures.as_mut().unwrap().pause =
+        Some(Box::new(move || std::fs::write(&filled, b"kept").unwrap()));
+    drop(state);
+    let error = fixture.remote.clone_into(&target, &space, "Clone");
+    let error = error.err().unwrap().to_string();
+    assert!(error.contains("changed during download"), "{error}");
+    assert_eq!(std::fs::read(file).unwrap(), b"kept");
+    assert!(!target.join(".layrs").exists());
+}
+
+#[test]
 fn what_the_store_holds_takes_no_room_in_an_answer() {
     let fixture = ahead(3);
     let bootstrap = fixture.bootstrap();

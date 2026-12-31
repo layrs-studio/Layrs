@@ -1,13 +1,13 @@
 //! Captures the folder of a Workspace as a new Step.
-use super::filesystem::{IndexedCapture, NextIndex, PendingProjection};
+use super::filesystem::{open_folder, IndexedCapture, NextIndex, PendingProjection};
 use super::restore::retry_if;
 use super::*;
-use layrs_core::scm::{CaptureReason, StepId, TreeId, Worktree};
+use layrs_core::scm::{CaptureReason, StepId, TreeId};
 use layrs_store::scm::{ScmReader, StoreError};
 use layrs_store_local::perf;
 use layrs_store_local::scm_v1::{
     change_index::ChangeIndex,
-    checkout::{self, CheckoutProjectionEntry, CheckoutReader, Listings},
+    checkout::{self, CheckoutProjectionEntry, Listings, Passes},
     materialize::undo_stopped_moves,
     status_view::StatusView,
     FileRecordRefs, NativeScmReader, NativeStoreOpen,
@@ -22,7 +22,6 @@ pub(super) struct BeforeScan {
     pub(super) refs: Option<FileRecordRefs>,
     pub(super) damaged: bool,
     pub(super) listings: Option<Listings>,
-    index: Option<ChangeIndex>,
 }
 
 /// A shared Store session, and the state read in it (`open_session`).
@@ -67,11 +66,6 @@ impl NativeWorkspace {
         reason: CaptureReason,
         opened: Option<OpenedSession>,
     ) -> Result<CapturePlan> {
-        let index = if self.change_index_enabled() {
-            Index::ToLoad
-        } else {
-            Index::Unused
-        };
         let before_rewrite = matches!(
             reason,
             CaptureReason::BeforeOperation
@@ -79,26 +73,38 @@ impl NativeWorkspace {
                 | CaptureReason::BeforeWorktreeSwitch
         );
         Capture {
-            workspace: self,
-            reason,
-            index,
-            single_pass: true,
             before_rewrite,
+            ..Capture::new(self, reason)
         }
         .run(opened)
     }
 
-    /// Reads every file even when this Worktree has a change index (ADR 0025),
-    /// which is rebuilt from what this capture proves: `--full`.
+    /// Reads every file, and rebuilds the change index of this Worktree
+    /// (ADR 0025) from what this capture proves: `--full`.
     pub fn capture_verifying_all(&self, reason: CaptureReason) -> Result<CapturePlan> {
-        let index = match ChangeIndex::load(self.store_root(), &self.worktree_id) {
-            Some(mut index) => {
-                index.clear();
-                Index::Loaded(index)
-            }
-            None => Index::Unused,
-        };
-        self.capture_verifying(reason, index, None)
+        Capture {
+            index: Some(ChangeIndex::empty(&self.worktree_id)),
+            passes: Passes::Equal,
+            before_rewrite: true,
+            ..Capture::new(self, reason)
+        }
+        .run(None)
+    }
+
+    /// Before a restore, in a folder just read as the Tree `folder` from `base`:
+    /// reads every file again, once, and records nothing if either changed.
+    pub(super) fn capture_expected(
+        &self,
+        base: &CaptureBase,
+        folder: &TreeId,
+    ) -> Result<CapturePlan> {
+        Capture {
+            index: Some(ChangeIndex::empty(&self.worktree_id)),
+            before_rewrite: true,
+            expected: Some((base, folder)),
+            ..Capture::new(self, CaptureReason::BeforeOperation)
+        }
+        .run(None)
     }
 
     /// Before a physical Room's folder is deleted: the passes of
@@ -112,34 +118,21 @@ impl NativeWorkspace {
         store: NativeStoreOpen,
         state: WorkspaceState,
     ) -> Result<CapturePlan> {
-        self.capture_verifying(reason, Index::ToLoad, Some((store, state)))
-    }
-
-    fn capture_verifying(
-        &self,
-        reason: CaptureReason,
-        index: Index,
-        opened: Option<OpenedSession>,
-    ) -> Result<CapturePlan> {
         Capture {
-            workspace: self,
-            reason,
-            index,
-            single_pass: false,
+            passes: Passes::Equal,
             before_rewrite: true,
+            ..Capture::new(self, reason)
         }
-        .run(opened)
+        .run(Some((store, state)))
     }
 
     /// Every physical folder, the project's own included, keeps a change
     /// index (ADR 0025); one without yet gets an empty one, which its next
-    /// capture fills. A cache: if it cannot be created, captures read every
+    /// capture fills. A cache: if it cannot be written, captures read every
     /// file.
-    fn change_index_enabled(&self) -> bool {
-        ChangeIndex::is_enabled(self.store_root(), &self.worktree_id)
-            || self.checkout_root().is_ok_and(|root| {
-                ChangeIndex::enable(self.store_root(), &self.worktree_id, &root).is_ok()
-            })
+    fn change_index(&self) -> ChangeIndex {
+        ChangeIndex::load(self.store_root(), &self.worktree_id)
+            .unwrap_or_else(|| ChangeIndex::empty(&self.worktree_id))
     }
 
     /// Records what the first capture of the folder `root` proved, so the next
@@ -153,11 +146,9 @@ impl NativeWorkspace {
         pending: Option<PendingProjection>,
     ) {
         let store_root = self.store_root();
-        if ChangeIndex::enable(store_root, &self.worktree_id, root).is_ok() {
-            if let Some(index) = ChangeIndex::load(store_root, &self.worktree_id) {
-                record_index(store_root, next, &index, pending.as_ref(), step);
-            }
-        }
+        let mut index = ChangeIndex::empty(&self.worktree_id);
+        index.restore_margin(root);
+        record_index(store_root, next, &index, pending.as_ref(), step);
         if let Some(mut pending) = pending {
             // Its files are named by their records in the pack just written.
             pending.refs = self
@@ -205,43 +196,35 @@ impl NativeWorkspace {
     /// Whether the status view proves the folder still equal to `step`, the
     /// base just read, and what it listed to tell. No view, one bound to
     /// another Step, or any error proves nothing: the scan decides.
-    fn view_proves_clean(&self, worktree: &Worktree, step: &StepId) -> (bool, Option<Listings>) {
+    fn view_proves_clean(&self, state: &WorkspaceState, step: &StepId) -> (bool, Option<Listings>) {
         let view = StatusView::load(self.store_root(), self.worktree_id.as_str());
         let Some(view) = view.filter(|view| view.step() == Some(step.as_str())) else {
             return (false, None);
         };
         let listings = Listings::default();
-        let clean = CheckoutReader::open(
-            worktree.checkout_root(),
-            Some(worktree.filesystem_identity()),
-        )
-        .and_then(|checkout| view.proves_clean(&checkout, &listings))
-        .unwrap_or(false);
+        let clean = open_folder(state)
+            .and_then(|checkout| Ok(view.proves_clean(&checkout, &listings)?))
+            .unwrap_or(false);
         (clean, Some(listings))
     }
-}
-
-/// The change index of a capture.
-enum Index {
-    /// Every file is read, and nothing recorded.
-    Unused,
-    /// Read beside the base.
-    ToLoad,
-    Loaded(ChangeIndex),
 }
 
 /// One capture, across its attempts.
 struct Capture<'a> {
     workspace: &'a NativeWorkspace,
     reason: CaptureReason,
-    index: Index,
-    /// One pass, for a capture that only records content. Before a deletion,
-    /// two equal passes: a change during a single one would be lost.
-    single_pass: bool,
+    /// Its change index, once loaded: beside the base.
+    index: Option<ChangeIndex>,
+    /// Before a deletion, two equal ones: a change during a single one would be
+    /// lost.
+    passes: Passes,
     /// The folder is about to be rewritten or deleted, and may hold the last
     /// copy of what an unreadable pack held: every file is then read, and what
     /// the Store cannot prove must be stored again.
     before_rewrite: bool,
+    /// The only state it may start from, and the only Tree it may then record,
+    /// in its only attempt.
+    expected: Option<(&'a CaptureBase, &'a TreeId)>,
 }
 
 /// What one attempt will accept, and record with it.
@@ -251,15 +234,27 @@ struct Attempt {
     pending: Option<PendingProjection>,
 }
 
-impl Capture<'_> {
+impl<'a> Capture<'a> {
+    /// One that trusts the change index, and records whatever it finds.
+    fn new(workspace: &'a NativeWorkspace, reason: CaptureReason) -> Self {
+        Self {
+            workspace,
+            reason,
+            index: None,
+            passes: Passes::Single,
+            before_rewrite: false,
+            expected: None,
+        }
+    }
+
     /// `opened` serves the first attempt's reads before the scan; a retry
     /// opens its own session.
     fn run(mut self, mut opened: Option<OpenedSession>) -> Result<CapturePlan> {
         let _span = perf::span("capture.total");
-        let workspace = self.workspace;
+        let (workspace, is_bound) = (self.workspace, self.expected.is_some());
         let attempt = || self.attempt(opened.take());
-        retry_if(attempt, |failure| workspace.is_overtaken(failure))
-            .map_err(|failure| workspace.explain_unreadable(failure))
+        let again = |failure: &_| Ok(!is_bound && workspace.is_overtaken(failure)?);
+        retry_if(attempt, again).map_err(|failure| workspace.explain_unreadable(failure))
     }
 
     fn attempt(&mut self, opened: Option<OpenedSession>) -> Result<CapturePlan> {
@@ -267,7 +262,7 @@ impl Capture<'_> {
             plan,
             next,
             pending,
-        } = self.prepare(opened)?;
+        } = self.prepare(opened, MutationStamp::fresh)?;
         match &plan {
             CapturePlan::Change(change) => self.accept(change, next, pending.as_ref())?,
             CapturePlan::Unchanged { step_id } => {
@@ -280,7 +275,12 @@ impl Capture<'_> {
         Ok(plan)
     }
 
-    fn prepare(&mut self, opened: Option<OpenedSession>) -> Result<Attempt> {
+    /// `stamp` is taken once the folder is read: the Step is dated from then.
+    fn prepare(
+        &mut self,
+        opened: Option<OpenedSession>,
+        stamp: impl FnOnce() -> Result<MutationStamp>,
+    ) -> Result<Attempt> {
         let _span = perf::span("capture.prepare");
         let workspace = self.workspace;
         // Everything read before the scan comes from one shared session.
@@ -296,13 +296,12 @@ impl Capture<'_> {
         undo_stopped_moves(&workspace.checkout_target(), &store, || {
             workspace.read_step_projection_with(&store, state.space.id(), &step)
         })?;
-        if matches!(self.index, Index::Unused) {
-            drop(store);
-            return self.prepare_without_index();
-        }
         let base = workspace
             .client
             .capture_base_with(&store, &workspace.worktree_id)?;
+        if self.expected.is_some_and(|(expected, _)| expected != &base) {
+            return Err(NativeClientError::StaleCapture);
+        }
         let base_root = NativeScmReader::new(&store)?
             .get_step(&step)?
             .ok_or(NativeClientError::Missing("base Step"))?
@@ -313,13 +312,8 @@ impl Capture<'_> {
                 perf::count("status_view.decided", 1);
                 IndexedCapture::unchanged(base_root)
             }
-            Some(mut read) => {
-                if let Some(index) = read.index.take() {
-                    self.index = Index::Loaded(index);
-                }
-                let Index::Loaded(index) = &mut self.index else {
-                    return self.prepare_without_index();
-                };
+            Some(read) => {
+                let index = self.index.get_or_insert_with(|| workspace.change_index());
                 // The index does not prove that the Store holds what it
                 // vouches for.
                 if read.damaged && self.before_rewrite {
@@ -333,15 +327,19 @@ impl Capture<'_> {
                     &base_root,
                     read,
                     index,
-                    self.single_pass,
+                    self.passes,
                 )?
             }
         };
+        let root = captured.snapshot.root_tree_id();
+        if self.expected.is_some_and(|(_, expected)| expected != root) {
+            return Err(NativeClientError::StaleCapture);
+        }
         let plan = workspace.client.prepare_capture_recovering(
             captured.session,
             &base,
             captured.snapshot,
-            MutationStamp::fresh()?,
+            stamp()?,
             self.reason,
             self.before_rewrite,
         )?;
@@ -352,25 +350,11 @@ impl Capture<'_> {
         })
     }
 
-    fn prepare_without_index(&self) -> Result<Attempt> {
-        let plan = self.workspace.client.prepare_disk_capture(
-            &self.workspace.worktree_id,
-            SnapshotLimits::streaming(),
-            MutationStamp::fresh()?,
-            self.reason,
-            self.before_rewrite,
-        )?;
-        Ok(Attempt {
-            plan,
-            next: None,
-            pending: None,
-        })
-    }
-
     /// `None` if there is nothing to scan: a capture that just records content
-    /// asks the status view meanwhile, and it proved the folder unchanged.
+    /// asks the status view meanwhile, and it proved the folder unchanged. The
+    /// change index is loaded meanwhile too.
     fn read_for_scan(
-        &self,
+        &mut self,
         store: NativeStoreOpen,
         state: &WorkspaceState,
         step: &StepId,
@@ -379,13 +363,14 @@ impl Capture<'_> {
         let workspace = self.workspace;
         std::thread::scope(|scope| {
             let viewing = (!self.before_rewrite)
-                .then(|| scope.spawn(|| workspace.view_proves_clean(&state.worktree, step)));
-            let loading = matches!(self.index, Index::ToLoad).then(|| {
-                scope.spawn(|| ChangeIndex::load(workspace.store_root(), &workspace.worktree_id))
-            });
+                .then(|| scope.spawn(|| workspace.view_proves_clean(state, step)));
+            let loading = self
+                .index
+                .is_none()
+                .then(|| scope.spawn(|| workspace.change_index()));
+            let reader = NativeScmReader::new(&store)?;
             let projection =
                 workspace.read_step_projection_once_with(&store, state.space.id(), step)?;
-            let reader = NativeScmReader::new(&store)?;
             // Derived data only: without them, the new projection names its
             // files by id.
             let refs = reader.file_record_refs().ok();
@@ -406,13 +391,15 @@ impl Capture<'_> {
                 workspace.memoize_projection(state.space.id(), step, projection);
                 return Ok(None);
             }
+            if let Some(loading) = loading {
+                self.index = loading.join().ok();
+            }
             Ok(Some(BeforeScan {
                 projection,
                 tree,
                 refs,
                 damaged,
                 listings,
-                index: loading.and_then(|loading| loading.join().ok().flatten()),
             }))
         })
     }
@@ -435,7 +422,11 @@ impl Capture<'_> {
             if next.is_some() {
                 scope.spawn(|| self.record_index(next, pending, change.step_id()));
             }
-            self.workspace.client.record(change)
+            match self.expected {
+                // It holds only on the references it was made for.
+                Some(_) => self.workspace.client.accept(change),
+                None => self.workspace.client.record(change),
+            }
         })?;
         Ok(())
     }
@@ -446,9 +437,24 @@ impl Capture<'_> {
         pending: Option<&PendingProjection>,
         step: &StepId,
     ) {
-        if let Index::Loaded(previous) = &self.index {
+        if let Some(previous) = &self.index {
             record_index(self.workspace.store_root(), next, previous, pending, step);
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::NativeClient {
+    /// What `capture` prepares, and does not accept, for tests.
+    pub fn prepare_disk_capture(
+        &self,
+        worktree_id: &layrs_core::scm::WorktreeId,
+        stamp: MutationStamp,
+        reason: CaptureReason,
+    ) -> Result<CapturePlan> {
+        let workspace = NativeWorkspace::of(self.clone(), worktree_id.clone());
+        let mut capture = Capture::new(&workspace, reason);
+        Ok(capture.prepare(None, || Ok(stamp))?.plan)
     }
 }
 
@@ -472,5 +478,42 @@ fn record_index(
     // An idle capture that proved nothing new writes nothing.
     if !next.same_entries(previous) && next.save(store_root).is_err() {
         perf::count("capture.index_unsaved", 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_scm::temp_dir::TempDir;
+
+    /// What changed since the folder was checked is not recorded.
+    #[test]
+    fn a_capture_records_nothing_but_what_is_expected() {
+        let root = TempDir::new("expected-tree");
+        std::fs::write(root.join("file"), "first").unwrap();
+        let workspace = NativeWorkspace::initialize(&*root, "Expected").unwrap();
+        let marker = workspace.create_marker("marker", "").unwrap();
+        std::fs::write(root.join("file"), "checked").unwrap();
+        let state = workspace.state().unwrap();
+        let folder = workspace.observe_folder(&state, Passes::Equal).unwrap();
+        let checked = checkout::projection_tree_id(&folder).unwrap();
+        let base = || workspace.client.capture_base(&workspace.worktree_id);
+        let refused = |before: &CaptureBase| {
+            let current = base().unwrap();
+            let refused = workspace.capture_expected(before, &checked);
+            assert!(matches!(refused, Err(NativeClientError::StaleCapture)));
+            assert!(base().unwrap() == current);
+        };
+
+        let before = base().unwrap();
+        std::fs::write(root.join("file"), "changed").unwrap();
+        refused(&before);
+        std::fs::write(root.join("file"), "checked").unwrap();
+        // Another command came between, and changed no file.
+        workspace.hide_marker(marker.id()).unwrap();
+        refused(&before);
+
+        let captured = workspace.capture_expected(&base().unwrap(), &checked);
+        assert!(matches!(captured, Ok(CapturePlan::Change(_))));
     }
 }

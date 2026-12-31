@@ -1,5 +1,5 @@
 use super::*;
-use crate::native_scm::{SnapshotBuilder, SnapshotLimits};
+use crate::native_scm::SnapshotBuilder;
 
 // Reproduce the old producer using actual Store acceptance and native
 // registration, without adding a production representability bypass.
@@ -110,7 +110,7 @@ fn accept_test_image(
         .accept(&PreparedMutation {
             batch,
             step_id: step.id().clone(),
-            chunks: None,
+            chunks: Default::default(),
         })
         .unwrap();
     operation.id().clone()
@@ -516,7 +516,7 @@ fn metadata_catalog_boundary_counts_user_files_and_directories_only() {
     // One shared empty FileManifest and two Trees describe the whole image;
     // no checkout leaf or provider placeholder is created by this test.
     for files in [99_999usize, 100_000] {
-        let mut snapshot = SnapshotBuilder::new(SnapshotLimits::default());
+        let mut snapshot = SnapshotBuilder::default();
         for index in 0..files {
             snapshot
                 .add_file(

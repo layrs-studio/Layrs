@@ -63,8 +63,8 @@ pub(crate) use candidates::{AddedPack, Budget, Candidates};
 #[cfg(any(test, feature = "test-support"))]
 pub use catalog::CasLocation;
 pub(crate) use catalog::{
-    DurableHorizon, HistoryBounds, Placement, RegisteredCatalog, RegisteredPack, SpaceAdmissions,
-    bit, check_bitmap, decode_history_record, set_bit,
+    DurableHorizon, HistoryBounds, RegisteredCatalog, RegisteredPack, SpaceAdmissions, bit,
+    check_bitmap, decode_history_record, set_bit,
 };
 pub(crate) use consolidate::{
     BuiltPack, ConsolidatedPack, Consolidation, ConsolidationFailure, Identity,

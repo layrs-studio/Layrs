@@ -6,7 +6,9 @@ use layrs_core::scm::{
     TreeEntryTarget, TreeId,
 };
 use layrs_store::scm::{ScmReader, StoreObjectId};
-use layrs_store_local::scm_v1::{NativeScmReader, ObservationSnapshot};
+use layrs_store_local::scm_v1::{
+    checkout::MAX_CHECKOUT_DEPTH, NativeScmReader, ObservationSnapshot,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -290,7 +292,7 @@ fn validate_page(limit: usize, offset: usize) -> Result<()> {
 }
 fn path_entry(reader: &impl ScmReader, root: &TreeId, path: &str) -> Result<Option<TreeEntry>> {
     let parts: Vec<_> = path.split('/').collect();
-    if parts.len() > 128 {
+    if parts.len() > MAX_CHECKOUT_DEPTH {
         return Err(NativeClientError::InvalidState("history path depth limit"));
     }
     let mut id = root.clone();

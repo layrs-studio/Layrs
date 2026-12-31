@@ -62,10 +62,8 @@ fn prepare(workspace: &NativeWorkspace) -> PreparedMutation {
         .client()
         .prepare_disk_capture(
             workspace.worktree_id(),
-            SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
             CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {

@@ -64,6 +64,17 @@ impl Tracked for std::collections::BTreeSet<String> {
     }
 }
 
+/// What one or the other tracks.
+impl Tracked for [&dyn Tracked; 2] {
+    fn contains(&self, path: &str) -> bool {
+        self.iter().any(|tracked| tracked.contains(path))
+    }
+
+    fn holds_below(&self, below: &str) -> bool {
+        self.iter().any(|tracked| tracked.holds_below(below))
+    }
+}
+
 /// A projection's paths, strictly sorted by bytes (checked when made),
 /// answered by binary search: no copy of every path.
 #[derive(Clone, Copy)]
@@ -77,16 +88,16 @@ impl<'a> SortedPaths<'a> {
             .all(|pair| pair[0].path < pair[1].path)
             .then_some(Self(entries))
     }
-}
 
-impl<'a> SortedPaths<'a> {
+    fn entry(&self, path: &str) -> Option<&'a CheckoutProjectionEntry> {
+        let entries = self.0;
+        let at = entries.binary_search_by(|entry| entry.path.as_str().cmp(path));
+        Some(&entries[at.ok()?])
+    }
+
     /// The FileId of the file at `path`.
     pub(super) fn file_id(&self, path: &str) -> Option<&'a FileId> {
-        let at = self
-            .0
-            .binary_search_by(|entry| entry.path.as_str().cmp(path))
-            .ok()?;
-        match &self.0[at].content {
+        match &self.entry(path)?.content {
             CheckoutProjectionContent::File { file_id, .. } => Some(file_id),
             CheckoutProjectionContent::Symlink { .. } => None,
         }
@@ -95,9 +106,7 @@ impl<'a> SortedPaths<'a> {
 
 impl Tracked for SortedPaths<'_> {
     fn contains(&self, path: &str) -> bool {
-        self.0
-            .binary_search_by(|entry| entry.path.as_str().cmp(path))
-            .is_ok()
+        self.entry(path).is_some()
     }
 
     fn holds_below(&self, below: &str) -> bool {
@@ -119,28 +128,17 @@ pub fn validate_streaming_projection(entries: &[CheckoutProjectionEntry]) -> io:
 
 /// What a read-only observation (`status`) checks of a projection it never
 /// records: every rule `projection_tree_id` applies before building Trees
-/// (paths, entry count, depth, symlink targets, total size), without building
-/// them.
-pub fn validate_observed_projection(entries: &[CheckoutProjectionEntry]) -> io::Result<()> {
-    if entries.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-        return Err(invalid("checkout entry limit exceeded"));
-    }
+/// (paths, entry count, symlink targets), without building them. Its scan checked
+/// the depth.
+pub(super) fn validate_observed_projection(entries: &[CheckoutProjectionEntry]) -> io::Result<()> {
+    check_entries(entries.len())?;
     validate_streaming_projection(entries)?;
-    let mut total = 0u64;
-    for entry in entries {
-        if entry.path.split('/').count() > 128 {
-            return Err(invalid("invalid checkout projection path"));
-        }
-        let length = match &entry.content {
-            CheckoutProjectionContent::File { byte_length, .. } => *byte_length,
-            CheckoutProjectionContent::Symlink { target } => {
-                Symlink::new(target).map_err(|e| invalid(&format!("{}: {e}", entry.path)))?;
-                target.len() as u64
-            }
-        };
-        total = total
-            .checked_add(length)
-            .ok_or_else(|| invalid("checkout size overflow"))?;
+    entries.iter().try_for_each(validate_link)
+}
+
+fn validate_link(entry: &CheckoutProjectionEntry) -> io::Result<()> {
+    if let CheckoutProjectionContent::Symlink { target } = &entry.content {
+        Symlink::new(target).map_err(|e| invalid(&format!("{}: {e}", entry.path)))?;
     }
     Ok(())
 }
@@ -150,18 +148,15 @@ pub fn validate_observed_projection(entries: &[CheckoutProjectionEntry]) -> io::
 /// one unchanged): only what `entries` adds or changes is checked, against
 /// all of `entries` (`checkout_paths::validate_added_paths`). Both are
 /// sorted by path; a `valid` that is not is checked in full.
-pub fn validate_observed_projection_beside(
+pub(super) fn validate_observed_projection_beside(
     entries: &[CheckoutProjectionEntry],
     valid: &[CheckoutProjectionEntry],
 ) -> io::Result<()> {
     if valid.windows(2).any(|pair| pair[0].path >= pair[1].path) {
         return validate_observed_projection(entries);
     }
-    if entries.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-        return Err(invalid("checkout entry limit exceeded"));
-    }
+    check_entries(entries.len())?;
     let mut added = Vec::new();
-    let mut total = 0u64;
     let mut position = 0;
     for entry in entries {
         while valid
@@ -172,23 +167,11 @@ pub fn validate_observed_projection_beside(
         }
         let old = valid.get(position).filter(|old| old.path == entry.path);
         if old.is_none() {
-            if entry.path.split('/').count() > 128 {
-                return Err(invalid("invalid checkout projection path"));
-            }
             added.push(entry.path.as_str());
         }
-        let length = match &entry.content {
-            CheckoutProjectionContent::File { byte_length, .. } => *byte_length,
-            CheckoutProjectionContent::Symlink { target } => {
-                if old.is_none_or(|old| old.content != entry.content) {
-                    Symlink::new(target).map_err(|e| invalid(&format!("{}: {e}", entry.path)))?;
-                }
-                target.len() as u64
-            }
-        };
-        total = total
-            .checked_add(length)
-            .ok_or_else(|| invalid("checkout size overflow"))?;
+        if old.is_none_or(|old| old.content != entry.content) {
+            validate_link(entry)?;
+        }
     }
     let current: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
     let valid: Vec<&str> = valid.iter().map(|entry| entry.path.as_str()).collect();
@@ -304,8 +287,8 @@ pub fn remember_projection_tree_id(entries: &[CheckoutProjectionEntry], tree: &T
     }
 }
 
-/// The Tree of `entries`, checked as `validate_observed_projection` does. Empty
-/// directories are absent from it.
+/// The Tree of `entries`, checked as `validate_observed_projection` does, and
+/// its depth. Empty directories are absent from it.
 /// Memoized by content within a process: a transition validates the same
 /// before/after projections several times.
 pub fn projection_tree_id(entries: &[CheckoutProjectionEntry]) -> io::Result<TreeId> {
@@ -325,28 +308,19 @@ pub fn projection_tree_id(entries: &[CheckoutProjectionEntry]) -> io::Result<Tre
 
 fn projection_tree_id_uncached(entries: &[CheckoutProjectionEntry]) -> io::Result<TreeId> {
     let _span = crate::perf::span("projection.tree_id");
-    if entries.len() > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-        return Err(invalid("checkout entry limit exceeded"));
-    }
+    check_entries(entries.len())?;
     validate_streaming_projection(entries)?;
     let mut root = std::collections::BTreeMap::new();
-    let mut total = 0u64;
     for entry in entries {
+        check_depth(&entry.path)?;
         // Validated above; a valid path is its own canonical form.
         let parts: Vec<&str> = entry.path.split('/').collect();
-        if parts.len() > 128 {
-            return Err(invalid("invalid checkout projection path"));
-        }
-        let (target, executable, length) = match &entry.content {
+        let (target, executable) = match &entry.content {
             CheckoutProjectionContent::File {
                 file_id,
-                byte_length,
                 executable,
-            } => (
-                TreeEntryTarget::file(file_id.clone()),
-                *executable,
-                *byte_length,
-            ),
+                ..
+            } => (TreeEntryTarget::file(file_id.clone()), *executable),
             CheckoutProjectionContent::Symlink { target } => (
                 TreeEntryTarget::symlink(
                     Symlink::new(target)
@@ -355,16 +329,11 @@ fn projection_tree_id_uncached(entries: &[CheckoutProjectionEntry]) -> io::Resul
                         .clone(),
                 ),
                 false,
-                target.len() as u64,
             ),
         };
-        // Sizes are logical here (ADR 0027): content streams elsewhere.
-        total = total
-            .checked_add(length)
-            .ok_or_else(|| invalid("checkout size overflow"))?;
         insert_projection(&mut root, &parts, Projection::Leaf(target, executable))?;
     }
-    hash_projection(root)
+    hash_projection("", root)
 }
 
 /// Names borrow the projection's paths.
@@ -392,14 +361,23 @@ fn insert_projection<'a>(
     }
 }
 fn hash_projection(
+    path: &str,
     directory: std::collections::BTreeMap<&str, Projection<'_>>,
 ) -> io::Result<TreeId> {
     use layrs_core::scm::{RepoPathComponent, Tree, TreeEntry};
-    let mut entries = Vec::new();
+    check_folder(path, directory.len())?;
+    let mut entries = Vec::with_capacity(directory.len());
     for (name, value) in directory {
         let (target, executable) = match value {
             Projection::Directory(children) => {
-                (TreeEntryTarget::tree(hash_projection(children)?), false)
+                let path = match path {
+                    "" => name.to_owned(),
+                    _ => format!("{path}/{name}"),
+                };
+                (
+                    TreeEntryTarget::tree(hash_projection(&path, children)?),
+                    false,
+                )
             }
             Projection::Leaf(target, executable) => (target, executable),
         };

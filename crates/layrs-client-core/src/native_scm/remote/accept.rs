@@ -300,13 +300,9 @@ impl Reception<'_> {
                     written.map(|_| ()).map_err(std::io::Error::other)
                 }
                 _ => stored.with_reader(|reader| {
-                    restore_projection::write_files(
-                        reader,
-                        &[],
-                        None,
-                        &[entry],
-                        &mut |_, content| content(&mut *output),
-                    )
+                    restore_projection::write_files(reader, &[], &[entry], &mut |_, content| {
+                        content(&mut *output)
+                    })
                 }),
             }
         };

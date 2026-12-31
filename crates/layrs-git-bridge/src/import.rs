@@ -295,7 +295,7 @@ pub(crate) fn convert(
     verify_source: impl FnOnce() -> Result<()>,
 ) -> Result<ImportPlan> {
     let smaller = scan.smaller();
-    let mut native = Converted::new(limits, scan.warnings)?;
+    let mut native = Converted::new(limits, scan.warnings);
     native.bytes.add("tag", scan.tag_bytes, limits)?;
     let count = scan.commits.len();
     let phase = BridgePhase::ImportCommits;
@@ -453,11 +453,11 @@ struct Converted {
     warnings: Vec<String>,
 }
 impl Converted {
-    fn new(limits: GitBridgeLimits, warnings: Vec<String>) -> Result<Self> {
-        Ok(Self {
+    fn new(limits: GitBridgeLimits, warnings: Vec<String>) -> Self {
+        Self {
             limits,
             objects: BTreeMap::new(),
-            contents: SnapshotChunkSpool::new()?,
+            contents: SnapshotChunkSpool::default(),
             count: 0,
             steps: BTreeMap::new(),
             trees: BTreeMap::new(),
@@ -467,7 +467,7 @@ impl Converted {
             bytes: GitBytes::default(),
             paths: 0,
             warnings,
-        })
+        }
     }
     fn count_native(&mut self) -> Result<()> {
         let most = self.limits.max_objects.saturating_sub(FIRST_OBJECTS);

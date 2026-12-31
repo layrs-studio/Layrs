@@ -6,6 +6,10 @@ fn invalid(path: &str) -> io::Error {
         format!("{path}: this path cannot be represented faithfully on this checkout platform"),
     )
 }
+fn both(path: &str) -> io::Error {
+    let why = format!("{path}: both a file and a folder");
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
 pub(super) fn validate_paths<'a>(
     paths: impl Iterator<Item = &'a str> + Clone,
     windows: bool,
@@ -59,7 +63,7 @@ pub(super) fn validate_paths<'a>(
     for path in paths {
         for (index, _) in path.match_indices('/') {
             if files.contains(&path[..index]) {
-                return Err(invalid(path));
+                return Err(both(&path[..index]));
             }
         }
     }
@@ -101,7 +105,7 @@ pub(super) fn validate_added_paths(
             }
             let prefix = &path[..end];
             if end < path.len() && holds_path(current, prefix) {
-                return Err(invalid(path));
+                return Err(both(prefix));
             }
             if windows && !holds_path(valid, prefix) && !holds_folder(valid, prefix) {
                 folders.insert(&path[..start.saturating_sub(1)]);
@@ -109,7 +113,7 @@ pub(super) fn validate_added_paths(
             start = end + 1;
         }
         if holds_folder(current, path) {
-            return Err(invalid(path));
+            return Err(both(path));
         }
     }
     for folder in folders {

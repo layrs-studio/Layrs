@@ -115,6 +115,15 @@ impl MutationStamp {
 }
 
 impl NativeWorkspace {
+    pub(super) fn of(client: NativeClient, worktree_id: WorktreeId) -> Self {
+        let held = HeldSession::default();
+        Self {
+            client,
+            worktree_id,
+            held,
+        }
+    }
+
     /// Resolves registered checkout identity without loading Operation/View CAS,
     /// including while a metadata-compaction journal fences normal opens.
     pub fn resolve_store_for_audit(root: impl AsRef<Path>) -> Result<PathBuf> {
@@ -169,11 +178,7 @@ impl NativeWorkspace {
         // Refused before any Store is created (a too large first capture).
         scm_v1::preflight_batch_budgets(change.batch())?;
         let client = create_store(&root.join(".layrs"), &store_id, &change)?;
-        let workspace = Self {
-            client,
-            worktree_id: worktree.id().clone(),
-            held: HeldSession::default(),
-        };
+        let workspace = Self::of(client, worktree.id().clone());
         workspace.record_first_capture(&root, change.step_id(), capture.next, capture.pending);
         Ok(workspace)
     }
@@ -259,11 +264,7 @@ impl NativeWorkspace {
             ));
         }
         let worktree_id = worktree.id().clone();
-        let result = Self {
-            client,
-            worktree_id,
-            held: HeldSession::default(),
-        };
+        let result = Self::of(client, worktree_id);
         drop(span);
         let span = layrs_store_local::perf::span("discover.state");
         // Opening validates the Workspace state (a corrupt selected View

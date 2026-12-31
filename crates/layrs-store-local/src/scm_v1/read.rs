@@ -355,7 +355,7 @@ impl<'store> NativeScmReader<'store> {
 
 mod availability;
 mod catalog;
-pub use catalog::FileRecordRefs;
+pub use catalog::{FileRecordRefs, SpaceContent};
 mod reader;
 mod transactional;
 

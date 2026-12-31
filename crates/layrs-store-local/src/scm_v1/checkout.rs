@@ -1,27 +1,57 @@
 //! Read-only acquisition of checkout bytes through pinned directory handles.
 //! No content is read through symlinks; a link is captured as its target text.
+use super::MAX_OBJECT_DEPENDENCIES;
 use crate::layout::has_reparse_point;
 use crate::secure_fs::PinnedDirectory;
+use layrs_core::scm::{FileId, MAX_CHECKOUT_ENTRIES};
 mod projection;
 mod streaming;
 pub use projection::{
     CheckoutProjectionContent, CheckoutProjectionEntry, SortedPaths, Tracked,
     known_projection_tree_id, projection_tree_id, remember_projection_tree_id,
-    validate_observed_projection, validate_streaming_projection,
+    validate_streaming_projection,
 };
 use std::{
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
 };
-pub use streaming::{TrustedCapture, TrustedFile};
+pub use streaming::{Observe, Passes, ReadContent, TrustedCapture, TrustedFile};
 
-#[derive(Clone, Copy, Debug)]
-pub struct CheckoutLimits {
-    pub max_entries: usize,
-    pub max_depth: usize,
-    pub max_file_bytes: usize,
-    pub max_total_bytes: usize,
+/// The names in the path of an entry of a checkout. Its entries are at most
+/// `MAX_CHECKOUT_ENTRIES`; only the disk bounds the size of its files (ADR 0027).
+pub const MAX_CHECKOUT_DEPTH: usize = 128;
+
+/// Refuses a `path` deeper than a checkout goes.
+pub fn check_depth(path: &str) -> io::Result<()> {
+    if path.split('/').count() > MAX_CHECKOUT_DEPTH {
+        let why = format!("{path}: more than {MAX_CHECKOUT_DEPTH} names in this path");
+        return Err(invalid(&why));
+    }
+    Ok(())
+}
+
+/// Refuses a checkout of more than `MAX_CHECKOUT_ENTRIES` files and links.
+pub fn check_entries(entries: usize) -> io::Result<()> {
+    if entries > MAX_CHECKOUT_ENTRIES {
+        return Err(invalid("checkout entry limit exceeded"));
+    }
+    Ok(())
+}
+
+/// `path`, or a dot for the root (`""`).
+fn shown(path: &str) -> &str {
+    if path.is_empty() { "." } else { path }
+}
+
+/// Refuses the folder `path` if its Tree cannot hold `names`.
+pub fn check_folder(path: &str, names: usize) -> io::Result<()> {
+    if names > MAX_OBJECT_DEPENDENCIES {
+        let path = shown(path);
+        let why = format!("{path}: more than {MAX_OBJECT_DEPENDENCIES} names in one folder");
+        return Err(invalid(&why));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +75,7 @@ pub struct CheckoutReader {
     expected_stored: bool,
     /// Listings the first pass takes instead of listing those folders.
     listings: Option<Listings>,
+    max_entries: usize,
 }
 
 /// The listings a status view compared just before a capture reads the same
@@ -112,10 +143,10 @@ impl Listings {
 }
 
 impl CheckoutReader {
-    /// When the Store holds every file of the projection a capture expects,
-    /// a file read again and found to hold its expected content needs no
-    /// manifest and its chunk is not observed: its entry names content
-    /// already admitted, like a trusted file's.
+    /// When the Store holds every file of the projection a capture expects, one
+    /// found to hold its expected content is not observed, unless its chunks
+    /// already were (`ReadContent::Chunk`): its entry names content already
+    /// admitted, like a trusted file's.
     pub fn with_expected_stored(mut self, stored: bool) -> Self {
         self.expected_stored = stored;
         self
@@ -124,6 +155,12 @@ impl CheckoutReader {
     /// `listings`, taken since the capture read its base, for its first pass.
     pub fn with_listings(mut self, listings: Option<Listings>) -> Self {
         self.listings = listings;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
         self
     }
 
@@ -162,6 +199,7 @@ impl CheckoutReader {
             directory,
             expected_stored: false,
             listings: None,
+            max_entries: MAX_CHECKOUT_ENTRIES,
         })
     }
 
@@ -196,35 +234,18 @@ impl CheckoutReader {
     /// Metadata-only probe for directory-to-leaf writes. Ignored descendants
     /// must not disappear from previews merely because normal capture skips
     /// their bytes. The materializer will refuse nonempty obstructing folders.
-    pub fn untracked_obstructions_projection(
+    pub fn untracked_obstructions(
         &self,
-        before: &[CheckoutProjectionEntry],
+        known: &dyn Tracked,
         after: &[CheckoutProjectionEntry],
-        limits: CheckoutLimits,
-    ) -> io::Result<Vec<String>> {
-        validate_streaming_projection(before)?;
-        validate_streaming_projection(after)?;
-        self.untracked_obstruction_paths(
-            before.iter().map(|e| e.path.as_str()).collect(),
-            after.iter().map(|e| e.path.as_str()).collect(),
-            limits,
-        )
-    }
-
-    fn untracked_obstruction_paths(
-        &self,
-        known: std::collections::BTreeSet<&str>,
-        after: Vec<&str>,
-        limits: CheckoutLimits,
     ) -> io::Result<Vec<String>> {
         let mut pending = Vec::new();
-        for entry in after {
-            let path = self.root.join(entry);
-            match fs::symlink_metadata(&path) {
+        for path in after.iter().map(|entry| &entry.path) {
+            match fs::symlink_metadata(self.root.join(path)) {
                 Ok(metadata) if metadata.is_dir() && !has_reparse_point(&metadata) => {
-                    let (parent, name) = self.directory.existing_parent(Path::new(entry))?;
+                    let (parent, name) = self.directory.existing_parent(Path::new(path))?;
                     pending.push((
-                        entry.to_owned(),
+                        path.clone(),
                         parent.open_child_for_traversal(&name)?,
                         0usize,
                     ));
@@ -241,23 +262,18 @@ impl CheckoutReader {
         let mut visited = 0usize;
         let mut collisions = Vec::new();
         while let Some((relative, directory, depth)) = pending.pop() {
-            if depth > limits.max_depth.min(128) {
+            if depth > MAX_CHECKOUT_DEPTH {
                 return Err(invalid("checkout obstruction depth limit exceeded"));
             }
             directory.verify_path_identity()?;
-            for name in list(&self.root.join(&relative), limits.max_entries)? {
+            let names = list(&self.root.join(&relative), self.max_entries);
+            for name in names.map_err(|error| named(error, &relative))? {
                 visited += 1;
-                if visited > limits.max_entries {
+                if visited > self.max_entries {
                     return Err(invalid("checkout obstruction entry limit exceeded"));
                 }
                 let path = format!("{relative}/{name}");
-                let prefix = format!("{path}/");
-                let tracked = known.contains(path.as_str())
-                    || known
-                        .range(prefix.as_str()..)
-                        .next()
-                        .is_some_and(|p| p.starts_with(&prefix));
-                if !tracked {
+                if !known.contains(&path) && !known.holds_below(&format!("{path}/")) {
                     collisions.push(path);
                     continue;
                 }
@@ -277,19 +293,67 @@ impl CheckoutReader {
         collisions.dedup();
         Ok(collisions)
     }
+
+    /// `entries` with their content, all in memory, if each is still as it was
+    /// observed.
+    pub fn read_observed(
+        &self,
+        entries: &[CheckoutProjectionEntry],
+    ) -> io::Result<Vec<CheckoutEntry>> {
+        let read = |entry: &CheckoutProjectionEntry| {
+            let path = entry.path.clone();
+            let content = self.read_entry(entry, &self.root.join(&path));
+            let content = content.map_err(|error| named(error, &path))?;
+            Ok(CheckoutEntry { path, content })
+        };
+        entries.iter().map(read).collect()
+    }
+
+    fn read_entry(
+        &self,
+        entry: &CheckoutProjectionEntry,
+        disk: &Path,
+    ) -> io::Result<CheckoutContent> {
+        match &entry.content {
+            CheckoutProjectionContent::File {
+                file_id,
+                byte_length,
+                executable,
+            } => {
+                // Its bytes prove it: the folders above it need no check.
+                let file = match self.directory.open_relative_for_read(entry.path.as_ref()) {
+                    // Something else took its place.
+                    Err(_) if !fs::symlink_metadata(disk)?.is_file() => return Err(unstable()),
+                    opened => opened?,
+                };
+                let mut bytes = Vec::new();
+                file.take(byte_length + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 != *byte_length || FileId::from_bytes(&bytes) != *file_id {
+                    return Err(unstable());
+                }
+                let executable = *executable;
+                Ok(CheckoutContent::File { bytes, executable })
+            }
+            CheckoutProjectionContent::Symlink { target }
+                if fs::symlink_metadata(disk)?.is_symlink()
+                    && fs::read_link(disk)?.to_str() == Some(target) =>
+            {
+                let target = target.clone();
+                Ok(CheckoutContent::Symlink { target })
+            }
+            _ => Err(unstable()),
+        }
+    }
 }
 
-fn not_utf8(path: &Path) -> io::Error {
-    invalid(&format!("{}: the name is not UTF-8", path.display()))
+fn not_utf8(name: std::ffi::OsString) -> io::Error {
+    invalid(&format!("a name is not UTF-8: {}", name.to_string_lossy()))
 }
 
 fn list(path: &Path, limit: usize) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
-        let name = entry?
-            .file_name()
-            .into_string()
-            .map_err(|name| not_utf8(&path.join(name)))?;
+        let name = entry?.file_name().into_string().map_err(not_utf8)?;
         if names.len() >= limit {
             return Err(invalid("checkout directory entry limit exceeded"));
         }
@@ -307,14 +371,16 @@ pub(super) fn list_with_metadata(
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|name| not_utf8(&path.join(name)))?;
+        let name = entry.file_name().into_string().map_err(not_utf8)?;
         if entries.len() >= limit {
             return Err(invalid("checkout directory entry limit exceeded"));
         }
-        entries.push((name, entry.metadata()?));
+        match entry.metadata() {
+            Ok(metadata) => entries.push((name, metadata)),
+            // Deleted since it was listed: as if it had been just before.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(entries)
@@ -329,8 +395,29 @@ fn same_metadata(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+/// `error`, which says where in the checkout it was met. What was listed and is
+/// gone changed.
+fn named(error: io::Error, path: &str) -> io::Error {
+    let error = match error.kind() {
+        io::ErrorKind::NotFound => unstable(),
+        _ => error,
+    };
+    io::Error::new(error.kind(), format!("{}: {error}", shown(path)))
+}
+/// `named`, for the listed entry `path`, at `disk`. The listing's metadata
+/// classifies each name without another path stat: if the entry changed kind
+/// since, or is gone (a folder deleted while the walk ran), the pass is unstable
+/// (retried), as a fresh stat would have classified it differently.
+fn entry_error(error: io::Error, disk: &Path, path: &str, listed: &fs::Metadata) -> io::Error {
+    let changed = match fs::symlink_metadata(disk) {
+        Ok(fresh) => fresh.file_type() != listed.file_type(),
+        Err(gone) => gone.kind() == io::ErrorKind::NotFound,
+    };
+    named(if changed { unstable() } else { error }, path)
+}
 fn unstable() -> io::Error {
-    io::Error::new(io::ErrorKind::WouldBlock, "checkout changed during capture")
+    let why = "changed while it was read: run the command again, or stop what writes it";
+    io::Error::new(io::ErrorKind::WouldBlock, why)
 }
 pub(super) fn executable(metadata: &fs::Metadata) -> bool {
     #[cfg(unix)]
@@ -348,6 +435,13 @@ pub(super) fn executable(metadata: &fs::Metadata) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checkout_holds_so_many_entries() {
+        assert!(check_entries(MAX_CHECKOUT_ENTRIES).is_ok());
+        let error = check_entries(MAX_CHECKOUT_ENTRIES + 1).unwrap_err();
+        assert_eq!(error.to_string(), "checkout entry limit exceeded");
+    }
 
     #[test]
     fn a_listing_that_no_longer_fits_is_not_kept() {

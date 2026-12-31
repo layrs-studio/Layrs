@@ -52,6 +52,9 @@ mod projection;
 pub mod remote;
 mod remote_choose;
 mod remote_products;
+#[cfg(test)]
+#[path = "../../tests/temp_dir/mod.rs"]
+mod temp_dir;
 mod tree_projection;
 pub use remote_choose::NativeChoosePreview;
 mod transfer_control;
@@ -107,7 +110,6 @@ pub use commands::{execute_workspace, WorkspaceAction};
 mod partial;
 mod projection_offline_commands;
 pub use diff::{NativeDiffLine, NativeFileChange, StatusReport};
-pub use filesystem::capture_checkout;
 pub use layrs_graph::scm::{ReferenceSelector, StepSelector};
 pub use layrs_weave::graph_merge::ConflictReplacement;
 pub use merge::{
@@ -121,7 +123,9 @@ pub use prepare::{
 pub use projection::warm_step_projections;
 pub use projection_offline_commands::{execute_projection_offline, ProjectionOfflineAction};
 pub use selection::ResolvedStep;
-pub use snapshot::{PreparedSnapshot, SnapshotBuilder, SnapshotChunkSpool, SnapshotLimits};
+#[cfg(any(test, feature = "test-support"))]
+pub use snapshot::SnapshotBuilder;
+pub use snapshot::{PreparedSnapshot, SnapshotChunkSpool};
 pub use workspace::{NativeWorkspace, WorkspaceState};
 
 use std::fmt;
@@ -213,7 +217,8 @@ impl fmt::Display for NativeClientError {
 impl std::error::Error for NativeClientError {}
 impl From<std::io::Error> for NativeClientError {
     fn from(e: std::io::Error) -> Self {
-        Self::Filesystem(e)
+        // One of ours, raised while a file was read, keeps its type.
+        e.downcast().unwrap_or_else(Self::Filesystem)
     }
 }
 impl From<layrs_graph::scm::SelectorError> for NativeClientError {

@@ -1,17 +1,16 @@
 use super::worktree_operations::{capture_layer_heads, check_ready, moved_view, Frontier};
-use super::{NativeClientError, PreparedSnapshot, Result};
+use super::{NativeClientError, PreparedSnapshot, Result, SnapshotChunkSpool};
 use layrs_core::scm::{
-    CaptureReason, ChunkId, FileId, FileManifest, Layer, LayerHeadSet, LayerId, Metadata,
-    ObservationId, Operation, OperationId, OperationKind, RepositoryView, RepositoryViewId, Space,
-    SpaceId, Step, StepId, StepObservation, StoreId, Timestamp, Worktree, WorktreeId,
-    WorktreeStatus, WorktreeViewState,
+    CaptureReason, ChunkId, FileManifest, Layer, LayerHeadSet, LayerId, Metadata, ObservationId,
+    Operation, OperationId, OperationKind, RepositoryView, RepositoryViewId, Space, SpaceId, Step,
+    StepId, StepObservation, StoreId, Timestamp, Worktree, WorktreeId, WorktreeStatus,
+    WorktreeViewState,
 };
 use layrs_store::scm::{
     ApplyBatchOutcome, CanonicalObject, EntityRecord, OperationHeadsCas, RepositoryViewCas,
-    ScmReader, ScmRepository, SpaceObjectAdmission, StoreMutation, StoreObjectId, TransactionId,
-    WriteBatch,
+    ScmReader, SpaceObjectAdmission, StoreMutation, StoreObjectId, TransactionId, WriteBatch,
 };
-use layrs_store_local::scm_v1::{NativeScmReader, NativeScmRepository};
+use layrs_store_local::scm_v1::{NativeScmReader, NativeScmRepository, SpaceContent};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,8 +41,29 @@ pub struct MutationStamp {
 pub struct PreparedMutation {
     pub(super) batch: WriteBatch,
     pub(super) step_id: StepId,
-    pub(super) chunks: Option<Arc<super::snapshot::SnapshotChunkSpool>>,
+    pub(super) chunks: NewChunks,
 }
+
+/// The chunks that a batch stores, with their lengths, and where they are read.
+#[derive(Debug, Default)]
+pub(super) struct NewChunks {
+    descriptors: Vec<(ChunkId, u64)>,
+    content: Arc<SnapshotChunkSpool>,
+}
+
+impl NewChunks {
+    /// The chunks of `content` that are not `known`.
+    fn new(
+        content: Arc<SnapshotChunkSpool>,
+        known: impl FnMut(&ChunkId) -> Result<bool>,
+    ) -> Result<Self> {
+        Ok(Self {
+            descriptors: content.unknown(known)?,
+            content,
+        })
+    }
+}
+
 impl PreparedMutation {
     pub fn batch(&self) -> &WriteBatch {
         &self.batch
@@ -53,13 +73,14 @@ impl PreparedMutation {
     }
 
     fn apply(&self, mut repository: NativeScmRepository) -> Result<ApplyBatchOutcome> {
-        Ok(match &self.chunks {
-            None => repository.apply_batch(&self.batch)?,
-            Some(chunks) => {
-                let read = |id: &_| chunks.read(id);
-                repository.apply_batch_with_chunks(&self.batch, &chunks.descriptors(), read)?
-            }
-        })
+        #[cfg(test)]
+        super::overtaken_tests::before_write();
+        let NewChunks {
+            descriptors,
+            content,
+        } = &self.chunks;
+        let read = |id: &ChunkId| content.read(id);
+        Ok(repository.apply_batch_with_chunks(&self.batch, descriptors, read)?)
     }
 }
 
@@ -144,9 +165,9 @@ pub fn prepare_initialize(
         "Initialize native Space",
     )?;
     let observation = observation(&stamp, &step, &worktree);
-    let chunks = snapshot.chunks.clone();
-    let objects = objects(snapshot, &step, &view);
-    let admissions = admissions_with_chunks(space.id(), &objects, chunks.as_deref());
+    let (objects, content) = step_content(snapshot, &step, &view);
+    let chunks = NewChunks::new(content, |_| Ok(false))?;
+    let admissions = admissions_with_chunks(space.id(), &objects, &chunks);
     let batch = WriteBatch::new(
         stamp.transaction_id,
         objects,
@@ -245,9 +266,13 @@ impl NativeClient {
     /// Applies `change`, on the references as other Worktrees left them if they
     /// overtook it.
     pub(super) fn record(&self, change: &PreparedMutation) -> Result<ApplyBatchOutcome> {
-        #[cfg(test)]
-        super::overtaken_tests::before_write();
         change.apply(self.repository().following_others())
+    }
+
+    /// What `space` holds in this Store.
+    pub(super) fn space_content(&self, space: &SpaceId) -> Result<SpaceContent> {
+        let store = self.open_store()?;
+        Ok(NativeScmReader::new(&store)?.space_content(space)?)
     }
 
     pub fn capture_base(&self, worktree_id: &WorktreeId) -> Result<CaptureBase> {
@@ -314,20 +339,11 @@ impl NativeClient {
         snapshot: PreparedSnapshot,
         stamp: MutationStamp,
     ) -> Result<CapturePlan> {
-        self.prepare_capture_with_reason(expected, snapshot, stamp, CaptureReason::ManualSnapshot)
-    }
-
-    pub fn prepare_capture_with_reason(
-        &self,
-        expected: &CaptureBase,
-        snapshot: PreparedSnapshot,
-        stamp: MutationStamp,
-        reason: CaptureReason,
-    ) -> Result<CapturePlan> {
+        let reason = CaptureReason::ManualSnapshot;
         self.prepare_capture_recovering(None, expected, snapshot, stamp, reason, false)
     }
 
-    /// `prepare_capture_with_reason`; with `recovery_required` (the folder is
+    /// `prepare_capture` with a `reason`; with `recovery_required` (the folder is
     /// about to be rewritten or deleted, and may hold the last copy), the
     /// recovery batch of a Store with an unreadable pack must succeed: its
     /// failure fails the capture. `session`, opened after the snapshot's scan,
@@ -396,9 +412,11 @@ impl NativeClient {
         )?;
         let observation =
             observation_with_identity(&stamp, &step, &worktree, reason, identity.as_ref());
-        let (objects, chunks) = new_content(&reader, worktree.space_id(), snapshot, &step, &next)?;
+        let (objects, content) = step_content(snapshot, &step, &next);
+        let space = worktree.space_id();
+        let (objects, chunks) = new_content(&reader, space, objects, content)?;
         let _batch_span = layrs_store_local::perf::span("prepare.write_batch");
-        let admissions = admissions_with_chunks(worktree.space_id(), &objects, chunks.as_deref());
+        let admissions = admissions_with_chunks(space, &objects, &chunks);
         let mutations = frontier.advance(&next, operation.id())?;
         let batch = WriteBatch::new(
             stamp.transaction_id,
@@ -482,40 +500,25 @@ fn view_on_capture(
     moved_view(view, layers.collect::<Result<_>>()?, captured)
 }
 
-/// The objects and the spooled chunks of `snapshot`, `step` and `view` that a
-/// capture has to store.
-#[allow(clippy::type_complexity)]
+/// What of `objects` and `content` a capture has to store: only new objects, and no
+/// second form of a File the Space already holds.
 fn new_content(
     reader: &NativeScmReader<'_>,
     space: &SpaceId,
-    mut snapshot: PreparedSnapshot,
-    step: &Step,
-    view: &RepositoryView,
-) -> Result<(
-    Vec<CanonicalObject>,
-    Option<Arc<super::snapshot::SnapshotChunkSpool>>,
-)> {
-    // Only new objects, and no second form of a File the Space already
-    // holds, if its chunks can leave the spool with it.
-    let mut chunks = snapshot.chunks.take();
+    objects: Vec<CanonicalObject>,
+    content: Arc<SnapshotChunkSpool>,
+) -> Result<(Vec<CanonicalObject>, NewChunks)> {
     let _span = layrs_store_local::perf::span("prepare.new_objects");
-    let mut new = new_objects(reader, space, objects(snapshot, step, view))?;
-    if let Some(spool) = chunks.as_mut().and_then(Arc::get_mut) {
-        let _span = layrs_store_local::perf::span("capture.forget_admitted_chunks");
-        // Spooled chunks already admitted to the Space (unchanged parts of a
-        // changed file) are durable, verified and closed, like the objects
-        // `new_objects` drops: the batch carries only new content.
-        spool.forget_known(|id| {
-            if new.redundant_chunks.contains(id) {
-                return Ok(true);
-            }
-            reader.object_admitted_metadata(&StoreObjectId::ChunkRaw(id.clone()), space)
-        })?;
-    } else if chunks.is_some() {
-        layrs_store_local::perf::count("capture.forget_admitted_skipped_shared", 1);
-        new.redundant.clear();
-        new.redundant_chunks.clear();
-    }
+    let new = new_objects(reader, space, objects)?;
+    // Spooled chunks already admitted to the Space (unchanged parts of a
+    // changed file) are durable, verified and closed, like the objects
+    // `new_objects` drops: the batch carries only new content.
+    let chunks = NewChunks::new(content, |id| {
+        if new.redundant_chunks.contains(id) {
+            return Ok(true);
+        }
+        Ok(reader.object_admitted_metadata(&StoreObjectId::ChunkRaw(id.clone()), space)?)
+    })?;
     Ok((new.in_one_form(), chunks))
 }
 
@@ -583,33 +586,29 @@ fn recovery_batch(
     reader: &NativeScmReader<'_>,
     base: &Step,
     space: &SpaceId,
-    mut snapshot: PreparedSnapshot,
+    snapshot: PreparedSnapshot,
     stamp: &MutationStamp,
 ) -> Result<Option<PreparedMutation>> {
     let proven = |id: &StoreObjectId| -> Result<bool> {
         Ok(reader.stored_copy_proven(id)? && reader.object_admitted_metadata(id, space)?)
     };
-    let mut objects = Vec::new();
-    for object in snapshot.objects() {
+    let mut unproven = Vec::new();
+    for object in snapshot.objects {
         if !proven(&object.object_id())? {
-            objects.push(object.clone());
+            unproven.push(object);
         }
     }
-    let mut chunks = snapshot.chunks.take();
-    if let Some(spool) = chunks.as_mut().and_then(Arc::get_mut) {
-        spool.forget_known(|id| proven(&StoreObjectId::ChunkRaw(id.clone())))?;
-    }
-    let carried_chunks = chunks
-        .as_ref()
-        .is_some_and(|spool| !spool.descriptors().is_empty());
-    if objects.is_empty() && !carried_chunks {
+    let chunks = NewChunks::new(snapshot.chunks, |id| {
+        proven(&StoreObjectId::ChunkRaw(id.clone()))
+    })?;
+    let admissions = admissions_with_chunks(space, &unproven, &chunks);
+    if admissions.is_empty() {
         return Ok(None);
     }
-    layrs_store_local::perf::count("capture.recovered_objects", objects.len() as u64);
-    let admissions = admissions_with_chunks(space, &objects, chunks.as_deref());
+    layrs_store_local::perf::count("capture.recovered_objects", unproven.len() as u64);
     let batch = WriteBatch::new(
         stamp.transaction_id.clone(),
-        objects,
+        unproven,
         vec![],
         admissions,
         vec![],
@@ -624,17 +623,13 @@ fn recovery_batch(
 fn admissions_with_chunks(
     space: &SpaceId,
     objects: &[CanonicalObject],
-    chunks: Option<&super::snapshot::SnapshotChunkSpool>,
+    chunks: &NewChunks,
 ) -> Vec<SpaceObjectAdmission> {
-    let mut result = admissions(space, objects);
-    if let Some(chunks) = chunks {
-        result.extend(
-            chunks.descriptors().into_iter().map(|(id, _)| {
-                SpaceObjectAdmission::new(space.clone(), StoreObjectId::ChunkRaw(id))
-            }),
-        );
-    }
-    result
+    let chunks = chunks.descriptors.iter();
+    let chunks = chunks.map(|(id, _)| StoreObjectId::ChunkRaw(id.clone()));
+    let ids = objects.iter().map(CanonicalObject::object_id).chain(chunks);
+    ids.map(|id| SpaceObjectAdmission::new(space.clone(), id))
+        .collect()
 }
 
 /// What a batch installing prepared content carries, from one admission
@@ -701,11 +696,8 @@ pub(super) fn new_objects(
         .collect();
     if !manifests.is_empty() {
         let _span = layrs_store_local::perf::span("capture.redundant_files");
-        let files: BTreeSet<&FileId> = manifests
-            .iter()
-            .map(|manifest| manifest.file_id())
-            .collect();
-        let closed = reader.files_durably_closed_metadata(files.iter().copied(), space)?;
+        let files = manifests.iter().map(|manifest| manifest.file_id());
+        let closed = reader.files_durably_closed_metadata(files, space)?;
         for manifest in manifests {
             let chunks = manifest
                 .chunks()
@@ -740,11 +732,16 @@ fn redundant_object(
     }
 }
 
-fn objects(snapshot: PreparedSnapshot, step: &Step, view: &RepositoryView) -> Vec<CanonicalObject> {
-    let mut objects = snapshot.objects().to_vec();
+/// What the new `step` stores, seen by `view`.
+fn step_content(
+    snapshot: PreparedSnapshot,
+    step: &Step,
+    view: &RepositoryView,
+) -> (Vec<CanonicalObject>, Arc<SnapshotChunkSpool>) {
+    let mut objects = snapshot.objects;
     objects.push(CanonicalObject::Step(step.clone()));
     objects.push(CanonicalObject::RepositoryView(view.clone()));
-    objects
+    (objects, snapshot.chunks)
 }
 pub(super) fn admissions(
     space: &SpaceId,

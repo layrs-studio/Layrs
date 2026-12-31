@@ -1115,7 +1115,7 @@ impl VfsWorktreeLocator {
             let accepted = client.accept(&PreparedMutation {
                 batch,
                 step_id: self.creation.step_id.clone(),
-                chunks: None,
+                chunks: Default::default(),
             });
             if accepted.is_ok() {
                 faults.after_activation_accept()?;

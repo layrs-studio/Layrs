@@ -140,12 +140,16 @@ impl PinnedDirectory {
         self.open_child_with_access(name, false)
     }
 
-    fn open_child_with_access(&self, name: &OsStr, writable: bool) -> io::Result<Self> {
+    /// For a caller that names what it cannot open.
+    pub(crate) fn open_listed_child(&self, name: &OsStr, writable: bool) -> io::Result<Self> {
         validate_name(name)?;
-        let display_path = self.display_path.join(name);
-        let file = platform::open_directory_at(&self.file, name, false, writable)
-            .map_err(|error| unopened(&display_path, error))?;
-        Self::from_opened(file, display_path)
+        let file = platform::open_directory_at(&self.file, name, false, writable)?;
+        Self::from_opened(file, self.display_path.join(name))
+    }
+
+    fn open_child_with_access(&self, name: &OsStr, writable: bool) -> io::Result<Self> {
+        self.open_listed_child(name, writable)
+            .map_err(|error| unopened(&self.display_path.join(name), error))
     }
 
     fn from_opened(file: File, display_path: PathBuf) -> io::Result<Self> {
@@ -883,6 +887,20 @@ pub fn reserve_descriptors() {
         if duplicate >= 0 {
             libc::close(duplicate);
         }
+    }
+}
+
+/// Sets the mmap and trim thresholds of glibc to 8 and 16 MiB. Otherwise it gives
+/// each chunk of a large file (1 MiB) back to the system once read, and faults in
+/// as much for the next one. The process then keeps some MiB more: for a program
+/// that ends with its command, not for one that stays, as the desktop does. Call
+/// this before the first thread. Best effort.
+pub fn keep_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: neither call takes a pointer.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 8 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 16 << 20);
     }
 }
 

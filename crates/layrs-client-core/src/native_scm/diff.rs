@@ -1,5 +1,6 @@
 use super::{
     references::{admitted_step, base_step},
+    restore::read_entries,
     tree_projection::TreeProjector,
     NativeClientError, NativeWorkspace, Result,
 };
@@ -9,7 +10,7 @@ use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::{
     checkout::{
         CheckoutContent, CheckoutEntry, CheckoutProjectionContent, CheckoutProjectionEntry,
-        CheckoutReader,
+        CheckoutReader, Passes,
     },
     NativeScmReader,
 };
@@ -34,7 +35,6 @@ pub struct StatusReport {
 /// that differ.
 pub(super) struct ChangedFolder {
     base: super::CaptureBase,
-    step: StepId,
     checkout: CheckoutReader,
     before: Vec<CheckoutProjectionEntry>,
     after: Vec<CheckoutProjectionEntry>,
@@ -114,10 +114,7 @@ impl NativeWorkspace {
                 if bound {
                     // Released before the folder is read, as below.
                     drop(store);
-                    let checkout = CheckoutReader::open(
-                        state.worktree.checkout_root(),
-                        Some(state.worktree.filesystem_identity()),
-                    )?;
+                    let checkout = super::filesystem::open_folder(&state)?;
                     use layrs_store_local::scm_v1::status_view::Verdict;
                     let dirty = match view.verdict(&checkout)? {
                         Verdict::Clean => Some(false),
@@ -226,8 +223,8 @@ impl NativeWorkspace {
         self.changed_folder_from(trust_index, base, &state, before, indexed, Recheck::Base)
     }
 
-    /// The Worktree's change index as its file holds it (`None` when it is
-    /// not enabled or cannot be read).
+    /// The Worktree's change index as its file holds it (`None` when it
+    /// has none yet, or it cannot be read).
     fn load_change_index(&self) -> Option<layrs_store_local::scm_v1::change_index::ChangeIndex> {
         layrs_store_local::scm_v1::change_index::ChangeIndex::load(
             self.store_root(),
@@ -238,7 +235,7 @@ impl NativeWorkspace {
     /// The Worktree's change index (`loaded`) with its bound projection
     /// supplied, the base Step's root Tree, and whether the index is bound to
     /// the base projection; `None` when the index is not trusted (`--full`) or
-    /// not enabled.
+    /// there is none yet.
     fn resolved_change_index(
         &self,
         store: &layrs_store_local::scm_v1::NativeStoreOpen,
@@ -273,15 +270,8 @@ impl NativeWorkspace {
         indexed: Option<IndexedBase>,
         recheck: Recheck,
     ) -> Result<Option<ChangedFolder>> {
-        let checkout = CheckoutReader::open(
-            state.worktree.checkout_root(),
-            Some(state.worktree.filesystem_identity()),
-        )?;
-        let limits = super::SnapshotLimits::streaming().into();
-        let span = layrs_store_local::perf::span("status.tracked");
-        let tracked: std::collections::BTreeSet<String> =
-            before.iter().map(|e| e.path.clone()).collect();
-        drop(span);
+        let checkout = super::filesystem::open_folder(state)?;
+        let tracked = super::filesystem::tracked(&before);
         // A clean checkout (equal to its base) is accepted after one pass. A
         // Worktree with a change index (ADR 0025) reads only the files whose
         // listing changed; this read-only view never records new entries
@@ -338,7 +328,7 @@ impl NativeWorkspace {
                 let verified_at = layrs_store_local::scm_v1::change_index::now();
                 // Read-only: one pass, as git status.
                 let captured =
-                    checkout.observe_streaming_trusting(limits, &tracked, Some(&before), &trust)?;
+                    checkout.observe(&*tracked, Some(&before), Some(&trust), Passes::Single)?;
                 refresh_racy_entries(
                     self.store_root(),
                     index,
@@ -352,14 +342,8 @@ impl NativeWorkspace {
             }
             None => {
                 checkout
-                    .capture_streaming_expecting(
-                        limits,
-                        &tracked,
-                        Some(&before),
-                        &mut |_| Ok(()),
-                        &mut || Ok(()),
-                    )?
-                    .0
+                    .observe(&*tracked, Some(&before), None, Passes::Equal)?
+                    .entries
             }
         };
         let span = layrs_store_local::perf::span("status.recheck_compare");
@@ -373,7 +357,6 @@ impl NativeWorkspace {
         let (before, after) = differing(&before, &after);
         Ok(Some(ChangedFolder {
             base,
-            step: base_step(state)?,
             checkout,
             before,
             after,
@@ -385,11 +368,10 @@ impl NativeWorkspace {
         if !text_is_shown(before, after) {
             return Ok(diff_projection_entries(before, after));
         }
-        let changed = paths(before, after);
-        let old = self.read_step_files_selected(&folder.step, &changed)?;
+        let old = read_entries(&*self.session_store()?, before)?;
         // Current bytes of the changed paths only, each proven equal to
         // the projection just observed (otherwise the folder moved on).
-        let current = read_files(folder.checkout.root(), after)?;
+        let current = folder.checkout.read_observed(after)?;
         if self.client().capture_base(self.worktree_id())? != folder.base {
             return Err(NativeClientError::StaleCapture);
         }
@@ -434,10 +416,8 @@ impl NativeWorkspace {
         if !text_is_shown(&before, &after) {
             return Ok(diff_projection_entries(&before, &after));
         }
-        let changed = paths(&before, &after);
-        let files = |step| self.read_step_files_with(&store, space, step, &changed);
-        let old = selected.map(files).transpose()?.unwrap_or_default();
-        Ok(diff_entries(&old, &files(step)?))
+        let read = |entries: &[_]| read_entries(&store, entries);
+        Ok(diff_entries(&read(&before)?, &read(&after)?))
     }
 }
 
@@ -483,64 +463,6 @@ pub(super) fn differing(
         added.extend(new.cloned());
     }
     (removed, added)
-}
-
-fn paths(
-    before: &[CheckoutProjectionEntry],
-    after: &[CheckoutProjectionEntry],
-) -> std::collections::BTreeSet<String> {
-    before
-        .iter()
-        .chain(after)
-        .map(|entry| entry.path.clone())
-        .collect()
-}
-
-/// The files of `entries` in the checkout, each verified against its observed
-/// entry (content id, length, link target).
-fn read_files(
-    root: &std::path::Path,
-    entries: &[CheckoutProjectionEntry],
-) -> Result<Vec<CheckoutEntry>> {
-    let mut current = Vec::new();
-    for entry in entries {
-        let full = entry
-            .path
-            .split('/')
-            .fold(root.to_path_buf(), |full, part| full.join(part));
-        let content = match &entry.content {
-            CheckoutProjectionContent::File {
-                file_id,
-                byte_length,
-                executable,
-            } => {
-                let bytes = std::fs::read(&full)?;
-                if bytes.len() as u64 != *byte_length
-                    || &layrs_core::scm::FileId::from_bytes(&bytes) != file_id
-                {
-                    return Err(NativeClientError::StaleCapture);
-                }
-                CheckoutContent::File {
-                    bytes,
-                    executable: *executable,
-                }
-            }
-            CheckoutProjectionContent::Symlink { target } => {
-                let link = std::fs::read_link(&full)?;
-                if link.to_str() != Some(target.as_str()) {
-                    return Err(NativeClientError::StaleCapture);
-                }
-                CheckoutContent::Symlink {
-                    target: target.clone(),
-                }
-            }
-        };
-        current.push(CheckoutEntry {
-            path: entry.path.clone(),
-            content,
-        });
-    }
-    Ok(current)
 }
 
 /// Whether entries that differ are few enough to read them and show their text.

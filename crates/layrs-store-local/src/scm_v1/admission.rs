@@ -36,8 +36,7 @@ mod publication;
 mod resolver;
 mod worktree_parents;
 
-pub(super) use budgets::MAX_BATCH_OBJECTS;
-pub use budgets::preflight_batch_budgets;
+pub use budgets::{MAX_BATCH_OBJECTS, MAX_OBJECT_DEPENDENCIES, preflight_batch_budgets};
 #[cfg(any(test, feature = "test-support"))]
 pub use files::existence_proofs_on_this_thread;
 

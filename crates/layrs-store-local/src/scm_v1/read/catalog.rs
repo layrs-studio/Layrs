@@ -2,9 +2,7 @@
 //! indexes, FileId sections, file records, loose objects) and admissions
 //! (per-Space bitmaps).
 use super::*;
-use crate::scm_v1::cas::{
-    DurableHorizon, Placement, RegisteredCatalog, SpaceAdmissions, is_content,
-};
+use crate::scm_v1::cas::{DurableHorizon, RegisteredCatalog, SpaceAdmissions, is_content};
 use std::sync::Arc;
 
 /// Most manifests of one File a read answers about.
@@ -29,6 +27,29 @@ impl crate::scm_v1::projection_cache::FileRefs for FileRecordRefs {
 
     fn resolve(&self, pack: &[u8; 32], ordinal: u32) -> Option<(FileId, u64)> {
         self.0.resolve_file_record(pack, ordinal)
+    }
+}
+
+/// The content a Space held when this was read: durable and closed, so a capture
+/// need not carry it. A snapshot, as `FileRecordRefs`. What only an unreadable
+/// pack may hold is not held.
+pub struct SpaceContent {
+    catalog: Arc<RegisteredCatalog>,
+    admissions: Arc<SpaceAdmissions>,
+}
+
+impl SpaceContent {
+    pub fn has_file(&self, file: &FileId) -> Result<bool> {
+        self.catalog
+            .file_manifest_admitted(&self.admissions, file, MAX_FILE_MANIFESTS)
+            .map_err(cas_read_error)
+    }
+
+    pub fn has_chunk(&self, chunk: &ChunkId) -> Result<bool> {
+        let chunk = StoreObjectId::ChunkRaw(chunk.clone());
+        self.catalog
+            .admitted(&self.admissions, &chunk, true)
+            .map_err(cas_read_error)
     }
 }
 
@@ -291,67 +312,14 @@ impl NativeScmReader<'_> {
         Ok(found.into_iter().flatten().collect())
     }
 
-    /// ChunkRaw ids of `files` (normally the capture base) already admitted
-    /// to `space`, or `None` above `limit`. Lets a capture spool and carry only
-    /// chunks this Space lacks; admitted chunks are durable, verified on
-    /// installation and closed. Memory scales with the base checkout, never
-    /// with the Space history.
-    pub fn admitted_chunk_ids_of_files<'f>(
-        &self,
-        space: &SpaceId,
-        files: impl IntoIterator<Item = &'f FileId>,
-        limit: usize,
-    ) -> Result<Option<BTreeSet<ChunkId>>> {
-        let _span = crate::perf::span("read.admitted_chunk_ids_of_files");
+    /// What `space` holds.
+    pub fn space_content(&self, space: &SpaceId) -> Result<SpaceContent> {
         let catalog = self.catalog()?;
         let admissions = self.admissions(&catalog, space)?;
-        let mut ids = BTreeSet::new();
-        for file in files.into_iter().collect::<BTreeSet<_>>() {
-            for entry in catalog
-                .file_manifests_with(file, self.positive)
-                .map_err(cas_read_error)?
-            {
-                // A file record's chunk is in its index entry; an explicit
-                // manifest is decoded.
-                let chunks: Vec<ChunkId> = match entry.placement {
-                    // That record's own chunk: a File may have a whole and a
-                    // chunked record in different packs.
-                    Placement::Manifest { pack, file: record } => {
-                        vec![catalog.alias_chunk(pack, record).map_err(cas_read_error)?]
-                    }
-                    // A manifest the catalog lists must read: absence here
-                    // is corruption, never an empty chunk list.
-                    _ => self
-                        .get_file_manifest(&entry.id)?
-                        .ok_or_else(|| {
-                            corruption(format!(
-                                "file {file} lists manifest {} that cannot be read",
-                                entry.id
-                            ))
-                        })?
-                        .chunks()
-                        .iter()
-                        .map(|chunk| chunk.chunk_id().clone())
-                        .collect(),
-                };
-                for chunk in chunks {
-                    if ids.contains(&chunk) {
-                        continue;
-                    }
-                    let object = StoreObjectId::ChunkRaw(chunk.clone());
-                    if catalog
-                        .admitted(&admissions, &object, self.positive)
-                        .map_err(cas_read_error)?
-                    {
-                        ids.insert(chunk);
-                        if ids.len() > limit {
-                            return Ok(None);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(Some(ids))
+        Ok(SpaceContent {
+            catalog,
+            admissions,
+        })
     }
 
     /// The manifest rows `file_availability_with_budget` charges and then

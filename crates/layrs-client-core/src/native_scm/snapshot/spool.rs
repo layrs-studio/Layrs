@@ -1,6 +1,8 @@
+use crate::native_scm::Result;
 use layrs_core::scm::{Chunk, ChunkId};
+use layrs_store_local::scm_v1::MAX_BATCH_OBJECTS;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     sync::Mutex,
@@ -9,7 +11,7 @@ use std::{
 /// Prepared content, of a capture or an import, is accessible only through this
 /// private capability. No pathname is exported or trusted when accepting a
 /// prepared mutation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SnapshotChunkSpool {
     /// The first `MEMORY_BYTES` stay in memory: a capture that reads little
     /// (most captures: a few edited files) creates no file. Created when they
@@ -23,17 +25,9 @@ pub struct SnapshotChunkSpool {
 }
 
 /// Spooled bytes kept in memory before a private file is created.
-const MEMORY_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MEMORY_BYTES: u64 = 4 * 1024 * 1024;
 
 impl SnapshotChunkSpool {
-    pub fn new() -> io::Result<Self> {
-        Ok(Self {
-            file: Mutex::new(None),
-            memory: Vec::new(),
-            entries: BTreeMap::new(),
-            length: 0,
-        })
-    }
     pub fn insert(&mut self, chunk: &Chunk) -> io::Result<()> {
         if self.entries.contains_key(chunk.id()) {
             return Ok(());
@@ -42,32 +36,17 @@ impl SnapshotChunkSpool {
             .length
             .checked_add(chunk.bytes().len() as u64)
             .ok_or_else(|| io::Error::other("capture spool length overflow"))?;
-        // Bounded like a batch (MAX_BATCH_OBJECTS); captures spool only chunks
-        // new to the Space, initial captures every chunk of the checkout. The
-        // spool's bytes are bounded by the disk only (ADR 0027).
-        if self.entries.len() >= 262_144
-            || chunk.bytes().len() as u64 > layrs_core::scm::MAX_FIXED_CHUNK_BYTES
-        {
-            return Err(io::Error::other("capture spool chunk budget exceeded"));
+        if self.entries.len() >= MAX_BATCH_OBJECTS {
+            return Err(io::Error::other("more new chunks than one batch stores"));
         }
-        let file = self
-            .file
-            .get_mut()
-            .map_err(|_| io::Error::other("capture spool poisoned"))?;
-        match file {
-            None if next <= MEMORY_BYTES => self.memory.extend_from_slice(chunk.bytes()),
-            None => {
-                let mut created = layrs_store_local::private_spool_file()?;
-                created.write_all(&self.memory)?;
-                created.write_all(chunk.bytes())?;
-                self.memory = Vec::new();
-                *file = Some(created);
-            }
-            Some(file) => {
-                file.seek(SeekFrom::Start(self.length))?;
-                file.write_all(chunk.bytes())?;
-            }
+        if chunk.bytes().len() as u64 > layrs_core::scm::MAX_FIXED_CHUNK_BYTES {
+            return Err(io::Error::other("spooled chunk is too large"));
         }
+        let file = (self.file.get_mut()).map_err(|_| io::Error::other("capture spool poisoned"))?;
+        append(file, &mut self.memory, self.length, chunk.bytes()).map_err(|e| {
+            let folder = std::env::temp_dir();
+            io::Error::other(format!("temporary folder {}: {e}", folder.display()))
+        })?;
         self.entries.insert(
             chunk.id().clone(),
             (self.length, chunk.bytes().len(), chunk.is_whole()),
@@ -75,25 +54,12 @@ impl SnapshotChunkSpool {
         self.length = next;
         Ok(())
     }
-    /// `insert`, unless the chunk is one of `known` (already admitted to the
-    /// target Space).
-    pub(crate) fn insert_unknown(
-        &mut self,
-        chunk: &Chunk,
-        known: Option<&std::collections::BTreeSet<ChunkId>>,
-    ) -> io::Result<()> {
-        if known.is_some_and(|known| known.contains(chunk.id())) {
-            return Ok(());
-        }
-        self.insert(chunk)
-    }
     pub fn descriptors(&self) -> Vec<(ChunkId, u64)> {
         self.entries
             .iter()
             .map(|(id, (_, len, _))| (id.clone(), *len as u64))
             .collect()
     }
-    /// Known (already admitted) chunks are never spooled by a capture.
     pub fn contains(&self, id: &ChunkId) -> bool {
         self.entries.contains_key(id)
     }
@@ -128,41 +94,68 @@ impl SnapshotChunkSpool {
             message: e.to_string(),
         })
     }
-    pub(super) fn retain(&mut self, ids: &std::collections::BTreeSet<ChunkId>) {
+    pub(super) fn retain(&mut self, ids: &BTreeSet<&ChunkId>) {
         self.entries.retain(|id, _| ids.contains(id));
     }
-    /// Forgets every chunk `known` answers true for (already admitted to the
-    /// target Space): such a chunk is neither re-read nor re-installed.
-    pub(crate) fn forget_known<E>(
-        &mut self,
-        mut known: impl FnMut(&ChunkId) -> std::result::Result<bool, E>,
-    ) -> std::result::Result<(), E> {
-        let mut forgotten = Vec::new();
-        for id in self.entries.keys() {
-            if known(id)? {
-                forgotten.push(id.clone());
+    /// The chunks that are not `known`, with their lengths: a chunk that the target
+    /// Space holds is neither read nor installed again.
+    pub(crate) fn unknown(
+        &self,
+        mut known: impl FnMut(&ChunkId) -> Result<bool>,
+    ) -> Result<Vec<(ChunkId, u64)>> {
+        let mut unknown = Vec::new();
+        for (id, (_, length, _)) in &self.entries {
+            if !known(id)? {
+                unknown.push((id.clone(), *length as u64));
             }
         }
-        for id in forgotten {
-            self.entries.remove(&id);
-        }
-        Ok(())
+        Ok(unknown)
     }
+}
+
+/// Adds `bytes` to the `length` ones already in `memory`, or in `file` once it is
+/// created.
+fn append(
+    file: &mut Option<File>,
+    memory: &mut Vec<u8>,
+    length: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    match file {
+        None if length + bytes.len() as u64 <= MEMORY_BYTES => memory.extend_from_slice(bytes),
+        None => {
+            let mut created = layrs_store_local::private_spool_file()?;
+            created.write_all(memory)?;
+            created.write_all(bytes)?;
+            *memory = Vec::new();
+            *file = Some(created);
+        }
+        Some(file) => {
+            file.seek(SeekFrom::Start(length))?;
+            file.write_all(bytes)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file(spool: &mut SnapshotChunkSpool) -> &mut Option<File> {
+        spool.file.get_mut().unwrap()
+    }
+
     #[test]
     fn small_spools_stay_in_memory_and_spill_whole() {
         let small = Chunk::new(b"small".to_vec()).unwrap();
-        let mut spool = SnapshotChunkSpool::new().unwrap();
+        let mut spool = SnapshotChunkSpool::default();
         spool.insert(&small).unwrap();
-        assert!(spool.file.get_mut().unwrap().is_none());
+        assert!(file(&mut spool).is_none());
         assert_eq!(spool.read(small.id()).unwrap(), small.bytes());
         let large = Chunk::new(vec![7; MEMORY_BYTES as usize]).unwrap();
         spool.insert(&large).unwrap();
-        assert!(spool.file.get_mut().unwrap().is_some());
+        assert!(file(&mut spool).is_some());
         assert!(spool.memory.is_empty());
         assert_eq!(spool.read(small.id()).unwrap(), small.bytes());
         assert_eq!(spool.read(large.id()).unwrap(), large.bytes());
@@ -171,7 +164,7 @@ mod tests {
     #[test]
     fn capture_spool_rehashes_private_content_and_rejects_truncation() {
         let chunk = Chunk::new(b"prepared bytes".to_vec()).unwrap();
-        let mut spool = SnapshotChunkSpool::new().unwrap();
+        let mut spool = SnapshotChunkSpool::default();
         spool.insert(&chunk).unwrap();
         spool.insert(&chunk).unwrap();
         assert_eq!(spool.descriptors().len(), 1);
@@ -184,18 +177,11 @@ mod tests {
         let large = Chunk::new(vec![9; MEMORY_BYTES as usize]).unwrap();
         spool.insert(&large).unwrap();
         assert_eq!(spool.read(chunk.id()).unwrap(), chunk.bytes());
-        let file = spool.file.get_mut().unwrap().as_mut().unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        file.write_all(b"!").unwrap();
+        let bytes = file(&mut spool).as_mut().unwrap();
+        bytes.seek(SeekFrom::Start(0)).unwrap();
+        bytes.write_all(b"!").unwrap();
         assert!(spool.read(chunk.id()).is_err());
-        spool
-            .file
-            .get_mut()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .set_len(0)
-            .unwrap();
+        file(&mut spool).as_mut().unwrap().set_len(0).unwrap();
         assert!(spool.read(chunk.id()).is_err());
     }
 }

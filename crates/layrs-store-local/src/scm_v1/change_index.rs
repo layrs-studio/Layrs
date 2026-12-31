@@ -10,8 +10,8 @@
 //! back. It is trusted again only when the listed stat key is identical and the
 //! file's modification time precedes the moment of proof by at least the
 //! volume's timestamp margin (otherwise the entry is "racy", as in git, and the
-//! file is read again). A missing index disables the mechanism; an unreadable
-//! one is treated as empty (everything is read).
+//! file is read again). A missing or unreadable index is treated as empty
+//! (everything is read).
 //!
 //! An index may be bound to the checkout projection of one root Tree: an entry
 //! whose FileId, length and executable bit equal that projection's entry is
@@ -164,10 +164,12 @@ fn take_prefetched(
 }
 
 impl ChangeIndex {
-    fn empty(worktree_id: &WorktreeId, margin_nanos: i64) -> Self {
+    /// An index that proves nothing, with the conservative margin
+    /// (`restore_margin`).
+    pub fn empty(worktree_id: &WorktreeId) -> Self {
         Self {
             worktree_id: worktree_id.clone(),
-            margin_nanos,
+            margin_nanos: stat::COARSE_MARGIN_NANOS,
             entries: BTreeMap::new(),
             binding: None,
             unreadable: false,
@@ -176,8 +178,8 @@ impl ChangeIndex {
         }
     }
 
-    /// Turns the mechanism on for a Worktree whose checkout is `checkout_root`
-    /// (an empty index). Existing entries are kept.
+    /// Gives a Worktree whose checkout is `checkout_root` an empty index, which the
+    /// next write of its files then fills. One it has already is kept.
     pub fn enable(
         store_root: &Path,
         worktree_id: &WorktreeId,
@@ -186,7 +188,9 @@ impl ChangeIndex {
         if Self::is_enabled(store_root, worktree_id) {
             return Ok(());
         }
-        Self::empty(worktree_id, margin_nanos(checkout_root)).save(store_root)
+        let mut index = Self::empty(worktree_id);
+        index.restore_margin(checkout_root);
+        index.save(store_root)
     }
 
     /// Whether an index exists for this Worktree (an unreadable cache
@@ -213,8 +217,8 @@ impl ChangeIndex {
         }
     }
 
-    /// `None` when the mechanism is off for this Worktree. A damaged index is
-    /// returned empty, with the conservative margin: every file is read.
+    /// `None` when this Worktree has no index yet. A damaged one is returned
+    /// empty, with the conservative margin: every file is read.
     pub fn load(store_root: &Path, worktree_id: &WorktreeId) -> Option<Self> {
         match take_prefetched(store_root, worktree_id) {
             Some(loading) => loading.join().ok().flatten(),
@@ -224,7 +228,7 @@ impl ChangeIndex {
 
     fn load_now(store_root: &Path, worktree_id: &WorktreeId) -> Option<Self> {
         let _span = crate::perf::span("change_index.load");
-        let empty = Self::empty(worktree_id, stat::COARSE_MARGIN_NANOS);
+        let empty = Self::empty(worktree_id);
         let stored = {
             let _span = crate::perf::span("change_index.read");
             table::get(store_root, worktree_id.as_str(), MAX_INDEX_BYTES)

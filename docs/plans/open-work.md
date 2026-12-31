@@ -90,6 +90,10 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   un fichier y devient aussi un dossier, ou l'inverse, et dans une copie
   partielle.
 - Un Store a besoin de liens physiques : pas d'exFAT.
+- Un dossier porte au plus 262 144 entrées directes : fichiers, liens et
+  sous-dossiers non vides.
+- Un fichier qui change pendant sa lecture fait relire tout le dossier, et non lui
+  seul.
 - Le pont Git refuse LFS, les sous-modules et les historiques non
   représentables. Voir son [README](../../crates/layrs-git-bridge/README.md).
 - Pas de stockage S3 : un second stockage doit tenir l'[invariant 68](../contracts/sync-v3/invariants.md).

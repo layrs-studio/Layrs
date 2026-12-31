@@ -4,7 +4,7 @@ use super::{NativeClientError, Result};
 use layrs_core::scm::{FileId, Tree, TreeEntry, TreeEntryTarget, TreeId, MAX_CHECKOUT_ENTRIES};
 use layrs_store::scm::ScmReader;
 use layrs_store_local::scm_v1::{
-    checkout::{CheckoutProjectionContent, CheckoutProjectionEntry},
+    checkout::{CheckoutProjectionContent, CheckoutProjectionEntry, MAX_CHECKOUT_DEPTH},
     NativeScmReader,
 };
 use layrs_weave::graph_merge::InstallationBundle;
@@ -12,8 +12,6 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
 };
-
-const MAX_DEPTH: usize = 128;
 
 /// Reads Trees and file lengths from the Store, and from a result that is not
 /// in it yet.
@@ -61,7 +59,7 @@ impl<'a> TreeProjector<'a> {
         }
         let mut pending = vec![(String::new(), [old.cloned(), Some(new.clone())], 0)];
         while let Some((folder, ids, depth)) = pending.pop() {
-            if depth > MAX_DEPTH
+            if depth > MAX_CHECKOUT_DEPTH
                 || found
                     .iter()
                     .any(|entries| entries.len() + pending.len() > MAX_CHECKOUT_ENTRIES)

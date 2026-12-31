@@ -8,7 +8,10 @@ use super::{FileIdentity, PinnedFile};
 
 pub(super) const DIRECTORY_OPEN_FLAGS: c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-const FILE_OPEN_FLAGS: c_int = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+/// Nonblocking: a named pipe that took the place of a file is refused, not
+/// waited for. Then see `reads_wait`.
+const FILE_OPEN_FLAGS: c_int =
+    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
 pub(super) fn open_directory_at(
     parent: &File,
@@ -48,12 +51,18 @@ pub(super) fn open_file_below(directory: &File, relative: &std::path::Path) -> O
     {
         return None;
     }
-    open_resolved(
-        directory.as_raw_fd(),
-        relative,
-        FILE_OPEN_FLAGS,
-        libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_BENEATH,
-    )
+    let beneath = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_BENEATH;
+    let file = open_resolved(directory.as_raw_fd(), relative, FILE_OPEN_FLAGS, beneath)?;
+    reads_wait(file).ok()
+}
+
+/// `file`, opened nonblocking: a filesystem may heed that in each read too.
+fn reads_wait(file: File) -> io::Result<File> {
+    // SAFETY: a live descriptor, and a command that takes an integer.
+    match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } {
+        0 => Ok(file),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// Whether `path` names an existing object no component of which, itself
@@ -142,7 +151,15 @@ pub(super) fn open_private_directory_at(parent: &File, name: &OsStr) -> io::Resu
 
 pub(super) fn open_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
     let name = c_name(name)?;
-    open_at(parent.as_raw_fd(), &name, FILE_OPEN_FLAGS, 0)
+    let open = |flags| open_at(parent.as_raw_fd(), &name, flags, 0);
+    match open(FILE_OPEN_FLAGS) {
+        // Another process holds a lease on the file (a Samba server does): it is
+        // waited for. A named pipe never answers this.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            open(FILE_OPEN_FLAGS & !libc::O_NONBLOCK)
+        }
+        opened => reads_wait(opened?),
+    }
 }
 
 /// Opens what has this name, whatever it is, only to ask about it: a link itself,

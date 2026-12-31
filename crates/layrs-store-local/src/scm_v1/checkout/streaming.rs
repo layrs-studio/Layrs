@@ -8,140 +8,49 @@ mod subtrees;
 /// index, ADR 0025). Shared by the threads that walk subtrees in parallel.
 pub type Trust<'t> = dyn Fn(&str, &fs::Metadata) -> Option<TrustedFile> + Sync + 't;
 
+/// What a capture reads, for its observer.
+pub enum ReadContent {
+    /// Of a file of several, whose manifest comes after them if the file does
+    /// not change meanwhile.
+    Chunk(Chunk),
+    /// A file, with its chunk if it has only one.
+    File(Box<FileManifest>, Option<Chunk>),
+}
+
+/// Takes what a capture reads, in memory that only the observer bounds. It may
+/// be given the same content twice, and content of an attempt that was unstable:
+/// it may store it, but no Step names it.
+pub type Observe<'o> = dyn FnMut(ReadContent) -> io::Result<()> + 'o;
+
+/// How many times a capture reads the folder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Passes {
+    /// Until two passes are equal, or the first one to what is expected, each
+    /// listing every folder again once it is read: the only capture on the
+    /// strength of which files may be deleted or replaced.
+    Equal,
+    /// The first complete one, for what only records content, as git add does,
+    /// or only tells, as git status does. Each hashed file is still one stable
+    /// read, but folders are not listed again: an entry created or removed
+    /// meanwhile may be found or not, and the next capture sees it. A later
+    /// materialization checks every path it touches against what it expects
+    /// there, and refuses untracked entries in its way.
+    Single,
+}
+
 impl CheckoutReader {
-    /// Optimistic two-pass capture, bounded to one chunk at a time per worker
-    /// (`fixed_chunk_bytes`: 1 MiB, up to 16 MiB for files above 1 GiB).
-    /// The observer may receive duplicates or chunks from an unstable attempt;
-    /// it must retain them only in a bounded private preparation, never publish.
+    /// Reads the folder, bounded at a time per worker to a file, or to a chunk
+    /// of a large one (at most `MAX_FIXED_CHUNK_BYTES`). `tracked` paths are
+    /// kept even if ignored. `expected` is what the folder should hold, its base
+    /// Step for example. A regular file that `trust` vouches for is not opened;
+    /// every other file, listing and identity is checked.
     pub fn capture_streaming(
         &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<(Vec<CheckoutProjectionEntry>, Vec<FileManifest>)> {
-        self.capture_streaming_expecting(limits, tracked, None, observe, progress)
-    }
-
-    /// As `capture_streaming`, given the projection the checkout is expected
-    /// to hold (e.g. its base Step). Two equal passes are what make a capture
-    /// with no expectation meaningful; here every file read is itself checked
-    /// stable (same inode, metadata and listing before/after), so a first pass
-    /// exactly equal to `expected` proves the match and is accepted alone. Any
-    /// other result needs two equal passes.
-    pub fn capture_streaming_expecting(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        expected: Option<&[CheckoutProjectionEntry]>,
-        observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<(Vec<CheckoutProjectionEntry>, Vec<FileManifest>)> {
-        let captured = self.capture_passes(
-            limits,
-            tracked,
-            expected,
-            None,
-            observe,
-            progress,
-            Passes::EQUAL,
-        )?;
-        Ok((captured.entries, captured.manifests))
-    }
-
-    /// As `capture_streaming_expecting`, where `trust` may vouch for a regular
-    /// file from its listing metadata alone (a change index, ADR 0025): such a
-    /// file is not opened. Every other file, listing and identity is checked.
-    /// Returns the listing metadata of each file actually hashed,
-    /// observed before it was read, so the caller can record what it proved.
-    pub fn capture_streaming_trusting(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        expected: Option<&[CheckoutProjectionEntry]>,
-        trust: &Trust<'_>,
-        observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<TrustedCapture> {
-        self.capture_passes(
-            limits,
-            tracked,
-            expected,
-            Some(trust),
-            observe,
-            progress,
-            Passes::EQUAL,
-        )
-    }
-
-    /// As `capture_streaming_trusting`, accepting the first complete pass: for
-    /// a capture that only records content, as git add does. Every hashed file
-    /// is still one stable observation, every pinned directory's identity is
-    /// checked again, an unstable pass is retried, and every Tree is built and
-    /// checked; but directories are not listed a second time: an entry created
-    /// or removed in a directory while it is read may be recorded or not, and
-    /// the next capture sees it. Every capture that records content uses it
-    /// (`step`, `room step`, `init`, and the captures before a Layer switch, an
-    /// Operation, publication or reception). Nothing is deleted or replaced on
-    /// the strength of such a capture: a later materialization checks every
-    /// path it touches against its expected content and refuses untracked
-    /// entries in its way. Never use it for the verification preceding a
-    /// deletion or replacement, which relists and asks for two equal passes.
-    pub fn capture_streaming_trusting_single_pass(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        expected: Option<&[CheckoutProjectionEntry]>,
-        trust: &Trust<'_>,
-        observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<TrustedCapture> {
-        self.capture_passes(
-            limits,
-            tracked,
-            expected,
-            Some(trust),
-            observe,
-            progress,
-            Passes::SINGLE,
-        )
-    }
-
-    /// A read-only observation of the folder for `status`, as git status
-    /// makes it: one pass, each hashed file still one stable read, but the
-    /// directories are not listed a second time to prove the pass atomic.
-    /// Only per-file facts may be recorded from it (a file's own stable read
-    /// against its own listing, as `status` refreshes racy index entries);
-    /// never a result about the whole folder: never use it for a capture, or
-    /// before deleting or replacing anything.
-    pub fn observe_streaming_trusting(
-        &self,
-        limits: CheckoutLimits,
-        tracked: &dyn Tracked,
-        expected: Option<&[CheckoutProjectionEntry]>,
-        trust: &Trust<'_>,
-    ) -> io::Result<TrustedCapture> {
-        self.capture_passes(
-            limits,
-            tracked,
-            expected,
-            Some(trust),
-            &mut |_| Ok(()),
-            &mut || Ok(()),
-            Passes::SINGLE,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn capture_passes(
-        &self,
-        limits: CheckoutLimits,
         tracked: &dyn Tracked,
         expected: Option<&[CheckoutProjectionEntry]>,
         trust: Option<&Trust<'_>>,
-        observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
         passes: Passes,
+        observe: &mut Observe<'_>,
     ) -> io::Result<TrustedCapture> {
         let _span = crate::perf::span("checkout.capture");
         // The caller's projection only: a pass is compared with the previous
@@ -149,54 +58,69 @@ impl CheckoutReader {
         let stored = expected
             .filter(|_| self.expected_stored)
             .and_then(SortedPaths::new);
-        let mut previous: Option<TrustedCapture> = None;
+        let relist = passes == Passes::Equal;
+        let mut previous: Option<Vec<CheckoutProjectionEntry>> = None;
+        let mut change = unstable();
         for attempt in 0..3 {
-            progress()?;
             let first = attempt == 0;
             let current = self.scan_once(
                 scan::Request {
-                    limits,
+                    max_entries: self.max_entries,
                     tracked,
                     trust,
                     stored,
-                    listings: self.listings.as_ref().filter(|_| first && !passes.relist),
-                    relist: passes.relist,
+                    listings: self.listings.as_ref().filter(|_| first && !relist),
+                    relist,
                 },
                 observe,
-                progress,
                 // A pass equal to the previous one was validated with it.
-                previous
-                    .as_ref()
-                    .map(|previous| previous.entries.as_slice())
-                    .or(expected),
+                previous.as_deref().or(expected),
             );
             match current {
                 Ok(current) => {
-                    let same = previous.as_ref().is_some_and(|previous| {
-                        previous.entries == current.entries
-                            && previous.manifests == current.manifests
-                    });
-                    if passes.single
-                        || same
-                        || (first && expected == Some(current.entries.as_slice()))
-                    {
+                    let before = previous.as_deref().or(expected.filter(|_| first));
+                    if passes == Passes::Single || before == Some(current.entries.as_slice()) {
                         return Ok(current);
                     }
-                    previous = Some(current);
+                    if let Some(before) = before {
+                        let pairs = before.iter().zip(&current.entries);
+                        let same = pairs.take_while(|(before, now)| before == now).count();
+                        let differing = before
+                            .get(same)
+                            .into_iter()
+                            .chain(current.entries.get(same));
+                        if let Some(path) = differing.map(|entry| &entry.path).min() {
+                            change = named(unstable(), path);
+                        }
+                    }
+                    previous = Some(current.entries);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => previous = None,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    previous = None;
+                    change = e;
+                }
                 Err(e) => return Err(e),
             }
         }
-        Err(unstable())
+        Err(change)
+    }
+
+    /// `capture_streaming` for what only looks: nothing of the files is kept.
+    pub fn observe(
+        &self,
+        tracked: &dyn Tracked,
+        expected: Option<&[CheckoutProjectionEntry]>,
+        trust: Option<&Trust<'_>>,
+        passes: Passes,
+    ) -> io::Result<TrustedCapture> {
+        self.capture_streaming(tracked, expected, trust, passes, &mut |_| Ok(()))
     }
 
     /// One pass over the whole folder, whose result is representable.
     fn scan_once(
         &self,
         request: scan::Request<'_>,
-        observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-        progress: &mut dyn FnMut() -> io::Result<()>,
+        observe: &mut Observe<'_>,
         expected: Option<&[CheckoutProjectionEntry]>,
     ) -> io::Result<TrustedCapture> {
         let _span = crate::perf::span("checkout.scan_pass");
@@ -208,19 +132,7 @@ impl CheckoutReader {
             ignored: &ignored,
             totals: &totals,
         };
-        let found = scan::scan(
-            context,
-            observe,
-            progress,
-            self.directory.try_clone()?,
-            self.root.clone(),
-        )
-        .map_err(|error| match error.kind() {
-            // Listed, then gone before it was read: the next pass sees it gone,
-            // or finds the folder itself gone.
-            io::ErrorKind::NotFound => unstable(),
-            _ => error,
-        })?;
+        let found = scan::scan(context, observe, self.directory.try_clone()?)?;
         let _validate_span = crate::perf::span("scan.validate");
         // A pass equal to the expected projection (read from an admitted Step,
         // where it was validated) is representable; any other is validated: its
@@ -234,39 +146,17 @@ impl CheckoutReader {
             Some(expected) => {
                 super::projection::validate_observed_projection_beside(&found.entries, expected)?
             }
-            None => super::validate_observed_projection(&found.entries)?,
+            None => super::projection::validate_observed_projection(&found.entries)?,
         }
         self.directory.verify_path_identity()?;
         Ok(found)
     }
 }
 
-/// How a capture reads the folder.
-#[derive(Clone, Copy)]
-struct Passes {
-    /// The first complete pass is accepted.
-    single: bool,
-    /// Every completed directory is listed again and must be unchanged.
-    relist: bool,
-}
-
-impl Passes {
-    /// Two equal passes, or one equal to what is expected.
-    const EQUAL: Self = Self {
-        single: false,
-        relist: true,
-    };
-    const SINGLE: Self = Self {
-        single: true,
-        relist: false,
-    };
-}
-
 /// What a capture found.
 #[derive(Default)]
 pub struct TrustedCapture {
     pub entries: Vec<CheckoutProjectionEntry>,
-    pub manifests: Vec<FileManifest>,
     /// Listing metadata of every file hashed by the returned pass.
     pub hashed: Vec<(String, fs::Metadata)>,
     /// Regular files vouched for by the trust hook (not opened).
@@ -280,7 +170,6 @@ pub struct TrustedCapture {
 impl TrustedCapture {
     fn extend(&mut self, other: Self) {
         self.entries.extend(other.entries);
-        self.manifests.extend(other.manifests);
         self.hashed.extend(other.hashed);
         self.trusted += other.trusted;
         self.left_out.extend(other.left_out);

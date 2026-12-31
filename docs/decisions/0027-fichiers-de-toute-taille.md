@@ -76,8 +76,9 @@ Avant ce changement, l'admission relisait et re-hachait tout le contenu admis :
 - **Présence d'un morceau** (`ScmReader::chunk_present_metadata`) : elle est
   lue dans l'index du pack, ou sur la ligne de l'objet séparé. Les octets d'un morceau sont vérifiés à
   l'installation et à chaque lecture.
-- **Spool** : les morceaux déjà admis à l'Espace en sont retirés avant le lot
-  (les parties inchangées d'un fichier modifié). Ils ne sont ni relus, ni
+- **Spool** : au-delà de 64 contenus ou de 4 Mio lus, les morceaux déjà admis à
+  l'Espace (les parties inchangées d'un fichier modifié) n'y entrent pas. En
+  deçà, ils y restent, mais le lot ne les porte pas. Ils ne sont ni relus, ni
   re-hachés, ni réinstallés.
 
 ### Sauvegardes de matérialisation purgées après succès

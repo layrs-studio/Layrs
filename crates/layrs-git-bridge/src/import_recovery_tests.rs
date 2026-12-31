@@ -198,7 +198,7 @@ fn import_rejects_inconsistent_provenance_and_transaction_identity_reuse() {
     let mut forged = ImportPlan {
         report: plan.report.clone(),
         objects: plan.objects.clone(),
-        contents: SnapshotChunkSpool::new().unwrap(),
+        contents: SnapshotChunkSpool::default(),
     };
     forged.report.commits[0].raw_commit_base64 = "different provenance".into();
     assert!(forged.install(&workspace).is_err());
