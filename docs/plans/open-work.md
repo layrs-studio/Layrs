@@ -55,7 +55,17 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Un `room new` tué entre l'enregistrement du dossier et celui de la Room laisse
   un dossier que `layrs worktree list` montre et qu'aucune Room ne peut reprendre.
 - Un `room new` qui renonce laisse aussi son dossier si le projet est occupé plus
-  de deux minutes de suite : supprimer ce dossier, puis relancer la commande.
+  de deux minutes de suite : supprimer ce dossier, puis relancer la commande. Si
+  elle dit alors que le dossier en recouvre un autre, donner un autre `--dir`.
+- Un `room new` refusé après la création de sa Layer la laisse vide, et la Room
+  suivante du même nom en prend une autre (`room/NOM-2`).
+- Depuis un dossier qui ne suit pas une Layer, son nom et `weave` peuvent désigner
+  deux Steps : après un `receive` dans une Room, `history main` montre celui du
+  projet et `weave main` prend celui reçu ; après un `undo` du projet, `weave`
+  ramène dans la Room le Step annulé si elle l'avait déjà vu. Quand plus aucun
+  dossier ne suit la Layer, `history` y montre aussi ce Step annulé.
+- Un `redo` refusé garde les modifications du dossier dans l'historique sans le
+  dire : `undo` après le `redo` suivant les ramène.
 - Deux Rooms dont les fichiers sont des liens physiques entre elles seules, puis
   supprimées en même temps : un des dossiers peut revenir, entier, sans sa Room.
 - Une commande longue (`layer use` de milliers de fichiers) refuse après
