@@ -254,7 +254,8 @@ impl<'a> Scan<'a> {
     }
 
     /// Whether the checkout holds the entry `path`, named `name`: it is neither
-    /// ignored nor the metadata of Layrs or git.
+    /// ignored nor the metadata of Layrs or git. A new name that no folder may
+    /// receive is an error.
     fn is_kept(&self, name: &str, path: &str, metadata: &fs::Metadata) -> io::Result<bool> {
         if name.eq_ignore_ascii_case(".layrs") || name.eq_ignore_ascii_case(".git") {
             return Ok(false);
@@ -269,11 +270,18 @@ impl<'a> Scan<'a> {
         }
         let is_dir = metadata.is_dir();
         // Only a directory can hold tracked descendants.
+        if exact || (is_dir && tracked.holds_below(&format!("{path}/"))) {
+            return Ok(true);
+        }
         let ignored = self.context.ignored;
-        Ok(exact
-            || (is_dir && tracked.holds_below(&format!("{path}/")))
-            || !ignored.ignores(path, is_dir)
-            || (is_dir && ignored.has_exceptions))
+        if ignored.ignores(path, is_dir) {
+            return Ok(is_dir && ignored.has_exceptions);
+        }
+        // A folder is not recorded, only what it holds.
+        if !is_dir {
+            layrs_core::scm::refuse_metadata(path).map_err(|e| invalid(&e.to_string()))?;
+        }
+        Ok(true)
     }
 
     /// A file of `directory`: to hash, unless the caller vouches for it.

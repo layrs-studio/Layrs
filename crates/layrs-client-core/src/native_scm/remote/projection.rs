@@ -172,6 +172,7 @@ impl<'a> Downloads<'a> {
                     "partial materialization is not a regular file",
                 ));
             };
+            refuse_metadata(entry.path.as_str()).map_err(local)?;
             self.fetch(&target.base_step_id, &entry.path, file_id)?;
             files.insert(entry.path.to_string(), file_id.clone());
         }

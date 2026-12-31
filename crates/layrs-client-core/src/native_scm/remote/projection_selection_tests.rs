@@ -175,6 +175,21 @@ fn empty_selection_clone_expansion_checks_current_authority_and_cas_without_tran
 }
 
 #[test]
+fn a_metadata_name_is_never_downloaded() {
+    let fixture = Fixture::new();
+    fixture.state.lock().unwrap().1["entries"][0]["path"] = json!(".g\u{200c}it/config");
+    let space = SpaceId::parse("space:demo").unwrap();
+    let step = StepId::parse(id(1)).unwrap();
+    let clone = fixture
+        .remote
+        .clone_projection_into(&fixture.root, &space, &step);
+    let refused = clone.err().unwrap().to_string();
+    assert!(refused.contains("some disks open"), "{refused}");
+    assert!(!fixture.root.join(".layrs").exists());
+    fixture.assert_no_content();
+}
+
+#[test]
 fn default_clone_still_attempts_authorized_content_and_failure_leaves_no_metadata() {
     let fixture = Fixture::new();
     assert!(fixture

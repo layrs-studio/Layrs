@@ -6,7 +6,7 @@ use super::{
 };
 use layrs_core::scm::{
     FileManifest, LayerId, ObjectId, RepoPath, RepositoryViewId, SpaceId, StepId, TreeEntryTarget,
-    TreeId,
+    TreeId, refuse_metadata,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -74,7 +74,7 @@ impl ScopedPathPatchRequest {
     }
 
     pub fn validate(&self) -> Result<(), V3ValidationError> {
-        let invalid = |message: &'static str| V3ValidationError {
+        let invalid = |message: &str| V3ValidationError {
             code: "invalid_scoped_path_patch",
             field: "files",
             message: message.into(),
@@ -104,6 +104,8 @@ impl ScopedPathPatchRequest {
                 return Err(invalid("ordinary files only"));
             }
             if change.replacement.0.is_some() {
+                // Not for a removal: a file recorded earlier can still be renamed.
+                refuse_metadata(change.path.as_str()).map_err(|e| invalid(&e.to_string()))?;
                 replacements.insert(&change.path);
             }
         }
@@ -201,7 +203,7 @@ pub struct ScopedReviewIntegrationRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v3::{MAX_PATH_PATCH_CHANGES, PathPatchEntry};
+    use crate::v3::{MAX_PATH_PATCH_CHANGES, Nullable, PathPatchEntry};
     use layrs_core::scm::{ChunkingDescriptor, FileId};
     use serde_json::json;
 
@@ -276,6 +278,27 @@ mod tests {
             request.changes[0].replacement.0.as_mut().unwrap().target =
                 TreeEntryTarget::file(FileId::from_bytes(b"other bytes"));
         });
+    }
+
+    #[test]
+    fn a_name_that_may_open_metadata_is_not_written_but_can_leave() {
+        for (path, written, removed) in [
+            ("notes~1/x", true, true),
+            ("git~1/x", false, true),
+            (".git/x", false, false),
+        ] {
+            let mut request = request();
+            let accepted = |request: &mut ScopedPathPatchRequest| {
+                request.request_digest = request.computed_request_digest().unwrap();
+                request.validate().is_ok()
+            };
+            request.changes[0].path = RepoPath::parse(path).unwrap();
+            request.files[0].path = request.changes[0].path.clone();
+            assert_eq!(accepted(&mut request), written, "{path}");
+            request.changes[0].expected = Nullable(request.changes[0].replacement.0.take());
+            request.files.clear();
+            assert_eq!(accepted(&mut request), removed, "{path} removed");
+        }
     }
 
     #[test]

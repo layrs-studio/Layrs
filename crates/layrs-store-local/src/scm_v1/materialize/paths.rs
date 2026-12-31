@@ -165,10 +165,14 @@ impl<'a> Change<'a> {
         fits_held_session(&self.paths, &self.prior, &self.next)
     }
 
-    /// Refuses a content that this platform cannot write exactly.
+    /// Refuses a content that this platform cannot write exactly, and a new leaf
+    /// that some disk opens inside `.git` or `.layrs`.
     pub fn check_writable(&self) -> io::Result<()> {
         for path in &self.paths {
             let contents = [self.prior.get(path), self.next.get(path)];
+            if contents[1].is_some() {
+                layrs_core::scm::refuse_metadata(path).map_err(error)?;
+            }
             for content in contents.into_iter().flatten() {
                 if let CheckoutProjectionContent::Symlink { target } = content {
                     check_symlink(target)?;

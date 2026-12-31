@@ -32,7 +32,7 @@ pub use ids::{
     ObservationId, OperationId, ProofId, ReleaseId, ReleasePublicationId, RepositoryViewId,
     SpaceId, StepId, StoreId, SymlinkId, TombstoneId, TreeId, WorktreeId,
 };
-pub use path::{RepoPath, RepoPathComponent};
+pub use path::{RepoPath, RepoPathComponent, refuse_metadata};
 pub use release_events::{ReleaseLifecycleAction, ReleaseLifecycleEvent};
 pub use repository::{
     CaptureReason, Layer, LayerHeadSet, LayerKind, LayerSettings, LayerStatus, Marker, MarkerKind,

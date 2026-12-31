@@ -30,7 +30,7 @@ jobs:
       - name: Build the supervised Lens worker fixture
         run: cargo build --locked -p layrs-weave --bin layrs-lens-worker
       - name: Native storage and CLI safety
-        run: cargo test --locked -p layrs-cli --test local_data_safety -p layrs-client-core --test native_materialize_types --test native_materialize_symlinks --test native_workspace --test native_merge_accept
+        run: cargo test --locked -p layrs-cli --test local_data_safety -p layrs-client-core --test native_materialize_types --test native_materialize_symlinks --test native_reserved_names --test native_workspace --test native_merge_accept
       - name: Build native archive with checksums
         run: node scripts/package-native.mjs --output dist/native
       - name: Exercise the packaged binaries

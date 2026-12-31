@@ -119,8 +119,9 @@ All routes are under `/v3/spaces/:space`.
 ### Patches
 
 - A patch holds 1 to 1,024 changes, sorted, unique, none under another. A path
-  has at most 4,096 bytes and 128 levels. `.git` and `.layrs` are reserved. A
-  target is an ordinary file.
+  has at most 4,096 bytes and 128 levels. `.git` and `.layrs` are reserved, and a
+  name that some disks open them by can only be removed. A target is an ordinary
+  file.
 - The digest of a request (domain `layrs-scoped-path-patch-request-v2`)
   covers the intent (`advance` or `candidate`), the capture, the Layer, the base
   Step and Tree, the View and its generation, the policy and its epoch, the

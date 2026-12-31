@@ -254,7 +254,7 @@ fn explicit_import_refs_keep_ancestry_and_skip_unselected_incompatible_history()
     let temp = Temp::new();
     let (source, all) = fixture(&temp);
     let git = process::Git::new(&source, GitBridgeLimits::default()).unwrap();
-    let incompatible_tree = tree(&git, &[(b".layrs", b"reserved", "100644")]);
+    let incompatible_tree = tree(&git, &[(b"LAYRS~1", b"reserved", "100644")]);
     let incompatible = commit(
         &git,
         &incompatible_tree,

@@ -373,6 +373,12 @@ pub(super) fn open_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
     )
 }
 
+/// Opens what has this name, whatever it is, only to ask about it.
+pub(super) fn open_any_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    open_at(parent, name, access, FILE_OPEN, 0)
+}
+
 pub(super) fn open_readonly_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
     open_at(
         parent,
