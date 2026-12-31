@@ -21,7 +21,6 @@ mod canonical;
 mod conflict_layout;
 mod files;
 pub use bases::MergeBases;
-use bases::undecided;
 pub use conflict_layout::validate_conflict_layout;
 use files::{FileBytes, is_utf8_text};
 pub use files::{Files, MergeFileSource};
@@ -721,11 +720,6 @@ fn is_conflict(entry: &TreeEntry) -> bool {
     entry.target().conflict_id().is_some()
 }
 
-fn is_undecided(entry: &TreeEntry) -> bool {
-    let conflict = entry.target().conflict_id();
-    conflict.is_some_and(|id| *id == undecided())
-}
-
 /// The one entry (or absence) that every side holds, or that every side which
 /// changed the only base holds: one that still has a Conflict of the base chose
 /// nothing.
@@ -865,7 +859,7 @@ impl<'a> Planner<'a> {
             }
             let is_moved = moved.is_some();
             let mut real = vec![];
-            if is_moved || b.iter().flatten().any(|base| is_undecided(base)) {
+            if is_moved {
                 let path = joined(prefix, name.as_str());
                 let steps = self.plan.merge_bases.iter();
                 real.extend(steps.map(|step| objects.entry_at(step, &path)));
@@ -946,7 +940,7 @@ impl<'a> Planner<'a> {
         let executable = versions.is_some_and(|versions| versions.executable);
         let conflicted = |id| TreeEntry::new(name.clone(), TreeEntryTarget::conflict(id), false);
         if self.join && !matches!(content, Content::Merged(_)) {
-            return Ok(Some(conflicted(undecided())));
+            return Ok(Some(conflicted(self.undecided(path)?)));
         }
         let steps = self.plan.merge_bases.iter();
         let bases: Vec<TermEntry> = steps

@@ -2,9 +2,9 @@
 //! merged, and between that the blocks where the two sides conflict.
 //! Every fragment is a File object, including empty fragments. Original terms
 //! remain immutable and anchors are byte offsets in those original files.
-use super::text::MAX_PAYLOAD_BYTES;
+use super::text::{MAX_PAYLOAD_BYTES, open_line};
 use super::*;
-use layrs_lens_text::{OPEN_LINE, mark, marker_end};
+use layrs_lens_text::{mark, marker_end};
 
 mod build;
 mod resolve;
@@ -48,7 +48,7 @@ fn text(value: &Value) -> MergeResult<&str> {
 }
 
 fn file_value(value: &Value, executable: bool) -> MergeResult<FileId> {
-    let id = FileId::parse(text(&value["objectId"])?).map_err(invalid)?;
+    let id = file_id(value)?;
     if value != &json!({"kind":"file","objectId":id,"executable":executable}) {
         return Err(invalid("block requires exact file value and common mode"));
     }
@@ -144,7 +144,7 @@ pub(super) fn validate_shape(value: &Value, expected: &mut Value) -> MergeResult
         previous = Some(id.clone());
         ids.insert(id);
         let mut values = BTreeMap::new();
-        // Without the base where another block replaces a part of it.
+        // Without the base where it is not all that the block replaces.
         let base = original.base.as_deref();
         let base = base.filter(|_| block["baseValues"] != json!([]));
         for (key, terms) in [("baseValues", base.as_slice()), ("sideValues", &sides[..])] {
@@ -217,7 +217,7 @@ pub(super) fn validate_shape(value: &Value, expected: &mut Value) -> MergeResult
     for segment in segments {
         match text(&segment["kind"])? {
             "content" => {
-                FileId::parse(text(&segment["objectId"])?).map_err(invalid)?;
+                file_id(segment)?;
                 if segment != &json!({"kind":"content","objectId":segment["objectId"]}) {
                     return Err(invalid("content segment fields"));
                 }
@@ -295,8 +295,7 @@ impl PlannedConflict {
                 match text(&value["kind"])? {
                     "absent" => {}
                     "file" => {
-                        let file = FileId::parse(object()?).map_err(invalid)?;
-                        names.files.insert(file);
+                        names.files.insert(file_id(value)?);
                     }
                     "tree" => {
                         let tree = TreeId::parse(object()?).map_err(invalid)?;
@@ -372,8 +371,8 @@ impl PlannedConflict {
         if array(&self.0, "blocks")?.is_empty() {
             return Ok(None);
         }
-        let open = |_: &Value, text: &mut Vec<u8>| {
-            text.extend_from_slice(OPEN_LINE);
+        let open = |block: &Value, output: &mut Vec<u8>| {
+            output.extend(open_line(text(&block["blockId"])?));
             Ok(())
         };
         match assembled(&self.0, files.room(), |id| files.text(id), open) {

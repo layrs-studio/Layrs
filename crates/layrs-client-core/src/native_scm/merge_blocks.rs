@@ -235,7 +235,8 @@ fn variant(planned: &PlannedConflict, files: &Files, term: &ObjectId) -> Result<
         let length = files.length(&file).map_err(merge_error)?;
         variant["byteLength"] = length.into();
         if length <= 1024 * 1024 {
-            let bytes = files.get(&file, "version").map_err(merge_error)?;
+            let bytes = files.get(&file, "File content ID mismatch");
+            let bytes = bytes.map_err(merge_error)?;
             let text = std::str::from_utf8(&bytes).ok();
             variant["text"] = text.filter(|text| !text.contains('\0')).into();
         }

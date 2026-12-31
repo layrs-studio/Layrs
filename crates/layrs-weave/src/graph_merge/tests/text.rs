@@ -1,8 +1,20 @@
 //! Files that several sides changed, merged by their lines.
+use super::super::text::as_base;
 use super::lazy::snapshot;
 use super::*;
 
 const TEN: &str = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 33) as usize % limit
+    }
+}
 
 /// A history of one file.
 #[derive(Default)]
@@ -10,7 +22,7 @@ struct History(MergeObjects);
 
 impl History {
     fn step(&mut self, text: impl AsRef<[u8]>, parents: &[&StepId]) -> StepId {
-        self.named("any name", text, parents)
+        self.named("a folder/any name", text, parents)
     }
     fn named(&mut self, name: &str, text: impl AsRef<[u8]>, parents: &[&StepId]) -> StepId {
         let parents: Vec<_> = parents.iter().map(|id| (*id).clone()).collect();
@@ -28,8 +40,11 @@ impl History {
     }
     /// The one file of `step`.
     fn text(&self, step: &Step) -> String {
-        let entry = &self.0.trees[step.root_tree_id()].entries()[0];
-        let file = entry.target().file_id().expect("a file");
+        let mut target = self.0.trees[step.root_tree_id()].entries()[0].target();
+        while let Some(folder) = target.tree_id() {
+            target = self.0.trees[folder].entries()[0].target();
+        }
+        let file = target.file_id().expect("a file");
         String::from_utf8(self.0.files[file].clone()).unwrap()
     }
     /// The one Conflict of `plan`, shown as `git` does: the texts between the blocks,
@@ -194,17 +209,150 @@ fn a_line_that_two_resolutions_of_a_conflict_keep_is_not_lost() {
     }
 }
 
+/// A conflict between ancestors is another one than that of the text they started from,
+/// even when they settled it by keeping its versions.
+#[test]
+fn opposed_choices_over_three_ancestors_are_in_conflict() {
+    for choices in [["one", "other", "third"], ["first", "second", "third"]] {
+        // The order of the ancestors is that of their IDs. The last starts are no texts.
+        for start in ["a", "b", "c", "d", "\0a", "\0b", "\0c", "\0d"] {
+            let mut history = History::default();
+            let text = |line: &str, end: &str| format!("{start}\n1\n2\n{line}\n3\n4\n{end}\n");
+            let base = history.step(text("0", "5"), &[]);
+            let versions = ["one", "other"].map(|line| history.step(text(line, "5"), &[&base]));
+            let settled =
+                choices.map(|line| history.step(text(line, "5"), &[&versions[0], &versions[1]]));
+            for (one, other) in [(0, 1), (0, 2), (1, 2)] {
+                for end in ["5", "left"] {
+                    let left = history.step(text(choices[one], end), &settled.each_ref());
+                    let right = history.step(text(choices[other], "5"), &settled.each_ref());
+                    let merged = history.merge(&left, &right);
+                    let conflicts = merged.open_conflicts().len();
+                    assert_eq!(conflicts, 1, "{choices:?} {start:?} {one} {other} {end}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_base_has_a_line_of_its_own_for_each_conflict() {
+    let sides: [&[u8]; 2] = [
+        b"a\none\nb\nc\nd\ne\nfirst\n",
+        b"a\nother\nb\nc\nd\ne\nsecond\n",
+    ];
+    let pieces = layrs_lens_text::merge(b"a\nb\nc\nd\ne\n", sides);
+    let base = as_base(&pieces, sides, "name");
+    assert_eq!(base, b"a\n\0name 1\nb\nc\nd\ne\n\0name 3\n");
+}
+
+/// Histories of one line, without the engine: who holds what, and what a merge makes of
+/// it. A conflict is unlike anything else.
+#[derive(Default)]
+struct Model {
+    /// The parents of each step, those before it that it holds, and its line.
+    steps: Vec<(Vec<usize>, BTreeSet<usize>, usize)>,
+    conflicts: usize,
+}
+
+impl Model {
+    fn step(&mut self, parents: &[usize], line: usize) -> usize {
+        let mut parents = parents.to_vec();
+        parents.sort();
+        let is_same = |step: &(Vec<usize>, _, usize)| step.0 == parents && step.2 == line;
+        if let Some(same) = self.steps.iter().position(is_same) {
+            return same;
+        }
+        let older = parents.iter().flat_map(|parent| &self.steps[*parent].1);
+        let held = older.chain(&parents).copied().collect();
+        self.steps.push((parents, held, line));
+        self.steps.len() - 1
+    }
+    /// The last steps that both hold.
+    fn bases(&self, one: usize, other: usize) -> Vec<usize> {
+        let [one, other] = [one, other].map(|step| {
+            let mut held = self.steps[step].1.clone();
+            held.insert(step);
+            held
+        });
+        let both: Vec<_> = one.intersection(&other).copied().collect();
+        let is_last = |step: &&usize| !both.iter().any(|later| self.steps[*later].1.contains(step));
+        both.iter().filter(is_last).copied().collect()
+    }
+    /// The line of a merge, or none.
+    fn merge(&mut self, one: usize, other: usize) -> Option<usize> {
+        let bases = self.bases(one, other);
+        let mut base = bases[0];
+        for next in &bases[1..] {
+            let line = self.merge(base, *next).unwrap_or_else(|| {
+                self.conflicts += 1;
+                usize::MAX - self.conflicts
+            });
+            base = self.step(&[base, *next], line);
+        }
+        let [base, one, other] = [base, one, other].map(|step| self.steps[step].2);
+        match () {
+            _ if one == other || other == base => Some(one),
+            _ if one == base => Some(other),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn crossed_histories_merge_as_their_model() {
+    let mut random = Random(1);
+    let mut clean = 0;
+    for case in 0..80 {
+        let (mut history, mut model) = (History::default(), Model::default());
+        // Every other one is of files that are no texts.
+        let text = |line: usize| format!("{}1\n2\n{line}\n3\n4\n", ["", "\0"][case % 2]);
+        let start = (history.step(text(0), &[]), model.step(&[], 0));
+        let mut heads = [1, 2, 3].map(|_| {
+            let line = random.below(4);
+            (
+                history.step(text(line), &[&start.0]),
+                model.step(&[start.1], line),
+            )
+        });
+        // Each of the next three joins all three, in an order of its own.
+        for _ in 0..3 {
+            heads = [0, 1, 2].map(|first| {
+                let mut joined = heads[first].clone();
+                for next in [1, 2] {
+                    let other = &heads[(first + next) % 3];
+                    let bases = model.bases(joined.1, other.1);
+                    if bases.contains(&joined.1) || bases.contains(&other.1) {
+                        continue;
+                    }
+                    let expected = model.merge(joined.1, other.1);
+                    let merged = history.merge(&joined.0, &other.0);
+                    let is_clean = merged.open_conflicts().is_empty();
+                    assert_eq!(is_clean, expected.is_some(), "{case}: {bases:?}");
+                    if let Some(line) = expected {
+                        assert_eq!(history.text(merged.step()), text(line), "{case}");
+                    }
+                    clean += usize::from(is_clean && bases.len() > 2);
+                    // Whoever settles a conflict keeps a version, or writes another.
+                    let line = expected.unwrap_or_else(|| {
+                        let [one, other] = [joined.1, other.1].map(|step| model.steps[step].2);
+                        [one, other, random.below(4)][random.below(3)]
+                    });
+                    let step = history.step(text(line), &[&joined.0, &other.0]);
+                    joined = (step, model.step(&[joined.1, other.1], line));
+                }
+                joined
+            });
+        }
+    }
+    assert!(clean > 100, "{clean}");
+}
+
 /// Whoever settles a conflict here keeps both versions, and one of the two copies of a
 /// line that both have: a merge of two such texts has all the lines, or is a conflict.
 #[test]
 fn two_resolutions_drawn_at_random_lose_no_line() {
-    let mut state = 1u64;
-    let mut below = |limit: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 33) as usize % limit
-    };
+    let mut random = Random(1);
     let text = |[start, end]: [&str; 2], lines: &[String]| {
         format!("{start}\n1\n2\n{}\n3\n4\n{end}\n", lines.join("\n"))
     };
@@ -215,8 +363,8 @@ fn two_resolutions_drawn_at_random_lose_no_line() {
         let shared: Vec<_> = (0..=case % 3).map(|line| format!("both {line}")).collect();
         let versions = ["one", "other"].map(|name| {
             let mut lines = shared.clone();
-            for line in 0..=below(4) {
-                lines.insert(below(lines.len() + 1), format!("{name} {line}"));
+            for line in 0..=random.below(4) {
+                lines.insert(random.below(lines.len() + 1), format!("{name} {line}"));
             }
             lines
         });
@@ -228,7 +376,7 @@ fn two_resolutions_drawn_at_random_lose_no_line() {
             let mut lines = versions.concat();
             for line in &shared {
                 let copies = (0..lines.len()).filter(|at| lines[*at] == *line);
-                let dropped = copies.collect::<Vec<_>>()[below(2)];
+                let dropped = copies.collect::<Vec<_>>()[random.below(2)];
                 lines.remove(dropped);
             }
             lines

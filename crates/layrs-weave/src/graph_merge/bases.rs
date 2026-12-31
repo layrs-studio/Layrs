@@ -3,17 +3,24 @@
 //! None of these alone tells what a side changed: what only one of them holds
 //! would look added by both sides. They are merged with each other first, over
 //! their own merge bases, as `git` does. The result stays in memory, and only
-//! decides: receipts and Conflicts name the real bases. Where the bases conflict
-//! it holds `undecided`, and the walk reads the real bases instead.
+//! decides: receipts and Conflicts name the real bases. Each Conflict in it has an ID
+//! of its own (`undecided`): where two texts conflict, on a line (`open_line`); where
+//! anything else does, as the entry.
 use super::*;
 
 /// Merges of bases that one plan may make. Bases beyond it are read as they are:
 /// an entry that differs between the sides is then a Conflict.
 const MAX_JOINS: usize = 64;
 
-/// Stands for the Conflict of an entry that the bases do not agree on.
-pub(super) fn undecided() -> ConflictId {
-    ConflictId::parse(format!("blake3:{}", "0".repeat(64))).expect("a valid ID")
+impl Planner<'_> {
+    /// Stands for the Conflict of the entry at `path`, if the result is only a base. No
+    /// other one has this ID: whatever a side has there is a change, in a base of this
+    /// one too, and so is the folder that it is in.
+    pub(super) fn undecided(&self, path: &str) -> MergeResult<ConflictId> {
+        let name = json!([path, self.plan.target_heads]);
+        let id = digest("layrs-undecided-v1", &name)?;
+        ConflictId::parse(id.as_str()).map_err(invalid)
+    }
 }
 
 /// The merge bases of some heads, and how they become one.

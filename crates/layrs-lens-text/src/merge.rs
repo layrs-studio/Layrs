@@ -54,19 +54,6 @@ pub fn merge(base: &[u8], sides: [&[u8]; 2]) -> Vec<Piece> {
     pieces(parts, &base, &sides)
 }
 
-/// What a conflict is in a text that is only a base: a line that no text has, so that
-/// whatever a side put there is a change.
-pub const OPEN_LINE: &[u8] = b"\0\n";
-
-/// The text of `pieces` as a base: with `OPEN_LINE` for each conflict.
-pub fn as_base(pieces: &[Piece], sides: [&[u8]; 2]) -> Vec<u8> {
-    let text = |piece: &Piece| match piece {
-        Piece::Merged { side, lines } => &sides[*side][lines.clone()],
-        Piece::Conflict(_) => OPEN_LINE,
-    };
-    pieces.iter().map(text).collect::<Vec<_>>().concat()
-}
-
 /// Adds both `versions` of a block to `text`, between markers that have their `names`
 /// and this `end`.
 pub fn mark(text: &mut Vec<u8>, versions: [&[u8]; 2], names: [&str; 2], end: &str) {

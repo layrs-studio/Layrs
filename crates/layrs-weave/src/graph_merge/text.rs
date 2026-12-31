@@ -1,6 +1,6 @@
 //! What a merge makes of a file that the sides changed.
 use super::*;
-use layrs_lens_text::{Piece, as_base, is_text, merge};
+use layrs_lens_text::{Piece, is_text, merge};
 use std::borrow::Cow;
 
 /// What the Conflicts of one merge may give to read, for who checks their blocks.
@@ -25,6 +25,24 @@ pub(super) enum Content {
     Blocks(Vec<Piece>),
     /// A conflict from its first byte to its last.
     Whole,
+}
+
+/// What the conflict of this `name` is in a text that is only a base: a line that no text
+/// has, so that whatever a side put there is a change, and that no other conflict has.
+pub(super) fn open_line(name: &str) -> Vec<u8> {
+    format!("\0{name}\n").into_bytes()
+}
+
+/// The text of `pieces` as a base, whose conflicts are named after `name`.
+pub(super) fn as_base(pieces: &[Piece], sides: [&[u8]; 2], name: &str) -> Vec<u8> {
+    let mut text = vec![];
+    for (n, piece) in pieces.iter().enumerate() {
+        match piece {
+            Piece::Merged { side, lines } => text.extend_from_slice(&sides[*side][lines.clone()]),
+            Piece::Conflict(_) => text.extend(open_line(&format!("{name} {n}"))),
+        }
+    }
+    text
 }
 
 impl<'e> Versions<'e> {
@@ -81,12 +99,14 @@ impl Planner<'_> {
                 return Ok((content, Some(lens)));
             }
         }
-        Ok((self.merged_text(base, &changed, sides.len())?, None))
+        let merged = self.merged_text(path, base, &changed, sides.len())?;
+        Ok((merged, None))
     }
 
     /// Merges texts by lines, one side after the other.
     fn merged_text(
         &mut self,
+        path: &str,
         base: Option<&FileId>,
         changed: &[&FileId],
         sides: usize,
@@ -117,7 +137,7 @@ impl Planner<'_> {
                     _ => Content::Whole,
                 });
             }
-            merged = as_base(&pieces, both).into();
+            merged = as_base(&pieces, both, self.undecided(path)?.as_str()).into();
         }
         self.output_content(&merged)
     }

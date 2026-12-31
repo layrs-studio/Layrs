@@ -56,8 +56,8 @@ impl Planner<'_> {
             let (objects, limits) = (self.objects, self.plan.limits);
             let movements = Movements::read(objects, base, sides, limits)?;
             for path in movements.iter().flat_map(Movements::diverging).flatten() {
-                let id = self.join.then(undecided);
-                self.moved.insert(path.to_string(), id);
+                let id = self.join.then(|| self.undecided(path.as_str()));
+                self.moved.insert(path.to_string(), id.transpose()?);
             }
             return Ok(());
         }

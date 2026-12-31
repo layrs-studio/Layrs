@@ -1,6 +1,6 @@
 //! Merges drawn at random: each result has what both sides did and nothing else, and
 //! is nearly always the one of `git merge-file`.
-use layrs_lens_text::{Piece, as_base, mark, marker_end, merge};
+use layrs_lens_text::{Piece, mark, marker_end, merge};
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
@@ -413,16 +413,4 @@ fn a_block_has_the_base_that_it_replaces_alone() {
     // Both rewrote the first line alike: with it back, it would be there twice.
     assert_eq!(bases("a\nb\n", "A\nb\n", "A\nB\n"), [None]);
     assert_eq!(bases("a\nb\n", "a\nB\n", "A\nB\n"), [None]);
-}
-
-/// Whoever changed a base where it has a conflict is not alone: the line that both
-/// kept, each where another version had it, is not lost.
-#[test]
-fn a_base_has_one_line_for_a_conflict() {
-    let sides: [&[u8]; 2] = [b"a\nkept\none\nz\n", b"a\nother\nkept\nz\n"];
-    let base = as_base(&merge(b"a\nz\n", sides), sides);
-    assert_eq!(base, b"a\n\0\nz\n");
-    let settled: [&[u8]; 2] = [b"a\none\nother\nkept\nz\n", b"a\nkept\none\nother\nz\n"];
-    let text = marked(&merge(&base, settled), settled, ["ours", "theirs"]);
-    assert!(text.windows(5).any(|line| line == b"kept\n"));
 }

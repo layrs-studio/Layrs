@@ -72,14 +72,15 @@ records that fact. If several minimal merge bases exist, the engine must either:
 The native planner first reconciles them two by two, over their own merge bases
 and without a Lens. It uses the result only to tell what each side changed, and
 records no virtual base: the receipt and the ConflictObjects name the real ones,
-from which the same result is derived again. Where two texts of these bases
-conflict, the result has one line with a NUL byte, which no line of a text is
-equal to. What a side has there is then its own change: a line that two
-resolutions kept, each in its place, is never taken for one that a side removed.
-A base in which such a conflict was recorded is read the same way. Where anything
-else conflicts, all the terms are retained; when a side made that path a folder,
-for each file in it. When two sides resolved one Conflict of moved files each in
-its own way, each of its paths is a Conflict.
+from which the same result is derived again. Each conflict in it has an ID of its
+own. Where two texts conflict, the result has one line with a NUL byte and that
+ID: it is equal to no line of a text, nor to that of another conflict. Where
+anything else does, the entry is that ID. What a side has there is then its own
+change: a line that two resolutions kept, each in its place, is never taken for
+one that a side removed, nor a new conflict for an older one, and two sides that
+settled it each in its own way are in conflict. A base in which a conflict was
+recorded is read the same way. When two sides resolved one Conflict of moved files
+each in its own way, each of its paths is a Conflict.
 
 With several merge bases, the result is then compared with each pair of sides. A
 file that both keep, each at places of its own, and that the result has at none,
@@ -107,8 +108,9 @@ answer: the file is more than a Lens may read, or its execution failed. What one
 side changed is taken, what both changed alike is taken once, and lines that both
 changed, or two different additions at one place, are a block of the conflict. So
 are changes that touch, and two blocks with three lines or fewer between them are
-one. Lines that both wrote alike are out of a block, which then has no base to go
-back to: they may replace a part of it. The order of the sides changes nothing.
+one. Any other line that both wrote alike is out of the block, which then has no
+base to go back to: that line may replace a part of it. The order of the sides
+changes nothing.
 Two sides that add the same path merge as over an empty base. With more than two
 sides, one is merged after the other, and a conflict between any two is one of the
 whole file.
