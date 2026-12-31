@@ -29,6 +29,10 @@ pub trait MergeFileSource {
     /// Exact content bytes. The planner re-derives and checks the FileId of
     /// every loaded value; a mismatch rejects the plan.
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String>;
+    /// A Step of the history of the heads, and a Tree of one, that are not in the closure:
+    /// a merge over several bases may ask for some.
+    fn step(&self, id: &StepId) -> std::result::Result<Step, String>;
+    fn tree(&self, id: &TreeId) -> std::result::Result<Tree, String>;
 }
 
 /// Whether a block can have `bytes`.
@@ -65,6 +69,8 @@ pub struct Files<'a> {
     resident: RefCell<BTreeSet<FileId>>,
     /// Those that `text` proved to be texts.
     texts: RefCell<BTreeSet<FileId>>,
+    /// Those of the history that `tree` read.
+    trees: RefCell<BTreeMap<TreeId, Rc<Tree>>>,
     bytes: Cell<usize>,
     limit: usize,
 }
@@ -84,6 +90,7 @@ impl<'a> Files<'a> {
             kept: RefCell::new(BTreeMap::new()),
             resident: RefCell::new(BTreeSet::new()),
             texts: RefCell::new(BTreeSet::new()),
+            trees: RefCell::new(BTreeMap::new()),
             bytes: Cell::new(0),
             limit,
         }
@@ -140,6 +147,26 @@ impl<'a> Files<'a> {
             .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
         let length = source.length(id).map_err(invalid)?;
         Ok(usize::try_from(length).unwrap_or(usize::MAX))
+    }
+
+    /// A Step of the history.
+    pub(crate) fn step(&self, id: &StepId) -> MergeResult<Step> {
+        self.history(id)?.step(id).map_err(invalid)
+    }
+
+    /// A Tree of one, read once.
+    pub(crate) fn tree(&self, id: &TreeId) -> MergeResult<Rc<Tree>> {
+        if let Some(tree) = self.trees.borrow().get(id) {
+            return Ok(tree.clone());
+        }
+        let tree = Rc::new(self.history(id)?.tree(id).map_err(invalid)?);
+        self.trees.borrow_mut().insert(id.clone(), tree.clone());
+        Ok(tree)
+    }
+
+    fn history(&self, id: impl std::fmt::Display) -> MergeResult<&dyn MergeFileSource> {
+        let missing = || GraphMergeError::Missing(id.to_string());
+        self.source.ok_or_else(missing)
     }
 
     /// How many bytes can be charged yet.

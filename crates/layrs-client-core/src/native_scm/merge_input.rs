@@ -7,6 +7,7 @@ use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::{
     GraphMergeLimits, MergeBases, MergeFileSource, MergeObjects, PlannedConflict, RenameMerge,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 
@@ -35,7 +36,7 @@ pub(in crate::native_scm) struct NativeFileSource<'r> {
     reader: &'r NativeScmReader<'r>,
     space: SpaceId,
     max_bytes: usize,
-    available: HashSet<FileId>,
+    available: RefCell<HashSet<FileId>>,
 }
 
 impl NativeFileSource<'_> {
@@ -83,13 +84,24 @@ impl MergeFileSource for NativeFileSource<'_> {
     /// names. Durable admission is closed by induction (-> FileManifest ->
     /// Chunks), so such content is present; `load` still verifies it.
     fn contains(&self, id: &FileId) -> bool {
-        self.available.contains(id)
+        self.available.borrow().contains(id)
     }
     fn length(&self, id: &FileId) -> std::result::Result<u64, String> {
         NativeFileSource::length(self, id).map_err(|error| error.to_string())
     }
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String> {
         self.read(id).map_err(|error| error.to_string())
+    }
+    fn step(&self, id: &StepId) -> std::result::Result<Step, String> {
+        admitted_step(self.reader, &self.space, id).map_err(|error| error.to_string())
+    }
+    fn tree(&self, id: &TreeId) -> std::result::Result<Tree, String> {
+        let tree =
+            admitted_tree(self.reader, &self.space, id).map_err(|error| error.to_string())?;
+        let files = tree.entries().iter();
+        let files = files.filter_map(|entry| entry.target().file_id().cloned());
+        self.available.borrow_mut().extend(files);
+        Ok(tree)
     }
 }
 
@@ -98,6 +110,12 @@ fn admitted(reader: &NativeScmReader<'_>, space: &SpaceId, object: StoreObjectId
         return Err(merge_error("object is outside the native Space"));
     }
     Ok(())
+}
+
+fn admitted_tree(reader: &NativeScmReader<'_>, space: &SpaceId, id: &TreeId) -> Result<Tree> {
+    admitted(reader, space, StoreObjectId::Tree(id.clone()))?;
+    let tree = reader.get_tree(id)?;
+    tree.ok_or(NativeClientError::Missing("merge Tree"))
 }
 
 fn admitted_manifest(
@@ -165,7 +183,7 @@ pub(in crate::native_scm) fn load_objects<'r>(
             reader,
             space: space.clone(),
             max_bytes: limits.max_input_bytes,
-            available: loader.available,
+            available: RefCell::new(loader.available),
         },
     })
 }
@@ -228,11 +246,7 @@ impl Loader<'_> {
         if self.objects.trees.contains_key(id) {
             return Ok(());
         }
-        self.admitted(StoreObjectId::Tree(id.clone()))?;
-        let tree = self
-            .reader
-            .get_tree(id)?
-            .ok_or(NativeClientError::Missing("merge Tree"))?;
+        let tree = admitted_tree(self.reader, self.space, id)?;
         self.charge(tree.payload_len()?)?;
         for entry in tree.entries() {
             self.paths += 1;

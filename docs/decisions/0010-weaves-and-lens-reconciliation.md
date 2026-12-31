@@ -89,6 +89,17 @@ two sides hold so never leaves the result without a Conflict, unless a base had
 every copy and each side removed those of the other, or each wrote another file
 over them.
 
+One of several bases may have again what another one had replaced. What a side chose
+since would then look like an old version, so the history is asked. Where the result
+has what a base had, and a side something else, the file is a Conflict if a Step that
+only this side holds chose what would be dropped: a line, a whole file, that it is not
+there, or its executable bit. A Step chose what none of its parents had, and, when it is
+a merge, what a merge of them would not give: whoever settled a conflict chose, even the
+version of one side as it was: against the other version, not against what someone made
+of the kept one since. A merge without a conflict chooses nothing. If a Step or
+a content cannot be read, the file is a Conflict too. Only the history counts, never a
+time nor a name, and with one base nothing of this is read.
+
 A Conflict of moved files that a side still has is merged whole. When the other
 side changed a part of it, the Weave is rejected until it is resolved.
 

@@ -2,6 +2,7 @@ use super::*;
 use crate::reconciliation::{FailureAction, FileMergeLimits};
 mod ahead;
 mod blocks;
+mod choices;
 mod crossed;
 mod lazy;
 mod renames;

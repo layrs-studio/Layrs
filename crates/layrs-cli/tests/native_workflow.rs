@@ -249,6 +249,54 @@ fn a_side_that_two_layers_made_alike_has_the_name_of_its_step() {
     assert_eq!(last_marker("late"), format!(">>>>>>> Step {step}"));
 }
 
+/// The Step that chose is no longer the last one of its Layer: the history is read.
+#[test]
+fn a_file_deleted_again_is_in_a_conflict_that_says_who_deleted_it() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("file");
+    let layer = |name: &str, from: &str| {
+        checkout.run(&["layer", "use", from]);
+        checkout.run(&["layer", "create", name]);
+        checkout.run(&["layer", "use", name]);
+    };
+    fs::write(&file, "text").unwrap();
+    checkout.run(&["init", "Crossed"]);
+    for name in ["one", "other"] {
+        layer(name, "main");
+        fs::remove_file(&file).unwrap();
+        fs::write(checkout.0.join(name), name).unwrap();
+        checkout.run(&["step"]);
+    }
+    layer("back", "one");
+    fs::write(&file, "text").unwrap();
+    checkout.run(&["step"]);
+    layer("again", "back");
+    fs::remove_file(&file).unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["weave", "other"]);
+    fs::write(checkout.0.join("later"), "later").unwrap();
+    checkout.run(&["step"]);
+
+    layer("all", "one");
+    checkout.run(&["weave", "other"]);
+    checkout.run(&["weave", "back"]);
+    assert!(file.exists());
+    checkout.conflicted(&["weave", "again"]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
+    let listed = command
+        .current_dir(&checkout.0)
+        .args(["weave", "conflicts"]);
+    let listed = String::from_utf8(listed.output().unwrap().stdout).unwrap();
+    let deleted: Vec<_> = listed
+        .lines()
+        .filter(|line| line.contains("deleted"))
+        .collect();
+    let [side] = deleted[..] else {
+        panic!("{listed}");
+    };
+    assert!(side.ends_with("  deleted file  (again)"), "{listed}");
+}
+
 #[test]
 fn a_version_of_a_conflict_is_written_byte_for_byte() {
     let checkout = Checkout::new();

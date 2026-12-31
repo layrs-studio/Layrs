@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicBool;
 mod ahead;
 mod bases;
 mod canonical;
+mod choices;
 mod conflict_layout;
 mod files;
 pub use bases::MergeBases;
@@ -488,7 +489,8 @@ fn plan_with(
         });
         let root = root?;
         // Merged again, with a Conflict at each of these.
-        let found = planner.misplaced(&root, sides)?;
+        let mut found = planner.misplaced(&root, sides)?;
+        found.extend(&planner.overruled(&root, sides)? - &misplaced);
         if found.is_empty() {
             break (planner, root);
         }

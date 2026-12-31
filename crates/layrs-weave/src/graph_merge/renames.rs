@@ -160,7 +160,7 @@ impl Planner<'_> {
     }
 
     /// What the result `root` has at `path`, or the Conflict that it has above.
-    fn placed(&self, root: &TreeId, path: &RepoPath) -> Option<&TreeEntry> {
+    pub(super) fn placed(&self, root: &TreeId, path: &RepoPath) -> Option<&TreeEntry> {
         let tree = |id| self.plan.trees.get(id).or(self.objects.trees.get(id));
         let (mut folder, mut found) = (tree(root), None);
         for name in path.as_str().split('/') {

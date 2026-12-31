@@ -266,6 +266,9 @@ fn listed(conflict: &Value, names: &Value) -> String {
         paths.join(", "),
         conflict["conflictId"].as_str().unwrap_or("")
     );
+    let mut bases = document["bases"].as_array().into_iter().flatten();
+    let has_file = |base: &Value| base["values"][0]["value"]["kind"] != "absent";
+    let was_there = paths.len() == 1 && bases.any(has_file);
     for terms in ["bases", "sides"] {
         for term in document[terms].as_array().into_iter().flatten() {
             let values = term["values"].as_array().into_iter().flatten();
@@ -283,7 +286,10 @@ fn listed(conflict: &Value, names: &Value) -> String {
                 term["provenance"]["stepId"].as_str().unwrap_or("")
             ));
             if !absent.is_empty() {
-                output.push_str(&format!("  without {}", absent.join(", ")));
+                // The file of a conflict on more paths may have moved.
+                let is_deleted = was_there && terms == "sides";
+                let verb = if is_deleted { "deleted" } else { "without" };
+                output.push_str(&format!("  {verb} {}", absent.join(", ")));
             }
             let mut values = term["values"].as_array().into_iter().flatten();
             if values.any(|value| value["value"]["executable"] == true) {

@@ -91,6 +91,12 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Le temps d'une fusion de textes n'est borné que fichier par fichier : 40 fichiers
   de 20 000 lignes presque toutes répétées, dont une sur cinq change de chaque
   côté, prennent environ 20 secondes.
+- Avec plusieurs ancêtres communs, ils sont fusionnés d'abord entre eux, dans l'ordre
+  de leurs identifiants : le résultat est le même partout, mais un autre ordre
+  pourrait mettre d'autres lignes en conflit.
+- Une personne règle un conflit entre X et Y et garde X ; de l'autre côté, une autre
+  change X en Z. La fusion donne Z sans conflit, avec un ancêtre commun comme avec
+  plusieurs : garder X était un choix contre Y, pas contre Z.
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par

@@ -3,14 +3,14 @@
 use super::*;
 
 /// The content of a file that is one line, and of one in Conflict.
-type Files = BTreeMap<String, String>;
-const CONFLICT: &str = "in conflict";
+pub(super) type Files = BTreeMap<String, String>;
+pub(super) const CONFLICT: &str = "in conflict";
 
 #[derive(Default)]
-struct History(MergeObjects);
+pub(super) struct History(pub(super) MergeObjects);
 
 impl History {
-    fn step(&mut self, files: &Files, parents: &[&StepId]) -> StepId {
+    pub(super) fn step(&mut self, files: &Files, parents: &[&StepId]) -> StepId {
         let files = files.iter();
         let files = files.map(|(path, text)| (path.clone(), text.clone().into_bytes()));
         let mut parents: Vec<_> = parents.iter().map(|id| (*id).clone()).collect();
@@ -18,14 +18,14 @@ impl History {
         lazy::snapshot(&mut self.0, &files.collect(), &parents)
     }
 
-    fn start(&mut self, files: &[(&str, &str)]) -> StepId {
+    pub(super) fn start(&mut self, files: &[(&str, &str)]) -> StepId {
         let files = files.iter();
         let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
         self.step(&files.collect(), &[])
     }
 
     /// A Step after `from`, with other content at `path`, or none.
-    fn write(&mut self, from: &StepId, path: &str, text: Option<&str>) -> StepId {
+    pub(super) fn write(&mut self, from: &StepId, path: &str, text: Option<&str>) -> StepId {
         let mut files = self.files(from);
         match text {
             Some(text) => files.insert(path.into(), text.into()),
@@ -35,7 +35,7 @@ impl History {
     }
 
     /// `step` with every file of its root executable.
-    fn executable(&mut self, step: &StepId) -> StepId {
+    pub(super) fn executable(&mut self, step: &StepId) -> StepId {
         let step = self.0.steps[step].clone();
         let entries = self.0.trees[step.root_tree_id()].entries().iter();
         let entries =
@@ -48,12 +48,10 @@ impl History {
         step.id().clone()
     }
 
-    /// Merges with only what `MergeBases` and `RenameMerge` say that a merge reads.
-    fn merge(&mut self, one: &StepId, other: &StepId) -> StepId {
-        let mut heads = vec![one.clone(), other.clone()];
-        heads.sort();
+    /// What `MergeBases` and `RenameMerge` say that a merge reads.
+    pub(super) fn read(&self, heads: &[StepId]) -> MergeObjects {
         let parents = |id: &StepId| self.0.parents(id);
-        let ancestry = Ancestry::read(&heads, parents).unwrap();
+        let ancestry = Ancestry::read(heads, parents).unwrap();
         let bases = ancestry.merge_bases(parents).unwrap();
         let bases = MergeBases::of(bases, parents).unwrap();
         let mut read = self.0.clone();
@@ -65,8 +63,21 @@ impl History {
         for step in heads.iter().chain(bases.to_read()).chain(moved) {
             self.trees_under(self.0.steps[step].root_tree_id(), true, &mut read.trees);
         }
-        let merged = plan(&read, &heads[..1], &heads[1..]);
-        let reverse = plan(&read, &heads[1..], &heads[..1]);
+        read
+    }
+
+    /// Merges with only that, and what it asks for of the history.
+    pub(super) fn merge(&mut self, one: &StepId, other: &StepId) -> StepId {
+        let mut heads = [one.clone(), other.clone()];
+        heads.sort();
+        let (read, mut source) = lazy::lazy(&self.read(&heads));
+        source.past = self.0.clone();
+        let plan = |heads| {
+            let limits = GraphMergeLimits::default();
+            merge_from(&read, Some(&source), heads, policy(), limits).unwrap()
+        };
+        let merged = plan([&heads[..1], &heads[1..]]);
+        let reverse = plan([&heads[1..], &heads[..1]]);
         assert_eq!(merged.step(), reverse.step());
         for conflict in merged.conflicts().values() {
             let origins = conflict.references().unwrap().origins;
@@ -103,7 +114,7 @@ impl History {
         }
     }
 
-    fn files(&self, step: &StepId) -> Files {
+    pub(super) fn files(&self, step: &StepId) -> Files {
         let mut files = Files::new();
         let mut trees = vec![(self.0.steps[step].root_tree_id(), String::new())];
         while let Some((id, prefix)) = trees.pop() {

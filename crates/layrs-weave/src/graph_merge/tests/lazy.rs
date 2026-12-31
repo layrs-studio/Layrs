@@ -9,6 +9,8 @@ pub(super) struct Counting {
     files: BTreeMap<FileId, Vec<u8>>,
     loads: RefCell<BTreeMap<FileId, usize>>,
     corrupt: BTreeSet<FileId>,
+    /// What has the Steps and the Trees of the history.
+    pub(super) past: MergeObjects,
 }
 impl MergeFileSource for Counting {
     fn contains(&self, id: &FileId) -> bool {
@@ -24,6 +26,12 @@ impl MergeFileSource for Counting {
             bytes.push(b'!');
         }
         Ok(bytes)
+    }
+    fn step(&self, id: &StepId) -> std::result::Result<Step, String> {
+        Ok(self.past.steps.get(id).ok_or("absent")?.clone())
+    }
+    fn tree(&self, id: &TreeId) -> std::result::Result<Tree, String> {
+        Ok(self.past.trees.get(id).ok_or("absent")?.clone())
     }
 }
 impl Counting {

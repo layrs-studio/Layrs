@@ -45,6 +45,11 @@ pub(super) fn as_base(pieces: &[Piece], sides: [&[u8]; 2], name: &str) -> Vec<u8
     text
 }
 
+/// Whether `merge` may have this text.
+pub(super) fn is_mergeable(bytes: &[u8]) -> bool {
+    is_text(bytes) && bytes.iter().filter(|byte| **byte == b'\n').count() <= MAX_LINES
+}
+
 impl<'e> Versions<'e> {
     /// `None` when a side has something else than a file, or when they disagree
     /// on the executable bit.

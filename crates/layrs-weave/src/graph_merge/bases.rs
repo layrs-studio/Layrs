@@ -29,15 +29,15 @@ pub struct MergeBases {
     /// What the walk reads for `steps`: these, or the join that holds them all.
     pub(super) walked: Vec<StepId>,
     /// Each after those that it reads.
-    joins: Vec<Join>,
+    pub(super) joins: Vec<Join>,
 }
 
 /// Two bases merged into one, under an ID that no Step has.
-struct Join {
-    id: StepId,
-    sides: Vec<StepId>,
-    bases: Vec<StepId>,
-    walked: Vec<StepId>,
+pub(super) struct Join {
+    pub(super) id: StepId,
+    pub(super) sides: Vec<StepId>,
+    pub(super) bases: Vec<StepId>,
+    pub(super) walked: Vec<StepId>,
 }
 
 impl MergeBases {
