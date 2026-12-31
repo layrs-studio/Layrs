@@ -719,7 +719,7 @@ pub(super) fn read_entries(
 }
 
 /// The bytes of a File, proven equal to its id.
-fn read_file(reader: &NativeScmReader<'_>, id: &FileId) -> Result<Vec<u8>> {
+pub(super) fn read_file(reader: &NativeScmReader<'_>, id: &FileId) -> Result<Vec<u8>> {
     let manifest = reader
         .first_file_manifest(id)?
         .ok_or(NativeClientError::Missing("File content"))?;

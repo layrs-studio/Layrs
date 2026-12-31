@@ -282,14 +282,17 @@ Garde-fous :
   dossier lie ensuite le renommage et la purge à ce dossier-là ;
 - le dossier supprimé est d'abord renommé à côté (instantané), puis relu là
   comme par la capture qui vient de finir : un fichier dont l'index garde les
-  dates et la taille n'est pas rouvert. Un fichier modifié ou créé depuis
+  dates et la taille n'est pas rouvert. L'hôte d'une Room virtuelle est arrêté
+  avant ce renommage ; un placeholder intact est alors reconnu sans être
+  hydraté, et un refus relance l'hôte. Un fichier modifié ou créé depuis
   refuse le `drop`, `--discard-ignored` compris ; une entrée ignorée le
   refuse aussi, sauf `--discard-ignored`. Le Worktree
   n'est retiré qu'ensuite : un refus remet le dossier à sa place et garde la
   Room. Une retraite publiée puis en échec (synchronisation des métadonnées)
   reste acquise : le dossier reste à côté et le `drop` demande d'être
   relancé. Le dossier est enfin effacé par un processus détaché, qui l'ouvre
-  et vérifie son identité avant d'effacer son contenu. Sous Windows, il le
+  et vérifie son identité avant d'effacer son contenu, et désenregistre d'abord
+  une Room virtuelle. Sous Windows, il le
   tient ouvert sans partage de suppression : le dossier ne peut être ni
   renommé ni remplacé. Unix ne permet pas de retenir le nom d'un dossier : le
   contenu y est effacé par le descripteur vérifié (`openat`, `unlinkat`),

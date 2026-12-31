@@ -24,7 +24,7 @@ pub use registration::Registration;
 pub use windows::{
     CallbackFailure, CaptureFilter, ChangeSentinel, Checkpoint, DEFAULT_WARM_BUDGET_BYTES,
     ExportCheckpoint, ExportParentGuard, HydrationRequest, MAX_WARM_FILE_BYTES, PopulationTimings,
-    Session, TrustHook, capability, read_control_file, unregister_root,
+    Session, TrustHook, capability, list_left_root, read_control_file, unregister_root,
 };
 
 use std::fmt;

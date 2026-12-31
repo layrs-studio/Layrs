@@ -31,6 +31,8 @@ const LOCATOR_SCHEMA: &str = "layrs.vfs-worktree-locator.v1";
 
 mod capture;
 use capture::QuietCapture;
+mod deletion;
+pub(super) use deletion::lost_with_left_root;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

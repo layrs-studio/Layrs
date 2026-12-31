@@ -610,10 +610,17 @@ fn drop_room(
         keep_on_layer(project, &room, &head)?
     };
     let purging = match identity {
-        Some(identity) => drop_physical_folder(project, &room, &identity, &head, discard_ignored)?,
-        // A virtual Room, whose folder its host answers for.
-        #[cfg(windows)]
-        None if !gone => drop_virtual_folder(cli, project, &mut room)?,
+        Some(identity) => {
+            #[cfg(windows)]
+            stop_host(cli, project, &mut room)?;
+            let purging = drop_folder(project, &room, &identity, &head, discard_ignored);
+            // The files of a folder that stays need its host again.
+            #[cfg(windows)]
+            if purging.is_err() && room.kind == RoomKind::Virtual && !room.is_gone() {
+                let _ = status(cli, project, &mut room);
+            }
+            purging?
+        }
         None => {
             retire(project, &room)?;
             None
@@ -866,10 +873,10 @@ fn finish_interrupted_drop(
         }
         return Ok(None);
     }
-    // The folder's work was verified and kept before the retirement. A physical
-    // Room's folder still set aside (that very folder, by its identity) is read
-    // again, as a program at work in it goes on there, then deleted, then the
-    // record, once the retirement is durable (its first sync may have failed).
+    // The folder's work was verified and kept before the retirement. A folder
+    // still set aside (that very folder, by its identity) is read again, as a
+    // program at work in it goes on there, then deleted, then the record, once
+    // the retirement is durable (its first sync may have failed).
     let head = last_step(project, room)?;
     if let Some((aside, identity)) = &aside {
         refuse_to_lose(project, room, aside, identity, &head, discard_ignored, true)?;
@@ -896,29 +903,22 @@ fn retire(project: &NativeWorkspace, room: &RoomRecord) -> Result<(), CliError> 
     }
 }
 
-/// Unregistering a sync root walks its every placeholder (seconds at 10k
-/// files): a detached process unregisters, then deletes it.
+/// Has the host of a virtual Room leave its folder, which can then be renamed.
 #[cfg(windows)]
-fn drop_virtual_folder(
-    cli: &Cli,
-    project: &NativeWorkspace,
-    room: &mut RoomRecord,
-) -> Result<Option<String>, CliError> {
-    let span = layrs_store_local::perf::span("room.drop.host_stop");
-    let stop = layrs_client_core::native_scm::VfsHostCommand::Stop {};
-    host_request(cli, project, room, stop)?;
-    drop(span);
-    let _span = layrs_store_local::perf::span("room.drop.discard_folder");
-    let purging = discard_virtual_folder(Path::new(&room.path))?;
-    retire(project, room)?;
-    Ok(purging)
+fn stop_host(cli: &Cli, project: &NativeWorkspace, room: &mut RoomRecord) -> Result<(), CliError> {
+    if room.kind == RoomKind::Virtual {
+        let _span = layrs_store_local::perf::span("room.drop.host_stop");
+        let stop = layrs_client_core::native_scm::VfsHostCommand::Stop {};
+        host_request(cli, project, room, stop)?;
+    }
+    Ok(())
 }
 
 /// Undone until the Worktree is retired: the folder is set aside, read again
 /// there (it may have changed since the capture), the Worktree retired, and
 /// only then is the folder deleted. A refusal before the retirement puts the
 /// folder back.
-fn drop_physical_folder(
+fn drop_folder(
     project: &NativeWorkspace,
     room: &RoomRecord,
     identity: &str,
@@ -1042,106 +1042,7 @@ fn refuse_ignored(
 
 /// Hidden first argument of the detached folder deletion.
 pub const PURGE_COMMAND: &str = "__layrs-purge-dropped-room";
-/// Hidden first argument of the detached unregistration and deletion of a
-/// dropped virtual Room's folder.
-pub const PURGE_VIRTUAL_COMMAND: &str = "__layrs-purge-dropped-virtual-room";
-
-/// Hands a stopped virtual Room's folder to a detached process that
-/// unregisters it, renames it aside and deletes it. Without that process,
-/// does both here.
-#[cfg(windows)]
-fn discard_virtual_folder(path: &Path) -> Result<Option<String>, CliError> {
-    // The worker acts only on this very folder (its native identity), never
-    // on whatever may occupy a path later.
-    let identity = layrs_store_local::scm_v1::checkout::CheckoutReader::open(path, None)
-        .map_err(error)?
-        .identity();
-    // Out of the way at once when the platform allows renaming the stopped
-    // sync root; the worker then unregisters it under either name.
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| CliError::runtime("Room folder has no UTF-8 name"))?;
-    let aside = path.with_file_name(format!(".{name}{DROPPED_MARK}{}", unix_millis()));
-    let renamed = std::fs::rename(path, &aside).is_ok();
-    let target = if renamed {
-        aside.clone()
-    } else {
-        path.to_path_buf()
-    };
-    let arguments = [
-        PURGE_VIRTUAL_COMMAND.as_ref(),
-        target.as_os_str(),
-        identity.as_ref(),
-        path.as_os_str(),
-    ];
-    if spawn_detached(&arguments).is_err() {
-        if layrs_client_core::native_scm::unregister_virtual_room(path).is_err() {
-            layrs_client_core::native_scm::unregister_virtual_room(&target).map_err(error)?;
-        }
-        return if renamed {
-            Ok(
-                (purge_dropped(&[target.to_string_lossy().into_owned(), identity.clone()]) != 0)
-                    .then(|| target.to_string_lossy().into_owned()),
-            )
-        } else {
-            discard_folder(path, &identity)
-        };
-    }
-    Ok(Some(target.to_string_lossy().into_owned()))
-}
-
-/// The detached half of `discard_virtual_folder`: `target` is the stopped
-/// Room folder (renamed aside, or still at its `original` path). It acts
-/// only on that very folder (same native identity, checked before each
-/// step) still holding a virtual Room's control file: unregisters its sync
-/// root, under either name, then deletes it like `purge_dropped`.
-#[cfg(windows)]
-pub fn purge_dropped_virtual(args: &[String]) -> i32 {
-    let [target, identity, original] = args else {
-        return 2;
-    };
-    let target = PathBuf::from(target);
-    let original = PathBuf::from(original);
-    let same_folder = || {
-        layrs_store_local::scm_v1::checkout::CheckoutReader::open(&target, Some(identity)).is_ok()
-    };
-    if !target.is_absolute()
-        || !same_folder()
-        || !layrs_client_core::native_scm::is_virtual_room_root(&target)
-    {
-        return 2;
-    }
-    if layrs_client_core::native_scm::unregister_virtual_room(&original).is_err()
-        && layrs_client_core::native_scm::unregister_virtual_room(&target).is_err()
-    {
-        return 1;
-    }
-    if !same_folder() {
-        return 2;
-    }
-    if target != original {
-        return purge_dropped(&[target.to_string_lossy().into_owned(), identity.clone()]);
-    }
-    match discard_folder(&target, identity) {
-        Ok(Some(aside)) => purge_dropped(&[aside, identity.clone()]),
-        Ok(None) => 0,
-        Err(_) => 1,
-    }
-}
 const DROPPED_MARK: &str = ".dropped-";
-
-/// Takes a dropped Room's folder out of the way at once: `set_aside`, then
-/// `purge_aside`. Returns the folder being deleted, if any.
-#[cfg(windows)]
-fn discard_folder(path: &Path, identity: &str) -> Result<Option<String>, CliError> {
-    match set_aside(path, identity)? {
-        // A virtual Room's folder left here is retried by its caller.
-        Some(aside) => purge_aside(&aside, identity)
-            .or_else(|_| Ok(Some(aside.to_string_lossy().into_owned()))),
-        None => Ok(None),
-    }
-}
 
 /// Renames a dropped Room's folder aside on its volume (at once, and undone by
 /// renaming it back), so dropping never waits for every file. A refused rename
@@ -1213,17 +1114,16 @@ fn purge_aside(aside: &Path, identity: &str) -> Result<Option<String>, CliError>
     Ok(Some(aside_text))
 }
 
-/// The folder of a physical Room that a drop set aside and stopped before
-/// deleting it: among the folders set aside beside its path, the one of its
-/// Worktree's identity (retired or not), with that identity.
+/// The folder of a Room that a drop set aside and stopped before deleting it:
+/// among the folders set aside beside its path, the one of its Worktree's
+/// identity (retired or not), with that identity.
 fn set_aside_folder(
     project: &NativeWorkspace,
     room: &RoomRecord,
 ) -> Result<Option<(PathBuf, String)>, CliError> {
     let path = Path::new(&room.path);
-    let (Some(worktree), RoomKind::Physical, Some(parent), Some(name)) = (
+    let (Some(worktree), Some(parent), Some(name)) = (
         room.worktree_id.as_deref(),
-        room.kind,
         path.parent(),
         path.file_name().and_then(|name| name.to_str()),
     ) else {
@@ -1283,6 +1183,10 @@ pub fn purge_dropped(args: &[String]) -> i32 {
     if !path.is_absolute() {
         return 2;
     }
+    #[cfg(windows)]
+    if same_folder(&path, identity) && !leave_sync_root(&path, name) {
+        return 1;
+    }
     // The clock of the files may be a tick late.
     let since = Duration::from_millis(aside_at.saturating_sub(10));
     for attempt in 0..20 {
@@ -1308,6 +1212,17 @@ pub fn purge_dropped(args: &[String]) -> i32 {
         std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
     }
     1
+}
+
+/// Ends the registration of a dropped virtual Room, set aside at `path`, under the
+/// `name` it had or this one: a walk of its every placeholder (seconds at 10,000
+/// files).
+#[cfg(windows)]
+fn leave_sync_root(path: &Path, name: &str) -> bool {
+    use layrs_client_core::native_scm::{is_virtual_room_root, unregister_virtual_room};
+    !is_virtual_room_root(path)
+        || unregister_virtual_room(&path.with_file_name(name)).is_ok()
+        || unregister_virtual_room(path).is_ok()
 }
 
 /// Deletes everything inside the folder of `identity` at `path`, which stays,
@@ -1396,7 +1311,10 @@ fn capture_before_drop(
                     .unwrap_or_default()
                     .to_owned(),
             };
-            Ok((StepId::parse(step).map_err(error)?, None, ignored))
+            let worktree = worktree_of(room)?;
+            let identity = project.worktree_identity(worktree.as_str());
+            let step = StepId::parse(step).map_err(error)?;
+            Ok((step, identity.map_err(error)?, ignored))
         }
         #[cfg(not(windows))]
         RoomKind::Virtual => {
