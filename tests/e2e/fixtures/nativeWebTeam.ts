@@ -74,12 +74,14 @@ export async function webTeamAndAccess(page: Page, fixture: Fixture) {
   await create.getByLabel("Nom affiché", { exact: true }).fill("Carole — invitée test");
   await create.getByLabel("Identifiant de connexion", { exact: true }).fill(carole.login);
   await create.getByLabel("Mot de passe initial", { exact: true }).fill(carole.password);
-  const accountCreated = page.waitForResponse(response => response.url().endsWith('/v3/auth/accounts') && response.request().method() === 'POST');
   await create.getByRole("button", { name: "Créer le compte", exact: true }).click();
-  const carolePrincipalId = (await (await accountCreated).json()).principalId as string;
-  expect(carolePrincipalId).toMatch(/^principal:/);
   await expect(create).toBeHidden();
   await expect(page.getByRole("list", { name: "Comptes de l’instance" }).getByText("Carole — invitée test", { exact: true })).toBeVisible();
+  // Asked of the server: Chromium may not keep the body of an answer that the page reads as a stream.
+  const { status, data } = await fixtureHttp(fixture, "GET", "/v3/auth/accounts");
+  expect(status).toBe(200);
+  const carolePrincipalId = data.accounts.find((account: { displayName: string }) => account.displayName === "Carole — invitée test")?.principalId as string;
+  expect(carolePrincipalId).toMatch(/^principal:/);
 
   await openHash(page, "/admin/services");
   await page.getByRole("button", { name: "Créer un compte de service", exact: true }).click();
