@@ -582,7 +582,7 @@ pub(super) fn diff_entries(
 
 /// Like git's index refresh during `status`: an entry read again only because
 /// its listing was too close to its proof ("racy") and whose bytes still hash
-/// to the recorded FileId under the same listing metadata gets a new proof
+/// to the recorded FileId under the stamp it was read with gets a new proof
 /// time, so later commands trust it without reading it. Only existing
 /// entries for already admitted content are refreshed; nothing new is
 /// recorded. Best effort (a cache).
@@ -599,44 +599,38 @@ fn refresh_racy_entries(
     bound: bool,
     base_step: Option<&StepId>,
 ) {
-    use layrs_store_local::scm_v1::change_index::StatKey;
     if captured.hashed.is_empty() && bound {
         return;
     }
-    let contents: std::collections::BTreeMap<&str, &CheckoutProjectionContent> = captured
-        .entries
-        .iter()
-        .map(|entry| (entry.path.as_str(), &entry.content))
-        .collect();
-    let mut refreshed = index.clone();
-    let mut changed = false;
-    for (path, listed) in &captured.hashed {
-        let (Some(old), Some(stat)) = (index.entry(path), StatKey::of(listed)) else {
+    let mut refreshed = (!bound).then(|| index.clone());
+    for (path, stamp) in &captured.hashed {
+        let Some(old) = index
+            .entry(path)
+            .filter(|old| *stamp == Some(old.stat) && old.verified_at < verified_at)
+        else {
             continue;
         };
-        let same = matches!(
-            contents.get(path.as_str()),
+        if matches!(
+            super::filesystem::content_of(&captured.entries, path),
             Some(CheckoutProjectionContent::File { file_id, byte_length, executable })
                 if *file_id == old.file_id && *byte_length == old.length && *executable == old.executable
-        );
-        if same && stat == old.stat && old.verified_at < verified_at {
+        ) {
             let mut entry = old.clone();
             entry.verified_at = verified_at;
+            let refreshed = refreshed.get_or_insert_with(|| index.clone());
             refreshed.insert(path.clone(), entry);
-            changed = true;
         }
     }
     // Binding also rebuilds the status view: without it, the next `status`
     // would read the refreshed files again.
-    if !bound || changed {
+    if let Some(mut refreshed) = refreshed {
         refreshed.bind(root, base);
         if let Some(step) = base_step {
             refreshed.set_base_step(step);
         }
-        changed = true;
-    }
-    if changed && refreshed.save(store_root).is_err() {
-        layrs_store_local::perf::count("status.index_refresh_unsaved", 1);
+        if refreshed.save(store_root).is_err() {
+            layrs_store_local::perf::count("status.index_refresh_unsaved", 1);
+        }
     }
 }
 

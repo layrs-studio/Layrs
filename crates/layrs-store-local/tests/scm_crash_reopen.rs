@@ -2,7 +2,8 @@
 //! The Store must reopen with those frames applied instead of refusing.
 
 use layrs_core::scm::StoreId;
-use layrs_store_local::scm_v1::{init, open, open_exclusive};
+use layrs_store_local::StoreError;
+use layrs_store_local::scm_v1::{LOCK_FILE_NAME, NativeStoreError, init, open, open_exclusive};
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,13 @@ fn committed_row_survives(root: &Path) {
 #[test]
 fn open_recovers_committed_wal_left_by_killed_writer() {
     let (_live, crashed) = crashed_store("open");
+    // Another reader keeps them from being folded back.
+    let reader = fs::File::open(crashed.0.join("metadata").join(LOCK_FILE_NAME)).unwrap();
+    fs2::FileExt::lock_shared(&reader).unwrap();
+    let busy = open(&crashed.0).err().unwrap();
+    let is_busy = matches!(busy, NativeStoreError::Lock(StoreError::LockBusy(_)));
+    assert!(is_busy, "{busy}");
+    drop(reader);
     drop(open(&crashed.0).expect("Store must reopen after a writer crash"));
     let wal = crashed.0.join("metadata").join("layrs.sqlite3-wal");
     assert!(!wal.is_file() || fs::metadata(&wal).unwrap().len() == 0);

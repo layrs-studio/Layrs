@@ -121,9 +121,44 @@ fn disabled_until_enabled_and_round_trips() {
     // Enabling again keeps the entries.
     ChangeIndex::enable(&store, &id, &store).unwrap();
     assert_eq!(ChangeIndex::load(&store, &id).unwrap().len(), 1);
+    // An index that is removed leaves no early copy.
+    load_early(&store, &id);
     ChangeIndex::remove(&store, &id);
     assert!(ChangeIndex::load(&store, &id).is_none());
     let _ = fs::remove_dir_all(store);
+}
+
+/// As `prefetch` leaves it when the index was still empty.
+fn load_early(store: &Path, id: &WorktreeId) {
+    let old = ChangeIndex::empty(id);
+    let loading = std::thread::spawn(|| Some(old));
+    *prefetched().lock().unwrap() = Some((store.to_path_buf(), id.clone(), loading));
+}
+
+/// A save waits for its database, for a second at most. Meanwhile another project
+/// reads its index, and the old one of this project is loaded early.
+#[test]
+fn a_save_keeps_no_other_project_waiting_and_leaves_no_older_index() {
+    let (store, other, id) = (temp(), temp(), worktree());
+    ChangeIndex::enable(&store, &id, &store).unwrap();
+    let mut index = ChangeIndex::load(&store, &id).unwrap();
+    index.insert("a.txt".into(), entry(stat(10), 10 + 3_000_000_000));
+    let writer = rusqlite::Connection::open(super::super::derived_cache::path(&store)).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::scope(|scope| {
+        let saving = scope.spawn(|| index.save(&store));
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(ChangeIndex::load(&other, &id).is_none());
+        }
+        load_early(&store, &id);
+        drop(writer);
+        saving.join().unwrap().expect("the other project waited");
+    });
+    assert_eq!(ChangeIndex::load(&store, &id).unwrap().len(), 1);
+    for store in [store, other] {
+        let _ = fs::remove_dir_all(store);
+    }
 }
 
 #[test]

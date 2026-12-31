@@ -85,7 +85,7 @@ pub(super) fn apply(
             crate::in_parallel(&directories, 1, |directory| directory.sync())
         });
         let proven_at = dating.settle();
-        let proven = check_created(&checkout, write.root(), &created, &write.change, proven_at);
+        let proven = check_created(&checkout, &created, &write.change, proven_at);
         let synced = syncing.join();
         let synced = synced.map_err(|_| error("checkout worker panicked"));
         synced.and_then(|synced| synced).and(proven)
@@ -286,8 +286,8 @@ fn children<'a>(paths: &[&'a str]) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
     children
 }
 
-/// Creates every directory in order, then every file concurrently, each
-/// exclusively and relative to its pinned parent.
+/// Creates every directory in order, then every file concurrently, then every
+/// link, each exclusively and relative to its pinned parent.
 fn create_all<'a>(
     checkout: &PinnedDirectory,
     change: &Change<'a>,
@@ -295,6 +295,8 @@ fn create_all<'a>(
     sources: &mut CheckoutSources<'_>,
 ) -> io::Result<Created<'a>> {
     let _span = crate::perf::span("fresh.write");
+    // Each directory stays open until the last check.
+    crate::secure_fs::raise_open_file_limit();
     let children = children(&change.paths);
     let mut directories: BTreeMap<&str, PinnedDirectory> = BTreeMap::new();
     // Sorted: every directory after the one that holds it.
@@ -305,26 +307,22 @@ fn create_all<'a>(
         directories.insert(directory, created);
     }
     let parent_of = |path: &str| directories.get(split(path).0).unwrap_or(checkout);
-    let jobs = file_jobs(change);
-    let mut stamps = write_files(
+    let stamps = write_files(
         &|job| parent_of(job.path).create_file_held_lean(split(job.path).1.as_ref()),
         &|job, file| {
             leaves::set_executable(&file, job.executable)?;
             dating.finish(job, file)
         },
-        &jobs,
+        &file_jobs(change),
         sources,
     )?;
-    let mut files = BTreeMap::new();
-    for job in &jobs {
-        let stamp = stamps.remove(&job.index);
-        let stamp = stamp.ok_or_else(|| error("fresh checkout file is missing"))?;
-        files.insert(job.path, stamp);
-    }
+    let files = stamps
+        .into_iter()
+        .map(|(index, stamp)| (change.paths[index], stamp))
+        .collect();
     for path in &change.paths {
         if let Some(CheckoutProjectionContent::Symlink { target }) = change.next.get(path) {
-            // Created exclusively and its target read back.
-            parent_of(path).create_symlink(split(path).1.as_ref(), target)?;
+            parent_of(path).create_symlink_unsynced(split(path).1.as_ref(), target)?;
         }
     }
     Ok(Created {
@@ -334,18 +332,24 @@ fn create_all<'a>(
     })
 }
 
-fn changed_meanwhile() -> io::Error {
-    error("the new Worktree folder changed while it was written; it is kept for recovery")
+/// What was written at `path` changed since, or, for `why`, cannot be read again.
+fn changed_meanwhile(path: &Path, why: Option<io::Error>) -> io::Error {
+    let why = why.unwrap_or_else(|| error("changed while it was written"));
+    let path = path.display();
+    io::Error::new(
+        why.kind(),
+        format!("{path}: {why}; the new Worktree folder is kept for recovery"),
+    )
 }
 
 /// The last check before the commit, by listing: every directory holds exactly
-/// what was created in it, and every file has the stamp its writing handle took
-/// once its bytes were proven, which is what the change index trusts later.
+/// what was created in it, every link its target, and every file the stamp its
+/// writing handle took once its bytes were proven, which is what the change index
+/// trusts later.
 /// Returns the index entries this vouches for, dated `proven_at` or, without it,
 /// by each file's own write: racy until a capture reads the file again.
 fn check_created(
     checkout: &PinnedDirectory,
-    root: &Path,
     created: &Created<'_>,
     change: &Change<'_>,
     proven_at: Option<i64>,
@@ -355,41 +359,59 @@ fn check_created(
     let check = |(directory, names): &(&&str, &BTreeSet<&str>)| {
         let handle = created.directories.get(**directory).unwrap_or(checkout);
         let mut proven = Proven::with_capacity(names.len());
-        for (name, metadata) in list(handle, &root.join(directory), names)? {
+        for (name, metadata) in list(handle, names)? {
             let path = match **directory {
                 "" => name,
                 directory => format!("{directory}/{name}"),
             };
-            let Some(stamp) = created.files.get(path.as_str()) else {
-                continue;
-            };
-            if StatKey::of(&metadata).as_ref() != Some(stamp) {
-                return Err(changed_meanwhile());
+            let whole = || handle.display_path().join(split(&path).1);
+            match change.next.get(&path) {
+                Some(CheckoutProjectionContent::File {
+                    file_id,
+                    byte_length,
+                    executable,
+                }) => {
+                    let written = created.files.get(path.as_str());
+                    let stat = StatKey::of(&metadata)
+                        .filter(|stat| Some(stat) == written && stat.length == *byte_length)
+                        .ok_or_else(|| changed_meanwhile(&whole(), None))?;
+                    let entry = IndexEntry {
+                        file_id: file_id.clone(),
+                        length: *byte_length,
+                        executable: *executable,
+                        stat,
+                        verified_at: proven_at.unwrap_or(stat.modified),
+                        native: None,
+                    };
+                    proven.push((path, entry));
+                }
+                Some(CheckoutProjectionContent::Symlink { target }) => {
+                    let read = handle.link_target(split(&path).1.as_ref());
+                    if !read.as_ref().is_ok_and(|found| found == target) {
+                        // `InvalidInput`: no longer a link.
+                        let why = read.err();
+                        let why = why.filter(|e| e.kind() != io::ErrorKind::InvalidInput);
+                        return Err(changed_meanwhile(&whole(), why));
+                    }
+                }
+                // A folder, or `.layrs`.
+                None => {}
             }
-            let entry = index_entry(change, &path, *stamp, proven_at.unwrap_or(stamp.modified))?;
-            proven.push((path, entry));
         }
         Ok(proven)
     };
-    let proven: Proven = crate::in_parallel(&directories, 1, check)?
-        .into_iter()
-        .flatten()
-        .collect();
-    if proven.len() != created.files.len() {
-        return Err(changed_meanwhile());
-    }
-    Ok(proven)
+    let proven = crate::in_parallel(&directories, 1, check)?;
+    Ok(proven.into_iter().flatten().collect())
 }
 
 /// The entries of a directory, which must be exactly `names`.
 fn list(
     handle: &PinnedDirectory,
-    path: &Path,
     names: &BTreeSet<&str>,
 ) -> io::Result<BTreeMap<String, fs::Metadata>> {
     handle.verify_path_identity()?;
     let mut listed = BTreeMap::new();
-    for entry in fs::read_dir(path)? {
+    for entry in fs::read_dir(handle.display_path())? {
         let entry = entry?;
         let name = entry
             .file_name()
@@ -398,41 +420,14 @@ fn list(
         // From the enumeration itself on Windows: no open per entry.
         listed.insert(name, entry.metadata()?);
         if listed.len() > names.len() {
-            return Err(changed_meanwhile());
+            return Err(changed_meanwhile(handle.display_path(), None));
         }
     }
     handle.verify_path_identity()?;
     if !listed.keys().map(String::as_str).eq(names.iter().copied()) {
-        return Err(changed_meanwhile());
+        return Err(changed_meanwhile(handle.display_path(), None));
     }
     Ok(listed)
-}
-
-fn index_entry(
-    change: &Change<'_>,
-    path: &str,
-    stat: StatKey,
-    verified_at: i64,
-) -> io::Result<IndexEntry> {
-    let Some(CheckoutProjectionContent::File {
-        file_id,
-        byte_length,
-        executable,
-    }) = change.next.get(path)
-    else {
-        return Err(error("fresh checkout file is not a projected file"));
-    };
-    if stat.length != *byte_length {
-        return Err(changed_meanwhile());
-    }
-    Ok(IndexEntry {
-        file_id: file_id.clone(),
-        length: *byte_length,
-        executable: *executable,
-        stat,
-        verified_at,
-        native: None,
-    })
 }
 
 #[cfg(all(test, target_os = "linux"))]

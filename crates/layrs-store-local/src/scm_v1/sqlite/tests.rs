@@ -166,10 +166,10 @@ fn a_finished_writer_session_leaves_no_frame_and_no_shared_memory_file() {
         );
         insert_space(&writer, &format!("space:{round}")).unwrap();
         // During the session the WAL holds the commit, and no -shm exists.
-        assert!(has_uncheckpointed_wal(&path).unwrap());
+        assert!(has_uncheckpointed_wal(&path));
         assert!(!sidecar_path(&path, "-shm").exists());
         finish_writer(writer, &path).unwrap();
-        assert!(!has_uncheckpointed_wal(&path).unwrap());
+        assert!(!has_uncheckpointed_wal(&path));
         assert!(!sidecar_path(&path, "-shm").exists());
         // An immutable reader sees the commit without any WAL.
         let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
@@ -195,7 +195,7 @@ fn a_writer_dropped_without_finishing_still_checkpoints_at_close() {
     assert_eq!(synchronous, 2, "FULL unless the session finishes checked");
     insert_space(&writer, "space:dropped").unwrap();
     drop(writer);
-    assert!(!has_uncheckpointed_wal(&path).unwrap());
+    assert!(!has_uncheckpointed_wal(&path));
     assert!(!sidecar_path(&path, "-shm").exists());
     let reader = open_read_only(&path, Duration::from_millis(100)).unwrap();
     assert_eq!(count_spaces(&reader), 1);

@@ -25,6 +25,22 @@ fn stat(length: u64, modified: i64) -> StatKey {
     }
 }
 
+/// A file that changes its length while it is read has no content to compare, and
+/// one byte more than expected is enough to know.
+#[test]
+fn only_a_file_of_the_expected_length_is_hashed() {
+    let bytes = vec![7; 64 * 1024 + 1];
+    let hash = |length| {
+        let mut left = bytes.as_slice();
+        let content = compare::hash_exactly(&mut left, length as u64).unwrap();
+        (content, bytes.len() - left.len())
+    };
+    let length = bytes.len();
+    assert_eq!(hash(length), (Some(FileId::from_bytes(&bytes)), length));
+    assert_eq!(hash(length + 1), (None, length));
+    assert_eq!(hash(10), (None, 11));
+}
+
 /// Folders are entries too: a deep tree of few files holds many times more
 /// entries than files, and still takes no more threads.
 #[test]

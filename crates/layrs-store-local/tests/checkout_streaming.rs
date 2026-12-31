@@ -1,5 +1,5 @@
 use layrs_core::scm::{FileId, RepoPathComponent, Tree, TreeEntry, TreeEntryTarget};
-use layrs_store_local::scm_v1::checkout::*;
+use layrs_store_local::scm_v1::{change_index::StatKey, checkout::*};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -427,4 +427,26 @@ fn a_leased_file_is_waited_for() {
         read.join().unwrap()
     });
     assert_eq!(entries.unwrap(), expected);
+}
+
+/// Between its listing and its reading, a file is replaced.
+#[test]
+fn a_capture_describes_the_file_that_it_read() {
+    let root = TestRoot::created("replaced");
+    fs::write(root.0.join("file"), b"listed").unwrap();
+    let reader = CheckoutReader::open(&root.0, None).unwrap();
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let replace = |path: &str, _: &fs::Metadata| {
+        let mut file = fs::File::create(root.0.join(path)).unwrap();
+        file.write_all(b"edited").unwrap();
+        file.set_modified(long_ago).unwrap();
+        None
+    };
+    let nothing = BTreeSet::new();
+    let found = reader
+        .observe(&nothing, None, Some(&replace), Passes::Single)
+        .unwrap();
+    assert_eq!(found.entries, projected(&root.0, &["file"]));
+    let read = fs::metadata(root.0.join("file")).unwrap();
+    assert_eq!(found.hashed[0].1, StatKey::of(&read));
 }

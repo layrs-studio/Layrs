@@ -232,3 +232,69 @@ fn changed_link_after_interruption_is_preserved_and_blocks_recovery() {
     assert!(w.needs_repair().unwrap());
     assert_eq!(fs::read(f.outside.join("safe")).unwrap(), [0, 255, 7]);
 }
+
+/// A link that something replaces, with another or with a file, while a new folder
+/// is written.
+#[test]
+fn a_new_folder_whose_link_was_replaced_is_refused() {
+    struct Replace(PathBuf, bool);
+    impl MaterializationFaults for Replace {
+        fn check(&self, point: MaterializationPoint) -> std::io::Result<()> {
+            if point == MaterializationPoint::AfterPath {
+                fs::remove_file(&self.0)?;
+                if self.1 {
+                    std::os::unix::fs::symlink("elsewhere", &self.0)?;
+                } else {
+                    fs::write(&self.0, b"")?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let f = Fixture::new();
+    let (w, steps) = f.prepare();
+    let state = w.state().unwrap();
+    let layer = state.own_worktree().unwrap().active_layer_id().unwrap();
+    for with_a_link in [true, false] {
+        let room = f.outside.join(format!("room-{with_a_link}"));
+        fs::create_dir(&room).unwrap();
+        let faults = Replace(room.join("p"), with_a_link);
+        let refused = w
+            .create_worktree_with_faults(&room, layer, &steps[3], &faults)
+            .err()
+            .expect("a wrong link was accepted")
+            .to_string();
+        assert!(
+            refused.contains("/p: changed while it was written"),
+            "{refused}"
+        );
+    }
+}
+
+/// The system takes paths of 4,095 bytes: a link of the Room has a longer one, and
+/// its folder has not.
+#[test]
+fn a_room_holds_a_link_whose_whole_path_is_too_long_to_open() {
+    use std::os::fd::AsRawFd;
+    let f = Fixture::new();
+    let room = f.outside.join("r".repeat(100));
+    fs::create_dir(&room).unwrap();
+    let mut folder = f.root.clone();
+    while folder.as_os_str().len() < 3_988 {
+        let left = 3_988 - folder.as_os_str().len();
+        folder.push("d".repeat(left.min(200)));
+    }
+    fs::create_dir_all(&folder).unwrap();
+    symlink("the target", folder.join("a long link")).unwrap();
+    let w = NativeWorkspace::initialize(&f.root, "long paths").unwrap();
+    let step = w.create_marker("first", "").unwrap();
+    let state = w.state().unwrap();
+    let layer = state.own_worktree().unwrap().active_layer_id().unwrap();
+    w.create_worktree(&room, layer, step.target_step_id())
+        .unwrap();
+    let folder = room.join(folder.strip_prefix(&f.root).unwrap());
+    assert!(fs::read_link(folder.join("a long link")).is_err());
+    let folder = fs::File::open(folder).unwrap();
+    let link = format!("/proc/self/fd/{}/a long link", folder.as_raw_fd());
+    assert_eq!(fs::read_link(link).unwrap().as_os_str(), "the target");
+}
