@@ -86,6 +86,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   16 777 216 fins de ligne. Un conflit de texte l'est aussi, sans blocs, si le texte
   n'est pas en UTF-8, s'il a plus de 4 096 blocs ou si les textes en conflit de la
   fusion passent 64 Mio avec leurs parties : un texte de plus de 16 Mio, par exemple.
+- Quand une ligne est deux fois dans un texte et que chaque côté en retire une autre,
+  la fusion retire les deux, comme `git` : chacune a été supprimée.
 - Le temps d'une fusion de textes n'est borné que fichier par fichier : 40 fichiers
   de 20 000 lignes presque toutes répétées, dont une sur cinq change de chaque
   côté, prennent environ 20 secondes.
