@@ -298,10 +298,19 @@ impl PendingProjection {
     }
 }
 
-/// What a scan proved of the files: those it read, with the metadata observed
+/// The content captured at `path`: a capture lists its entries in path order.
+pub(super) fn content_of<'a>(
+    entries: &'a [CheckoutProjectionEntry],
+    path: &str,
+) -> Option<&'a CheckoutProjectionContent> {
+    let at = entries.binary_search_by(|entry| entry.path.as_str().cmp(path));
+    Some(&entries[at.ok()?].content)
+}
+
+/// What a scan proved of the files: those it read, with the stamp observed
 /// since `verified_at`, and how many the index vouched for.
 pub(super) struct ScanProof {
-    hashed: Vec<(String, Metadata)>,
+    hashed: Vec<(String, Option<StatKey>)>,
     trusted: usize,
     verified_at: i64,
 }
@@ -328,19 +337,16 @@ impl ScanProof {
                     if *file_id == old.file_id)
                 })
         });
-        for (path, listed) in &self.hashed {
+        for (path, stamp) in &self.hashed {
             next.remove_path(path);
-            let captured = entries
-                .binary_search_by(|entry| entry.path.cmp(path))
-                .map(|at| &entries[at].content);
             let (
-                Ok(CheckoutProjectionContent::File {
+                Some(CheckoutProjectionContent::File {
                     file_id,
                     byte_length,
                     executable,
                 }),
                 Some(stat),
-            ) = (captured, StatKey::of(listed))
+            ) = (content_of(entries, path), *stamp)
             else {
                 continue;
             };

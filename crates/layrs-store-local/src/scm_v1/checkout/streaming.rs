@@ -1,3 +1,4 @@
+use super::super::change_index::StatKey;
 use super::*;
 use layrs_core::scm::{Chunk, FileManifest};
 mod hash;
@@ -157,8 +158,9 @@ impl CheckoutReader {
 #[derive(Default)]
 pub struct TrustedCapture {
     pub entries: Vec<CheckoutProjectionEntry>,
-    /// Listing metadata of every file hashed by the returned pass.
-    pub hashed: Vec<(String, fs::Metadata)>,
+    /// The stamp of every file hashed by the returned pass, as it was read: none
+    /// where the platform dates no file.
+    pub hashed: Vec<(String, Option<StatKey>)>,
     /// Regular files vouched for by the trust hook (not opened).
     pub trusted: usize,
     /// What the checkout leaves out, unsorted: ignored entries, each folder

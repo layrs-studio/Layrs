@@ -45,20 +45,23 @@ impl PinnedDirectory {
     }
 
     pub(crate) fn create_symlink(&self, name: &OsStr, target: &str) -> io::Result<PinnedLeaf> {
+        self.create_symlink_unsynced(name, target)?;
+        self.sync()?;
+        let leaf = self.open_leaf(name)?;
+        if leaf.link_target()?.as_deref() != Some(target) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "staged symlink changed",
+            ));
+        }
+        Ok(leaf)
+    }
+
+    /// Left to its caller to sync, and to read back (`link_target`).
+    pub(crate) fn create_symlink_unsynced(&self, name: &OsStr, target: &str) -> io::Result<()> {
         validate_name(name)?;
         #[cfg(target_os = "linux")]
-        {
-            linux::create_link(&self.file, name, target)?;
-            self.sync()?;
-            let leaf = self.open_leaf(name)?;
-            if leaf.link_target()?.as_deref() != Some(target) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "staged symlink changed",
-                ));
-            }
-            Ok(leaf)
-        }
+        return linux::create_link(&self.file, name, target);
         #[cfg(not(target_os = "linux"))]
         {
             let _ = target;
@@ -67,6 +70,15 @@ impl PinnedDirectory {
                 "symlink materialization requires Linux pinned-link primitives",
             ))
         }
+    }
+
+    /// The target of the link `name`, which opens nothing.
+    pub(crate) fn link_target(&self, name: &OsStr) -> io::Result<String> {
+        validate_name(name)?;
+        #[cfg(target_os = "linux")]
+        return linux::target(&self.file, &linux::cstring(name.as_encoded_bytes())?);
+        #[cfg(not(target_os = "linux"))]
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 impl PinnedLeaf {
@@ -84,7 +96,7 @@ impl PinnedLeaf {
         match self {
             Self::File(_) => Ok(None),
             #[cfg(target_os = "linux")]
-            Self::Symlink(link) => linux::target(&link.file).map(Some),
+            Self::Symlink(link) => linux::target(&link.file, c"").map(Some),
         }
     }
     pub(crate) fn regular_file(&self) -> Option<&PinnedFile> {
@@ -127,13 +139,13 @@ pub(crate) struct PinnedSymlink {
 mod linux {
     use super::*;
     use std::{
-        ffi::CString,
+        ffi::{CStr, CString},
         os::{
             fd::{AsRawFd, FromRawFd},
             unix::ffi::OsStrExt,
         },
     };
-    fn cstring(bytes: &[u8]) -> io::Result<CString> {
+    pub(super) fn cstring(bytes: &[u8]) -> io::Result<CString> {
         CString::new(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "symlink contains NUL"))
     }
@@ -153,13 +165,14 @@ mod linux {
             Ok(unsafe { File::from_raw_fd(fd) })
         }
     }
-    pub(super) fn target(file: &File) -> io::Result<String> {
+    /// Of the link `name` in `file`, or of the link that `file` pins by its
+    /// O_PATH descriptor when `name` is empty.
+    pub(super) fn target(file: &File, name: &CStr) -> io::Result<String> {
         let mut bytes = vec![0u8; 4096];
-        // Linux AT_EMPTY_PATH behavior reads the link pinned by its O_PATH fd.
         let n = unsafe {
             libc::readlinkat(
                 file.as_raw_fd(),
-                c"".as_ptr(),
+                name.as_ptr(),
                 bytes.as_mut_ptr().cast(),
                 bytes.len(),
             )

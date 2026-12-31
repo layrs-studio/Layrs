@@ -209,10 +209,12 @@ impl NativeWorkspace {
         let captured = base_step(source)?;
         let captured_step_id = (captured != *before && captured != step).then(|| captured.clone());
         let (before, after) = self.read_projections(source.space.id(), &captured, &step)?;
+        let stamp = MutationStamp::fresh()?;
+        let operation_id = stamp.operation_id.clone();
         self.apply_transition(
             source,
             Transition {
-                stamp: MutationStamp::fresh()?,
+                stamp,
                 files: Some((&before, &after)),
                 fast_forward: None,
                 view,
@@ -224,7 +226,7 @@ impl NativeWorkspace {
             &NoMaterializationFaults,
         )?;
         Ok(RestoredView {
-            operation_id: self.state()?.operation.id().clone(),
+            operation_id,
             captured_step_id,
         })
     }

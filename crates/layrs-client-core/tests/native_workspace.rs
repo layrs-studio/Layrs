@@ -516,6 +516,30 @@ fn a_swept_folder_keeps_the_last_sound_copy_of_a_file() {
     assert_eq!(fs::read(original).unwrap(), b"saved work");
 }
 
+#[test]
+fn a_project_is_found_from_a_file_it_holds() {
+    let checkout = Checkout::new();
+    let workspace = checkout.init();
+    let find = |path: &str| NativeWorkspace::discover(checkout.0.join(path));
+    let found = find("hello").unwrap();
+    assert_eq!(found.worktree_id(), workspace.worktree_id());
+    assert!(find("hello/below").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&*checkout.0, checkout.0.join("link")).unwrap();
+        for path in [
+            "hello/",
+            "hello/.",
+            "hello/..",
+            "link",
+            "link/hello",
+            "link/..",
+        ] {
+            assert!(find(path).is_err(), "{path}");
+        }
+    }
+}
+
 struct StopAfterStaging;
 impl scm_v1::materialize::MaterializationFaults for StopAfterStaging {
     fn check(&self, point: scm_v1::materialize::MaterializationPoint) -> std::io::Result<()> {
@@ -596,9 +620,10 @@ fn undo_redo_append_operations_and_preserve_intervening_work() {
     fs::write(checkout.0.join("hello"), b"second").unwrap();
     workspace.capture().unwrap();
     let saved = workspace.state().unwrap().operation.id().clone();
-    workspace.undo().unwrap();
+    let current = || workspace.state().unwrap().operation.id().clone();
+    assert_eq!(workspace.undo().unwrap().operation_id, current());
     assert_eq!(fs::read(checkout.0.join("hello")).unwrap(), b"hello\0world");
-    workspace.redo(None).unwrap();
+    assert_eq!(workspace.redo(None).unwrap().operation_id, current());
     assert_eq!(fs::read(checkout.0.join("hello")).unwrap(), b"second");
     workspace.undo().unwrap();
     fs::write(checkout.0.join("hello"), b"intervening work").unwrap();

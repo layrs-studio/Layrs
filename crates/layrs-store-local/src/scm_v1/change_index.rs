@@ -204,15 +204,19 @@ impl ChangeIndex {
 
     /// Starts loading the index of `worktree_id` on a thread; the next
     /// `load` of that same index in this process takes it (waiting for it if
-    /// needed) instead of reading it again. A `save` of it before then drops
-    /// the early copy. For a command that will read the index after other
-    /// work (a fast-forward reads it once the folder is staged).
+    /// needed) instead of reading it again. A `save` or a `remove` of it
+    /// before then drops the early copy. For a command that will read the index
+    /// after other work.
     pub fn prefetch(store_root: &Path, worktree_id: &WorktreeId) {
+        // Held from before the read: `save` and `remove` then find this copy.
+        let Ok(mut slot) = prefetched().lock() else {
+            return;
+        };
         let (root, worktree) = (store_root.to_path_buf(), worktree_id.clone());
         let loading = std::thread::Builder::new()
             .name("layrs-change-index".into())
             .spawn(move || Self::load_now(&root, &worktree));
-        if let (Ok(loading), Ok(mut slot)) = (loading, prefetched().lock()) {
+        if let Ok(loading) = loading {
             *slot = Some((store_root.to_path_buf(), worktree_id.clone(), loading));
         }
     }
@@ -276,7 +280,10 @@ impl ChangeIndex {
         let values: Vec<_> = std::iter::once((worktree, index.as_slice()))
             .chain(view)
             .collect();
-        table::put(store_root, &values)
+        let saved = table::put(store_root, &values);
+        // One that was started while this was written may be the old index.
+        drop(take_prefetched(store_root, &self.worktree_id));
+        saved
     }
 
     /// The status view, when the entries are still those it was built from.
@@ -292,6 +299,7 @@ impl ChangeIndex {
 
     pub fn remove(store_root: &Path, worktree_id: &WorktreeId) {
         table::delete(store_root, worktree_id.as_str());
+        drop(take_prefetched(store_root, worktree_id));
         status_view::remove(store_root, worktree_id.as_str());
     }
 

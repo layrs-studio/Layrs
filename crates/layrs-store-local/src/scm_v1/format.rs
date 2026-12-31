@@ -405,7 +405,15 @@ pub fn open(root: impl AsRef<Path>) -> Result<NativeStoreOpen, NativeStoreError>
             let (layout, marker) = ready_under_lock(&layout, marker.store_id())?;
             drop(ready_span);
             let sqlite_span = crate::perf::span("open.sqlite");
-            let connection = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(5))?;
+            let database = sqlite::open_read_only(layout.sqlite_path(), Duration::from_secs(5));
+            let connection = match database {
+                // Another reader keeps the frames of a killed writer from being
+                // folded back: the caller waits.
+                Err(ScmSchemaError::UncheckpointedWal(_)) => {
+                    return Err(StoreError::LockBusy(layout.lock_path().to_owned()).into());
+                }
+                opened => opened?,
+            };
             sqlite::validate_store_identity(&connection, marker.store_id())?;
             drop(sqlite_span);
             Ok(NativeStoreOpen::new(
@@ -467,7 +475,7 @@ fn recover_orphaned_wal(
     layout: &NativeStoreLayout,
     store_id: &StoreId,
 ) -> Result<(), NativeStoreError> {
-    if !sqlite::has_uncheckpointed_wal(layout.sqlite_path())? {
+    if !sqlite::has_uncheckpointed_wal(layout.sqlite_path()) {
         return Ok(());
     }
     let _store_lock = match StoreLock::acquire_existing(layout.lock_path(), SessionMode::Exclusive)
@@ -482,7 +490,7 @@ fn recover_orphaned_wal(
 
 /// The caller holds the exclusive Store lock.
 fn fold_orphaned_wal(layout: &NativeStoreLayout) -> Result<(), NativeStoreError> {
-    if sqlite::has_uncheckpointed_wal(layout.sqlite_path())? {
+    if sqlite::has_uncheckpointed_wal(layout.sqlite_path()) {
         sqlite::checkpoint_orphaned_wal(layout.sqlite_path(), Duration::from_secs(5))?;
     }
     Ok(())

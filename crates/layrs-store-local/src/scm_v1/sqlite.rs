@@ -218,7 +218,7 @@ pub(crate) fn open_audit_read_only(path: &Path, busy_timeout: Duration) -> Resul
 }
 
 fn refuse_uncheckpointed_wal(path: &Path) -> Result<()> {
-    if has_uncheckpointed_wal(path)? {
+    if has_uncheckpointed_wal(path) {
         return Err(uncheckpointed_wal(path));
     }
     Ok(())
@@ -228,9 +228,8 @@ fn uncheckpointed_wal(path: &Path) -> ScmSchemaError {
     ScmSchemaError::UncheckpointedWal(sidecar_path(path, "-wal"))
 }
 
-pub(crate) fn has_uncheckpointed_wal(path: &Path) -> Result<bool> {
-    let wal_path = sidecar_path(path, "-wal");
-    Ok(wal_path.is_file() && fs::metadata(&wal_path)?.len() > 0)
+pub(crate) fn has_uncheckpointed_wal(path: &Path) -> bool {
+    fs::metadata(sidecar_path(path, "-wal")).is_ok_and(|wal| wal.is_file() && wal.len() > 0)
 }
 
 /// Folds a WAL left by a writer that died before closing back into the

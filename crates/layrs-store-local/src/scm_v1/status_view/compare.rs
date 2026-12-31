@@ -5,9 +5,10 @@ use crate::layout::has_reparse_point;
 use crate::scm_v1::checkout::{executable, list_with_metadata};
 use crate::scm_v1::checkout_ignore::IgnoreRules;
 use crate::scm_v1::checkout_paths::representable;
-use layrs_core::scm::{FileId, MAX_CHECKOUT_ENTRIES, RepoPath, refuse_metadata};
+use layrs_core::scm::{FileId, FileIdHasher, MAX_CHECKOUT_ENTRIES, RepoPath, refuse_metadata};
 use std::cmp::Ordering as Order;
 use std::fs;
+use std::io::Read;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
@@ -356,11 +357,11 @@ impl Walk<'_> {
         let Some(digest) = hashed else {
             return Ok(UNKNOWN);
         };
-        let Some(bytes) = read_regular(&self.root.join(path), base.length)? else {
+        let Some(content) = hash_regular(&self.root.join(path), base.length)? else {
             return Ok(UNKNOWN);
         };
         crate::perf::count("status_view.hashed", 1);
-        let same = FileId::from_bytes(&bytes).digest_bytes() == digest;
+        let same = content.digest_bytes() == digest;
         Ok(if same { CLEAN } else { CHANGED })
     }
 }
@@ -377,12 +378,10 @@ enum Untracked {
     Other,
 }
 
-/// The bytes of the regular file at `path` when it is one of exactly `length`
+/// The content of the regular file at `path` when it is one of exactly `length`
 /// bytes: opened without following a link, never blocking on a special file,
-/// its kind and length checked on the opened handle, and never more than
-/// `length` bytes read. `None` otherwise.
-fn read_regular(path: &Path, length: u64) -> io::Result<Option<Vec<u8>>> {
-    use std::io::Read;
+/// its kind and length checked on the opened handle. `None` otherwise.
+fn hash_regular(path: &Path, length: u64) -> io::Result<Option<FileId>> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -403,9 +402,22 @@ fn read_regular(path: &Path, length: u64) -> io::Result<Option<Vec<u8>>> {
     if !metadata.is_file() || has_reparse_point(&metadata) || metadata.len() != length {
         return Ok(None);
     }
-    let capacity = usize::try_from(length).map_err(io::Error::other)?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(length.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 == length).then_some(bytes))
+    hash_exactly(file, length)
+}
+
+/// The content of `file` when it has exactly `length` bytes: read a little at a
+/// time, and never past one byte more.
+pub(super) fn hash_exactly(file: impl Read, length: u64) -> io::Result<Option<FileId>> {
+    let mut file = file.take(length.saturating_add(1));
+    let mut hash = FileIdHasher::new();
+    let mut buffer = vec![0; file.limit().min(64 * 1024) as usize];
+    loop {
+        match file.read(&mut buffer) {
+            // All of `length` was read, and only the one byte more is left.
+            Ok(0) => return Ok((file.limit() == 1).then(|| hash.finish())),
+            Ok(read) => hash.update(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }

@@ -679,6 +679,24 @@ fn cli_initializes_captures_switches_restores_and_reopens_native_history() {
 }
 
 #[test]
+fn cli_runs_from_a_file_of_the_project() {
+    let checkout = Checkout::new();
+    fs::write(checkout.0.join("notes"), b"notes").unwrap();
+    checkout.run(&["init", "Notes"]);
+    let status = |path: &str, success| {
+        let path = checkout.0.join(path);
+        let args = ["--space", path.to_str().unwrap(), "status"];
+        outcome(&mut layrs(&checkout.0, &args), success)
+    };
+    assert_eq!(status("notes", true), checkout.run(&["status"]));
+    status("notes/below", false);
+    #[cfg(unix)]
+    for path in ["notes/", "notes/."] {
+        status(path, false);
+    }
+}
+
+#[test]
 fn cli_replay_revert_squash_and_named_selection_preserve_points() {
     let checkout = Checkout::new();
     fs::write(checkout.0.join("a"), b"zero\n").unwrap();

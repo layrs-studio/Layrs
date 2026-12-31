@@ -32,7 +32,10 @@ pub(super) struct FileTask {
 }
 
 /// A task, by its index, and what became of it.
-type Hashed = (usize, io::Result<TrustedFile>);
+type Hashed = (usize, io::Result<ReadFile>);
+
+/// A file, and its stamp as it was read.
+type ReadFile = (TrustedFile, Option<StatKey>);
 
 impl Scan<'_> {
     /// Hashes the recorded files. Results are applied in walk order and the
@@ -74,10 +77,10 @@ impl Scan<'_> {
             forwarded.and(hashed)
         })?;
         for (index, hashed) in hashed {
-            let hashed = hashed?;
+            let (hashed, stamp) = hashed?;
             let task = &tasks[index];
             let found = &mut self.found;
-            found.hashed.push((task.path.clone(), task.listed.clone()));
+            found.hashed.push((task.path.clone(), stamp));
             found.entries.push(CheckoutProjectionEntry {
                 path: task.path.clone(),
                 content: CheckoutProjectionContent::File {
@@ -194,7 +197,7 @@ impl Hashing<'_> {
     /// Reads one regular file as one stable observation: same file reopened by
     /// name, unchanged metadata, exact length, end of file. It goes to `sink` at
     /// once, unless it is stored; if it has several chunks, each as it is read.
-    fn hash(&self, task: &FileTask, sink: &mut ContentSink<'_>) -> io::Result<TrustedFile> {
+    fn hash(&self, task: &FileTask, sink: &mut ContentSink<'_>) -> io::Result<ReadFile> {
         let directory = &task.directory.handle;
         let (mut file, identity, first) = directory.open_to_read(task.name.as_ref())?;
         let chunk_bytes = layrs_core::scm::fixed_chunk_bytes(first.len());
@@ -264,11 +267,12 @@ impl Hashing<'_> {
         if stored != Some(&file_id) || chunks > 1 {
             sink.push(ReadContent::File(manifest.into(), only))?;
         }
-        Ok(TrustedFile {
+        let file = TrustedFile {
             file_id,
             length: first.len(),
             executable: executable(&first),
-        })
+        };
+        Ok((file, StatKey::of(&first)))
     }
 }
 

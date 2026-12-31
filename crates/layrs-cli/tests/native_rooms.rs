@@ -990,6 +990,35 @@ fn a_room_that_waited_too_long_can_be_asked_for_again() {
     assert!(!above.exists());
 }
 
+/// A shell lets a program open few files at once, unless it asks for more.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_room_has_more_folders_than_the_soft_limit_on_open_files() {
+    let hard = Command::new("sh").args(["-c", "ulimit -Hn"]).output();
+    let hard = String::from_utf8(hard.unwrap().stdout).unwrap();
+    if hard.trim().parse().is_ok_and(|limit: u64| limit < 1024) {
+        eprintln!("skipped: no more than {} files may be open", hard.trim());
+        return;
+    }
+    let fixture = Fixture::new();
+    let folders = 400;
+    for folder in 0..folders {
+        let folder = fixture.project().join(format!("many/{folder}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("file"), folder.to_str().unwrap()).unwrap();
+    }
+    let project = init(&fixture);
+    let room = fixture.room_dir("many");
+    let mut limited = Command::new("sh");
+    let program = env!("CARGO_BIN_EXE_layrs");
+    limited.args(["-c", "ulimit -Sn 256 && exec \"$@\"", "sh", program]);
+    limited.args(["--json", "room", "new", "many", "--physical", "--dir"]);
+    outcome(limited.arg(&room).current_dir(&project), true);
+    let room = Path::new(&room);
+    assert_eq!(fs::read_dir(room.join("many")).unwrap().count(), folders);
+    assert_eq!(run(room, &["status"], true)["dirty"], false);
+}
+
 /// As `run`, with the user's configuration folder redirected to `config`.
 fn run_in(root: &Path, config: &Path, args: &[&str], success: bool) -> Value {
     let mut command = layrs(root, args);

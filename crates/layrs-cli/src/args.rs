@@ -21,7 +21,15 @@ impl Cli {
     /// Where the command runs: `--space`, else the current folder.
     pub(crate) fn root(&self) -> Result<PathBuf, crate::error::CliError> {
         match &self.globals.space {
-            Some(space) => crate::input::absolute(space),
+            Some(space) => {
+                let mut root = crate::input::absolute(space)?;
+                let is_file = std::fs::symlink_metadata(&root).is_ok_and(|found| found.is_file());
+                if is_file && std::fs::symlink_metadata(space).is_err() {
+                    // `FILE/`, or `FILE/.`, which the system refuses, and not `FILE`.
+                    root.push("");
+                }
+                Ok(root)
+            }
             None => std::env::current_dir().map_err(crate::error::error),
         }
     }

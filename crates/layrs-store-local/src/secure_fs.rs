@@ -865,8 +865,7 @@ fn sync_directory_handle(file: &File) -> io::Result<()> {
 mod platform;
 
 /// Raises this process's soft limit on open files to its hard limit, once
-/// (Unix; as many tools do): a transition keeps each staged file open until its
-/// commit. Best effort; Windows has no such low limit.
+/// (Unix; as many tools do). Best effort; Windows has no such low limit.
 pub(crate) fn raise_open_file_limit() {
     #[cfg(unix)]
     {

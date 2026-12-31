@@ -285,8 +285,10 @@ impl NativeWorkspace {
     pub fn discover_session(
         start: impl AsRef<Path>,
     ) -> Result<(Self, scm_v1::NativeStoreOpen, WorkspaceState)> {
+        // Asked as it was given: the system refuses `FILE/.`.
+        let is_file = std::fs::symlink_metadata(&start)?.is_file();
         let start = std::path::absolute(start)?;
-        let directory = if std::fs::symlink_metadata(&start)?.is_file() {
+        let directory = if is_file {
             start
                 .parent()
                 .ok_or(NativeClientError::InvalidState("missing parent directory"))?
@@ -294,7 +296,7 @@ impl NativeWorkspace {
             &start
         };
         let pinned = scm_v1::checkout::CheckoutReader::open(directory, None)?;
-        for root in start.ancestors() {
+        for root in directory.ancestors() {
             match std::fs::symlink_metadata(root.join(".layrs")) {
                 Ok(_) => return Self::open_session_pinned(root, Some(pinned)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
