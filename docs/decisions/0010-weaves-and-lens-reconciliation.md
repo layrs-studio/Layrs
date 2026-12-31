@@ -72,10 +72,11 @@ records that fact. If several minimal merge bases exist, the engine must either:
 The native planner first reconciles them two by two, over their own merge bases
 and without a Lens. It uses the result only to tell what each side changed, and
 records no virtual base: the receipt and the ConflictObjects name the real ones,
-from which the same result is derived again. Where these bases conflict, all
-their terms are retained; when a side made that path a folder, for each file in
-it. When two sides resolved one Conflict of moved files each in its own way,
-each of its paths is a Conflict.
+from which the same result is derived again. Where two texts of these bases
+conflict, the result keeps both between markers, as `git` does. A base in which
+such a conflict was recorded is read the same way. Where anything else conflicts, all the terms are retained; when a side made that path a folder, for
+each file in it. When two sides resolved one Conflict of moved files each in its
+own way, each of its paths is a Conflict.
 
 With several merge bases, the result is then compared with each pair of sides. A
 file that both keep, each at places of its own, and that the result has at none,
@@ -93,6 +94,39 @@ folder, or back, is one Conflict, even if the other side only deletes in it.
 The engine must not choose one base using iteration, timestamp, Layer name, or
 database row order. Ambiguity that the configured algorithm cannot represent
 rejects the Weave before it mutates repository references.
+
+### Texts merge by lines
+
+A file that several sides changed is merged by lines if it is a text: if it has no
+NUL byte, whatever its name and its length. Only a Lens that the project has for
+it, asked when there are one base and two sides, takes its place, unless it has no
+answer: the file is more than a Lens may read, or its execution failed. What one
+side changed is taken, what both changed alike is taken once, and lines that both
+changed, or two different additions at one place, are a block of the conflict. So
+are changes that touch, and two blocks with three lines or fewer between them are
+one. The order of the sides changes nothing. Two sides that add the same path merge
+as over an empty base. With more than two sides, one is merged after the other, and
+a conflict between any two is one of the whole file.
+
+The `similar` library finds the lines that changed, with the algorithm of Myers. It
+is a published library with a permissive licence, at an exact version: another one
+could merge the same texts differently. Its limit of time is not used, for the same
+reason. Where more than 10,000 lines were moved or repeated, all that differs is one
+change instead. The result is nearly always the one of `git merge-file`; where lines
+repeat, several merges are right, and the two may choose differently.
+
+This merge belongs to the merge algorithm, as the one of folders does. It is not
+a Lens execution: the receipt has none for it, its policy digest covers the
+sources of the merge, and the ConflictObject has no pin. A preview, a Weave, a
+replay and a revert all make the same one.
+
+A conflict has no blocks when its texts are not UTF-8, when it would have more
+than 4,096 of them, when what its readers must check passes 64 MiB for one merge
+(the versions that its blocks come from, and the parts that they and the merged
+text make),
+or when a side changed the executable bit and the conflict has not one base to
+tell which. A file whose versions do not fit in the budget of the merge is a
+conflict too, and never a failure.
 
 ### Preview is pure
 
@@ -203,15 +237,14 @@ A timeout, quota violation, unavailable implementation, invalid signature,
 digest mismatch, trap, or invalid output does not lose either side. It produces
 a structurally resolvable conflict when safe to do so. Security, authorization,
 or canonical-data violations reject the command instead of being hidden as a
-content conflict. The native host records structural fallback for quota
-violations, traps and invalid output, which repeat for the same input, and
-rejection for a timeout, which depends on the machine: the merge changes nothing
+content conflict. The native host records structural fallback, which for a text is
+the merge by lines, for quota violations, traps and invalid output, which repeat
+for the same input, and rejection for a timeout, which depends on the machine: the merge changes nothing
 and can be run again.
 
 ### Structural fallback remains resolvable
 
-Text and Raw Lenses may auto-merge content or expose semantic blocks. Code and
-Image Lenses may later add richer behavior. Regardless of Lens capability, the
+A Lens may auto-merge content or expose semantic blocks. Regardless of it, the
 core can persist the bases and sides as a ConflictObject and offers applicable
 whole-value choices.
 

@@ -41,6 +41,12 @@ type may define a competing ConflictObject shape. It records:
 `Absent` is a distinct value. It must never be encoded as an empty file. File
 objects of zero bytes remain present file values.
 
+The segments of a text are its merged content, in order: what either side changed
+alone, or neither, and between that the blocks where the two sides conflict. Each
+block has what each side has there, at an exact place of that side's file. It has
+what the base has there too, if the conflict has one base and no other block
+replaces a part of the same lines.
+
 Timestamps, actors, devices, Layer names, UI labels, and localized messages are
 not part of a ConflictObject's authoritative identity. They belong to the
 Operation, Weave receipt, or presentation layer.

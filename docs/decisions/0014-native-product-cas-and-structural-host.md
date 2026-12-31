@@ -33,9 +33,11 @@ receipts are explicitly rejected until their complete closure is implemented.
 ## Actual execution guarantees
 
 The initial accepting host is `layrs.no-lens-execution`, version 1. Structural
-preview disables all Lens calls. A usual preview is also acceptable if it made
-zero Lens calls. Any actual Lens execution or inherited Lens conflict is refused
-by this host. The deterministic planner enforces byte/count/depth/work budgets.
+preview disables all Lens calls, and still merges texts by lines ([ADR
+0010](0010-weaves-and-lens-reconciliation.md)). A usual preview is also
+acceptable if it made zero Lens calls. Any actual Lens execution or inherited
+Lens conflict is refused by this host. The deterministic planner enforces
+byte/count/depth/work budgets.
 
 `maxMemoryBytes=1` and `maxExecutionMs=1` in this profile are unused budgets for
 Lens invocations, of which there are exactly zero; they are **not** a statement
@@ -88,8 +90,8 @@ admission remain distinct: recovery must complete before further checkout work.
 
 ## Remaining boundaries
 
-Rich and multi-placement conflicts, block-level resolutions, Product
-dependency closure and gated receipts remain unsupported. Semantic process
-supervision on Linux/macOS and trusted worker packaging/distribution are pending.
-Sync transports structural conflicted Weaves with their complete supported
-closure; semantic receipt transport requires matching server admission support.
+Product dependency closure and gated receipts remain unsupported. Semantic
+process supervision on Linux/macOS and trusted worker packaging/distribution are
+pending. Sync transports structural conflicted Weaves with their complete
+supported closure; semantic receipt transport requires matching server admission
+support.

@@ -93,7 +93,7 @@ layrs revert blake3:IDENTIFIANT
 layrs squash blake3:PREMIERE_CAPTURE --preview
 ```
 
-Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`. Squash accepte une plage linéaire contiguë de la première capture jusqu'à la tête active. Les points nommés existants conservent leurs cibles. Une réécriture conflictuelle crée un descendant qui conserve les variantes. Le checkout garde sa projection précédente avec un statut conflictuel jusqu'à résolution explicite, comme pour une fusion. Une réécriture ne laisse pas de reçu de Lens : un fichier que ses deux côtés changent au même endroit y reste un conflit entier, sans blocs. Pour la même raison, elle refuse de ramener un conflit de Lens ou de renommage : modifiez les fichiers, ou revenez en arrière avec `layrs undo`.
+Pour un Step à plusieurs parents, replay/revert exige `--mainline STEP_PARENT`. Squash accepte une plage linéaire contiguë de la première capture jusqu'à la tête active. Les points nommés existants conservent leurs cibles. Une réécriture conflictuelle crée un descendant qui conserve les variantes. Le checkout garde sa projection précédente avec un statut conflictuel jusqu'à résolution explicite, comme pour une fusion. Un fichier que ses deux côtés changent y est fusionné ligne par ligne, comme par `weave`. Une réécriture ne laisse pas de reçu : elle n'appelle aucune Lens, et refuse de ramener un conflit de Lens, de renommage ou déjà résolu en partie : modifiez les fichiers, ou revenez en arrière avec `layrs undo`.
 
 ## Fusion et résolution
 
@@ -109,15 +109,15 @@ layrs resolve-file CONFLICT_ID CHEMIN_DU_FICHIER_FINAL --layer main
 
 Sans `--into`, `layrs weave essai` apporte le Layer `essai` dans celui de ce dossier. Lancé dans une Room, `layrs weave` fusionne la Room dans son parent. Un conflit donne le code de sortie 3 : voir l'[ADR 0025](decisions/0025-rooms.md).
 
-Le résultat contient les deux ascendances et un reçu Weave atomique. Les conflits restent des objets avec leurs variantes identifiées ; choisissez le `termId` d'un élément `document.sides` du conflit affiché. La résolution crée un descendant et conserve le conflit original dans l'histoire. Une résolution partielle conserve les fichiers de la projection précédente ; la résolution complète installe les fichiers résultants. Desktop expose le même aperçu et le choix des variantes. Une fusion sémantique exécutée sans sandbox complète n'est pas acceptée.
+Un texte changé des deux côtés est fusionné ligne par ligne, quels que soient son nom et sa longueur : ce qu'un seul côté a changé est pris, et seules les lignes que les deux ont changées, ou qui se touchent, sont en conflit, bloc par bloc. Un fichier binaire reste entier. Le résultat contient les deux ascendances et un reçu Weave atomique. Les conflits restent des objets avec leurs variantes identifiées ; choisissez le `termId` d'un élément `document.sides` du conflit affiché. La résolution crée un descendant et conserve le conflit original dans l'histoire. Une résolution partielle conserve les fichiers de la projection précédente ; la résolution complète installe les fichiers résultants. Desktop expose le même aperçu et le choix des variantes. Une Lens exécutée sans sandbox complète n'est pas acceptée.
 
 Les aperçus de fusion et de réécriture sont sans écriture. Si le checkout contient des modifications, faites `layrs step` avant de demander l'aperçu d'une réécriture, ou celui d'une fusion dans Desktop. L'application d'un aperçu Desktop devenu périmé est refusée sans capturer de nouvel état.
 
 Desktop peut lire le texte d'une variante (UTF-8, sans NUL, au plus 1 MiB), le copier dans un brouillon et prévisualiser un contenu final manuel. Les brouillons restent dans l'écran, séparés du conflit immuable. `resolve-file` accepte les octets exacts d'un fichier texte ou binaire, jusqu'à 64 MiB et dans les budgets globaux de résolution. Enregistrez ce fichier hors du checkout conflictuel pour garder sa projection intacte ; l'application refuse les modifications concurrentes. Un remplacement vide crée un fichier vide ; la suppression se choisit via une variante absente. `--executable` s'applique aux plateformes Unix capables de matérialiser ce mode.
 
-Desktop embarque son worker WASM et son empreinte figée à la compilation. Lors du clonage ou de la réception d'un projet, il récupère les lenses sélectionnées et les associations de fichiers, vérifie les empreintes des modules et les met en cache pour les fusions locales. Une version révoquée connue à la prochaine synchronisation est retirée de la sélection active ; hors ligne, seule la dernière sélection vérifiée localement est connue. Le binaire worker et ses parents restent épinglés pendant l'exécution ; mémoire, durée, carburant WASM et absence d'import sont imposés. Un module absent ou altéré bloque la fusion sémantique. Les checkouts partiels conservent les variantes en conflit lorsque la sélection du projet exige une lens : leur rebase ne charge pas encore les modules du projet.
+Desktop embarque son worker WASM et son empreinte figée à la compilation. Lors du clonage ou de la réception d'un projet, il récupère les lenses sélectionnées et les associations de fichiers, vérifie les empreintes des modules et les met en cache pour les fusions locales. Une version révoquée connue à la prochaine synchronisation est retirée de la sélection active ; hors ligne, seule la dernière sélection vérifiée localement est connue. Le binaire worker et ses parents restent épinglés pendant l'exécution ; mémoire, durée, carburant WASM et absence d'import sont imposés. Un module altéré bloque la fusion. Les checkouts partiels conservent les variantes en conflit lorsque la sélection du projet exige une lens : leur rebase ne charge pas encore les modules du projet.
 
-La CLI peut utiliser la Lens WASM sous Windows et Linux x86_64 en définissant `LAYRS_LENS_WORKER` (chemin absolu du binaire installé `layrs-lens-worker`, suffixe .exe sous Windows) et `LAYRS_LENS_WORKER_SHA256` (empreinte `sha256:…` issue de la distribution approuvée). Ces valeurs ne proviennent jamais du dépôt. Une configuration incomplète ou une empreinte incorrecte bloque avant capture. Sans worker configuré, la fusion structurelle conserve les variantes conflictuelles.
+La CLI peut utiliser les Lenses WASM du projet sous Windows et Linux x86_64 en définissant `LAYRS_LENS_WORKER` (chemin absolu du binaire installé `layrs-lens-worker`, suffixe .exe sous Windows) et `LAYRS_LENS_WORKER_SHA256` (empreinte `sha256:…` issue de la distribution approuvée). Ces valeurs ne proviennent jamais du dépôt. Une configuration incomplète ou une empreinte incorrecte bloque avant capture. Sans worker configuré, aucune Lens n'est appelée : les textes sont fusionnés ligne par ligne.
 
 ## Serveur HTTPS
 
@@ -390,9 +390,20 @@ retrouve la même trace. Les métriques sont réservées à l'administrateur de 
 
 ```text
 layrs weave conflicts
+layrs conflict-variant CONFLICT_ID --layer main --output ../fusion.txt
+layrs resolve-file CONFLICT_ID ../fusion.txt --layer main
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main --against BASE_OR_OTHER_TERM_ID
 ```
+
+Dans un texte, seules les lignes changées des deux côtés sont en conflit, par
+blocs ; le reste est déjà fusionné. `weave conflicts` donne l'ID de chaque bloc,
+dans l'ordre du texte. Sans `TERM_ID`, `conflict-variant` donne ce texte fusionné,
+avec les deux versions de chaque bloc ouvert entre des marqueurs qui portent le
+nom de leur Layer : enregistrez-le hors de ce dossier, corrigez-le, puis rendez-le
+avec `resolve-file`. Le fichier garde son mode exécutable ; `--executable` le lui
+donne. `resolve-block` garde une version d'un seul bloc ; `resolve-term` remplace
+tout le fichier par une version.
 
 La comparaison est en lecture seule, avec IDs et diff textuel borné. Les contenus
 binaires, structurels ou dépassant les limites restent identifiés explicitement.

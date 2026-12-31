@@ -10,7 +10,7 @@ Neuf critères restent à fermer avant une distribution :
 1. **Fusion, plateformes** : Windows et Linux x86_64 sont qualifiés. macOS
    ne se construit pas ; les autres architectures sont refusées à l'exécution.
 2. **Fusion, identités** : mêmes octets et mêmes identifiants pour tous les
-   profils visés. Acquis pour Text et Code sous Windows et Linux.
+   profils visés. Acquis pour les textes sous Windows et Linux.
 3. **Budgets de performance** : les mesures locales existent, pas les
    répétitions sur un environnement stable ni les seuils. Le
    [comparateur](../benchmarks/README.md) ne remplace pas cette calibration.
@@ -80,6 +80,11 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
   sans compression.
+- Une fusion lit et écrit au plus 256 Mio : un fichier changé des deux côtés que ce
+  qu'il en reste ne contient pas est en conflit entier. Un conflit de texte l'est
+  aussi, sans blocs, si le texte n'est pas en UTF-8, s'il a plus de 4 096 blocs ou
+  si les textes en conflit de la fusion passent 64 Mio avec leurs parties : trois
+  versions de 15 Mio, par exemple.
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par
