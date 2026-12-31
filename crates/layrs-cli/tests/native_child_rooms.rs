@@ -606,6 +606,30 @@ fn a_room_is_not_let_go_for_what_a_dropped_one_holds() {
     assert_eq!(drop(&["zoe"], true)["unmergedKept"], false);
 }
 
+/// Also a Room made after the one that merges it, which does not see its Layer.
+#[test]
+fn a_side_of_a_conflict_has_the_name_of_its_room() {
+    let names = ["lea", "tom"];
+    for (at, other) in [(0, "tom"), (1, "lea")] {
+        let family = Family::new();
+        let rooms = names.map(|name| family.room(&family.project, name));
+        for (name, room) in names.iter().zip(&rooms) {
+            step(room, "a.txt", name);
+        }
+        let layer = format!("room/{}", names[at]);
+        let room = &rooms[at];
+        let merged = conflicted(&mut layrs(room, &["merge", other, "--into", &layer]));
+        let conflict = merged["conflicts"][0]["conflictId"].as_str().unwrap();
+        let shown = ["conflict-variant", conflict, "--layer", &layer];
+        let shown = run(room, &shown, true);
+        let text = format!(
+            "<<<<<<< {layer}\n{}\n=======\n{other}\n>>>>>>> room/{other}\n",
+            names[at]
+        );
+        assert_eq!(shown["text"], text);
+    }
+}
+
 /// Each waits for the one before, whichever folder it runs in.
 #[test]
 fn rooms_merge_into_their_parent_all_at_once() {

@@ -284,8 +284,7 @@ impl NativeWorkspace {
                 } else if had.iter().any(|heads| beside(heads, step)) {
                     Some(format!("{}, received", state.layer_label(layer)))
                 } else {
-                    let other = self.other_layer_at(step, layer)?;
-                    other.map(|other| state.layer_label(&other).to_owned())
+                    self.other_layer_at(step, layer)?
                 };
                 labels.extend(label.map(|label| (step, label)));
             }
