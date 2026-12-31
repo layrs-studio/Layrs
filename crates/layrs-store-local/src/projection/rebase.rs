@@ -7,7 +7,7 @@ use crate::secure_fs::PinnedDirectory;
 pub(super) use history::verify_history;
 use layrs_core::{
     projection::EntryState,
-    scm::{RepoPath, TreeEntryTarget, canonical_json},
+    scm::{RepoPath, TreeEntryTarget, canonical_json, refuse_metadata},
 };
 use rusqlite::Connection;
 use std::{collections::BTreeMap, io::Write};
@@ -223,6 +223,9 @@ fn preview(
         let actual = scan.files.get(path.as_str()).cloned().unwrap_or(None);
         if !scan.files.contains_key(path.as_str()) {
             install::files::destination_absent(&root, &held.store.root, path.as_str())?;
+        }
+        if resolved.is_some() && *resolved != actual {
+            refuse_metadata(path.as_str()).map_err(invalid)?;
         }
         before.insert(path.clone(), actual);
         after.insert(path.to_string(), resolved.clone());

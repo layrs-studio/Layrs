@@ -5,7 +5,7 @@ use crate::layout::has_reparse_point;
 use crate::scm_v1::checkout::{executable, list_with_metadata};
 use crate::scm_v1::checkout_ignore::IgnoreRules;
 use crate::scm_v1::checkout_paths::representable;
-use layrs_core::scm::{FileId, MAX_CHECKOUT_ENTRIES, RepoPath};
+use layrs_core::scm::{FileId, MAX_CHECKOUT_ENTRIES, RepoPath, refuse_metadata};
 use std::cmp::Ordering as Order;
 use std::fs;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -292,8 +292,10 @@ impl Walk<'_> {
         }
         if has_reparse_point(metadata) {
             Untracked::Other
-        } else if !representable(name, cfg!(windows)) {
-            // A name the platform cannot give back to every program.
+        } else if !representable(name, cfg!(windows))
+            || (metadata.is_file() && refuse_metadata(path).is_err())
+        {
+            // The scan refuses this name.
             Untracked::Refused
         } else if metadata.is_file() {
             Untracked::File

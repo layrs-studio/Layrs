@@ -7,7 +7,7 @@ pub(super) use engine::resume_with_access;
 pub(super) use engine::verify_history;
 use layrs_core::{
     projection::{EntryState, ProjectionEntry},
-    scm::{RepoPath, canonical_json},
+    scm::{RepoPath, canonical_json, refuse_metadata},
 };
 use rusqlite::params;
 
@@ -105,6 +105,7 @@ impl ProjectionStore {
                     return Err(invalid("duplicate or oversized absent path"));
                 }
                 fences.check_path(path.as_str())?;
+                refuse_metadata(path.as_str()).map_err(invalid)?;
                 super::install::files::destination_absent(&root, &self.root, path.as_str())?;
                 match next.entries.binary_search_by(|e| e.path.cmp(path)) {
                     Ok(index)

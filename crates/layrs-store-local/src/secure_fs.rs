@@ -1,5 +1,6 @@
 //! Pinned, directory-relative filesystem operations used by CAS publication.
 
+use layrs_core::scm::refuse_metadata;
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -51,6 +52,8 @@ pub(crate) fn path_identity(path: &Path) -> Option<FileIdentity> {
         None
     }
 }
+
+const METADATA: [&str; 2] = [".git", ".layrs"];
 
 #[derive(Debug)]
 pub(crate) struct PinnedDirectory {
@@ -144,6 +147,7 @@ impl PinnedDirectory {
     pub(crate) fn open_listed_child(&self, name: &OsStr, writable: bool) -> io::Result<Self> {
         validate_name(name)?;
         let file = platform::open_directory_at(&self.file, name, false, writable)?;
+        self.refuse_alias(name, &file)?;
         Self::from_opened(file, self.display_path.join(name))
     }
 
@@ -166,17 +170,8 @@ impl PinnedDirectory {
     }
 
     pub(crate) fn ensure_child(&self, name: &OsStr) -> io::Result<Self> {
-        validate_name(name)?;
-        let file = platform::open_directory_at(&self.file, name, true, true)?;
-        let metadata = file.metadata()?;
-        let display_path = self.display_path.join(name);
-        validate_directory_metadata(&display_path, &metadata)?;
+        let child = self.ensure_child_unsynced(name)?;
         self.sync()?;
-        let child = Self {
-            identity: file_identity(&file)?,
-            file,
-            display_path,
-        };
         child.sync()?;
         Ok(child)
     }
@@ -187,14 +182,8 @@ impl PinnedDirectory {
     pub(crate) fn ensure_child_unsynced(&self, name: &OsStr) -> io::Result<Self> {
         validate_name(name)?;
         let file = platform::open_directory_at(&self.file, name, true, true)?;
-        let metadata = file.metadata()?;
-        let display_path = self.display_path.join(name);
-        validate_directory_metadata(&display_path, &metadata)?;
-        Ok(Self {
-            identity: file_identity(&file)?,
-            file,
-            display_path,
-        })
+        self.refuse_alias(name, &file)?;
+        Self::from_opened(file, self.display_path.join(name))
     }
 
     /// As `create_new_child` without its syncs and path check: the caller
@@ -272,6 +261,7 @@ impl PinnedDirectory {
     pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<PinnedFile> {
         validate_name(name)?;
         let file = platform::open_file_at(&self.file, name)?;
+        self.refuse_alias(name, &file)?;
         self.wrap_file(name, file)
     }
 
@@ -312,6 +302,34 @@ impl PinnedDirectory {
     /// goes through the pinned handle).
     pub(crate) fn display_path(&self) -> &Path {
         &self.display_path
+    }
+
+    /// Refuses `opened` when the disk opened the real `.git` or `.layrs` of this
+    /// folder by another `name`. Only a name that the rule refuses can do that, or
+    /// one that holds a `~`, as every short name that a disk makes up does.
+    fn refuse_alias(&self, name: &OsStr, opened: &File) -> io::Result<()> {
+        let is_suspect = |name: &str| {
+            !METADATA.iter().any(|real| name.eq_ignore_ascii_case(real))
+                && (name.contains('~') || refuse_metadata(name).is_err())
+        };
+        if !name.to_str().is_some_and(is_suspect) {
+            return Ok(());
+        }
+        let opened = file_identity(opened)?;
+        for real in METADATA {
+            let found = match platform::open_any_at(&self.file, real.as_ref()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                found => file_identity(&found?)?,
+            };
+            if found == opened {
+                let path = self.display_path.join(name);
+                return Err(io::Error::other(format!(
+                    "this disk opens `{real}` under the name {}: Layrs neither reads nor writes there",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn unlink_file(&self, name: &OsStr) -> io::Result<()> {
@@ -1038,6 +1056,35 @@ mod directory_capability_tests {
         let mut unlinked = Unlinked::from([(id, (changed, written))]);
         assert!(folder.empty(before, &mut unlinked).unwrap());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A second link to `.git`, which can be a file or a symbolic link, stands for a
+    /// disk that opens it by another name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_metadata_is_not_opened_by_another_name() {
+        let root = std::env::temp_dir().join(format!("layrs-alias-{}", std::process::id()));
+        for link in [false, true] {
+            fs::create_dir(&root).unwrap();
+            for name in [".git", "git~2", "notes~1"] {
+                if link {
+                    std::os::unix::fs::symlink(name, root.join(name)).unwrap();
+                } else {
+                    fs::write(root.join(name), name).unwrap();
+                }
+            }
+            fs::hard_link(root.join(".git"), root.join("git~1")).unwrap();
+            let folder = PinnedDirectory::open(&root).unwrap();
+            // The folder that is held open is asked, wherever it is by now.
+            let moved = root.with_extension("moved");
+            fs::rename(&root, &moved).unwrap();
+            for name in [".git", "git~2", "notes~1"] {
+                folder.open_leaf(name.as_ref()).unwrap();
+            }
+            let refused = folder.open_leaf("git~1".as_ref()).err().unwrap();
+            assert!(refused.to_string().contains("opens `.git`"), "{refused}");
+            fs::remove_dir_all(&moved).unwrap();
+        }
     }
 
     #[cfg(unix)]

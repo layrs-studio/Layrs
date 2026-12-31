@@ -165,6 +165,9 @@ impl NativeWorkspace {
         let after = restore_projection::selected(before, files, selection.path.as_ref())?;
         let after_tree = scm_v1::checkout::projection_tree_id(&after)?;
         // Refused before any automatic capture.
+        for entry in diff::changes(before, &after).filter_map(|(_, new)| new) {
+            refuse_metadata(&entry.path)?;
+        }
         verify_content(&self.open_store()?, before, &after)?;
         let TrustedCapture { entries, .. } = checkout.observe(
             &[&*tracked(before), &*tracked(&after)],

@@ -114,15 +114,15 @@ fn a_nested_git_entry_is_never_a_change() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// A name the scan refuses (not canonical NFC) is never outweighed by a
-/// change found elsewhere: the view leaves it to the full path, which reports
-/// it, in either order of discovery.
+/// A name the scan refuses (not canonical NFC, or one NTFS may give to
+/// `.layrs`) is never outweighed by a change found elsewhere: the view leaves it
+/// to the full path, which reports it, in either order of discovery.
 #[test]
 fn a_refused_name_outweighs_a_change() {
     let (root, workspace) = workspace("refused-name");
     fs::write(root.join("b.txt"), b"beta, longer\n").unwrap();
-    for name in ["0e\u{301}.log", "ze\u{301}.log"] {
-        fs::write(root.join("d").join(name), b"decomposed\n").unwrap();
+    for name in ["0e\u{301}.log", "ze\u{301}.log", "laf781~9"] {
+        fs::write(root.join("d").join(name), b"refused\n").unwrap();
         let view = StatusView::load(workspace.store_root(), workspace.worktree_id().as_str())
             .expect("a status view");
         let checkout = CheckoutReader::open(&root, None).unwrap();
@@ -146,9 +146,9 @@ fn an_ignored_new_file_leaves_the_folder_clean() {
     assert_eq!(verdict(&root, &workspace), (Verdict::Clean, false));
     fs::write(root.join("d/new.log"), b"log\n").unwrap();
     assert_eq!(verdict(&root, &workspace), (Verdict::Clean, false));
-    // A new folder holding only ignored files changes nothing.
-    fs::create_dir_all(root.join("cache/inner")).unwrap();
-    fs::write(root.join("cache/inner/run.log"), b"log\n").unwrap();
+    // A new folder holding only ignored files changes nothing, whatever its name.
+    fs::create_dir_all(root.join("cache/laf781~9")).unwrap();
+    fs::write(root.join("cache/laf781~9/run.log"), b"log\n").unwrap();
     assert_eq!(verdict(&root, &workspace), (Verdict::Clean, false));
     let _ = fs::remove_dir_all(&root);
 }

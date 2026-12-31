@@ -127,6 +127,26 @@ fn rebase_refuses_late_equal_replacement_and_recreated_deletion() {
         );
     }
 }
+
+/// Neither what a merge brings, nor a new file here.
+#[test]
+fn a_metadata_name_is_never_written() {
+    let (_fixture, store, preview) = plan();
+    let (mut target, mut resolutions) = (preview.target, preview.resolutions);
+    let path = RepoPath::parse(".g\u{200c}it/config").unwrap();
+    let mut entry = target.entries[0].clone();
+    resolutions.insert(path.clone(), resolutions[&entry.path].clone());
+    entry.path = path.clone();
+    target.entries.insert(0, entry);
+    let merge = store.preview_rebase(1, preview.capture_sequence, &target, &resolutions);
+    let digest = store.state().unwrap().digest;
+    let new = store.observe_absent_paths(1, &digest, &[path]);
+    for refused in [merge.err(), new.err()] {
+        let refused = refused.unwrap().to_string();
+        assert!(refused.contains("some disks open"), "{refused}");
+    }
+}
+
 struct Stop(RebasePoint);
 impl RebaseFaults for Stop {
     fn check(&self, point: RebasePoint) -> io::Result<()> {

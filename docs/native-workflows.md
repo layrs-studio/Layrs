@@ -51,6 +51,8 @@ layrs layer use "essai"
 
 La capture conserve les octets, les fichiers vides et les suppressions. Les dossiers `.layrs` et `.git` sont réservés et exclus. Les changements de Layer et restaurations capturent d'abord le travail courant. Une capture sans changement ne crée pas d'Operation. Les captures automatiques fonctionnent pendant l'ouverture du projet dans Desktop, après une période de calme ; elles ne constituent pas un service permanent lorsque Desktop est fermé.
 
+Un nom que certains disques confondent avec `.git` ou `.layrs`, comme `GIT~1`, est refusé sur tous les systèmes : le fichier est à renommer. S'il est déjà enregistré, il reste lisible, mais Layrs ne l'écrit plus : renommez-le dans un dossier qui le contient, puis `layrs step`. Si aucun dossier de ce Layer ne le contient, faites-le dans un autre Layer qui l'a, puis fusionnez cet autre Layer dans le vôtre (`layrs weave autre --into main`).
+
 La page **Changements** distingue **En cours** (différences depuis la dernière
 capture, automatique ou manuelle) et **Dernière capture** lorsque rien n'attend
 d'être capturé. Les fichiers d'une capture automatique restent donc consultables

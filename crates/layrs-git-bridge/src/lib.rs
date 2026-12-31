@@ -279,14 +279,7 @@ fn signature_start(bytes: &[u8]) -> Option<usize> {
 }
 fn component(name: &[u8]) -> Result<RepoPathComponent> {
     let text = utf8(name)?;
-    if [".git", ".layrs"]
-        .iter()
-        .any(|reserved| text.eq_ignore_ascii_case(reserved))
-    {
-        return Err(BridgeError::Unsupported(
-            "reserved metadata path in Git tree".into(),
-        ));
-    }
+    refuse_metadata(text).map_err(|e| BridgeError::Unsupported(e.to_string()))?;
     RepoPathComponent::parse(text).map_err(invalid)
 }
 fn metadata_value<'a>(metadata: &'a Metadata, key: &str) -> Option<&'a str> {

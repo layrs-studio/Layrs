@@ -15,6 +15,7 @@ impl PinnedDirectory {
             let file = linux::open_link(&self.file, name)?;
             let metadata = file.metadata()?;
             if metadata.file_type().is_symlink() {
+                self.refuse_alias(name, &file)?;
                 return Ok(PinnedLeaf::Symlink(PinnedSymlink {
                     identity: file_identity(&file)?,
                     file,

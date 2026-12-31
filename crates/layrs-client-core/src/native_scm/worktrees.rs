@@ -176,6 +176,9 @@ impl NativeWorkspace {
         // representable.
         let after = self.read_step_projection_with(&store, source.space.id(), step_id)?;
         scm_v1::checkout::validate_streaming_projection(&after)?;
+        for entry in &after {
+            refuse_metadata(&entry.path)?;
+        }
         let reader = NativeScmReader::new(&store)?;
         if reader.get_layer(layer_id)?.as_ref().map(Layer::space_id) != Some(source.space.id()) {
             return Err(NativeClientError::Missing("Layer in source Space"));
