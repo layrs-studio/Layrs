@@ -1,6 +1,7 @@
 //! Files that several sides changed, merged by their lines.
 use super::lazy::snapshot;
 use super::*;
+use layrs_lens_text::{BASE_MARKER_END, mark};
 
 const TEN: &str = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n";
 
@@ -187,6 +188,42 @@ fn a_line_like_a_marker_is_not_taken_for_one_of_a_base_in_conflict() {
         if merged.open_conflicts().is_empty() {
             assert_eq!(history.text(merged.step()), underlined);
         }
+    }
+}
+
+/// The markers of a base have a NUL: a file that is the same as one is no text.
+#[test]
+fn a_file_like_a_base_in_conflict_is_not_a_text() {
+    let mut objects = MergeObjects::default();
+    let mut step = |[text, one, other]: [&str; 3], parents: &[&StepId]| {
+        let files = [("text", text), ("one", one), ("other", other)];
+        let files = files.map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()));
+        let parents: Vec<_> = parents.iter().map(|id| (*id).clone()).collect();
+        snapshot(&mut objects, &BTreeMap::from(files), &parents)
+    };
+    let start = step([TEN; 3], &[]);
+    let [a, b] = ["a", "b"].map(|line| TEN.replace('2', line));
+    let bases = [&a, &b].map(|text| step([text, TEN, TEN], &[&start]));
+    let [one, other] = [["a\n", "b\n"], ["b\n", "a\n"]].map(|versions| {
+        let names = ["one base", "another base"];
+        let mut lines = vec![];
+        mark(
+            &mut lines,
+            versions.map(str::as_bytes),
+            names,
+            BASE_MARKER_END,
+        );
+        TEN.replace("2\n", &String::from_utf8(lines).unwrap())
+    });
+    let parents = [&bases[0], &bases[1]];
+    let left = step([&a, &one, &other], &parents);
+    let edited = TEN.replace('8', "edited");
+    let right = step([&a, &edited, &edited], &parents);
+    let merged = plan(&objects, &[left], &[right]);
+    let conflicts = merged.open_conflicts();
+    assert_eq!(conflicts.len(), 2);
+    for conflict in conflicts {
+        assert_eq!(conflict.0["blocks"], json!([]));
     }
 }
 

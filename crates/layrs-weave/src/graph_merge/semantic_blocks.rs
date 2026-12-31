@@ -336,14 +336,11 @@ impl PlannedConflict {
                     continue;
                 };
                 let block = blocks[id];
-                let of_term = |values: &'_ Value| {
-                    let mut values = values.as_array().unwrap().iter();
-                    values.find(|value| value["termId"] == term).cloned()
-                };
-                let Some(span) = of_term(&block["occurrenceAnchor"]["spans"]) else {
+                let Some(span) = of_term(&block["occurrenceAnchor"]["spans"], &term) else {
                     continue;
                 };
-                let value = of_term(&block["baseValues"]).or_else(|| of_term(&block["sideValues"]));
+                let value = of_term(&block["baseValues"], &term)
+                    .or_else(|| of_term(&block["sideValues"], &term));
                 let id = &value.expect("a value for each span")["value"]["objectId"];
                 let id = FileId::parse(text(id)?).map_err(invalid)?;
                 let position = |key: &str| span[key].as_u64().and_then(|at| at.try_into().ok());
@@ -412,6 +409,12 @@ impl PlannedConflict {
     }
 }
 
+/// The one of `values` that is of this term.
+fn of_term<'v>(values: &'v Value, term: &str) -> Option<&'v Value> {
+    let mut values = values.as_array()?.iter();
+    values.find(|value| value["termId"] == term)
+}
+
 /// The terms of the versions of an open block, in their order, each with the name in
 /// its marker, and how the markers end.
 type Markers<'m> = ([(&'m str, &'m str); 2], &'m str);
@@ -434,8 +437,7 @@ fn assembled<'a>(
             Some(block) if block["resolution"].is_null() => {
                 let (sides, end) = markers.ok_or_else(|| invalid("an open block"))?;
                 let version = |(term, _): (&str, &str)| {
-                    let mut values = array(block, "sideValues")?.iter();
-                    let value = values.find(|value| value["termId"] == term);
+                    let value = of_term(&block["sideValues"], term);
                     read(&value.ok_or_else(|| invalid("block term set"))?["value"])
                 };
                 let versions = [&*version(sides[0])?, &*version(sides[1])?];

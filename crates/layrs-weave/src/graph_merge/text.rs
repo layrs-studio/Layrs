@@ -102,18 +102,20 @@ impl Planner<'_> {
         sides: usize,
     ) -> MergeResult<Content> {
         let (mut texts, mut lines) = (vec![], 0);
-        for id in base.iter().chain(changed) {
+        let bases = base.iter().len();
+        for (at, id) in base.iter().chain(changed).enumerate() {
             let text = self.files.get(id, "File content ID mismatch")?;
             lines += text.iter().filter(|byte| **byte == b'\n').count();
-            // Nothing more is read for one that is not a text, as one with the markers
-            // of a base is.
-            if lines > MAX_LINES || !(is_text(&text) || self.files.is_kept(id)) {
+            // Nothing more is read for one that is not a text. Only what is a base, or
+            // makes one, is a text with the markers of a base.
+            let is_marked = (self.join || at < bases) && self.files.is_kept(id);
+            if lines > MAX_LINES || !(is_text(&text) || is_marked) {
                 return Ok(Content::Whole);
             }
             texts.push(text);
         }
         let texts: Vec<_> = texts.iter().map(|text| &text[..]).collect();
-        let (base, texts) = texts.split_at(base.iter().len());
+        let (base, texts) = texts.split_at(bases);
         let base = base.first().copied();
         let mut merged = Cow::Borrowed(texts[0]);
         for text in &texts[1..] {

@@ -215,6 +215,41 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
     fs::remove_file(manual).unwrap();
 }
 
+/// Which of them the merge took it from is not recorded.
+#[test]
+fn a_side_that_two_layers_made_alike_has_the_name_of_its_step() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("file");
+    fs::write(&file, b"start\n").unwrap();
+    checkout.run(&["init", "names"]);
+    let change = |layer: &str, text: &str| {
+        checkout.run(&["layer", "use", layer]);
+        fs::write(&file, text).unwrap();
+        checkout.run(&["step"])
+    };
+    checkout.run(&["layer", "create", "early"]);
+    checkout.run(&["layer", "create", "late"]);
+    let same = change("early", "same\n");
+    // Made from it, and where it is.
+    checkout.run(&["layer", "create", "copy"]);
+    change("main", "other\n");
+    checkout.conflicted(&["weave", "copy", "--into", "main"]);
+    let last_marker = || {
+        let list = checkout.run(&["weave", "conflicts"]);
+        let conflict = list["conflicts"][0]["conflictId"].as_str().unwrap();
+        let shown = checkout.run(&["conflict-variant", conflict, "--layer", "main"]);
+        let text = shown["text"].as_str().unwrap().to_owned();
+        text.lines().last().unwrap().to_owned()
+    };
+    assert_eq!(last_marker(), ">>>>>>> early");
+    checkout.run(&["undo"]);
+    assert_eq!(change("late", "same\n")["stepId"], same["stepId"]);
+    checkout.run(&["layer", "use", "main"]);
+    checkout.conflicted(&["weave", "late", "--into", "main"]);
+    let step = &same["stepId"].as_str().unwrap()[7..19];
+    assert_eq!(last_marker(), format!(">>>>>>> Step {step}"));
+}
+
 #[test]
 fn cli_git_cache_resumes_without_source_rejects_wrong_digest_and_exports_only_selected_refs() {
     let mut source = Checkout::new();

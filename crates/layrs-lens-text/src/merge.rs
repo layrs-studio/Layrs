@@ -17,7 +17,8 @@ pub enum Piece {
 /// Lines that both sides changed, each in its own way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
-    /// What they replace. None when another block replaces a part of it.
+    /// What they replace. None when they do not alone: another block does too, or
+    /// lines that both sides have.
     pub base: Option<Range<usize>>,
     pub sides: [Range<usize>; 2],
 }
@@ -129,8 +130,8 @@ impl Text {
 struct Part {
     /// The side that the result takes them from; none where they conflict.
     taken: Option<usize>,
-    /// Where what they replace starts and ends, unless another part has this
-    /// start or this end.
+    /// Where what they replace starts and ends, unless other lines of the sides
+    /// have this start or this end.
     base: [Option<usize>; 2],
     sides: [Range<usize>; 2],
 }
@@ -191,14 +192,16 @@ impl Part {
             let taken = Some(0);
             return vec![Self { taken, ..self }];
         }
-        let last = changes.len() - 1;
-        let part = |(n, change): (usize, Change)| {
+        let whole = lines(first).len();
+        let part = |change: Change| {
+            let starts = change.before.start == 0;
+            let ends = change.before.end == whole;
             let lines = [change.before, change.after];
             Self {
                 taken: None,
                 base: [
-                    self.base[0].filter(|_| n == 0),
-                    self.base[1].filter(|_| n == last),
+                    self.base[0].filter(|_| starts),
+                    self.base[1].filter(|_| ends),
                 ],
                 sides: [0, 1].map(|side| {
                     let (from, lines) = (self.sides[side].start, &lines[side ^ first]);
@@ -206,7 +209,7 @@ impl Part {
                 }),
             }
         };
-        changes.into_iter().enumerate().map(part).collect()
+        changes.into_iter().map(part).collect()
     }
 
     /// Whether too little is between two conflicts to show them apart.
@@ -310,5 +313,8 @@ mod tests {
         let rewritten = |n: u8| format!("first {n}\n{common}last {n}\n");
         assert_eq!(bases("old\n", &rewritten(1), &rewritten(2)), [None, None]);
         assert_eq!(bases("", "ours\n", "theirs\n"), [Some(String::new())]);
+        // Both rewrote the first line alike: with it back, it would be there twice.
+        assert_eq!(bases("a\nb\n", "A\nb\n", "A\nB\n"), [None]);
+        assert_eq!(bases("a\nb\n", "a\nB\n", "A\nB\n"), [None]);
     }
 }

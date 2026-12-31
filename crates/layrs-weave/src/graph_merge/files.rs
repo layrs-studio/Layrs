@@ -31,7 +31,7 @@ pub trait MergeFileSource {
 }
 
 /// Borrowed in-memory bytes or a shared lazily loaded value.
-pub(crate) enum FileBytes<'a> {
+pub enum FileBytes<'a> {
     Borrowed(&'a [u8]),
     Shared(Rc<Vec<u8>>),
 }
@@ -220,7 +220,7 @@ impl<'a> Files<'a> {
     }
 
     /// The content of `id`, which has to be a UTF-8 text.
-    pub(crate) fn text(&self, id: &FileId) -> MergeResult<FileBytes<'a>> {
+    pub fn text(&self, id: &FileId) -> MergeResult<FileBytes<'a>> {
         let bytes = self.get(id, "block file hash/text")?;
         if !self.texts.borrow().contains(id) {
             if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {

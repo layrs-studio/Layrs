@@ -17,7 +17,7 @@ use layrs_weave::reconciliation::FileMergePolicy;
 use std::collections::BTreeMap;
 #[path = "merge_input.rs"]
 mod input;
-pub(super) use input::{load_objects, NativeMergeInput, TreeScope};
+pub(super) use input::{load_objects, TreeScope};
 #[path = "merge_accept.rs"]
 mod accept;
 pub use accept::NativeAcceptedMerge;

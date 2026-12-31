@@ -60,7 +60,7 @@ impl NativeWorkspace {
         block: &ObjectId,
         term: &ObjectId,
     ) -> Result<serde_json::Value> {
-        self.with_conflict(layer, conflict, |conflict, input| {
+        self.with_conflict(layer, conflict, |conflict, files| {
             let block_value = conflict.document()["blocks"]
                 .as_array()
                 .unwrap()
@@ -75,14 +75,13 @@ impl NativeWorkspace {
                 .find(|v| v["termId"].as_str() == Some(term.as_str()))
                 .ok_or(NativeClientError::Missing("Conflict block term"))?;
             let id = FileId::parse(value["value"]["objectId"].as_str().unwrap())?;
-            let bytes = input.files.read(&id)?;
+            let bytes = files.text(&id).map_err(merge_error)?;
             if bytes.len() > 1024 * 1024 {
                 return Err(NativeClientError::InvalidState(
                     "block display exceeds 1 MiB",
                 ));
             }
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| NativeClientError::InvalidState("block is not UTF-8"))?;
+            let text = std::str::from_utf8(&bytes).map_err(merge_error)?;
             Ok(
                 serde_json::json!({"text":text,"byteLength":bytes.len(),"blockId":block,"termId":term}),
             )
@@ -97,7 +96,7 @@ impl NativeWorkspace {
         layer: &LayerId,
         conflict: &ConflictId,
     ) -> Result<serde_json::Value> {
-        self.with_conflict(layer, conflict, |planned, input| {
+        self.with_conflict(layer, conflict, |planned, files| {
             let document = planned.document();
             if document["blocks"].as_array().is_none_or(Vec::is_empty) {
                 return Err(NativeClientError::Refused(
@@ -118,21 +117,19 @@ impl NativeWorkspace {
             });
             sides.sort_by_key(|side| side.1 != state.layer_label(layer));
             let sides = sides.each_ref().map(|(term, name)| (*term, &name[..]));
-            let files =
-                graph_merge::Files::new(&input.objects.files, Some(&input.files), usize::MAX);
-            let text = planned.marked_text(&files, sides).map_err(merge_error)?;
+            let text = planned.marked_text(files, sides).map_err(merge_error)?;
             let text = String::from_utf8(text).map_err(merge_error)?;
             let path = &document["placements"][0]["path"];
             Ok(serde_json::json!({"conflictId":conflict,"path":path,"text":text}))
         })
     }
 
-    /// Reads a Conflict that the Layer holds.
+    /// Reads a Conflict that the Layer holds, once checked, and its files.
     fn with_conflict<T>(
         &self,
         layer: &LayerId,
         conflict: &ConflictId,
-        read: impl FnOnce(&graph_merge::PlannedConflict, &NativeMergeInput) -> Result<T>,
+        read: impl FnOnce(&graph_merge::PlannedConflict, &graph_merge::Files) -> Result<T>,
     ) -> Result<T> {
         if !self
             .layer_conflicts(layer)?
@@ -158,6 +155,6 @@ impl NativeWorkspace {
             .ok_or(NativeClientError::Missing("Conflict"))?;
         let files = graph_merge::Files::new(&objects.files, Some(&input.files), usize::MAX);
         conflict.validate_payload(&files).map_err(merge_error)?;
-        read(conflict, &input)
+        read(conflict, &files)
     }
 }
