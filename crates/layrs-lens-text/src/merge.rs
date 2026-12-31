@@ -56,26 +56,28 @@ pub fn merge(base: &[u8], sides: [&[u8]; 2]) -> Vec<Piece> {
 /// The text of `pieces`, with both `sides` of each conflict between markers that
 /// have their `names`.
 pub fn marked(pieces: &[Piece], sides: [&[u8]; 2], names: [&str; 2]) -> Vec<u8> {
-    let mut text = vec![];
+    let (mut text, end) = (vec![], marker_end(sides));
     for piece in pieces {
         match piece {
             Piece::Merged { side, lines } => text.extend_from_slice(&sides[*side][lines.clone()]),
-            Piece::Conflict(block) => mark(&mut text, sides, &block.sides, names),
+            Piece::Conflict(block) => {
+                let versions = [0, 1].map(|side| &sides[side][block.sides[side].clone()]);
+                mark(&mut text, versions, names, end);
+            }
         }
     }
     text
 }
 
-/// Adds the `lines` of both sides to `text`, between markers.
-pub fn mark(text: &mut Vec<u8>, sides: [&[u8]; 2], lines: &[Range<usize>; 2], names: [&str; 2]) {
-    let end = marker_end(sides);
+/// Adds both `versions` of a block to `text`, between markers that end by `end`.
+pub fn mark(text: &mut Vec<u8>, versions: [&[u8]; 2], names: [&str; 2], end: &str) {
     let markers = [
         format!("<<<<<<< {}{end}", names[0]),
         format!("======={end}"),
     ];
-    for ((marker, side), lines) in markers.iter().zip(sides).zip(lines) {
+    for (marker, version) in markers.iter().zip(versions) {
         text.extend_from_slice(marker.as_bytes());
-        text.extend_from_slice(&side[lines.clone()]);
+        text.extend_from_slice(version);
         if !text.ends_with(b"\n") {
             text.extend_from_slice(end.as_bytes());
         }
@@ -84,7 +86,7 @@ pub fn mark(text: &mut Vec<u8>, sides: [&[u8]; 2], lines: &[Range<usize>; 2], na
 }
 
 /// How the markers end: as the first line of both sides.
-fn marker_end(sides: [&[u8]; 2]) -> &'static str {
+pub fn marker_end(sides: [&[u8]; 2]) -> &'static str {
     let is_crlf = |side: &[u8]| {
         let mut lines = side.split_inclusive(|byte| *byte == b'\n');
         lines.next().is_some_and(|line| line.ends_with(b"\r\n"))

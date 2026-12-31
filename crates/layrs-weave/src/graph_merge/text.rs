@@ -5,6 +5,9 @@ use std::borrow::Cow;
 
 /// What the Conflicts of one merge may give to read, for who checks their blocks.
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// How many lines the versions of one text may have: each takes memory of its own,
+/// even an empty one.
+const MAX_LINES: usize = 1 << 24;
 
 /// The versions of a file that every side has.
 pub(super) struct Versions<'e> {
@@ -98,11 +101,12 @@ impl Planner<'_> {
         changed: &[&FileId],
         sides: usize,
     ) -> MergeResult<Content> {
-        let mut texts = vec![];
+        let (mut texts, mut lines) = (vec![], 0);
         for id in base.iter().chain(changed) {
             let text = self.files.get(id, "File content ID mismatch")?;
+            lines += text.iter().filter(|byte| **byte == b'\n').count();
             // Nothing more is read for one that is not a text.
-            if !is_text(&text) {
+            if !is_text(&text) || lines > MAX_LINES {
                 return Ok(Content::Whole);
             }
             texts.push(text);
@@ -186,15 +190,16 @@ impl Planner<'_> {
             } else {
                 None
             };
-            let written = blocks.iter().flat_map(|(_, fragments)| fragments.values());
-            let written = written.map(Vec::len).sum();
-            payload += written;
-            let fits = payload <= MAX_PAYLOAD_BYTES && self.has_room(written);
-            if let Some((in_blocks, fragments)) = blocks.filter(|_| fits) {
-                self.payload_bytes = payload;
-                conflict = in_blocks;
-                for (id, bytes) in fragments {
-                    self.output_file(&id, &bytes)?;
+            if let Some((in_blocks, fragments)) = blocks {
+                let written = fragments.values().map(Vec::len).sum::<usize>();
+                payload += written;
+                let output = written + in_blocks.canonical_bytes()?.len();
+                if payload <= MAX_PAYLOAD_BYTES && self.has_room(output) {
+                    self.payload_bytes = payload;
+                    conflict = in_blocks;
+                    for (id, bytes) in fragments {
+                        self.output_file(&id, &bytes)?;
+                    }
                 }
             }
         }

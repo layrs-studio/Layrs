@@ -80,11 +80,12 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
   sans compression.
-- Une fusion lit et écrit au plus 256 Mio : un fichier changé des deux côtés que ce
-  qu'il en reste ne contient pas est en conflit entier. Un conflit de texte l'est
-  aussi, sans blocs, si le texte n'est pas en UTF-8, s'il a plus de 4 096 blocs ou
-  si les textes en conflit de la fusion passent 64 Mio avec leurs parties : trois
-  versions de 15 Mio, par exemple.
+- Une fusion garde en mémoire au plus 256 Mio de fichiers à la fois, et en écrit
+  autant : un fichier changé des deux côtés que ce qu'il en reste ne contient pas
+  est en conflit entier, comme un texte dont les versions passent ensemble
+  16 millions de lignes. Un conflit de texte l'est aussi, sans blocs, si le texte
+  n'est pas en UTF-8, s'il a plus de 4 096 blocs ou si les textes en conflit de la
+  fusion passent 64 Mio avec leurs parties : trois versions de 22 Mio, par exemple.
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par

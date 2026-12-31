@@ -289,7 +289,46 @@ fn sides_that_settled_a_conflict_are_merged_by_lines() {
     }
 }
 
-/// Unless it says one, the bit that a side changed.
+/// What a base holds once merged may be longer than what a merge can read.
+#[test]
+fn a_base_in_conflict_without_room_for_its_text_leaves_the_file_in_conflict() {
+    let mut history = History::default();
+    let long = TEN.repeat(200);
+    let base = history.step(&long, &[]);
+    let [one, other] = ["one", "two"].map(|line| history.step(long.replace('5', line), &[&base]));
+    let conflicted = history.merge(&one, &other).step().id().clone();
+    let settled = long.replace('5', "same");
+    let [left, right] = [("1", "left"), ("8", "right")]
+        .map(|(line, new)| history.step(settled.replacen(line, new, 1), &[&conflicted]));
+    let with_room = |max_input_bytes| {
+        let limits = GraphMergeLimits {
+            max_input_bytes,
+            ..GraphMergeLimits::default()
+        };
+        let [left, right] = [&left, &right].map(std::slice::from_ref);
+        merge(&history.0, left, right, policy(), limits)
+    };
+    // The least with which the history can be read.
+    let (mut less, mut least) = (0, GraphMergeLimits::default().max_input_bytes);
+    assert!(with_room(least).unwrap().open_conflicts().is_empty());
+    while less + 1 < least {
+        let most = less + (least - less) / 2;
+        match with_room(most) {
+            Ok(_) => least = most,
+            Err(error) => {
+                assert_eq!(error, GraphMergeError::Limit("input bytes"));
+                less = most;
+            }
+        }
+    }
+    let merged = with_room(least).unwrap();
+    let [conflict] = merged.open_conflicts()[..] else {
+        panic!("one conflict");
+    };
+    assert_eq!(conflict.0["blocks"], json!([]));
+}
+
+/// Unless it says one, the bit that the versions agree on.
 #[test]
 fn a_text_written_for_a_conflict_keeps_the_executable_bit() {
     let mut objects = MergeObjects::default();
@@ -299,25 +338,33 @@ fn a_text_written_for_a_conflict_keeps_the_executable_bit() {
         super::step(&mut objects, vec![entry], parents)
     };
     let base = step("0", false, &[]);
-    let left = step("left", true, std::slice::from_ref(&base));
-    let right = step("right", false, &[base]);
-    let merged = plan(&objects, &[left], &[right]);
-    install(&mut objects, &merged);
-    let conflict = merged.open_conflicts()[0].id();
-    let bit = |executable| {
-        let bytes = b"both".to_vec();
-        let replacement = ConflictReplacement { bytes, executable };
-        let choices = BTreeMap::from([(conflict.clone(), replacement)]);
-        let choices = ConflictChoices::Replacements(&choices);
-        let limits = GraphMergeLimits::default();
-        let step = merged.step().id();
-        let resolved = resolve_conflicts(&objects, None, step, choices, limits).unwrap();
-        resolved.trees[0].entries()[0].executable()
-    };
-    assert_eq!(
-        [None, Some(true), Some(false)].map(bit),
-        [true, true, false]
-    );
+    let changed = [
+        step("left", true, std::slice::from_ref(&base)),
+        step("right", false, &[base]),
+    ];
+    // Without a base, nothing tells which one is a change.
+    let added = [step("left", true, &[]), step("right", false, &[])];
+    for (sides, agreed) in [(changed, Some(true)), (added, None)] {
+        let [left, right] = sides.each_ref().map(std::slice::from_ref);
+        let merged = plan(&objects, left, right);
+        install(&mut objects, &merged);
+        let conflict = merged.open_conflicts()[0].id();
+        let bit = |executable| {
+            let bytes = b"both".to_vec();
+            let replacement = ConflictReplacement { bytes, executable };
+            let choices = BTreeMap::from([(conflict.clone(), replacement)]);
+            let choices = ConflictChoices::Replacements(&choices);
+            let limits = GraphMergeLimits::default();
+            let step = merged.step().id();
+            let resolved = resolve_conflicts(&objects, None, step, choices, limits);
+            resolved.map(|bundle| bundle.trees[0].entries()[0].executable())
+        };
+        assert_eq!([Some(true), Some(false)].map(bit), [Ok(true), Ok(false)]);
+        match agreed {
+            Some(agreed) => assert_eq!(bit(None), Ok(agreed)),
+            None => assert!(matches!(bit(None), Err(GraphMergeError::Unsupported(_)))),
+        }
+    }
 }
 
 /// The text to edit is that of `git`, with the line ends of the file.
@@ -363,12 +410,14 @@ fn a_text_that_the_result_has_no_room_for_is_a_conflict() {
     let mut objects = MergeObjects::default();
     let large = format!("{TEN}{}", "more\n".repeat(40_000));
     let versions = [("0", "4"), ("a", "4"), ("0", "b")].map(|(first, fifth)| {
+        let blocks = format!("{first}{fifth}\n1\n2\n3\n4\n").repeat(200);
         let text = |text: &str| {
             text.replacen('0', first, 1)
                 .replacen('4', fifth, 1)
                 .into_bytes()
         };
         BTreeMap::from([
+            ("blocks".to_owned(), blocks.into_bytes()),
             ("large".to_owned(), text(&large)),
             ("small".to_owned(), text(TEN)),
         ])
@@ -381,8 +430,10 @@ fn a_text_that_the_result_has_no_room_for_is_a_conflict() {
     };
     let merged = merge(&objects, &[a], &[b], policy(), limits).unwrap();
     let root = &merged.trees[merged.step().root_tree_id()];
-    assert!(is_conflict(&root.entries()[0]));
-    assert!(root.entries()[1].target().file_id().is_some());
+    let conflicts = merged.open_conflicts();
+    assert!(conflicts.iter().all(|open| open.0["blocks"] == json!([])));
+    assert_eq!(conflicts.len(), 2);
+    assert!(root.entries()[2].target().file_id().is_some());
 }
 
 /// A result is stored as a capture of the same file stores it.

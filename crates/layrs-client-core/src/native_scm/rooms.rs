@@ -24,6 +24,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
+use time::format_description::well_known::Rfc3339;
 
 /// How a Room presents its folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,7 +407,9 @@ impl NativeWorkspace {
         };
         let layers = self.state_with(&store)?.layers.into_iter();
         let there = layers.filter(|other| other.id() != layer && is_there(other.id()));
-        let first = there.min_by_key(|other| other.created_at().as_str().to_owned());
+        let first = there.min_by_key(|other| {
+            time::OffsetDateTime::parse(other.created_at().as_str(), &Rfc3339).ok()
+        });
         Ok(first.map(|other| other.id().clone()))
     }
 

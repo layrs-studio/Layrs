@@ -37,6 +37,17 @@ fn invalid<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> NativeClie
     move |error| NativeClientError::InvalidSnapshot(format!("{what}: {error}"))
 }
 
+/// Among how many operations of a folder its side of a merge is looked for: more than
+/// it takes to resolve the blocks of a file one by one.
+const MOST_OPERATIONS: usize = 5_000;
+
+/// Which of the `sides` of a merge was alone among the `heads` that a folder had: the
+/// last such one is its own, and a head beside it was received.
+fn alone<'h>(heads: &'h [StepId], sides: &BTreeSet<StepId>) -> Option<&'h StepId> {
+    let mut heads = heads.iter().filter(|head| sides.contains(head));
+    heads.next().filter(|_| heads.next().is_none())
+}
+
 impl NativeWorkspace {
     /// Reads only a term reachable from the selected Layer's canonical conflicts.
     pub fn conflict_variant(
@@ -326,35 +337,61 @@ impl NativeWorkspace {
     pub fn layer_conflicts(&self, layer: &LayerId) -> Result<Vec<serde_json::Value>> {
         self.conflicts_at(layer_heads(&self.state()?, layer)?)
     }
-    /// The names of the Layers that the two sides of a conflict in `layer` come
-    /// from, by term: that of `layer` for the one that this folder had, and of
-    /// another one for the Step where it still is.
-    pub fn conflict_side_names(
+    /// The names of the Layers that the sides of conflicts in `layer` come from, by
+    /// term: that of `layer` for the one that this folder had, which tells one
+    /// received beside it, and of another one for the Step where it still is.
+    pub fn conflict_side_names<'d>(
         &self,
         layer: &LayerId,
-        document: &serde_json::Value,
+        documents: impl IntoIterator<Item = &'d serde_json::Value>,
     ) -> Result<BTreeMap<String, String>> {
-        let mut sides = BTreeMap::new();
-        for side in document["sides"].as_array().into_iter().flatten() {
-            let step = side["provenance"]["stepId"].as_str().unwrap_or_default();
-            let term = side["termId"].as_str().unwrap_or_default();
-            sides.insert(StepId::parse(step)?, term.to_owned());
+        // Conflicts of one merge have the same sides.
+        let mut merges = BTreeMap::<BTreeSet<StepId>, Vec<(StepId, String)>>::new();
+        for document in documents {
+            let sides = document["sides"].as_array().into_iter().flatten();
+            let sides = sides.map(|side| {
+                let step = side["provenance"]["stepId"].as_str().unwrap_or_default();
+                let term = side["termId"].as_str().unwrap_or_default();
+                Ok((StepId::parse(step)?, term.to_owned()))
+            });
+            let sides: Vec<_> = sides.collect::<Result<_>>()?;
+            let steps = sides.iter().map(|side| side.0.clone()).collect();
+            merges.entry(steps).or_default().extend(sides);
         }
-        let (store, state) = (self.session_store()?, self.state()?);
-        let reader = NativeScmReader::new(&store)?;
-        let mut names = BTreeMap::new();
-        for operation in self.operations(64)? {
+        if merges.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let state = self.state()?;
+        let mut had = vec![];
+        let mut unknown: Vec<_> = merges.keys().collect();
+        self.visit_operations(MOST_OPERATIONS, |reader, operation| {
             let view = reader.get_repository_view(operation.resulting_view_id())?;
             let view = view.ok_or(NativeClientError::Missing("View"))?;
-            let heads = view.heads_of(layer);
-            if let Some(term) = heads.iter().find_map(|head| sides.remove(head)) {
-                names.insert(term, state.layer_label(layer).to_owned());
-                break;
+            let heads = view.heads_of(layer).to_vec();
+            unknown.retain(|sides| alone(&heads, sides).is_none());
+            had.push(heads);
+            Ok(!unknown.is_empty())
+        })?;
+        let mut names = BTreeMap::new();
+        for (steps, sides) in merges {
+            let own = had.iter().find_map(|heads| alone(heads, &steps));
+            let beside = |heads: &Vec<StepId>, step| {
+                own.is_some_and(|own| heads.contains(own)) && heads.contains(step)
+            };
+            let mut labels = BTreeMap::new();
+            for step in &steps {
+                let label = if own == Some(step) {
+                    Some(state.layer_label(layer).to_owned())
+                } else if had.iter().any(|heads| beside(heads, step)) {
+                    Some(format!("{}, received", state.layer_label(layer)))
+                } else {
+                    let other = self.other_layer_at(step, layer)?;
+                    other.map(|other| state.layer_label(&other).to_owned())
+                };
+                labels.extend(label.map(|label| (step, label)));
             }
-        }
-        for (step, term) in sides {
-            if let Some(other) = self.other_layer_at(&step, layer)? {
-                names.insert(term, state.layer_label(&other).to_owned());
+            for (step, term) in sides {
+                names.extend(labels.get(&step).map(|label| (term, label.clone())));
             }
         }
         Ok(names)
@@ -432,5 +469,30 @@ impl NativeWorkspace {
             paths.min().map(str::to_owned)
         });
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_head_received_beside_that_of_the_folder_is_not_its_own() {
+        let step = |digit: &str| StepId::parse(format!("blake3:{}", digit.repeat(64))).unwrap();
+        let [older, ours, received, merge] = ["0", "1", "2", "3"].map(step);
+        for (ours, received) in [(&ours, &received), (&received, &ours)] {
+            let mut both = vec![ours.clone(), received.clone()];
+            both.sort();
+            let sides = both.iter().cloned().collect();
+            let had = [
+                vec![merge.clone()],
+                both,
+                vec![ours.clone()],
+                vec![older.clone()],
+            ];
+            let own = |had: &[Vec<_>]| had.iter().find_map(|heads| alone(heads, &sides)).cloned();
+            assert_eq!(own(&had), Some(ours.clone()));
+            assert_eq!(own(&had[..2]), None);
+        }
     }
 }

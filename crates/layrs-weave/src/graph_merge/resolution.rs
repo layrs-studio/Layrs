@@ -252,7 +252,10 @@ impl Resolution<'_> {
                 let bytes = std::borrow::Cow::Borrowed(&replacement.bytes[..]);
                 self.files.insert(file.clone(), bytes);
                 let executable = replacement.executable;
-                let executable = executable.unwrap_or_else(|| conflict.executable());
+                let executable = executable.or_else(|| conflict.executable()).ok_or_else(|| {
+                    let rule = "the versions do not agree whether this file is executable: add `--executable` or `--not-executable`";
+                    GraphMergeError::Unsupported(rule.into())
+                })?;
                 Some(placed(TreeEntryTarget::file(file), executable))
             }
             ConflictChoices::Blocks(blocks) => {

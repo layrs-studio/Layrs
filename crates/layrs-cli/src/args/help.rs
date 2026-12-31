@@ -254,7 +254,7 @@ Commands:
     `layrs merge` is the same command.
   layrs weave status | conflicts [--layer LAYER]
   layrs resolve-term CONFLICT_ID TERM_ID --layer LAYER [--preview]
-  layrs resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]
+  layrs resolve-file CONFLICT_ID FILE --layer LAYER [--executable|--not-executable] [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --term TERM [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --file FILE --sources TERM,... [--preview]
     Apply a prior preview with --expected-operation OP --expected-step STEP.

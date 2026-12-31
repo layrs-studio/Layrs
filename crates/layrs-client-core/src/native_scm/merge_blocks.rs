@@ -101,7 +101,7 @@ impl NativeWorkspace {
     ) -> Result<serde_json::Value> {
         self.with_conflict(layer, conflict, |planned, input| {
             let document = planned.document();
-            let names = self.conflict_side_names(layer, document)?;
+            let names = self.conflict_side_names(layer, [document])?;
             if document["blocks"].as_array().is_none_or(Vec::is_empty) {
                 return Err(NativeClientError::Refused(
                     "this conflict has no blocks: name one of its versions".into(),

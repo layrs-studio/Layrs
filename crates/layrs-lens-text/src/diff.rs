@@ -7,8 +7,9 @@ use similar::algorithms::{DiffHook, myers};
 use std::convert::Infallible;
 use std::ops::Range;
 
-/// With more lines than that moved or repeated, the search would take long: from the
-/// first line that differs to the last one, all is one change.
+/// With more lines than that to remove and to add, of those that both files have, the
+/// search would take long: from the first line that differs to the last one, all is
+/// one change.
 const MOST_CHANGES: usize = 10_000;
 
 /// Lines of the first file, and what the second one has instead.

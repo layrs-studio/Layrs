@@ -3,7 +3,7 @@
 //! Every fragment is a File object, including empty fragments. Original terms
 //! remain immutable and anchors are byte offsets in those original files.
 use super::*;
-use layrs_lens_text::mark;
+use layrs_lens_text::{mark, marker_end};
 
 mod build;
 mod resolve;
@@ -356,9 +356,9 @@ impl PlannedConflict {
         Ok(())
     }
 
-    /// The executable bit of a text written for it: the merged one, or that of any
-    /// side when nothing tells it.
-    pub(super) fn executable(&self) -> bool {
+    /// The executable bit of a text written for it: the merged one. `None` when its
+    /// versions do not agree on it.
+    pub(super) fn executable(&self) -> Option<bool> {
         let bits = |role: &str| {
             let terms = self.0[role].as_array().into_iter().flatten();
             let bits = terms.map(|term| term["values"][0]["value"]["executable"].as_bool());
@@ -368,17 +368,23 @@ impl PlannedConflict {
             [base] => base,
             _ => None,
         };
-        let sides = || bits("sides").into_iter().flatten();
-        merged_bit(sides(), base).unwrap_or_else(|| sides().any(|side| side))
+        let sides: Vec<_> = bits("sides").into_iter().flatten().collect();
+        if sides.is_empty() {
+            return Some(false);
+        }
+        merged_bit(sides, base)
     }
 
-    /// Its text with markers, unless it has no blocks.
+    /// Its text with markers, unless it has no blocks or there is no room for it.
     pub(super) fn text_as_base(&self, files: &Files) -> MergeResult<Option<Vec<u8>>> {
         if array(&self.0, "blocks")?.is_empty() {
             return Ok(None);
         }
         let read = |id: &FileId| file_bytes(files, id);
-        assembled(&self.0, &BTreeMap::new(), usize::MAX, read).map(Some)
+        match assembled(&self.0, &BTreeMap::new(), files.room(), read) {
+            Err(GraphMergeError::Limit(_)) => Ok(None),
+            text => text.map(Some),
+        }
     }
 
     /// The merged text of a Conflict by blocks whose payload is valid, up to
@@ -406,6 +412,15 @@ fn assembled<'a>(
 ) -> MergeResult<Vec<u8>> {
     let bytes = |file: &Value| read(&FileId::parse(text(&file["objectId"])?).map_err(invalid)?);
     let original = Originals::of(conflict)?;
+    let [one, other] = &array(conflict, "sides")?[..] else {
+        return Err(invalid("block term set"));
+    };
+    let terms = [text(&one["termId"])?, text(&other["termId"])?];
+    let end = {
+        let sides = [&original.files[terms[0]], &original.files[terms[1]]];
+        marker_end([&read(sides[0])?, &read(sides[1])?])
+    };
+    let names = terms.map(|term| names.get(term).map_or(term, |name| name));
     let blocks = array(conflict, "blocks")?.iter();
     let blocks: BTreeMap<_, _> = blocks.map(|b| (b["blockId"].as_str(), b)).collect();
     let mut output = vec![];
@@ -413,25 +428,9 @@ fn assembled<'a>(
         let block = segment["blockId"].as_str().map(|id| blocks[&Some(id)]);
         match block {
             Some(block) if block["resolution"].is_null() => {
-                let versions = array(block, "sideValues")?.iter();
-                let versions = versions.map(|side| {
-                    let term = text(&side["termId"])?;
-                    let mut spans = array(&block["occurrenceAnchor"], "spans")?.iter();
-                    let span = spans.find(|span| span["termId"] == term);
-                    let at = |key| span.and_then(|span| usize::try_from(span[key].as_u64()?).ok());
-                    let lines = at("startByte").zip(at("endByte"));
-                    let lines = lines.ok_or_else(|| invalid("block anchor"))?;
-                    let name = names.get(term).map_or(term, |name| name);
-                    Ok((read(&original.files[term])?, lines.0..lines.1, name))
-                });
-                let versions = versions.collect::<MergeResult<Vec<_>>>()?;
-                let [(one, one_lines, one_name), (other, other_lines, other_name)] = &versions[..]
-                else {
-                    return Err(invalid("block term set"));
-                };
-                let lines = [one_lines.clone(), other_lines.clone()];
-                let names = [*one_name, *other_name];
-                mark(&mut output, [one, other], &lines, names);
+                // In the order of the sides.
+                let version = |side: usize| bytes(&block["sideValues"][side]["value"]);
+                mark(&mut output, [&version(0)?, &version(1)?], names, end);
             }
             Some(block) => output.extend_from_slice(&bytes(&block["resolution"]["result"])?),
             None => output.extend_from_slice(&bytes(segment)?),

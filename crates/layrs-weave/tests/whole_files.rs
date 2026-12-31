@@ -5,7 +5,10 @@
 mod project_lens;
 use layrs_core::scm::*;
 use layrs_sync::v3::ResolutionFailureAction;
-use layrs_weave::{graph_merge::*, reconciliation::FileMergePolicy};
+use layrs_weave::{
+    graph_merge::*,
+    reconciliation::{FailureAction, FileMergePolicy},
+};
 
 fn step(objects: &mut MergeObjects, files: &[(&str, String)], parents: &[StepId]) -> StepId {
     let entries = files.iter().map(|(name, content)| {
@@ -45,18 +48,27 @@ fn a_file_that_its_lens_cannot_merge_is_merged_by_its_lines() {
     let ours = step(&mut objects, &side(1), std::slice::from_ref(&base));
     let theirs = step(&mut objects, &side(2), std::slice::from_ref(&base));
 
-    let limits = GraphMergeLimits::default();
     let host = project_lens::host(&project_lens::trapping(), Default::default());
-    let plan = plan_graph_merge(
-        &objects,
-        None,
-        std::slice::from_ref(&theirs),
-        std::slice::from_ref(&ours),
-        FileMergePolicy::default(),
-        limits,
-        MergeMode::Sandboxed(&host),
-    )
-    .unwrap();
+    let merged = |policy| {
+        let [theirs, ours] = [&theirs, &ours].map(std::slice::from_ref);
+        let mode = MergeMode::Sandboxed(&host);
+        plan_graph_merge(
+            &objects,
+            None,
+            theirs,
+            ours,
+            policy,
+            Default::default(),
+            mode,
+        )
+    };
+    // The Lens is called, and has no answer.
+    let strict = FileMergePolicy {
+        unsupported: FailureAction::Reject,
+        ..FileMergePolicy::default()
+    };
+    assert!(merged(strict).is_err());
+    let plan = merged(FileMergePolicy::default()).unwrap();
 
     let result = plan.installation_bundle().unwrap();
     let root = result

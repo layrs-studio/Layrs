@@ -131,12 +131,17 @@ impl<'a> Files<'a> {
         Ok(usize::try_from(length).unwrap_or(usize::MAX))
     }
 
+    /// How many bytes can be charged yet.
+    pub(crate) fn room(&self) -> usize {
+        self.limit - self.bytes.get()
+    }
+
     /// Whether `get` can have all of `ids` at once.
     pub(crate) fn has_room_for<'i>(
         &self,
         ids: impl Iterator<Item = &'i FileId>,
     ) -> MergeResult<bool> {
-        let mut left = self.limit - self.bytes.get();
+        let mut left = self.room();
         for id in ids {
             let is_charged = self.resident.borrow().contains(id)
                 || self.loaded.borrow().contains_key(id)

@@ -185,12 +185,13 @@ impl Planner<'_> {
         let Some(conflict) = conflict else {
             return Ok(None);
         };
-        let Some(text) = conflict.text_as_base(self.files)? else {
+        let text = conflict.text_as_base(self.files)?;
+        let Some((text, executable)) = text.zip(conflict.executable()) else {
             return Ok(None);
         };
         let id = FileId::from_bytes(&text);
         let target = TreeEntryTarget::file(id.clone());
-        let file = TreeEntry::new(entry.name().clone(), target, conflict.executable());
+        let file = TreeEntry::new(entry.name().clone(), target, executable);
         Ok(self.files.keep(&id, &text).then_some(file))
     }
 

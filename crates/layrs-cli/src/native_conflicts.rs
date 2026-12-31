@@ -24,12 +24,15 @@ pub(super) fn list(workspace: &NativeWorkspace, layer: Option<&str>) -> Result<V
                 .ok_or_else(|| CliError::runtime("No active Layer"))?
         }
     };
-    let mut conflicts = workspace.layer_conflicts(&id).map_err(error)?;
-    for conflict in &mut conflicts {
-        let names = workspace.conflict_side_names(&id, &conflict["document"]);
-        conflict["sideNames"] = json!(names.map_err(error)?);
-    }
-    Ok(json!({"layerId":id,"layer":state.layer_label(&id),"conflicts":conflicts}))
+    let conflicts = workspace.layer_conflicts(&id).map_err(error)?;
+    let documents = conflicts.iter().map(|conflict| &conflict["document"]);
+    let names = workspace.conflict_side_names(&id, documents);
+    Ok(json!({
+        "layerId": id,
+        "layer": state.layer_label(&id),
+        "conflicts": conflicts,
+        "sideNames": names.map_err(error)?,
+    }))
 }
 
 /// The merged text of a file, with its open blocks between markers: in the new
@@ -96,16 +99,13 @@ pub(super) fn resolve_file(
     layer: &str,
     conflict: &str,
     file: &Path,
-    executable: bool,
+    executable: Option<bool>,
     preview: bool,
 ) -> Result<Value, CliError> {
     let bytes = read_bounded(file, 64 * 1024 * 1024, "replacement exceeds 64 MiB")?;
     let choices = BTreeMap::from([(
         ConflictId::parse(conflict).map_err(error)?,
-        ConflictReplacement {
-            bytes,
-            executable: executable.then_some(true),
-        },
+        ConflictReplacement { bytes, executable },
     )]);
     let layer = layer_named(workspace, layer)?;
     let plan = workspace.preview_conflict_replacements(&layer, &choices, Default::default());
@@ -149,7 +149,9 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
             if conflicts.is_empty() {
                 return Some("None.".into());
             }
-            let mut lines: Vec<_> = conflicts.iter().map(|conflict| listed(conflict)).collect();
+            let mut lines: Vec<_> = (conflicts.iter())
+                .map(|conflict| listed(conflict, &data["sideNames"]))
+                .collect();
             let layer = quoted(&text(&data["layer"]));
             let has_blocks = |conflict: &&Value| count(&conflict["document"]["blocks"]) > 0;
             if conflicts.iter().any(has_blocks) {
@@ -164,13 +166,20 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 matches!(kind, Some("binary" | "content")) && !has_blocks(conflict)
             };
             if conflicts.iter().any(is_whole) {
-                let reason = "A file without blocks is in conflict as a whole: it is not a UTF-8 text, it is too large, or more than two sides changed it.";
+                let reason = "A file without blocks is in conflict as a whole: it is not a UTF-8 text, it is too large, more than two sides changed it, or they do not agree whether it is executable.";
                 lines.push(reason.into());
             }
             lines.push(format!(
-                "Keep a version of a whole file with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`.\n\
-                 Or give the file to keep with `layrs resolve-file CONFLICT_ID FILE --layer {layer}`."
+                "Keep a version of a whole file with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`."
             ));
+            let paths = |conflict: &&Value| count(&conflict["document"]["placements"]);
+            if conflicts.iter().any(|conflict| paths(conflict) == 1) {
+                let moved = conflicts.iter().any(|conflict| paths(conflict) > 1);
+                let but = if moved { ", unless it was moved," } else { "" };
+                lines.push(format!(
+                    "Or give the file to keep{but} with `layrs resolve-file CONFLICT_ID FILE --layer {layer}`."
+                ));
+            }
             return Some(lines.join("\n"));
         }
         CliCommand::ResolveTerm { preview: true, .. }
@@ -210,7 +219,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
 
 /// A conflict, its versions and its open blocks in the order of the text, with
 /// the ids that `resolve-term` and `resolve-block` take.
-fn listed(conflict: &Value) -> String {
+fn listed(conflict: &Value, names: &Value) -> String {
     let document = &conflict["document"];
     let places = || document["placements"].as_array().into_iter().flatten();
     let paths = places().filter_map(|place| place["path"].as_str());
@@ -240,7 +249,7 @@ fn listed(conflict: &Value) -> String {
             if !absent.is_empty() {
                 output.push_str(&format!("  without {}", absent.join(", ")));
             }
-            let name = term["termId"].as_str().map(|id| &conflict["sideNames"][id]);
+            let name = term["termId"].as_str().map(|id| &names[id]);
             if let Some(name) = name.and_then(Value::as_str) {
                 output.push_str(&format!("  ({name})"));
             }

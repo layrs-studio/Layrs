@@ -391,6 +391,7 @@ retrouve la même trace. Les métriques sont réservées à l'administrateur de 
 ```text
 layrs weave conflicts
 layrs conflict-variant CONFLICT_ID --layer main --output ../fusion.txt
+# corrigez ../fusion.txt, puis :
 layrs resolve-file CONFLICT_ID ../fusion.txt --layer main
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main
 layrs conflict-variant CONFLICT_ID TERM_ID --layer main --against BASE_OR_OTHER_TERM_ID
@@ -401,8 +402,9 @@ blocs ; le reste est déjà fusionné. `weave conflicts` donne l'ID de chaque bl
 dans l'ordre du texte. Sans `TERM_ID`, `conflict-variant` donne ce texte fusionné,
 avec les deux versions de chaque bloc ouvert entre des marqueurs qui portent le
 nom de leur Layer : enregistrez-le hors de ce dossier, corrigez-le, puis rendez-le
-avec `resolve-file`. Le fichier garde son mode exécutable ; `--executable` le lui
-donne. `resolve-block` garde une version d'un seul bloc ; `resolve-term` remplace
+avec `resolve-file`. Le fichier garde son mode exécutable ; `--executable` ou
+`--not-executable` le choisit, ce qu'il faut faire quand les versions ne
+s'accordent pas dessus. `resolve-block` garde une version d'un seul bloc ; `resolve-term` remplace
 tout le fichier par une version.
 
 La comparaison est en lecture seule, avec IDs et diff textuel borné. Les contenus

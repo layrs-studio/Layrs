@@ -111,8 +111,8 @@ a conflict between any two is one of the whole file.
 The `similar` library finds the lines that changed, with the algorithm of Myers. It
 is a published library with a permissive licence, at an exact version: another one
 could merge the same texts differently. Its limit of time is not used, for the same
-reason. Where more than 10,000 lines were moved or repeated, all that differs is one
-change instead. The result is nearly always the one of `git merge-file`; where lines
+reason. Where more than 10,000 of the lines that both files have would be removed or
+added, as when 6,000 lines are turned over, all that differs is one change instead. The result is nearly always the one of `git merge-file`; where lines
 repeat, several merges are right, and the two may choose differently.
 
 This merge belongs to the merge algorithm, as the one of folders does. It is not
@@ -123,10 +123,9 @@ replay and a revert all make the same one.
 A conflict has no blocks when its texts are not UTF-8, when it would have more
 than 4,096 of them, when what its readers must check passes 64 MiB for one merge
 (the versions that its blocks come from, and the parts that they and the merged
-text make),
-or when a side changed the executable bit and the conflict has not one base to
-tell which. A file whose versions do not fit in the budget of the merge is a
-conflict too, and never a failure.
+text make), or when a side changed the executable bit and the conflict has not one
+base to tell which. A file whose versions do not fit in the budget of the merge, or
+have together more than 16 million lines, is a conflict too, and never a failure.
 
 ### Preview is pure
 

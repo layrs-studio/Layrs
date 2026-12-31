@@ -90,7 +90,8 @@ pub enum CliCommand {
         layer: String,
         conflict: String,
         file: PathBuf,
-        executable: bool,
+        /// `None` to keep the mode that the versions of the file agree on.
+        executable: Option<bool>,
         preview: bool,
     },
     ResolveTerm {
@@ -426,18 +427,19 @@ fn parse_conflict_variant(mut args: Vec<String>) -> Result<CliCommand, CliParseE
 
 fn parse_resolve_file(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let layer = take_layer(&mut args, "resolve-file")?;
-    let executable = take_bool_flag(&mut args, "--executable")?;
+    let is = take_bool_flag(&mut args, "--executable")?;
+    let is_not = take_bool_flag(&mut args, "--not-executable")?;
     let preview = take_bool_flag(&mut args, "--preview")?;
-    let [conflict, file] = args.as_slice() else {
+    let ([conflict, file], false) = (args.as_slice(), is && is_not) else {
         return Err(CliParseError::new(
-            "usage: resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]",
+            "usage: resolve-file CONFLICT_ID FILE --layer LAYER [--executable|--not-executable] [--preview]",
         ));
     };
     Ok(CliCommand::ResolveFile {
         layer,
         conflict: conflict.clone(),
         file: PathBuf::from(file),
-        executable,
+        executable: (is || is_not).then_some(is),
         preview,
     })
 }
