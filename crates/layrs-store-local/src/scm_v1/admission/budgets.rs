@@ -2,9 +2,9 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// One initial capture of an N-file tree carries ~2N objects (manifest + chunk
-// per file) plus Trees; 262,144 admits the 100k-entry checkout bound.
-pub(in crate::scm_v1) const MAX_BATCH_OBJECTS: usize = 262_144;
+// A first capture carries two objects per small file, its manifest and its chunk,
+// and the Trees.
+pub const MAX_BATCH_OBJECTS: usize = 262_144;
 const MAX_BATCH_ENTITIES: usize = 16_384;
 // One admission per new object (spooled chunks included): same bound.
 const MAX_BATCH_ADMISSIONS: usize = MAX_BATCH_OBJECTS;
@@ -15,7 +15,7 @@ pub(super) const MAX_GRAPH_EDGES: usize = 16_384;
 // What one object may name. The references of a whole batch have no bound:
 // they are part of its objects, already in memory, and validating them looks
 // each up without keeping it.
-const MAX_OBJECT_DEPENDENCIES: usize = 262_144;
+pub const MAX_OBJECT_DEPENDENCIES: usize = 262_144;
 pub(super) const MAX_ANCESTOR_QUERIES: usize = 4_096;
 pub(super) const MAX_ANCESTOR_RELATIONS: usize = 1_000_000;
 // New objects only: durably admitted dependencies end the walk. Sized for an

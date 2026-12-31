@@ -1,7 +1,7 @@
 use super::Result;
 use super::{
     prepare,
-    references::{admitted_step, base_step, layer_heads},
+    references::{base_step, layer_heads},
     undo::is_captured_first,
     worktree_operations::{
         moved_heads, next_view, own_worktree, ready_on, view_on_step, Frontier, EDITS_ON_A_CONFLICT,
@@ -12,12 +12,15 @@ use layrs_core::scm::*;
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{
     self,
-    checkout::{projection_tree_id, CheckoutContent, CheckoutEntry, CheckoutProjectionEntry},
+    checkout::{
+        projection_tree_id, CheckoutContent, CheckoutEntry, CheckoutProjectionContent,
+        CheckoutProjectionEntry,
+    },
     materialize::{FileSource, MaterializationFaults, NoMaterializationFaults, StageContent},
     NativeScmReader,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
@@ -177,12 +180,8 @@ impl NativeWorkspace {
             // when it goes back to the Step whose files it holds, as after the
             // undo of that conflict; no other Step may replace them.
             let after = self.view_after(initial, target)?;
-            if before != after.1 {
-                let snapshot =
-                    self.capture_projection_streaming(initial, SnapshotLimits::streaming())?;
-                if current.materialized_tree_id() != Some(snapshot.root_tree_id()) {
-                    return Err(NativeClientError::Refused(EDITS_ON_A_CONFLICT.into()));
-                }
+            if before != after.1 && self.is_folder_edited(initial)? {
+                return Err(NativeClientError::Refused(EDITS_ON_A_CONFLICT.into()));
             }
             return self.show_view(&before, initial, after, kind);
         }
@@ -456,9 +455,9 @@ impl NativeWorkspace {
         let (before, target) =
             self.read_projections(source.space.id(), &base_step(source)?, step)?;
         let target = restore_projection::selected(&before, target, path.as_ref())?;
-        let snapshot = restore_projection::snapshot(&target)?;
+        let snapshot = PreparedSnapshot::of(&target)?;
         let step = Step::new(vec![base_step(source)?], snapshot.root_tree_id().clone())?;
-        let mut created = snapshot.objects().to_vec();
+        let mut created = snapshot.objects;
         created.push(CanonicalObject::Step(step.clone()));
         let layer = own_worktree(source)?
             .active_layer_id()
@@ -483,37 +482,7 @@ impl NativeWorkspace {
     /// Every file of a Step, read whole.
     #[cfg(feature = "test-support")]
     pub fn read_step_files(&self, step: &StepId) -> Result<Vec<CheckoutEntry>> {
-        let projection = self.read_step_projection(step)?;
-        let paths = projection.into_iter().map(|entry| entry.path).collect();
-        self.read_step_files_selected(step, &paths)
-    }
-
-    /// Verified content of the `selected` files of an admitted Step.
-    pub(super) fn read_step_files_selected(
-        &self,
-        step: &StepId,
-        selected: &BTreeSet<String>,
-    ) -> Result<Vec<CheckoutEntry>> {
-        let store = self.session_store()?;
-        let state = self.state_with(&store)?;
-        self.read_step_files_with(&store, state.space.id(), step, selected)
-    }
-
-    /// `read_step_files_selected` in a known `space`, on an open Store.
-    pub(super) fn read_step_files_with(
-        &self,
-        store: &layrs_store_local::scm_v1::NativeStoreOpen,
-        space: &SpaceId,
-        step: &StepId,
-        selected: &BTreeSet<String>,
-    ) -> Result<Vec<CheckoutEntry>> {
-        // Content is read from a verified copy: one readable pack suffices.
-        let reader = NativeScmReader::new(store)?.with_positive_evidence();
-        // Beside an unreadable pack it may be there, unreadable: never "not
-        // admitted" then.
-        let step =
-            admitted_step(&reader, space, step).map_err(|error| self.explain_unreadable(error))?;
-        read_tree(&reader, step.root_tree_id(), selected)
+        read_entries(&*self.session_store()?, &self.read_step_projection(step)?)
     }
 
     /// The projections of the base Step and of the target, read at once, while
@@ -662,7 +631,7 @@ impl NativeWorkspace {
                 .ok_or_else(|| std::io::Error::other("prepared checkout file absent"))?;
             staging_store.with_reader(|reader| {
                 let overlay = batch.canonical_objects();
-                restore_projection::write_files(reader, overlay, None, &entries, stage)
+                restore_projection::write_files(reader, overlay, &entries, stage)
             })
         };
         let mut read_chunk = |_: &ChunkId| {
@@ -710,84 +679,41 @@ impl Drop for HeldSessionGuard<'_> {
     }
 }
 
-fn holds_a_path_in(paths: &BTreeSet<String>, folder: &str) -> bool {
-    let inside = format!("{folder}/");
-    paths
-        .range(inside.clone()..)
-        .next()
-        .is_some_and(|path| path.starts_with(&inside))
-}
-
-/// The `selected` files of a Tree, by path. A folder that holds none of them
-/// is not read.
-fn read_tree(
-    reader: &NativeScmReader<'_>,
-    root: &TreeId,
-    selected: &BTreeSet<String>,
+/// `entries` of an admitted Step, with the content that the Store holds.
+pub(super) fn read_entries(
+    store: &scm_v1::NativeStoreOpen,
+    entries: &[CheckoutProjectionEntry],
 ) -> Result<Vec<CheckoutEntry>> {
-    let mut pending = vec![(String::new(), root.clone(), 0)];
-    let mut files: BTreeMap<String, CheckoutContent> = BTreeMap::new();
-    // Where a File was already read to: its bytes are copied from there.
-    let mut read: BTreeMap<FileId, String> = BTreeMap::new();
-    let (mut entries, mut total) = (0_usize, 0_usize);
-    while let Some((prefix, id, depth)) = pending.pop() {
-        let tree = reader
-            .get_tree(&id)?
-            .ok_or(NativeClientError::Missing("Tree"))?;
-        entries += tree.entries().len();
-        if depth > 128 || entries > layrs_core::scm::MAX_CHECKOUT_ENTRIES {
-            return Err(NativeClientError::InvalidState("Tree traversal limit"));
-        }
-        for entry in tree.entries() {
-            let path = format!("{prefix}{}", entry.name().as_str());
-            if let TreeEntryTarget::Tree { tree_id } = entry.target() {
-                if holds_a_path_in(selected, &path) {
-                    pending.push((format!("{path}/"), tree_id.clone(), depth + 1));
+    // Content is read from a verified copy: one readable pack suffices.
+    let reader = NativeScmReader::new(store)?.with_positive_evidence();
+    let mut read: Vec<CheckoutEntry> = Vec::with_capacity(entries.len());
+    // Where a File was read to first: its bytes are copied from there.
+    let mut first = BTreeMap::new();
+    for entry in entries {
+        let content = match &entry.content {
+            CheckoutProjectionContent::File {
+                file_id,
+                executable,
+                ..
+            } => {
+                let same = read.get(*first.entry(file_id).or_insert(read.len()));
+                let bytes = match same.map(|same| &same.content) {
+                    Some(CheckoutContent::File { bytes, .. }) => bytes.clone(),
+                    _ => read_file(&reader, file_id)?,
+                };
+                CheckoutContent::File {
+                    bytes,
+                    executable: *executable,
                 }
-                continue;
             }
-            if !selected.contains(&path) {
-                continue;
-            }
-            let content = match entry.target() {
-                TreeEntryTarget::File { file_id } => {
-                    let bytes = match read.get(file_id).and_then(|path| files.get(path)) {
-                        Some(CheckoutContent::File { bytes, .. }) => bytes.clone(),
-                        _ => read_file(reader, file_id)?,
-                    };
-                    total += bytes.len();
-                    if total > 256 * 1024 * 1024 {
-                        return Err(NativeClientError::InvalidState(
-                            "materialization total limit exceeded",
-                        ));
-                    }
-                    read.insert(file_id.clone(), path.clone());
-                    CheckoutContent::File {
-                        bytes,
-                        executable: entry.executable(),
-                    }
-                }
-                TreeEntryTarget::Symlink { symlink_id } => CheckoutContent::Symlink {
-                    target: reader
-                        .get_symlink(symlink_id)?
-                        .ok_or(NativeClientError::Missing("Symlink"))?
-                        .target()
-                        .to_owned(),
-                },
-                TreeEntryTarget::Conflict { .. } => {
-                    return Err(NativeClientError::InvalidState(
-                        "resolve structured conflicts before materialization",
-                    ))
-                }
-                TreeEntryTarget::Tree { .. } | TreeEntryTarget::Tombstone { .. } => continue,
-            };
-            files.insert(path, content);
-        }
+            CheckoutProjectionContent::Symlink { target } => CheckoutContent::Symlink {
+                target: target.clone(),
+            },
+        };
+        let path = entry.path.clone();
+        read.push(CheckoutEntry { path, content });
     }
-    Ok(files
-        .into_iter()
-        .map(|(path, content)| CheckoutEntry { path, content })
-        .collect())
+    Ok(read)
 }
 
 /// The bytes of a File, proven equal to its id.

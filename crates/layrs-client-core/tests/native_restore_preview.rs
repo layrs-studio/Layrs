@@ -54,6 +54,47 @@ fn guarded_preview_allows_tracked_file_directory_transitions() {
 }
 
 #[test]
+fn a_path_below_what_is_now_a_file_is_refused_by_its_name() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("shape")).unwrap();
+    fs::write(fixture.0.join("shape/child"), b"nested").unwrap();
+    let (workspace, step) = fixture.init();
+    fs::remove_dir_all(fixture.0.join("shape")).unwrap();
+    fs::write(fixture.0.join("shape"), b"leaf").unwrap();
+    workspace.capture().unwrap();
+    let restored = workspace.restore_step(&step, Some("shape/child"));
+    let preview = workspace.preview_restore_step(&step, Some("shape/child"));
+    for error in [restored.err().unwrap(), preview.err().unwrap()] {
+        let error = error.to_string();
+        assert!(
+            error.ends_with("shape: both a file and a folder"),
+            "{error}"
+        );
+    }
+    assert_eq!(fs::read(fixture.0.join("shape")).unwrap(), b"leaf");
+}
+
+/// The folder may take minutes to read.
+#[cfg(unix)]
+#[test]
+fn a_wrong_target_is_refused_before_the_folder_is_read() {
+    let fixture = Fixture::new();
+    let (workspace, step) = fixture.init();
+    let unreadable = std::process::Command::new("mkfifo")
+        .arg(fixture.0.join("pipe"))
+        .status();
+    assert!(unreadable.unwrap().success());
+    let refused = |step: &StepId, path| {
+        let preview = workspace.preview_restore_step(step, path);
+        preview.err().unwrap().to_string()
+    };
+    assert!(refused(&step, None).starts_with("pipe: "));
+    assert!(!refused(&step, Some("../outside")).contains("pipe"));
+    let unknown = StepId::from_digest_bytes(&[0; 32]);
+    assert!(!refused(&unknown, None).contains("pipe"));
+}
+
+#[test]
 fn ignored_directory_descendants_are_reported_before_any_capture_or_backup() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("cache"), b"historical leaf").unwrap();

@@ -62,10 +62,8 @@ fn synchronized_process_worker() {
         .client()
         .prepare_disk_capture(
             workspace.worktree_id(),
-            SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
             layrs_core::scm::CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {

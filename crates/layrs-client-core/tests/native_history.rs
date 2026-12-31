@@ -64,10 +64,8 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
         .client()
         .prepare_disk_capture(
             workspace.worktree_id(),
-            SnapshotLimits::default(),
             stamp.clone(),
             layrs_core::scm::CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {
@@ -79,10 +77,8 @@ fn explicit_local_identity_is_persisted_and_captured_without_changing_step_ident
         .client()
         .prepare_disk_capture(
             workspace.worktree_id(),
-            SnapshotLimits::default(),
             stamp,
             layrs_core::scm::CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {
@@ -279,20 +275,16 @@ fn automatic_capture_records_its_reason_outside_step_identity() {
         .client()
         .prepare_disk_capture(
             workspace.worktree_id(),
-            SnapshotLimits::default(),
             stamp.clone(),
             CaptureReason::AutomaticIdle,
-            false,
         )
         .unwrap();
     let manual = workspace
         .client()
         .prepare_disk_capture(
             workspace.worktree_id(),
-            SnapshotLimits::default(),
             stamp,
             layrs_core::scm::CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap();
     let (CapturePlan::Change(automatic), CapturePlan::Change(manual)) = (automatic, manual) else {
@@ -317,10 +309,8 @@ fn operation_periods_compare_instants_and_pin_all_filters_in_cursors() {
             .client()
             .prepare_disk_capture(
                 workspace.worktree_id(),
-                SnapshotLimits::default(),
                 stamp,
                 layrs_core::scm::CaptureReason::ManualSnapshot,
-                false,
             )
             .unwrap()
         else {
@@ -387,10 +377,8 @@ fn step_observation_projection_is_rebuilt_and_pages_exclude_backdated_appends() 
             .client()
             .prepare_disk_capture(
                 workspace.worktree_id(),
-                SnapshotLimits::default(),
                 stamp,
                 layrs_core::scm::CaptureReason::ManualSnapshot,
-                false,
             )
             .unwrap()
         else {

@@ -175,7 +175,8 @@ impl NativeRemote {
     ) -> RemoteResult<NativeWorkspace> {
         self.transfer_check()?;
         let root = std::path::absolute(root)?;
-        if std::fs::read_dir(&root)?.next().is_some() {
+        let is_empty = || std::fs::read_dir(&root).map(|mut entries| entries.next().is_none());
+        if !is_empty()? {
             return Err(NativeRemoteError::Invalid("clone target must be empty"));
         }
         let bootstrap = self.complete_bootstrap(space)?;
@@ -194,12 +195,14 @@ impl NativeRemote {
         binding.clone_pending = true;
         let graph = self.download_graph(&binding, &bootstrap, None)?;
         // All network/download verification precedes creation of local metadata.
-        let (identity, snapshot) = capture_checkout(&root, None, SnapshotLimits::default())?;
-        if snapshot.root_tree_id() != Tree::new(vec![])?.id() {
+        let checkout = CheckoutReader::open(&root, None)?;
+        if !is_empty()? {
             return Err(NativeRemoteError::Invalid(
                 "clone target changed during download",
             ));
         }
+        checkout.confirm(&root, None)?;
+        let snapshot = PreparedSnapshot::of(&[])?;
         let stamp = MutationStamp::fresh()?;
         let suffix = uuid::Uuid::new_v4();
         let store_id = StoreId::parse(format!("store:{suffix}"))?;
@@ -216,7 +219,7 @@ impl NativeRemote {
             stamp.operation_id.clone(),
             root.to_str()
                 .ok_or(NativeRemoteError::Invalid("clone path must be UTF-8"))?,
-            identity,
+            checkout.identity(),
             stamp.timestamp.clone(),
             Metadata::empty(),
         )?;
@@ -229,11 +232,8 @@ impl NativeRemote {
         )?;
         self.transfer_begin_commit()?;
         drop(scm_v1::init(root.join(".layrs"), store_id)?);
-        let workspace = NativeWorkspace {
-            client: NativeClient::open(root.join(".layrs"))?,
-            worktree_id: worktree.id().clone(),
-            held: Default::default(),
-        };
+        let client = NativeClient::open(root.join(".layrs"))?;
+        let workspace = NativeWorkspace::of(client, worktree.id().clone());
         save_binding(&workspace, &binding)?;
         workspace.client.accept(&initialize)?;
         let _lock = remote_lock(&workspace)?;

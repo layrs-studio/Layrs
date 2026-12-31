@@ -139,20 +139,16 @@ fn concurrent_different_worktrees_preserve_both_operation_histories() {
         .client()
         .prepare_disk_capture(
             primary.worktree_id(),
-            SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
             CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap();
     let b = secondary
         .client()
         .prepare_disk_capture(
             secondary.worktree_id(),
-            SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
             CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap();
     let (CapturePlan::Change(a), CapturePlan::Change(b)) = (a, b) else {
@@ -598,10 +594,8 @@ fn concurrent_registrations_preserve_capture_cas_and_supported_resumption() {
         .client()
         .prepare_disk_capture(
             unrelated.worktree_id(),
-            SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
             CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {

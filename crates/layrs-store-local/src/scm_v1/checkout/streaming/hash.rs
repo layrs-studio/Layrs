@@ -1,11 +1,10 @@
 //! The files of a scan, hashed on a few threads.
-use super::scan::{Context, Output, Scan, ScannedDirectory, open_directory, stopped};
-use super::subtrees::retype_error;
+use super::scan::{Context, Output, Scan, ScannedDirectory, forward, is_stopped, stopped};
 use super::*;
 use layrs_core::scm::FileManifestBuilder;
 use std::ops::Range;
 use std::sync::{
-    Condvar, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{SyncSender, sync_channel},
 };
@@ -26,24 +25,14 @@ const RUN_FILES: usize = 64;
 const RUN_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct FileTask {
-    /// Its folder, in `Scan::directories`.
-    pub directory: usize,
+    pub directory: Arc<ScannedDirectory>,
     pub name: String,
-    pub disk: PathBuf,
     pub path: String,
     pub listed: fs::Metadata,
 }
 
-struct HashedFile {
-    file_id: layrs_core::scm::FileId,
-    /// `None` for a file holding its expected content (`Request::stored`).
-    manifest: Option<FileManifest>,
-    length: u64,
-    executable: bool,
-}
-
 /// A task, by its index, and what became of it.
-type Hashed = (usize, io::Result<HashedFile>);
+type Hashed = (usize, io::Result<TrustedFile>);
 
 impl Scan<'_> {
     /// Hashes the recorded files. Results are applied in walk order and the
@@ -60,25 +49,25 @@ impl Scan<'_> {
         let own_slots = HashSlots::new(at_once);
         let hashing = Hashing {
             context: self.context,
-            directories: &self.directories,
             tasks: &tasks,
             runs: runs(&tasks),
             next: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             slots: match &self.output {
-                Output::Caller(_) => &own_slots,
+                Output::Observer(_) => &own_slots,
                 Output::Subtree { slots, .. } => slots,
             },
         };
         let hashed = std::thread::scope(|scope| {
             let (workers, forwarded) = match &mut self.output {
-                Output::Caller(caller) => {
+                Output::Observer(observe) => {
                     let (sender, receiver) = sync_channel(threads * 2);
                     let workers = hashing.start(scope, threads, sender);
-                    (workers, caller.forward(&receiver, hashing.context.totals))
+                    let forwarded = forward(observe, &receiver, hashing.context.totals);
+                    (workers, forwarded)
                 }
-                Output::Subtree { chunks, .. } => {
-                    (hashing.start(scope, threads, chunks.clone()), Ok(()))
+                Output::Subtree { contents, .. } => {
+                    (hashing.start(scope, threads, contents.clone()), Ok(()))
                 }
             };
             let hashed = join(workers, "checkout hash worker panicked");
@@ -97,7 +86,6 @@ impl Scan<'_> {
                     executable: hashed.executable,
                 },
             });
-            found.manifests.extend(hashed.manifest);
         }
         Ok(())
     }
@@ -139,7 +127,6 @@ pub(super) fn join<T>(
 /// Files being hashed, claimed run after run by the workers.
 struct Hashing<'a> {
     context: Context<'a>,
-    directories: &'a [Option<ScannedDirectory>],
     tasks: &'a [FileTask],
     runs: Vec<Range<usize>>,
     next: AtomicUsize,
@@ -153,17 +140,17 @@ impl Hashing<'_> {
         &'scope self,
         scope: &'scope Scope<'scope, '_>,
         threads: usize,
-        chunks: SyncSender<Vec<Chunk>>,
+        contents: SyncSender<Vec<ReadContent>>,
     ) -> Vec<ScopedJoinHandle<'scope, Vec<Hashed>>> {
         (0..threads)
             .map(|_| {
-                let chunks = chunks.clone();
-                scope.spawn(move || self.work(&chunks))
+                let contents = contents.clone();
+                scope.spawn(move || self.work(&contents))
             })
             .collect()
     }
 
-    fn work(&self, chunks: &SyncSender<Vec<Chunk>>) -> Vec<Hashed> {
+    fn work(&self, contents: &SyncSender<Vec<ReadContent>>) -> Vec<Hashed> {
         let mut done = Vec::new();
         while !self.failed.load(Ordering::Relaxed) {
             let run = self.next.fetch_add(1, Ordering::Relaxed);
@@ -171,14 +158,23 @@ impl Hashing<'_> {
                 break;
             };
             let _slot = self.slots.acquire();
-            let mut sink = ChunkSink {
-                sender: chunks,
-                chunks: Vec::new(),
+            let mut sink = ContentSink {
+                sender: contents,
+                contents: Vec::new(),
                 bytes: 0,
             };
             // A claimed run completes, or stops at its own failure.
             for index in run.clone() {
-                let hashed = self.hash(&self.tasks[index], &mut sink).and_then(|hashed| {
+                let task = &self.tasks[index];
+                let hashed = self.hash(task, &mut sink).map_err(|e| {
+                    if is_stopped(&e) {
+                        e
+                    } else {
+                        let disk = task.directory.handle.display_path().join(&task.name);
+                        entry_error(e, &disk, &task.path, &task.listed)
+                    }
+                });
+                let hashed = hashed.and_then(|hashed| {
                     if index + 1 == run.end {
                         sink.send()?;
                     }
@@ -196,14 +192,11 @@ impl Hashing<'_> {
     }
 
     /// Reads one regular file as one stable observation: same file reopened by
-    /// name, unchanged metadata, exact length, end of file. Chunks go to
-    /// `sink`, except the only chunk of a file whose content is stored.
-    fn hash(&self, task: &FileTask, sink: &mut ChunkSink<'_>) -> io::Result<HashedFile> {
-        let directory = open_directory(self.directories, task.directory)?;
-        let (mut file, identity, first) = directory
-            .open_to_read(task.name.as_ref())
-            .map_err(|e| retype_error(e, &task.disk, &task.listed))?;
-        self.context.charge_bytes(first.len())?;
+    /// name, unchanged metadata, exact length, end of file. It goes to `sink` at
+    /// once, unless it is stored; if it has several chunks, each as it is read.
+    fn hash(&self, task: &FileTask, sink: &mut ContentSink<'_>) -> io::Result<TrustedFile> {
+        let directory = &task.directory.handle;
+        let (mut file, identity, first) = directory.open_to_read(task.name.as_ref())?;
         let chunk_bytes = layrs_core::scm::fixed_chunk_bytes(first.len());
         let chunks = usize::try_from(first.len().div_ceil(chunk_bytes))
             .map_err(|_| invalid("file chunk count exceeds this platform"))?;
@@ -245,10 +238,10 @@ impl Hashing<'_> {
             builder
                 .push_chunk(&chunk)
                 .map_err(|e| invalid(&e.to_string()))?;
-            if chunks == 1 {
-                only = Some(chunk);
+            if chunks > 1 {
+                sink.push(ReadContent::Chunk(chunk))?;
             } else {
-                sink.push(chunk)?;
+                only = Some(chunk);
             }
             remaining -= count as u64;
         }
@@ -267,33 +260,32 @@ impl Hashing<'_> {
         let file_id = manifest.file_id().clone();
         let stored = self.context.request.stored;
         let stored = stored.and_then(|stored| stored.file_id(&task.path));
-        let manifest = if stored == Some(&file_id) {
-            None
-        } else {
-            only.map_or(Ok(()), |chunk| sink.push(chunk))?;
-            Some(manifest)
-        };
-        Ok(HashedFile {
+        // The chunks that left wait for their manifest.
+        if stored != Some(&file_id) || chunks > 1 {
+            sink.push(ReadContent::File(manifest.into(), only))?;
+        }
+        Ok(TrustedFile {
             file_id,
-            manifest,
             length: first.len(),
             executable: executable(&first),
         })
     }
 }
 
-/// The chunks of one run on their way to the observer, sent once they reach
-/// a run's bytes (a larger chunk is sent alone) and at its end.
-struct ChunkSink<'a> {
-    sender: &'a SyncSender<Vec<Chunk>>,
-    chunks: Vec<Chunk>,
+/// The contents of one run on their way to the observer, sent once they reach
+/// a run's bytes and at its end.
+struct ContentSink<'a> {
+    sender: &'a SyncSender<Vec<ReadContent>>,
+    contents: Vec<ReadContent>,
     bytes: u64,
 }
 
-impl ChunkSink<'_> {
-    fn push(&mut self, chunk: Chunk) -> io::Result<()> {
-        self.bytes += chunk.bytes().len() as u64;
-        self.chunks.push(chunk);
+impl ContentSink<'_> {
+    fn push(&mut self, content: ReadContent) -> io::Result<()> {
+        if let ReadContent::Chunk(chunk) | ReadContent::File(_, Some(chunk)) = &content {
+            self.bytes += chunk.bytes().len() as u64;
+        }
+        self.contents.push(content);
         if self.bytes >= RUN_BYTES {
             self.send()?;
         }
@@ -302,11 +294,11 @@ impl ChunkSink<'_> {
 
     fn send(&mut self) -> io::Result<()> {
         self.bytes = 0;
-        if self.chunks.is_empty() {
+        if self.contents.is_empty() {
             return Ok(());
         }
         self.sender
-            .send(std::mem::take(&mut self.chunks))
+            .send(std::mem::take(&mut self.contents))
             .map_err(|_| io::Error::other("checkout scan stopped"))
     }
 }

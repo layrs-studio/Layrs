@@ -50,7 +50,7 @@ impl NativeClient {
         Ok(PreparedMutation {
             batch,
             step_id,
-            chunks: None,
+            chunks: Default::default(),
         })
     }
 }

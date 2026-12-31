@@ -603,16 +603,12 @@ impl NativeWorkspace {
         }
         let tracked = checkout::SortedPaths::new(&kept)
             .ok_or(NativeClientError::InvalidState("unsorted Step projection"))?;
-        let found = checkout::CheckoutReader::open(root, Some(identity))?
-            .with_expected_stored(true)
-            .capture_streaming_trusting(
-                super::SnapshotLimits::streaming().into(),
-                &tracked,
-                Some(&kept),
-                &|path, listed| super::filesystem::trusted_file(index.as_ref()?, path, listed),
-                &mut |_| Ok(()),
-                &mut || Ok(()),
-            )?;
+        let found = checkout::CheckoutReader::open(root, Some(identity))?.observe(
+            &tracked,
+            Some(&kept),
+            Some(&|path, listed| super::filesystem::trusted_file(index.as_ref()?, path, listed)),
+            checkout::Passes::Equal,
+        )?;
         let mut lost = LostWithFolder::default();
         if found.entries != kept {
             let kept: std::collections::HashMap<_, _> = kept

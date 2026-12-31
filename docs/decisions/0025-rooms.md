@@ -309,8 +309,8 @@ Capture virtuelle, comme la capture ordinaire :
 
 - `.layrsignore` est appliqué, et un chemin ignoré n'est ni lu ni capturé,
   sauf s'il est déjà suivi ;
-- les fichiers hachés passent en streaming par blocs de 1 Mio dans un spool
-  borné : 1 Gio par fichier, 4 Gio au total, sans tout charger en mémoire ;
+- les fichiers hachés passent en streaming par blocs de 1 Mio dans un spool,
+  sans tout charger en mémoire ;
 - une hydratation attend un écrivain exclusif du Store, comme une ouverture
   partagée ; elle ne prend que le verrou partagé et lit chaque manifest à la
   première hydratation du fichier.

@@ -956,7 +956,7 @@ fn same_worktree_external_advance(after_provider_capture: bool, after_intent: bo
     child_write(&root, "dirty bytes scanned before competing acceptance");
     let client = NativeClient::open(fixture.source.store_root()).unwrap();
     let base = client.capture_base(worktree.worktree_id()).unwrap();
-    let mut snapshot = SnapshotBuilder::new(SnapshotLimits::default());
+    let mut snapshot = SnapshotBuilder::default();
     snapshot
         .add_file(
             RepoPath::parse("same.txt").unwrap(),

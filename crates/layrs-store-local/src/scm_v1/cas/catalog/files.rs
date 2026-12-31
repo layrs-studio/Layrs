@@ -11,7 +11,6 @@ pub(crate) struct FileManifestEntry {
     /// The manifest's file byte length (FileId section, file record or
     /// `loose_objects`), never read from the content.
     pub(crate) file_length: u64,
-    pub(crate) placement: Placement,
 }
 
 impl RegisteredCatalog {
@@ -71,16 +70,14 @@ impl RegisteredCatalog {
             FileManifestId::parse(pack::digest_text(digest))
                 .map_err(|error| pack::pack_corruption(path, error.to_string()))
         };
-        for (pack, registered) in self.packs.iter().enumerate() {
+        for registered in &self.packs {
             let loaded = &registered.pack;
             for entry in loaded.index.manifests.of_file(&raw) {
-                let ordinal = entry.ordinal;
-                let (_, digest, _) = loaded.explicit(ordinal)?;
+                let (_, digest, _) = loaded.explicit(entry.ordinal)?;
                 let id = parse(&loaded.path, digest)?;
                 found.entry(id.clone()).or_insert(FileManifestEntry {
                     id,
                     file_length: entry.byte_length,
-                    placement: Placement::Record { pack, ordinal },
                 });
             }
             if let Some(file) = loaded.index.files.find(&raw) {
@@ -88,7 +85,6 @@ impl RegisteredCatalog {
                 found.entry(id.clone()).or_insert(FileManifestEntry {
                     id,
                     file_length: u64::from(loaded.index.files.records[file].location.length),
-                    placement: Placement::Manifest { pack, file },
                 });
             }
         }
@@ -97,7 +93,6 @@ impl RegisteredCatalog {
             found.entry(id.clone()).or_insert(FileManifestEntry {
                 id,
                 file_length: *file_length,
-                placement: Placement::Loose,
             });
         }
         self.settle(
@@ -133,22 +128,6 @@ impl RegisteredCatalog {
                 registered.pack.index.files.records[file].recipe == Recipe::Whole
             })
         })
-    }
-
-    /// The chunk the file record `file` of the registered pack at `pack`
-    /// stands for.
-    pub(crate) fn alias_chunk(&self, pack: usize, file: usize) -> CasResult<ChunkId> {
-        let registered = self
-            .packs
-            .get(pack)
-            .ok_or_else(|| pack::pack_corruption(&self_path(), "file record of an unknown pack"))?;
-        if file >= registered.pack.index.files.len() {
-            return Err(pack::pack_corruption(
-                &registered.pack.path,
-                "unknown file record",
-            ));
-        }
-        registered.pack.alias_ids(file).map(|(_, chunk)| chunk)
     }
 
     /// An exact position naming `file_id`'s file record, for derived data

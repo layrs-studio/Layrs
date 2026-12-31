@@ -300,11 +300,7 @@ impl NativeWorkspace {
     /// The files stay as they are until a rewrite with conflicts is resolved:
     /// the folder must still be the one that `state` describes.
     fn check_unchanged(&self, state: &WorkspaceState) -> Result<()> {
-        let folder = self.capture_projection_streaming(state, SnapshotLimits::streaming())?;
-        let own = own_worktree(state)?;
-        if own.status() != WorktreeStatus::Ready
-            || own.materialized_tree_id() != Some(folder.root_tree_id())
-        {
+        if own_worktree(state)?.status() != WorktreeStatus::Ready || self.is_folder_edited(state)? {
             return Err(NativeClientError::StaleCapture);
         }
         Ok(())

@@ -12,8 +12,7 @@ pub(super) fn is_edited(workspace: &NativeWorkspace, state: &WorkspaceState) -> 
     if workspace.needs_repair()? {
         return Err(NativeRemoteError::Local(NativeClientError::NeedsRepair));
     }
-    let files = workspace.capture_projection_streaming(state, SnapshotLimits::streaming())?;
-    Ok(own_worktree(state)?.materialized_tree_id() != Some(files.root_tree_id()))
+    Ok(workspace.is_folder_edited(state)?)
 }
 
 pub(super) fn require_unedited(

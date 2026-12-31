@@ -222,23 +222,6 @@ impl NativeWorkspace {
         }
     }
 
-    /// Full content verification of exactly the files a transition from
-    /// `before` to `after` will write or displace, before any journal,
-    /// registration, capture or staging: a missing or corrupt target, or a
-    /// base file whose Store copy is damaged, refuses cleanly in O(changed).
-    /// Files in `provided` come from the transition's own new objects (e.g. a
-    /// rewrite's created Step); the batch supplies and admission verifies them.
-    pub(super) fn verify_changed_content(
-        &self,
-        before: &[CheckoutProjectionEntry],
-        after: &[CheckoutProjectionEntry],
-        provided: &BTreeSet<FileId>,
-    ) -> Result<()> {
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        verify_changed_content(&reader, before, after, provided, true)
-    }
-
     /// Base side only: the Store copy of every file a transition moves to
     /// backups or replaces must be intact before the journal, otherwise the
     /// backup would become its only copy. Target bytes need no pre-read: the
@@ -255,7 +238,12 @@ impl NativeWorkspace {
     }
 }
 
-fn verify_changed_content(
+/// Full content verification of exactly the files a transition from
+/// `before` to `after` will write or displace, before any journal,
+/// registration, capture or staging: a missing or corrupt target, or a
+/// base file whose Store copy is damaged, refuses cleanly in O(changed).
+/// Files in `provided` are left to the capture that stores them.
+pub(super) fn verify_changed_content(
     reader: &NativeScmReader<'_>,
     before: &[CheckoutProjectionEntry],
     after: &[CheckoutProjectionEntry],

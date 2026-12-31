@@ -3,14 +3,15 @@ use super::hash::{FileTask, HashSlots};
 use super::subtrees::Subtree;
 use super::*;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc::{Receiver, SyncSender},
 };
 
 /// What a pass reads, and against what.
 #[derive(Clone, Copy)]
 pub(super) struct Request<'a> {
-    pub limits: CheckoutLimits,
+    pub max_entries: usize,
     pub tracked: &'a dyn Tracked,
     pub trust: Option<&'a Trust<'a>>,
     /// The expected projection, when the Store holds its content
@@ -18,7 +19,7 @@ pub(super) struct Request<'a> {
     pub stored: Option<SortedPaths<'a>>,
     /// Folders already listed (`CheckoutReader::with_listings`).
     pub listings: Option<&'a Listings>,
-    /// Whether each completed directory is listed again (captures).
+    /// Whether each completed directory is listed again (`Passes::Equal`).
     pub relist: bool,
 }
 
@@ -33,7 +34,6 @@ pub(super) struct Context<'a> {
 #[derive(Default)]
 pub(super) struct Totals {
     entries: AtomicUsize,
-    bytes: AtomicU64,
     /// Set when a part of the pass failed: every other part stops.
     stopped: AtomicBool,
 }
@@ -49,71 +49,40 @@ impl Totals {
 }
 
 impl Context<'_> {
-    fn max_entries(&self) -> usize {
-        let limit = self.request.limits.max_entries;
-        limit.min(layrs_core::scm::MAX_CHECKOUT_ENTRIES)
-    }
-
     fn charge_entry(&self) -> io::Result<()> {
-        if self.totals.entries.fetch_add(1, Ordering::Relaxed) >= self.max_entries() {
+        if self.totals.entries.fetch_add(1, Ordering::Relaxed) >= self.request.max_entries {
             return Err(invalid("checkout entry limit exceeded"));
         }
         Ok(())
     }
-
-    /// Charged before the bytes are read.
-    pub fn charge_bytes(&self, count: u64) -> io::Result<()> {
-        let limits = self.request.limits;
-        let total = self
-            .totals
-            .bytes
-            .fetch_add(count, Ordering::Relaxed)
-            .checked_add(count)
-            .ok_or_else(|| invalid("checkout size overflow"))?;
-        if count > limits.max_file_bytes as u64 || total > limits.max_total_bytes as u64 {
-            return Err(invalid("streaming checkout byte limit exceeded"));
-        }
-        Ok(())
-    }
 }
 
-/// What the calling thread does during a pass.
-pub(super) struct Caller<'a> {
-    observe: &'a mut dyn FnMut(&Chunk) -> io::Result<()>,
-    progress: &'a mut dyn FnMut() -> io::Result<()>,
-}
-
-impl Caller<'_> {
-    /// Gives the observer every chunk received and reports progress, until the
-    /// last sender is gone. The first failure stops the pass: what is still
-    /// received is dropped.
-    pub fn forward(&mut self, chunks: &Receiver<Vec<Chunk>>, totals: &Totals) -> io::Result<()> {
-        let mut failure = None;
-        loop {
-            match chunks.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(chunks) if failure.is_none() => {
-                    failure = chunks.iter().find_map(|chunk| (self.observe)(chunk).err());
-                }
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return failure.map_or(Ok(()), Err),
-            }
-            if failure.is_none() {
-                failure = (self.progress)().err();
-            }
-            if failure.is_some() {
+/// Gives the observer everything received, until the last sender is gone. Its
+/// first failure stops the pass: what is still received is dropped.
+pub(super) fn forward(
+    observe: &mut Observe<'_>,
+    contents: &Receiver<Vec<ReadContent>>,
+    totals: &Totals,
+) -> io::Result<()> {
+    let mut observed = Ok(());
+    for contents in contents {
+        if observed.is_ok() {
+            observed = contents.into_iter().try_for_each(&mut *observe);
+            if observed.is_err() {
                 totals.stop();
             }
         }
     }
+    observed
 }
 
-/// Where the chunks of hashed files go.
+/// Where the contents of hashed files go.
 pub(super) enum Output<'a> {
-    Caller(Caller<'a>),
-    /// From a subtree walked on another thread, to the calling one, which also
-    /// reports progress. The subtrees share the slots.
+    Observer(&'a mut Observe<'a>),
+    /// From a subtree walked on another thread, to the calling one. The subtrees
+    /// share the slots.
     Subtree {
-        chunks: SyncSender<Vec<Chunk>>,
+        contents: SyncSender<Vec<ReadContent>>,
         slots: &'a HashSlots,
     },
 }
@@ -132,55 +101,41 @@ pub(super) struct Scan<'a> {
     pub context: Context<'a>,
     pub output: Output<'a>,
     pub found: TrustedCapture,
-    /// Walked directories in walk order; `None` once rechecked and closed.
-    pub directories: Vec<Option<ScannedDirectory>>,
-    /// Directories whose subtree is walked but not yet rechecked.
-    completed: usize,
+    /// Directories whose subtree is walked but not yet rechecked, children before
+    /// parents.
+    completed: Vec<Arc<ScannedDirectory>>,
     /// Regular files to hash, in walk order.
     pub files: Vec<FileTask>,
     /// The root's subdirectories, once it is walked.
-    subtrees: Vec<Subtree>,
+    pub subtrees: Vec<Subtree>,
 }
 
+/// Open as long as its files are to hash, or itself to recheck.
 pub(super) struct ScannedDirectory {
     pub handle: PinnedDirectory,
-    disk: PathBuf,
+    /// In the checkout.
+    path: String,
     before: Vec<String>,
-    complete: bool,
-}
-
-/// What a listed entry is to the checkout, with its path.
-enum Observed {
-    Entry(String),
-    /// Ignored, or the metadata of Layrs or git.
-    LeftOut(String),
 }
 
 /// Batch bounds: pending files to hash, and walked directories kept open.
 const FLUSH_FILES: usize = 2_048;
 pub(super) const FLUSH_DIRECTORIES: usize = 32;
 
-/// The whole folder: `root`, at `disk`.
+/// The whole folder `root`.
 pub(super) fn scan(
     context: Context<'_>,
-    observe: &mut dyn FnMut(&Chunk) -> io::Result<()>,
-    progress: &mut dyn FnMut() -> io::Result<()>,
+    observe: &mut Observe<'_>,
     root: PinnedDirectory,
-    disk: PathBuf,
 ) -> io::Result<TrustedCapture> {
-    let mut scan = Scan::new(context, Output::Caller(Caller { observe, progress }));
-    scan.walk(root, disk, "", 0)?;
-    let subtrees = std::mem::take(&mut scan.subtrees);
-    scan.walk_subtrees(subtrees)?;
+    let mut scan = Scan::new(context, Output::Observer(observe));
+    let root = scan.walk(root, "", 0)?;
+    scan.walk_subtrees(&root.handle)?;
     // Checked again after all that is below it.
-    if let Some(Some(root)) = scan.directories.first_mut() {
-        root.complete = true;
-    }
+    scan.completed.push(root);
     let mut found = scan.finish()?;
     let _sort_span = crate::perf::span("scan.sort");
     found.entries.sort_by(|a, b| a.path.cmp(&b.path));
-    found.manifests.sort_by(|a, b| a.id().cmp(b.id()));
-    found.manifests.dedup_by(|a, b| a.id() == b.id());
     Ok(found)
 }
 
@@ -190,8 +145,7 @@ impl<'a> Scan<'a> {
             context,
             output,
             found: TrustedCapture::default(),
-            directories: Vec::new(),
-            completed: 0,
+            completed: Vec::new(),
             files: Vec::new(),
             subtrees: Vec::new(),
         }
@@ -202,179 +156,144 @@ impl<'a> Scan<'a> {
         Ok(self.found)
     }
 
-    pub fn walk(
+    /// Walks `subtree`, a folder of `parent`, `depth` levels below the root.
+    pub fn walk_subtree(
         &mut self,
-        directory: PinnedDirectory,
-        disk: PathBuf,
-        relative: &str,
+        parent: &PinnedDirectory,
+        subtree: &Subtree,
         depth: usize,
     ) -> io::Result<()> {
-        if depth > self.context.request.limits.max_depth.min(128) {
-            return Err(invalid("checkout depth limit exceeded"));
+        let Subtree { name, path, listed } = subtree;
+        let child = parent
+            .open_listed_child(name.as_ref(), false)
+            .map_err(|e| entry_error(e, &parent.display_path().join(name), path, listed))?;
+        let walked = self.walk(child, path, depth)?;
+        self.completed.push(walked);
+        if self.files.len() >= FLUSH_FILES || self.completed.len() >= FLUSH_DIRECTORIES {
+            self.flush()?;
         }
-        directory.verify_path_identity()?;
-        let listed = self.list(&directory, &disk, relative)?;
+        Ok(())
+    }
+
+    fn walk(
+        &mut self,
+        directory: PinnedDirectory,
+        relative: &str,
+        depth: usize,
+    ) -> io::Result<Arc<ScannedDirectory>> {
+        let listed = directory
+            .verify_path_identity()
+            .and_then(|()| self.list(&directory, relative))
+            .map_err(|error| named(error, relative))?;
         let _entries_span = crate::perf::span("scan.entries");
-        let index = self.directories.len();
-        self.directories.push(Some(ScannedDirectory {
+        let directory = Arc::new(ScannedDirectory {
             handle: directory,
-            disk: disk.clone(),
+            path: relative.to_owned(),
             // Kept only to list the directory again.
             before: if self.context.request.relist {
                 listed.iter().map(|(name, _)| name.clone()).collect()
             } else {
                 Vec::new()
             },
-            complete: false,
-        }));
+        });
         for (name, metadata) in listed {
             if self.context.totals.is_stopped() {
                 return Err(stopped());
             }
-            self.report_progress()?;
-            let path = match self.observe(relative, &name, &metadata)? {
-                Observed::Entry(path) => path,
-                Observed::LeftOut(path) => {
-                    self.found.left_out.push(path);
-                    continue;
-                }
+            let path = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
             };
+            if !self.is_kept(&name, &path, &metadata)? {
+                self.found.left_out.push(path);
+                continue;
+            }
+            // No other entry can be too deep.
+            if depth == MAX_CHECKOUT_DEPTH {
+                check_depth(&path)?;
+            }
             if metadata.file_type().is_symlink() {
-                self.read_link(&disk.join(&name), path)?;
+                let link = directory.handle.display_path().join(&name);
+                let target = read_link(&link);
+                let target = target.map_err(|e| entry_error(e, &link, &path, &metadata))?;
+                let content = CheckoutProjectionContent::Symlink { target };
+                self.found
+                    .entries
+                    .push(CheckoutProjectionEntry { path, content });
             } else if metadata.is_dir() {
-                let subtree = Subtree {
-                    disk: disk.join(&name),
-                    name,
-                    path,
-                    listed: metadata,
-                };
+                let listed = metadata;
+                let subtree = Subtree { name, path, listed };
                 if depth == 0 {
                     self.subtrees.push(subtree);
-                    continue;
+                } else {
+                    self.walk_subtree(&directory.handle, &subtree, depth + 1)?;
                 }
-                let child = subtree.open(open_directory(&self.directories, index)?)?;
-                self.walk(child, subtree.disk, &subtree.path, depth + 1)?;
             } else if metadata.is_file() {
-                self.record_file(index, &disk, name, path, metadata)?;
+                self.record_file(&directory, name, path, metadata);
             } else {
                 return Err(invalid(&format!(
                     "{path}: neither a file, a folder nor a link"
                 )));
             }
         }
-        if depth == 0 {
-            // Complete once its subtrees are.
-            return Ok(());
-        }
-        if let Some(directory) = self.directories[index].as_mut() {
-            directory.complete = true;
-        }
-        self.completed += 1;
-        if self.files.len() >= FLUSH_FILES || self.completed >= FLUSH_DIRECTORIES {
-            self.flush()?;
-        }
-        Ok(())
+        Ok(directory)
     }
 
     fn list(
         &self,
         directory: &PinnedDirectory,
-        disk: &Path,
         relative: &str,
     ) -> io::Result<Vec<(String, fs::Metadata)>> {
         let _span = crate::perf::span("scan.list");
         let kept = self.context.request.listings;
         match kept.and_then(|listings| listings.take(relative, directory)) {
             Some(listed) => Ok(listed),
-            None => list_with_metadata(disk, self.context.max_entries()),
+            None => list_with_metadata(directory.display_path(), self.context.request.max_entries),
         }
     }
 
-    fn report_progress(&mut self) -> io::Result<()> {
-        match &mut self.output {
-            Output::Caller(caller) => (caller.progress)(),
-            Output::Subtree { .. } => Ok(()),
-        }
-    }
-
-    /// The entry `name` of the folder `relative`.
-    fn observe(&self, relative: &str, name: &str, metadata: &fs::Metadata) -> io::Result<Observed> {
-        let path = if relative.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{relative}/{name}")
-        };
+    /// Whether the checkout holds the entry `path`, named `name`: it is neither
+    /// ignored nor the metadata of Layrs or git.
+    fn is_kept(&self, name: &str, path: &str, metadata: &fs::Metadata) -> io::Result<bool> {
         if name.eq_ignore_ascii_case(".layrs") || name.eq_ignore_ascii_case(".git") {
-            return Ok(Observed::LeftOut(path));
+            return Ok(false);
         }
         self.context.charge_entry()?;
         let Request { tracked, .. } = self.context.request;
         // A tracked path is a path of the validated base projection, so
         // already canonical; any other is validated here.
-        let exact = tracked.contains(&path);
+        let exact = tracked.contains(path);
         if !exact {
-            let canonical = layrs_core::scm::RepoPath::parse(&path)
-                .map_err(|e| invalid(&format!("{path}: {e}")))?;
-            if canonical.as_str() != path {
-                return Err(invalid(&format!("{path}: the name is not canonical NFC")));
-            }
+            layrs_core::scm::RepoPath::check(path).map_err(|e| invalid(&format!("{path}: {e}")))?;
         }
         let is_dir = metadata.is_dir();
         // Only a directory can hold tracked descendants.
-        let kept = exact || (is_dir && tracked.holds_below(&format!("{path}/")));
         let ignored = self.context.ignored;
-        if !kept && ignored.ignores(&path, is_dir) && !(is_dir && ignored.has_exceptions) {
-            return Ok(Observed::LeftOut(path));
-        }
-        Ok(Observed::Entry(path))
+        Ok(exact
+            || (is_dir && tracked.holds_below(&format!("{path}/")))
+            || !ignored.ignores(path, is_dir)
+            || (is_dir && ignored.has_exceptions))
     }
 
-    /// The listing only classified the entry: the link is read here, twice.
-    fn read_link(&mut self, disk: &Path, path: String) -> io::Result<()> {
-        let metadata = fs::symlink_metadata(disk)?;
-        if !metadata.file_type().is_symlink() {
-            return Err(unstable());
-        }
-        let target = fs::read_link(disk)?;
-        let target = target
-            .to_str()
-            .ok_or_else(|| invalid(&format!("{path}: the link's target is not UTF-8")))?
-            .to_owned();
-        self.context.charge_bytes(target.len() as u64)?;
-        if !same_metadata(&metadata, &fs::symlink_metadata(disk)?)
-            || fs::read_link(disk)?.to_str() != Some(&target)
-        {
-            return Err(unstable());
-        }
-        self.found.entries.push(CheckoutProjectionEntry {
-            path,
-            content: CheckoutProjectionContent::Symlink { target },
-        });
-        Ok(())
-    }
-
-    /// A file of the walked directory `directory`: to hash, unless the caller
-    /// vouches for it.
+    /// A file of `directory`: to hash, unless the caller vouches for it.
     fn record_file(
         &mut self,
-        directory: usize,
-        folder: &Path,
+        directory: &Arc<ScannedDirectory>,
         name: String,
         path: String,
         listed: fs::Metadata,
-    ) -> io::Result<()> {
+    ) {
         let trust = self.context.request.trust;
         let Some(trusted) = trust.and_then(|trust| trust(&path, &listed)) else {
             self.files.push(FileTask {
-                directory,
-                disk: folder.join(&name),
+                directory: directory.clone(),
                 name,
                 path,
                 listed,
             });
-            return Ok(());
+            return;
         };
-        self.context.charge_bytes(trusted.length)?;
         self.found.trusted += 1;
         self.found.entries.push(CheckoutProjectionEntry {
             path,
@@ -384,40 +303,51 @@ impl<'a> Scan<'a> {
                 executable: trusted.executable,
             },
         });
-        Ok(())
     }
 
     /// Hashes every pending file, then rechecks and closes every directory
     /// whose subtree is complete (children before parents).
     fn flush(&mut self) -> io::Result<()> {
         self.hash_files()?;
-        for index in (0..self.directories.len()).rev() {
-            let Some(directory) = self.directories[index].take_if(|d| d.complete) else {
-                continue;
-            };
-            self.report_progress()?;
-            directory.handle.verify_path_identity()?;
-            if self.context.request.relist {
-                let _relist = crate::perf::span("scan.relist");
-                if list(&directory.disk, self.context.max_entries())? != directory.before {
-                    return Err(unstable());
-                }
+        for directory in std::mem::take(&mut self.completed) {
+            self.check_again(&directory)
+                .map_err(|error| named(error, &directory.path))?;
+        }
+        Ok(())
+    }
+
+    /// Whether `directory` is still the one that was read, and holds the same
+    /// names if asked.
+    fn check_again(&self, directory: &ScannedDirectory) -> io::Result<()> {
+        directory.handle.verify_path_identity()?;
+        if self.context.request.relist {
+            let _relist = crate::perf::span("scan.relist");
+            let disk = directory.handle.display_path();
+            if list(disk, self.context.request.max_entries)? != directory.before {
+                return Err(unstable());
             }
         }
-        self.completed = 0;
         Ok(())
     }
 }
 
-pub(super) fn open_directory(
-    directories: &[Option<ScannedDirectory>],
-    index: usize,
-) -> io::Result<&PinnedDirectory> {
-    directories
-        .get(index)
-        .and_then(Option::as_ref)
-        .map(|directory| &directory.handle)
-        .ok_or_else(|| io::Error::other("walked directory closed early"))
+/// The listing only classified the entry: the link is read here, twice.
+fn read_link(disk: &Path) -> io::Result<String> {
+    let metadata = fs::symlink_metadata(disk)?;
+    if !metadata.file_type().is_symlink() {
+        return Err(unstable());
+    }
+    let target = fs::read_link(disk)?;
+    let target = target
+        .to_str()
+        .ok_or_else(|| invalid("the link's target is not UTF-8"))?
+        .to_owned();
+    if !same_metadata(&metadata, &fs::symlink_metadata(disk)?)
+        || fs::read_link(disk)?.to_str() != Some(&target)
+    {
+        return Err(unstable());
+    }
+    Ok(target)
 }
 
 /// The error of a scan stopped because another part of the pass failed: never

@@ -19,7 +19,7 @@ impl Fixture {
 }
 
 fn prepare(client: &NativeClient, worktree: &WorktreeId, contents: &[u8]) -> PreparedMutation {
-    let mut snapshot = SnapshotBuilder::new(SnapshotLimits::default());
+    let mut snapshot = SnapshotBuilder::default();
     snapshot
         .add_file(RepoPath::parse("file").unwrap(), contents, false)
         .unwrap();

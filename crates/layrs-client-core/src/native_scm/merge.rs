@@ -230,7 +230,7 @@ pub(super) fn bundle_objects(bundle: InstallationBundle) -> Result<Vec<Canonical
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_scm::{prepare, MutationStamp, SnapshotBuilder, SnapshotLimits};
+    use crate::native_scm::{prepare, MutationStamp, SnapshotBuilder};
     use layrs_store_local::scm_v1::NativeScmRepository;
     use layrs_weave::reconciliation::{FailureAction, FileMergeLimits};
 
@@ -275,7 +275,7 @@ mod tests {
         bundle_objects(preview.plan.installation_bundle().unwrap()).unwrap()
     }
     fn fork(workspace: &NativeWorkspace, parent: StepId, bytes: &[u8]) -> StepId {
-        let mut builder = SnapshotBuilder::new(SnapshotLimits::default());
+        let mut builder = SnapshotBuilder::default();
         builder
             .add_file(RepoPath::parse("code.ts").unwrap(), bytes, false)
             .unwrap();

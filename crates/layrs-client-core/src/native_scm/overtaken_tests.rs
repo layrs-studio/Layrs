@@ -325,10 +325,8 @@ fn a_change_that_was_overtaken_and_asked_for_again_is_recorded_once() {
     write(&here, "file", "edits");
     let change = here.client().prepare_disk_capture(
         here.worktree_id(),
-        SnapshotLimits::streaming(),
         MutationStamp::fresh().unwrap(),
         CaptureReason::ManualSnapshot,
-        false,
     );
     let CapturePlan::Change(change) = change.unwrap() else {
         panic!("the edits are a change");
@@ -337,6 +335,31 @@ fn a_change_that_was_overtaken_and_asked_for_again_is_recorded_once() {
     let first = here.client().record(&change).unwrap();
     let again = here.client().record(&change).unwrap();
     assert_eq!([first.was_replay(), again.was_replay()], [false, true]);
+}
+
+/// It goes on after another Room, but not once its own folder has moved.
+#[test]
+fn a_restore_of_what_was_previewed_is_refused_only_if_that_changed() {
+    let folder = Folder::new();
+    let restore: Act = |p| {
+        let expected = p.here.preview_restore_step(&p.steps[0], None)?.expected;
+        p.here
+            .restore_step_guarded(&p.steps[0], None, &expected)
+            .map(drop)
+    };
+    let [(_, here), .., (_, room)] = OTHERS;
+    let after_room = crossed(&folder, edits, restore, room, 1).unwrap();
+    assert_eq!(after_room, in_turn(&folder, edits, &[room], restore, &[]));
+    // No Operation tells of an edit.
+    let edit_and_room: Act = |p| {
+        write(&p.here, "file", "later");
+        OTHERS[5].1(p)
+    };
+    let refused: Act = |_| Err(NativeClientError::StaleCapture);
+    for other in [here, edit_and_room] {
+        let end = crossed(&folder, edits, restore, other, 1).unwrap();
+        assert_eq!(end, in_turn(&folder, edits, &[other], refused, &[]));
+    }
 }
 
 #[test]

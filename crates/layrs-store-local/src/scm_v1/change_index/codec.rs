@@ -118,7 +118,8 @@ pub(super) fn decode(bytes: &[u8], worktree_id: &WorktreeId) -> Option<ChangeInd
     (reader.remaining() == 0).then(|| ChangeIndex {
         entries: entries.into_iter().collect(),
         binding,
-        ..ChangeIndex::empty(worktree_id, margin_nanos)
+        margin_nanos,
+        ..ChangeIndex::empty(worktree_id)
     })
 }
 

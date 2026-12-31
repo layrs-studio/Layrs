@@ -61,13 +61,6 @@ fn write_large(output: &mut dyn Write, count: usize) -> io::Result<()> {
     }
     Ok(())
 }
-fn limits() -> SnapshotLimits {
-    SnapshotLimits {
-        max_file_bytes: 1024 * 1024 * 1024,
-        max_total_bytes: 4 * 1024 * 1024 * 1024,
-        ..SnapshotLimits::default()
-    }
-}
 struct Fault;
 impl MaterializationFaults for Fault {
     fn check(&self, p: MaterializationPoint) -> io::Result<()> {
@@ -101,10 +94,8 @@ fn exercise(count: usize) {
     let CapturePlan::Change(prepared) = client
         .prepare_disk_capture(
             original.worktree.id(),
-            limits(),
             MutationStamp::fresh().unwrap(),
             layrs_core::scm::CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {

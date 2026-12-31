@@ -593,15 +593,6 @@ impl FileManifest {
         }
     }
 
-    /// Verifies `bytes` as this manifest's chunk `entry`, in the domain of
-    /// its recipe.
-    pub fn chunk(&self, entry: &FileChunk, bytes: Vec<u8>) -> Result<Chunk> {
-        if bytes.len() as u64 != entry.byte_length {
-            return Err(ScmError::InvalidChunk(entry.chunk_id.to_string()));
-        }
-        Chunk::verified(&entry.chunk_id, bytes, self.chunks_are_whole())
-    }
-
     pub fn id(&self) -> &FileManifestId {
         &self.id
     }
@@ -844,17 +835,6 @@ mod whole_tests {
             .verify_chunks(|id| (id == whole.id()).then(|| b"hello".to_vec()))
             .unwrap();
         assert!(manifest.reconstruct(|_| Some(b"hellO".to_vec())).is_err());
-        assert_eq!(
-            manifest
-                .chunk(&manifest.chunks()[0], b"hello".to_vec())
-                .unwrap(),
-            whole
-        );
-        assert!(
-            manifest
-                .chunk(&manifest.chunks()[0], b"hellO".to_vec())
-                .is_err()
-        );
         // The JSON round trip keeps the recipe and the identity.
         let read: FileManifest =
             serde_json::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();

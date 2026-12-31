@@ -1,10 +1,11 @@
 //! Mixed VFS snapshots: reuse only provider evidence bound to a verified source;
 //! hash full, modified and new files. Stat/mtime never grants reference reuse.
-use super::{
-    NativeClientError, PreparedSnapshot, Result, SnapshotBuilder, SnapshotLimits,
-    VerifiedVfsSnapshot,
+use super::snapshot::CapturedContent;
+use super::{NativeClientError, PreparedSnapshot, Result, VerifiedVfsSnapshot};
+use layrs_core::scm::{FileId, FileIdHasher, RepoPath, MAX_CHECKOUT_ENTRIES};
+use layrs_store_local::scm_v1::checkout::{
+    check_depth, CheckoutProjectionContent, CheckoutProjectionEntry, ReadContent,
 };
-use layrs_core::scm::{FileId, FileIdHasher, RepoPath};
 use layrs_vfs::{CaptureEvidence, SnapshotSource};
 use serde::Serialize;
 use std::io::{self, Write};
@@ -45,29 +46,12 @@ pub(super) fn assemble_snapshot<'a>(
     inspections: impl IntoIterator<Item = (&'a RepoPath, &'a CaptureEvidence)>,
     read_file: &mut dyn FnMut(&RepoPath, &mut dyn Write) -> Result<()>,
 ) -> Result<VfsCapturedSnapshot> {
-    use layrs_store_local::scm_v1::checkout::{CheckoutProjectionContent, CheckoutProjectionEntry};
-    let limits = SnapshotLimits::streaming();
-    let mut entries = Vec::new();
-    let mut manifests = Vec::new();
-    let mut spool = super::snapshot::SnapshotChunkSpool::new()?;
-    let reference = |entries: &mut Vec<CheckoutProjectionEntry>,
-                     path: &RepoPath,
-                     file_id: &FileId,
-                     size: u64| {
-        entries.push(CheckoutProjectionEntry {
-            path: path.as_str().to_owned(),
-            content: CheckoutProjectionContent::File {
-                file_id: file_id.clone(),
-                byte_length: size,
-                executable: false,
-            },
-        });
-    };
+    let mut content = CapturedContent::new(|| source.space_content());
     let mut files = Vec::new();
     let mut counts = VfsCaptureCounts::default();
     let mut seen = std::collections::BTreeSet::new();
     for (path, evidence) in inspections {
-        if !seen.insert(path.clone()) || seen.len() > SnapshotLimits::streaming().max_entries {
+        if !seen.insert(path.clone()) || seen.len() > MAX_CHECKOUT_ENTRIES {
             return Err(NativeClientError::InvalidSnapshot(
                 "duplicate or excessive VFS checkpoint paths".into(),
             ));
@@ -78,18 +62,17 @@ pub(super) fn assemble_snapshot<'a>(
                 size,
                 original_path,
             } => {
-                let entry = source
+                let base = source
                     .catalog()
                     .entry(path)
                     .ok_or(NativeClientError::InvalidState(
                         "immutable VFS evidence absent from source",
                     ))?;
-                if original_path != path || &entry.file_id != file_id || entry.size != *size {
+                if original_path != path || &base.file_id != file_id || base.size != *size {
                     return Err(NativeClientError::InvalidState(
                         "immutable VFS evidence differs from verified source",
                     ));
                 }
-                reference(&mut entries, path, file_id, *size);
                 counts.reused_files += 1;
                 files.push(VfsFileRecord {
                     path: path.clone(),
@@ -98,29 +81,12 @@ pub(super) fn assemble_snapshot<'a>(
                     immutable_source: true,
                 });
             }
-            CaptureEvidence::NeedsHash { size, base } => {
-                if *size > limits.max_file_bytes as u64
-                    || counts
-                        .hashed_bytes
-                        .checked_add(*size)
-                        .is_none_or(|sum| sum > limits.max_total_bytes as u64)
-                {
-                    return Err(NativeClientError::InvalidSnapshot(
-                        "VFS dirty byte budget exceeded".into(),
-                    ));
-                }
-                // A large edited file keeps most of its source chunks: those
-                // are admitted already and are not spooled again (ADR 0027).
-                let known = match base {
-                    Some(base) if *size >= 64 * 1024 * 1024 => source.source_chunk_ids(base)?,
-                    _ => std::collections::BTreeSet::new(),
-                };
-                let mut output = ChunkingWriter::new(*size, &mut spool)?.skipping(&known);
+            CaptureEvidence::NeedsHash { size, .. } => {
+                let mut output = ChunkingWriter::new(*size, &mut content)?;
                 read_file(path, &mut output)?;
                 let manifest = output.finish()?;
                 let file_id = manifest.file_id().clone();
-                reference(&mut entries, path, &file_id, *size);
-                manifests.push(manifest);
+                content.add(ReadContent::File(manifest.into(), None))?;
                 counts.hashed_files += 1;
                 counts.hashed_bytes += *size;
                 files.push(VfsFileRecord {
@@ -142,7 +108,6 @@ pub(super) fn assemble_snapshot<'a>(
             // a reference to content already admitted. Admission of the new
             // Tree still requires it, so a stale entry fails the capture.
             CaptureEvidence::Vouched { file_id, size } => {
-                reference(&mut entries, path, file_id, *size);
                 counts.reused_files += 1;
                 files.push(VfsFileRecord {
                     path: path.clone(),
@@ -164,14 +129,11 @@ pub(super) fn assemble_snapshot<'a>(
         ));
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    manifests.sort_by(|a, b| a.id().cmp(b.id()));
-    manifests.dedup_by(|a, b| a.id() == b.id());
+    let entries = projection(&files);
     // Reused files are references to content already admitted (the verified
     // source, or an earlier accepted capture); admission rechecks them.
     let span = layrs_store_local::perf::span("vfs.capture.snapshot");
-    let snapshot =
-        PreparedSnapshot::from_streaming_referencing(&entries, manifests, spool, limits)?;
+    let snapshot = PreparedSnapshot::from_streaming(&entries, content, None)?;
     drop(span);
     // The captured Tree's projection, for the next command (derived data).
     layrs_store_local::scm_v1::projection_cache::save(
@@ -188,22 +150,31 @@ pub(super) fn assemble_snapshot<'a>(
     })
 }
 
+fn projection(files: &[VfsFileRecord]) -> Vec<CheckoutProjectionEntry> {
+    let entry = |file: &VfsFileRecord| CheckoutProjectionEntry {
+        path: file.path.to_string(),
+        content: CheckoutProjectionContent::File {
+            file_id: file.file_id.clone(),
+            byte_length: file.byte_length,
+            executable: false,
+        },
+    };
+    files.iter().map(entry).collect()
+}
+
 /// Splits one file's bytes into the deterministic chunks of an ordinary
-/// capture (`fixed_chunk_bytes`), spooling each chunk and building its
+/// capture (`fixed_chunk_bytes`), keeping each chunk and building its
 /// manifest. The exact announced length is required.
-struct ChunkingWriter<'a> {
+struct ChunkingWriter<'a, 'c> {
     builder: layrs_core::scm::FileManifestBuilder,
-    spool: &'a mut super::snapshot::SnapshotChunkSpool,
-    /// Chunks already admitted to the Space: hashed into the manifest but
-    /// not spooled.
-    known: Option<&'a std::collections::BTreeSet<layrs_core::scm::ChunkId>>,
+    content: &'a mut CapturedContent<'c>,
     buffer: Vec<u8>,
     chunk_bytes: usize,
     expected: u64,
     written: u64,
 }
-impl<'a> ChunkingWriter<'a> {
-    fn new(expected: u64, spool: &'a mut super::snapshot::SnapshotChunkSpool) -> Result<Self> {
+impl<'a, 'c> ChunkingWriter<'a, 'c> {
+    fn new(expected: u64, content: &'a mut CapturedContent<'c>) -> Result<Self> {
         let chunk_bytes = layrs_core::scm::fixed_chunk_bytes(expected);
         let chunks = usize::try_from(expected.div_ceil(chunk_bytes))
             .map_err(|_| NativeClientError::InvalidState("VFS file chunk count overflow"))?;
@@ -214,8 +185,7 @@ impl<'a> ChunkingWriter<'a> {
                 expected,
                 chunks,
             )?,
-            spool,
-            known: None,
+            content,
             buffer: Vec::with_capacity(chunk_bytes.min(expected as usize)),
             chunk_bytes,
             expected,
@@ -232,14 +202,7 @@ impl<'a> ChunkingWriter<'a> {
         );
         let chunk = layrs_core::scm::Chunk::new(bytes).map_err(io::Error::other)?;
         self.builder.push_chunk(&chunk).map_err(io::Error::other)?;
-        if self.known.is_some_and(|known| known.contains(chunk.id())) {
-            return Ok(());
-        }
-        self.spool.insert(&chunk)
-    }
-    fn skipping(mut self, known: &'a std::collections::BTreeSet<layrs_core::scm::ChunkId>) -> Self {
-        self.known = Some(known);
-        self
+        self.content.add(ReadContent::Chunk(chunk))
     }
     fn finish(mut self) -> Result<layrs_core::scm::FileManifest> {
         if self.written != self.expected {
@@ -253,7 +216,7 @@ impl<'a> ChunkingWriter<'a> {
         Ok(self.builder.finish()?)
     }
 }
-impl Write for ChunkingWriter<'_> {
+impl Write for ChunkingWriter<'_, '_> {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
         let accepted = bytes.len();
         if accepted as u64 > self.expected - self.written {
@@ -288,17 +251,14 @@ pub(super) fn assemble_export_snapshot<'a>(
     inspections: impl IntoIterator<Item = (&'a RepoPath, &'a CaptureEvidence)>,
     read_file: &mut dyn FnMut(&RepoPath, &mut dyn Write) -> Result<()>,
 ) -> Result<VfsCapturedSnapshot> {
-    let limits = SnapshotLimits::streaming();
-    let mut entries = Vec::new();
+    let mut inspected = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut total = 0u64;
     for (path, evidence) in inspections {
-        if !seen.insert(path.clone())
-            || seen.len() > limits.max_entries
-            || path.as_str().split('/').count() > limits.max_depth
-        {
+        check_depth(path.as_str())?;
+        if !seen.insert(path.clone()) || seen.len() > MAX_CHECKOUT_ENTRIES {
             return Err(NativeClientError::InvalidSnapshot(
-                "VFS export path/depth budget exceeded or duplicate checkpoint path".into(),
+                "duplicate or excessive VFS export paths".into(),
             ));
         }
         let length = match evidence {
@@ -337,12 +297,7 @@ pub(super) fn assemble_export_snapshot<'a>(
             .ok_or(NativeClientError::InvalidState(
                 "VFS export logical size overflow",
             ))?;
-        if length > limits.max_file_bytes as u64 || total > limits.max_total_bytes as u64 {
-            return Err(NativeClientError::InvalidSnapshot(
-                "VFS export size limit exceeded".into(),
-            ));
-        }
-        entries.push((path, evidence));
+        inspected.push((path, evidence));
     }
     if catalog
         .entries()
@@ -353,10 +308,9 @@ pub(super) fn assemble_export_snapshot<'a>(
             "VFS export checkpoint omitted a base path",
         ));
     }
-    let mut builder = SnapshotBuilder::new(limits);
     let mut files = Vec::new();
     let mut counts = VfsCaptureCounts::default();
-    for (path, evidence) in entries {
+    for (path, evidence) in inspected {
         let (file_id, byte_length, immutable_source) = match evidence {
             CaptureEvidence::Immutable { file_id, size, .. } => {
                 counts.reused_files += 1;
@@ -380,10 +334,6 @@ pub(super) fn assemble_export_snapshot<'a>(
                 ))
             }
         };
-        // Export never accepts this metadata into CAS. References are backed
-        // by the verified source or the exact retained-file hash above; the
-        // ordinary writer independently verifies every byte in a second pass.
-        builder.add_file_reference(path.clone(), file_id.clone(), byte_length, false)?;
         files.push(VfsFileRecord {
             path: path.clone(),
             file_id,
@@ -392,8 +342,12 @@ pub(super) fn assemble_export_snapshot<'a>(
         });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    // Export never accepts this metadata into CAS. References are backed by the
+    // verified source or the exact retained-file hash above; the ordinary writer
+    // independently verifies every byte in a second pass.
+    let entries = projection(&files);
     Ok(VfsCapturedSnapshot {
-        snapshot: builder.finish()?,
+        snapshot: PreparedSnapshot::of(&entries)?,
         files,
         counts,
     })
@@ -480,7 +434,7 @@ mod export_tests {
         )
         .unwrap();
         assert_eq!(result.counts.hashed_bytes, 5 * size);
-        assert!(result.counts.hashed_bytes > SnapshotLimits::default().max_total_bytes as u64);
+        assert!(result.counts.hashed_bytes > 256 * 1024 * 1024);
         assert_eq!(result.files.len(), 5);
         assert!(result
             .files

@@ -3,7 +3,7 @@ mod temp_dir;
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
 use layrs_store::scm::{CanonicalObject, ScmReader, StoreObjectId, TransactionId};
-use layrs_store_local::scm_v1::{self, FsckOptions, NativeScmRepository};
+use layrs_store_local::scm_v1::{self, checkout::CheckoutReader, FsckOptions, NativeScmRepository};
 use std::fs;
 use temp_dir::TempDir;
 
@@ -19,8 +19,7 @@ impl Fixture {
         fs::create_dir_all(root.join("checkout/src")).unwrap();
         fs::write(root.join("checkout/src/main.rs"), b"first").unwrap();
         fs::write(root.join("checkout/empty"), b"").unwrap();
-        let (identity, _) =
-            capture_checkout(root.join("checkout"), None, SnapshotLimits::default()).unwrap();
+        let checkout = CheckoutReader::open(root.join("checkout"), None).unwrap();
         let store = StoreId::parse("store:test").unwrap();
         drop(scm_v1::init(root.join("store"), store.clone()).unwrap());
         let client = NativeClient::open(root.join("store")).unwrap();
@@ -49,7 +48,7 @@ impl Fixture {
             space.id().clone(),
             stamp("init").operation_id,
             root.join("checkout").to_str().unwrap(),
-            identity,
+            checkout.identity(),
             time(),
             Metadata::empty(),
         )
@@ -97,7 +96,7 @@ fn stamp(label: &str) -> MutationStamp {
     }
 }
 fn snapshot(bytes: &[u8]) -> PreparedSnapshot {
-    let mut builder = SnapshotBuilder::new(SnapshotLimits::default());
+    let mut builder = SnapshotBuilder::default();
     builder
         .add_file(RepoPath::parse("src/main.rs").unwrap(), bytes, false)
         .unwrap();
@@ -116,10 +115,8 @@ fn disk_capture_preserves_binary_empty_and_deletion_and_excludes_metadata() {
         f.client
             .prepare_disk_capture(
                 &f.worktree,
-                SnapshotLimits::default(),
                 stamp("disk-noop"),
                 CaptureReason::ManualSnapshot,
-                false
             )
             .unwrap(),
         CapturePlan::Unchanged { .. }
@@ -130,10 +127,8 @@ fn disk_capture_preserves_binary_empty_and_deletion_and_excludes_metadata() {
         .client
         .prepare_disk_capture(
             &f.worktree,
-            SnapshotLimits::default(),
             stamp("disk-change"),
             CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {
@@ -144,10 +139,8 @@ fn disk_capture_preserves_binary_empty_and_deletion_and_excludes_metadata() {
         f.client
             .prepare_disk_capture(
                 &f.worktree,
-                SnapshotLimits::default(),
                 stamp("disk-reopen"),
                 CaptureReason::ManualSnapshot,
-                false
             )
             .unwrap(),
         CapturePlan::Unchanged { .. }
@@ -159,23 +152,9 @@ fn disk_capture_preserves_binary_empty_and_deletion_and_excludes_metadata() {
 }
 
 #[test]
-fn disk_capture_rejects_replaced_checkout_and_limits_without_metadata_mutation() {
+fn disk_capture_rejects_replaced_checkout_without_metadata_mutation() {
     let f = Fixture::new();
     let before = f.client.capture_base(&f.worktree).unwrap();
-    let limits = SnapshotLimits {
-        max_file_bytes: 2,
-        ..SnapshotLimits::default()
-    };
-    assert!(f
-        .client
-        .prepare_disk_capture(
-            &f.worktree,
-            limits,
-            stamp("too-large"),
-            CaptureReason::ManualSnapshot,
-            false
-        )
-        .is_err());
     fs::rename(f.root.join("checkout"), f.root.join("original-checkout")).unwrap();
     fs::create_dir(f.root.join("checkout")).unwrap();
     fs::write(f.root.join("checkout/new"), b"unrelated").unwrap();
@@ -183,10 +162,8 @@ fn disk_capture_rejects_replaced_checkout_and_limits_without_metadata_mutation()
         .client
         .prepare_disk_capture(
             &f.worktree,
-            SnapshotLimits::default(),
             stamp("identity"),
             CaptureReason::ManualSnapshot,
-            false
         )
         .is_err());
     assert_eq!(f.client.capture_base(&f.worktree).unwrap(), before);
@@ -208,16 +185,22 @@ fn disk_capture_never_follows_symlinks_and_preserves_executable_mode() {
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let (_, snapshot) =
-        capture_checkout(f.root.join("checkout"), None, SnapshotLimits::default()).unwrap();
-    assert!(snapshot
-        .objects()
-        .iter()
-        .any(|o| matches!(o, CanonicalObject::Symlink(_))));
-    assert!(!snapshot
-        .objects()
-        .iter()
-        .any(|o| matches!(o, CanonicalObject::ChunkRaw(c) if c.bytes() == b"outside bytes")));
+    let reason = CaptureReason::ManualSnapshot;
+    let captured = f
+        .client
+        .prepare_disk_capture(&f.worktree, stamp("link"), reason);
+    let CapturePlan::Change(change) = captured.unwrap() else {
+        panic!("expected changed disk")
+    };
+    f.client.accept(&change).unwrap();
+    let store = f.client.open_store().unwrap();
+    let reader = scm_v1::NativeScmReader::new(&store).unwrap();
+    let step = reader.get_step(change.step_id()).unwrap().unwrap();
+    let root = reader.get_tree(step.root_tree_id()).unwrap().unwrap();
+    let target = |name| root.entry_named(name).unwrap().target().clone();
+    assert!(matches!(target("link"), TreeEntryTarget::Symlink { .. }));
+    let outside = FileId::from_bytes(b"outside bytes");
+    assert!(reader.first_file_manifest(&outside).unwrap().is_none());
 }
 
 #[test]
@@ -429,8 +412,8 @@ fn capture_from_one_divergent_head_preserves_every_other_head() {
 
 #[test]
 fn snapshot_order_is_canonical_and_repeated_bytes_are_deduplicated() {
-    let mut a = SnapshotBuilder::new(SnapshotLimits::default());
-    let mut b = SnapshotBuilder::new(SnapshotLimits::default());
+    let mut a = SnapshotBuilder::default();
+    let mut b = SnapshotBuilder::default();
     for path in ["z", "a/b"] {
         a.add_file(RepoPath::parse(path).unwrap(), b"same", true)
             .unwrap();
@@ -452,62 +435,29 @@ fn snapshot_order_is_canonical_and_repeated_bytes_are_deduplicated() {
 }
 
 #[test]
-fn duplicate_and_prefix_collisions_fail_without_changing_snapshot() {
-    let mut a = SnapshotBuilder::new(SnapshotLimits::default());
-    a.add_file(RepoPath::parse("a/b").unwrap(), b"one", false)
+fn collisions_reserved_names_and_deep_folders_are_refused() {
+    let deep = "a/".repeat(128) + "a";
+    for paths in [
+        &["a/b", "a/b"][..],
+        &["a/b", "a"],
+        &["a/b", "a/b/c"],
+        &[".layrs/x"],
+        &["a/.GIT/x"],
+        &["a/.git"],
+        &[&deep],
+    ] {
+        let mut folder = SnapshotBuilder::default();
+        for path in paths {
+            let path = RepoPath::parse(*path).unwrap();
+            folder.add_file(path, b"content", false).unwrap();
+        }
+        assert!(folder.finish().is_err(), "{paths:?}");
+    }
+    let mut folder = SnapshotBuilder::default();
+    folder
+        .add_file(RepoPath::parse(&deep[2..]).unwrap(), b"content", false)
         .unwrap();
-    assert!(a
-        .add_file(RepoPath::parse("a/b").unwrap(), b"two", false)
-        .is_err());
-    assert!(a
-        .add_file(RepoPath::parse("a").unwrap(), b"two", false)
-        .is_err());
-    assert!(a
-        .add_file(RepoPath::parse("a/b/c").unwrap(), b"two", false)
-        .is_err());
-    let mut expected = SnapshotBuilder::new(SnapshotLimits::default());
-    expected
-        .add_file(RepoPath::parse("a/b").unwrap(), b"one", false)
-        .unwrap();
-    assert_eq!(
-        a.finish().unwrap().objects(),
-        expected.finish().unwrap().objects()
-    );
-}
-
-#[test]
-fn snapshot_limits_reserved_paths_and_symlinks_are_explicit() {
-    let limits = SnapshotLimits {
-        max_entries: 2,
-        max_depth: 2,
-        max_file_bytes: 4,
-        max_total_bytes: 5,
-    };
-    let mut b = SnapshotBuilder::new(limits);
-    assert!(b
-        .add_file(RepoPath::parse(".layrs/x").unwrap(), b"", false)
-        .is_err());
-    assert!(b
-        .add_file(RepoPath::parse(".GIT/x").unwrap(), b"", false)
-        .is_err());
-    assert!(b
-        .add_file(RepoPath::parse("a/b/c").unwrap(), b"", false)
-        .is_err());
-    assert!(b
-        .add_file(RepoPath::parse("a").unwrap(), b"12345", false)
-        .is_err());
-    b.add_symlink(RepoPath::parse("link").unwrap(), "../x")
-        .unwrap();
-    b.add_file(RepoPath::parse("a").unwrap(), b"x", false)
-        .unwrap();
-    assert!(b
-        .add_file(RepoPath::parse("third").unwrap(), b"", false)
-        .is_err());
-    let snapshot = b.finish().unwrap();
-    assert!(snapshot
-        .objects()
-        .iter()
-        .any(|o| matches!(o, CanonicalObject::Symlink(s) if s.target() == "../x")));
+    folder.finish().unwrap();
 }
 
 #[test]

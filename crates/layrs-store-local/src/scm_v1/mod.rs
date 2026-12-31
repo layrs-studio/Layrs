@@ -43,7 +43,9 @@ mod write_batch;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use admission::existence_proofs_on_this_thread;
-pub use admission::{CompositeAdmissionResolver, preflight_batch_budgets};
+pub use admission::{
+    CompositeAdmissionResolver, MAX_BATCH_OBJECTS, MAX_OBJECT_DEPENDENCIES, preflight_batch_budgets,
+};
 pub use cas::{
     CasError, CasFaultInjector, CasFaultPoint, CasResult, InstallOutcome, NativeCas,
     NativeCasWriter, PackFileHold, PutItem,
@@ -80,7 +82,7 @@ pub use layout::{
 };
 pub use read::{
     FileRecordRefs, NativeScmReader, NativeStoreReading, NativeTransactionalScmReader,
-    ObservationProjection, ObservationSnapshot,
+    ObservationProjection, ObservationSnapshot, SpaceContent,
 };
 pub use recovery::{
     LeafStamp, NativeRecovery, PathEvidence, RecoveryError, RecoveryId, RecoveryLease,

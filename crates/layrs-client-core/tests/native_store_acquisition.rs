@@ -82,7 +82,7 @@ fn held_acceptance_worker() {
     // An in-memory snapshot keeps every Chunk in the batch, so the real
     // repository writer, with its AfterAllCas seam, performs the complete
     // acceptance. A checkout capture spools them outside the batch.
-    let mut folder = SnapshotBuilder::new(SnapshotLimits::default());
+    let mut folder = SnapshotBuilder::default();
     folder
         .add_file(
             RepoPath::parse("same.txt").unwrap(),
@@ -146,10 +146,8 @@ fn long_acceptance_reaches_exact_cas_and_read_observes_commit() {
         .client()
         .prepare_disk_capture(
             secondary.worktree_id(),
-            SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
             layrs_core::scm::CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {
@@ -255,10 +253,8 @@ fn long_acceptance_reaches_exact_cas_and_read_observes_commit() {
         .client()
         .prepare_disk_capture(
             secondary.worktree_id(),
-            SnapshotLimits::streaming(),
             MutationStamp::fresh().unwrap(),
             layrs_core::scm::CaptureReason::ManualSnapshot,
-            false,
         )
         .unwrap()
     else {
