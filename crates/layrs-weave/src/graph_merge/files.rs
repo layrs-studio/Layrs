@@ -33,9 +33,9 @@ pub trait MergeFileSource {
     /// every loaded value; a mismatch rejects the plan.
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String>;
     /// A Step of the history of the heads, and a Tree of one, that are not in the closure:
-    /// a merge over several bases may ask for some.
-    fn step(&self, id: &StepId) -> std::result::Result<Step, String>;
-    fn tree(&self, id: &TreeId) -> std::result::Result<Tree, String>;
+    /// a merge over several bases may ask for some. None if they are not there.
+    fn step(&self, id: &StepId) -> std::result::Result<Option<Step>, String>;
+    fn tree(&self, id: &TreeId) -> std::result::Result<Option<Tree>, String>;
 }
 
 /// Whether a block can have `bytes`.
@@ -154,7 +154,7 @@ impl<'a> Files<'a> {
 
     /// A Step of the history.
     pub(crate) fn step(&self, id: &StepId) -> MergeResult<Step> {
-        self.history(id)?.step(id).map_err(invalid)
+        self.of_history(id, |source| source.step(id))
     }
 
     /// A Tree of one, unless it is `known`. A long history has more than what can be held.
@@ -164,7 +164,7 @@ impl<'a> Files<'a> {
         }
         let tree = Rc::new(match known {
             Some(tree) => tree.clone(),
-            None => self.history(id)?.tree(id).map_err(invalid)?,
+            None => self.of_history(id, |source| source.tree(id))?,
         });
         let (trees, held) = &mut *self.trees.borrow_mut();
         *held += tree.entries().len();
@@ -176,9 +176,14 @@ impl<'a> Files<'a> {
         Ok(tree)
     }
 
-    fn history(&self, id: impl std::fmt::Display) -> MergeResult<&dyn MergeFileSource> {
+    fn of_history<T>(
+        &self,
+        id: impl std::fmt::Display,
+        read: impl Fn(&dyn MergeFileSource) -> std::result::Result<Option<T>, String>,
+    ) -> MergeResult<T> {
+        let found = self.source.map(read).transpose().map_err(invalid)?;
         let missing = || GraphMergeError::Missing(id.to_string());
-        self.source.ok_or_else(missing)
+        found.flatten().ok_or_else(missing)
     }
 
     /// How many bytes can be charged yet.

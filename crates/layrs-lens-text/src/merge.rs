@@ -54,6 +54,36 @@ pub fn merge(base: &[u8], sides: [&[u8]; 2]) -> Vec<Piece> {
     pieces(parts, &base, &sides)
 }
 
+/// The lines of the text `base` that `side` does not have, none where it only adds some.
+/// With those before that are the same: which ones were added or removed is not sure.
+pub fn changed_lines(base: &[u8], side: &[u8]) -> Vec<Range<usize>> {
+    let mut numbers = HashMap::new();
+    let [base, side] = [base, side].map(|text| Text::new(text, &mut numbers).lines);
+    let changes = Differ::new(numbers.len()).changes(&base, &side);
+    let mut from = 0;
+    let place = |Change { before, after }| {
+        let changed = match (before.is_empty(), after.is_empty()) {
+            (true, _) => &side[after],
+            (_, true) => &base[before.clone()],
+            _ => &[],
+        };
+        let kept = base[from..before.start].iter().rev();
+        let moved = changed.iter().rev().cycle();
+        let same = kept.zip(moved).take_while(|(a, b)| a == b).count();
+        from = before.end;
+        before.start - same..before.end
+    };
+    changes.into_iter().map(place).collect()
+}
+
+/// Whether some of these changes of one text have the same lines as others, or touch them.
+pub fn changes_touch(ours: &[Range<usize>], theirs: &[Range<usize>]) -> bool {
+    ours.iter().any(|one| {
+        let next = theirs.partition_point(|other| other.end < one.start);
+        theirs.get(next).is_some_and(|other| other.start <= one.end)
+    })
+}
+
 /// Adds both `versions` of a block to `text`, between markers that have their `names`
 /// and this `end`.
 pub fn mark(text: &mut Vec<u8>, versions: [&[u8]; 2], names: [&str; 2], end: &str) {

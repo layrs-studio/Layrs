@@ -56,6 +56,54 @@ fn a_change_made_again_by_who_knows_that_it_was_taken_back_is_not_lost() {
     }
 }
 
+/// Nor is it because someone who does not know of it wrote at the same place or beside.
+#[test]
+fn a_change_made_again_beside_a_later_one_is_not_lost() {
+    let [with, without] = ["1\n2\nline\n3\n4\n", "1\n2\n3\n4\n"];
+    for [before, after, later] in [
+        [without, with, "1\nedit\n3\n4\n"],
+        [without, with, "1\n2\nedit\n4\n"],
+        [without, with, "1\n2\nother\n3\n4\n"],
+        [with, without, "1\nedit\nline\n3\n4\n"],
+        [with, without, "1\n2\nline\nedit\n4\n"],
+        [with, without, "1\n2\nother\n3\n4\n"],
+    ] {
+        let mut history = History::default();
+        let [second, back, all] =
+            taken_back(&mut history, (Some(before), false), (Some(after), false));
+        let again = history.write(&back, FILE, Some(after));
+        let again = history.merge(&again, &second);
+        let all = history.write(&all, FILE, Some(later));
+        for [ours, theirs] in [[&again, &all], [&all, &again]] {
+            let merged = history.merge(ours, theirs);
+            assert_eq!(
+                history.files(&merged)[FILE],
+                CONFLICT,
+                "{before:?} {later:?}"
+            );
+        }
+    }
+}
+
+/// Nor because someone who does not know of it deleted the file, or moved it.
+#[test]
+fn a_change_made_again_in_a_file_deleted_or_moved_since_is_not_lost() {
+    for [before, after] in [[WITHOUT, WITH], [WITH, WITHOUT]] {
+        for moved in [None, before.0] {
+            let mut history = History::default();
+            let [second, back, all] = taken_back(&mut history, before, after);
+            let again = write(&mut history, &back, after);
+            let again = history.merge(&again, &second);
+            let mut files = history.files(&all);
+            files.remove(FILE);
+            files.extend(moved.map(|text| ("moved".into(), text.into())));
+            let all = history.step(&files, &[&all]);
+            let merged = history.merge(&again, &all);
+            assert_eq!(history.files(&merged)[FILE], CONFLICT, "{moved:?}");
+        }
+    }
+}
+
 /// Someone brings a project of their own, whose first Step has the file as they have it.
 #[test]
 fn the_first_step_of_a_project_chose_all_that_it_has() {
@@ -80,12 +128,126 @@ fn what_a_merge_alone_brought_is_no_choice() {
     let brought = history.write(&brought, "other", Some("2"));
     let merged = history.merge(&brought, &all);
     assert_eq!(history.files(&merged)[FILE], WITHOUT.0.unwrap());
-    // Unless nothing can tell: some of the history cannot be read.
+    // Unless nothing can tell: some of the history is not there.
     let heads = [brought, all];
     let read = history.read(&heads);
     let heads = [&heads[..1], &heads[1..]];
     let merged = merge_from(&read, None, heads, policy(), Default::default()).unwrap();
     assert_eq!(merged.open_conflicts().len(), 1);
+}
+
+/// Of three Steps at once too.
+#[test]
+fn a_merge_of_three_steps_is_a_choice_where_they_differ() {
+    let mut history = History::default();
+    let [second, back, all] = taken_back(&mut history, WITHOUT, WITH);
+    let brought = history.merge(&second, &back);
+    let brought = history.files(&brought)[FILE].clone();
+    let mut room = |end: &str| {
+        let text = format!("{brought}5\n6\n7\n{end}\n");
+        let step = history.step(&[(FILE.into(), text)].into(), &[&second, &back]);
+        (history.files(&step), step)
+    };
+    let [(_, one), (_, two), (files, three)] = ["one", "two", "three"].map(&mut room);
+    let of_three = history.step(&files, &[&one, &two, &three]);
+    let merged = history.merge(&of_three, &all);
+    assert_eq!(history.files(&merged)[FILE], "1\n2\n3\n4\n5\n6\n7\nthree\n");
+    // `all` does not have the line, `second` has it: whoever merges them chooses.
+    let of_three = history.step(&files, &[&one, &second, &back]);
+    let merged = history.merge(&of_three, &all);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
+}
+
+/// The one who removed it for good had it from the one who moved the other line.
+#[test]
+fn a_line_put_back_as_another_was_moved_is_not_lost() {
+    let mut history = History::default();
+    let start = history.start(&[(FILE, "a\nb\n")]);
+    let mut write = |from: &StepId, text: &str| history.write(from, FILE, Some(text));
+    let removed = write(&start, "a\n");
+    let moved = write(&start, "p\nb\na\n");
+    let back = write(&removed, "a\nb\n");
+    let all = history.merge(&moved, &removed);
+    let again = history.write(&all, FILE, Some("p\na\n"));
+    let back = history.merge(&back, &moved);
+    assert_eq!(history.files(&back)[FILE], "p\nb\na\n");
+    let merged = history.merge(&again, &back);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
+}
+
+/// Which one of two equal lines the other side removed is not sure: what was removed after
+/// the first may be before the last.
+#[test]
+fn a_line_removed_beside_an_equal_one_and_written_elsewhere_is_not_back() {
+    let mut history = History::default();
+    let start = history.start(&[(FILE, "a\na\n")]);
+    let mut write = |from: &StepId, text: &str| history.write(from, FILE, Some(text));
+    let one = write(&start, "a\na\np\n");
+    let other = write(&start, "a\np\n");
+    let both = write(&one, "a\nr\na\np\n");
+    let without = write(&both, "r\na\np\n");
+    let mut files = history.files(&both);
+    files.insert(FILE.into(), "a\np\n".into());
+    let settled = history.step(&files, &[&both, &other]);
+    let elsewhere = history.write(&settled, FILE, Some("a\np\nr\n"));
+    let without = history.merge(&without, &other);
+    assert_eq!(history.files(&without)[FILE], "r\na\np\n");
+    let merged = history.merge(&elsewhere, &without);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
+}
+
+/// `main`, a Room and a Room of that one: each goes on beside its own last line, far from
+/// those of the others, and takes in what the others did. As in any code, some lines are
+/// there many times.
+#[test]
+fn rooms_that_go_on_in_their_own_lines_are_never_in_conflict() {
+    for (up, repeats) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut history = History::default();
+        let line_at = |line: usize| match line % 3 {
+            1 if repeats => "}\n".into(),
+            2 if repeats => "\n".into(),
+            _ => format!("{line}\n"),
+        };
+        let mut text: Vec<_> = (0..80).map(line_at).collect();
+        let start = history.start(&[(FILE, &text.concat())]);
+        let mut rooms = [start.clone(), start.clone(), start];
+        for round in 1..=6 {
+            for (room, area) in rooms.iter_mut().zip([10, 35, 60]) {
+                let line = if up { area + round } else { area - round };
+                let new = match round % 2 {
+                    1 if repeats => "}\n".into(),
+                    _ => format!("{line} in {round}\n"),
+                };
+                let has = history.files(room)[FILE].clone();
+                let mut has: Vec<_> = has.split_inclusive('\n').collect();
+                has[line] = &new;
+                *room = history.write(room, FILE, Some(&has.concat()));
+                text[line] = new;
+            }
+            let [main, parent, child] = &mut rooms;
+            *parent = history.merge(parent, main);
+            *child = history.merge(child, main);
+            *parent = history.merge(parent, child);
+            let merged = &history.files(parent)[FILE];
+            assert_eq!(*merged, text.concat(), "{up} {repeats} {round}");
+        }
+    }
+}
+
+/// A damaged version of the history is not one that is not there.
+#[test]
+fn a_damaged_version_of_the_history_refuses_the_merge() {
+    let mut history = History::default();
+    let [second, back, all] = taken_back(&mut history, WITHOUT, WITH);
+    let once = history.write(&back, FILE, Some("once"));
+    let again = write(&mut history, &once, WITHOUT);
+    let heads = [history.merge(&again, &second), all];
+    let (read, mut source) = lazy::lazy(&history.read(&heads));
+    source.past = history.0.clone();
+    source.corrupt.insert(FileId::from_bytes(b"once"));
+    let heads = [&heads[..1], &heads[1..]];
+    let refused = merge_from(&read, Some(&source), heads, policy(), Default::default());
+    assert!(matches!(refused, Err(GraphMergeError::Invalid(_))));
 }
 
 /// Who settles a conflict chooses, also when they keep the version of one side as it is.
@@ -110,6 +272,63 @@ fn a_conflict_settled_with_the_version_of_a_side_is_a_choice() {
     let brought = history.merge(&other, &one);
     let merged = history.merge(&brought, &back);
     assert_eq!(history.files(&merged)[FILE], "0");
+}
+
+/// Also of the lines beside those that differ from what the other side has: the versions of
+/// the conflict are `p` and `0`, `q`.
+#[test]
+fn a_conflict_settled_beside_the_place_of_a_later_change_is_a_choice() {
+    let mut history = History::default();
+    let start = history.start(&[(FILE, "0\n")]);
+    let mut write = |from: &StepId, text: &str| history.write(from, FILE, Some(text));
+    let one = write(&start, "p\n");
+    let other = write(&start, "0\nq\n");
+    let back = write(&one, "p\n0\n");
+    let mut files = history.files(&one);
+    let settled = history.step(&files, &[&one, &other]);
+    let settled = history.merge(&settled, &back);
+    let both = history.merge(&back, &other);
+    assert_eq!(history.files(&both)[FILE], "p\n0\nq\n");
+    files.insert(FILE.into(), "later\n0\nq\n".into());
+    let later = history.step(&files, &[&both]);
+    let merged = history.merge(&settled, &later);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
+}
+
+/// The two bases do not have the lines in the same order.
+#[test]
+fn a_line_removed_after_another_was_moved_is_not_back() {
+    let mut history = History::default();
+    let start = history.start(&[(FILE, "0\n1\n")]);
+    let mut write = |from: &StepId, text: &str| history.write(from, FILE, Some(text));
+    let other = write(&start, "0\n1\n2\n");
+    let without = write(&start, "0\n");
+    let moved = write(&without, "1\n0\n");
+    let [without, removed] = ["0\n", "1\n"].map(|text| write(&moved, text));
+    let settled = history.step(&history.files(&other), &[&without, &other]);
+    let removed = history.merge(&removed, &other);
+    assert_eq!(history.files(&removed)[FILE], "1\n2\n");
+    let merged = history.merge(&settled, &removed);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
+}
+
+/// One side changed one of the two, so that the other looks like it.
+#[test]
+fn a_line_removed_beside_one_that_is_there_twice_is_not_back() {
+    let mut history = History::default();
+    let start = history.start(&[(FILE, "0\n")]);
+    let mut write = |from: &StepId, text: &str| history.write(from, FILE, Some(text));
+    let after = write(&start, "0\ntwice\n");
+    let before = write(&start, "twice\n0\n");
+    let [alone, removed] = [&after, &before].map(|step| write(step, "twice\n"));
+    let both = history.merge(&after, &before);
+    let files = history.files(&both);
+    assert_eq!(files[FILE], "twice\n0\ntwice\n");
+    let settled = history.step(&files, &[&both, &alone]);
+    let changed = history.write(&settled, FILE, Some("changed\n0\ntwice\n"));
+    let removed = history.merge(&removed, &alone);
+    let merged = history.merge(&changed, &removed);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
 }
 
 /// The limit has room for what is merged, not for all the versions of the history at once.
@@ -191,10 +410,10 @@ fn a_choice_next_to_a_line_that_a_merge_changed_since_is_not_lost() {
     assert_eq!(history.files(&merged)[FILE], CONFLICT);
 }
 
-/// Who kept `x` against `y` chose nothing against what someone made of `x` since: this is
-/// the result, over one base as over several.
+/// Who kept `x` against `y` chose it, and someone else made `z` of it since: over one base
+/// this is the result, over several nothing tells it from a choice that would be lost.
 #[test]
-fn a_change_of_the_version_that_settled_a_conflict_is_no_conflict() {
+fn a_change_of_the_version_that_settled_a_conflict_is_one_over_several_bases() {
     let mut history = History::default();
     let start = history.start(&[(FILE, "0")]);
     let beside = history.write(&start, "beside", Some("beside"));
@@ -203,12 +422,12 @@ fn a_change_of_the_version_that_settled_a_conflict_is_no_conflict() {
     let settled = history.write(&recorded, FILE, Some("x"));
     let changed = history.write(&x, FILE, Some("z"));
     let later = [&settled, &changed].map(|side| history.merge(side, &beside));
-    for (heads, bases) in [([settled, changed], 1), (later, 2)] {
+    for (heads, bases, expected) in [([settled, changed], 1, "z"), (later, 2, CONFLICT)] {
         let ancestry = Ancestry::read(&heads, |id| history.0.parents(id)).unwrap();
         let found = ancestry.merge_bases(|id| history.0.parents(id)).unwrap();
         assert_eq!(found.len(), bases);
         let merged = history.merge(&heads[0], &heads[1]);
-        assert_eq!(history.files(&merged)[FILE], "z");
+        assert_eq!(history.files(&merged)[FILE], expected);
     }
 }
 

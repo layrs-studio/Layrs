@@ -184,7 +184,7 @@ impl Planner<'_> {
         let Some(conflict) = conflict else {
             return Ok(None);
         };
-        let text = conflict.text_as_base(self.files)?;
+        let text = conflict.text_with(None, self.files)?;
         let Some((text, executable)) = text.zip(conflict.executable()) else {
             return Ok(None);
         };

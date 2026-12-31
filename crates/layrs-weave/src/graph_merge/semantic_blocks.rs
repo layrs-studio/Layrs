@@ -366,13 +366,28 @@ impl PlannedConflict {
         }
     }
 
-    /// Its text as a base, unless it has no blocks or there is no room for it.
-    pub(super) fn text_as_base(&self, files: &Files) -> MergeResult<Option<Vec<u8>>> {
+    /// Its text, unless it has no blocks or there is no room for it: an open one is there
+    /// as this `side` has it, or else as in a base.
+    pub(super) fn text_with(
+        &self,
+        side: Option<&StepId>,
+        files: &Files,
+    ) -> MergeResult<Option<Vec<u8>>> {
         if array(&self.0, "blocks")?.is_empty() {
             return Ok(None);
         }
+        let is_side = |term: &&Value| {
+            Some(&term["provenance"]["stepId"]) == side.map(|id| json!(id.as_str())).as_ref()
+        };
+        let term = array(&self.0, "sides")?.iter().find(is_side);
+        let term = term.and_then(|term| term["termId"].as_str());
         let open = |block: &Value, output: &mut Vec<u8>| {
-            output.extend(open_line(text(&block["blockId"])?));
+            match term.and_then(|term| of_term(&block["sideValues"], term)) {
+                Some(version) => {
+                    output.extend_from_slice(&files.text(&file_id(&version["value"])?)?)
+                }
+                None => output.extend(open_line(text(&block["blockId"])?)),
+            }
             Ok(())
         };
         match assembled(&self.0, files.room(), |id| files.text(id), open) {

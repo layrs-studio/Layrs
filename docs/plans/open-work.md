@@ -95,11 +95,23 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   de leurs identifiants : le résultat est le même partout, mais un autre ordre
   pourrait mettre d'autres lignes en conflit.
 - Une personne règle un conflit entre X et Y et garde X ; de l'autre côté, une autre
-  change X en Z. La fusion donne Z sans conflit, avec un ancêtre commun comme avec
-  plusieurs : garder X était un choix contre Y, pas contre Z.
+  change X en Z. Avec un ancêtre commun, la fusion donne Z sans conflit, comme `git` :
+  garder X était un choix contre Y, pas contre Z. Avec plusieurs, c'est un conflit : la
+  fusion ne distingue pas ce cas d'un choix qui serait perdu. Sur des histoires tirées
+  au hasard, 0,08 % des fichiers changés des deux côtés sont ainsi en conflit entier, et
+  0,17 % quand toutes leurs lignes se touchent ; aucun quand chacun reste dans ses lignes.
+- Un côté revenu exactement à ce que tous les ancêtres communs avaient compte comme un
+  côté qui n'a rien changé, comme dans `git` : la fusion prend ce que l'autre a changé.
+- Une ligne déplacée est une ligne retirée et une ligne ajoutée, comme dans `git` : si
+  l'autre côté la retire, elle reste à sa nouvelle place. Avec plusieurs ancêtres
+  communs, elle peut aussi être deux fois dans le résultat, à l'ancienne place et à la
+  nouvelle ; de même, d'une ligne présente deux fois, la copie qu'un côté a retirée peut
+  y rester.
 - Avec plusieurs ancêtres communs, savoir si un choix serait perdu demande de lire
   l'historique depuis ces ancêtres. Un dossier de 5 000 fichiers que 500 Steps ont
-  changé y ajoute environ une seconde.
+  changé y ajoute environ une seconde. Un texte de 20 000 lignes que 60 Steps
+  ont changé y ajoute 0,7 seconde ; un de 100 000 lignes et 40 Steps, 3 secondes et
+  350 Mio.
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par

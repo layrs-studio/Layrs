@@ -202,7 +202,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 matches!(kind, Some("binary" | "content")) && !has_blocks(conflict)
             };
             if conflicts.iter().any(is_whole) {
-                let reason = "A file without blocks is in conflict as a whole: it is not a UTF-8 text, it is too large, more than two sides changed it, or they do not agree whether it is executable.";
+                let reason = "A file without blocks is in conflict as a whole: it is not a UTF-8 text, it is too large, more than two sides changed it, they do not agree whether it is executable, or a merge would drop what one of them chose.";
                 lines.push(reason.into());
             }
             lines.push(format!(

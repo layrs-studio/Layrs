@@ -92,22 +92,29 @@ impl MergeFileSource for NativeFileSource<'_> {
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String> {
         self.read(id).map_err(|error| error.to_string())
     }
-    fn step(&self, id: &StepId) -> std::result::Result<Step, String> {
-        admitted_step(self.reader, &self.space, id).map_err(|error| error.to_string())
+    fn step(&self, id: &StepId) -> std::result::Result<Option<Step>, String> {
+        if_there(admitted_step(self.reader, &self.space, id))
     }
-    fn tree(&self, id: &TreeId) -> std::result::Result<Tree, String> {
-        let tree =
-            admitted_tree(self.reader, &self.space, id).map_err(|error| error.to_string())?;
-        let files = tree.entries().iter();
-        let files = files.filter_map(|entry| entry.target().file_id().cloned());
+    fn tree(&self, id: &TreeId) -> std::result::Result<Option<Tree>, String> {
+        let tree = if_there(admitted_tree(self.reader, &self.space, id))?;
+        let entries = tree.iter().flat_map(Tree::entries);
+        let files = entries.filter_map(|entry| entry.target().file_id().cloned());
         self.available.borrow_mut().extend(files);
         Ok(tree)
     }
 }
 
+fn if_there<T>(read: Result<T>) -> std::result::Result<Option<T>, String> {
+    match read {
+        Ok(found) => Ok(Some(found)),
+        Err(NativeClientError::Missing(_)) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn admitted(reader: &NativeScmReader<'_>, space: &SpaceId, object: StoreObjectId) -> Result<()> {
     if !reader.object_admitted_to_space(&object, space)? {
-        return Err(merge_error("object is outside the native Space"));
+        return Err(NativeClientError::Missing("object admitted to this Space"));
     }
     Ok(())
 }

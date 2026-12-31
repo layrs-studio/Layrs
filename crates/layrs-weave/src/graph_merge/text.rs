@@ -142,7 +142,9 @@ impl Planner<'_> {
                     _ => Content::Whole,
                 });
             }
-            merged = as_base(&pieces, both, self.undecided(path)?.as_str()).into();
+            let name = conflicts.then(|| self.undecided(path)).transpose()?;
+            let name = name.as_ref().map_or("", ConflictId::as_str);
+            merged = as_base(&pieces, both, name).into();
         }
         self.output_content(&merged)
     }
