@@ -4,7 +4,6 @@ use command::*;
 use serde_json::Value;
 use std::{
     fs,
-    path::PathBuf,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,7 +27,7 @@ impl Checkout {
 
 #[cfg(windows)]
 #[test]
-fn cli_configured_wasm_merges_independent_edits_and_rejects_a_wrong_pin() {
+fn a_merge_refuses_a_lens_host_with_another_digest() {
     let checkout = Checkout::new();
     fs::write(checkout.0.join("code.ts"), b"a\nb\nc\n").unwrap();
     checkout.run(&["init", "Sandbox"]);
@@ -39,7 +38,7 @@ fn cli_configured_wasm_merges_independent_edits_and_rejects_a_wrong_pin() {
     fs::write(checkout.0.join("code.ts"), b"a\nb\nC\n").unwrap();
     checkout.run(&["step"]);
     checkout.run(&["layer", "use", "main"]);
-    let worker = PathBuf::from(env!("CARGO_BIN_EXE_layrs"))
+    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_layrs"))
         .parent()
         .unwrap()
         .join("layrs-lens-worker.exe");
@@ -69,35 +68,24 @@ fn cli_configured_wasm_merges_independent_edits_and_rejects_a_wrong_pin() {
     assert_eq!(fs::read(checkout.0.join("code.ts")).unwrap(), b"A\nb\nC\n");
 }
 
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+/// Two lines too far apart for one block, and an end without a line feed.
+fn two_blocks(first: &str, last: &str) -> Vec<u8> {
+    format!("{first}\r\n1\r\n2\r\n3\r\n4\r\n{last}\r\nend").into_bytes()
+}
+
 #[test]
 fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_commands() {
     let checkout = Checkout::new();
-    fs::write(checkout.0.join("code.ts"), b"zero\r\nsame\r\nzero\r\n").unwrap();
+    fs::write(checkout.0.join("code.ts"), two_blocks("zero", "zero")).unwrap();
     checkout.run(&["init", "Blocks"]);
     checkout.run(&["layer", "create", "topic"]);
-    fs::write(checkout.0.join("code.ts"), b"A\r\nsame\r\nA\r\n").unwrap();
+    fs::write(checkout.0.join("code.ts"), two_blocks("A", "A")).unwrap();
     checkout.run(&["step"]);
     checkout.run(&["layer", "use", "topic"]);
-    fs::write(checkout.0.join("code.ts"), b"B\r\nsame\r\nB\r\n").unwrap();
+    fs::write(checkout.0.join("code.ts"), two_blocks("B", "B")).unwrap();
     checkout.run(&["step"]);
     checkout.run(&["layer", "use", "main"]);
-    let worker = PathBuf::from(env!("CARGO_BIN_EXE_layrs"))
-        .parent()
-        .unwrap()
-        .join(if cfg!(windows) {
-            "layrs-lens-worker.exe"
-        } else {
-            "layrs-lens-worker"
-        });
-    let digest =
-        layrs_lens_sdk::sha256_digest(&fs::read(&worker).expect("build layrs-lens-worker first"));
-    let mut weave = layrs(&checkout.0, &["weave", "topic", "--into", "main"]);
-    conflicted(
-        weave
-            .env("LAYRS_LENS_WORKER", &worker)
-            .env("LAYRS_LENS_WORKER_SHA256", &digest),
-    );
+    checkout.conflicted(&["weave", "topic", "--into", "main"]);
     let docs = checkout.run(&["weave", "conflicts"]);
     let doc = &docs["conflicts"][0]["document"];
     let conflict = doc["conflictId"].as_str().unwrap();
@@ -167,7 +155,7 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
     assert_eq!(partial["resolution"]["materialized"], false);
     assert_eq!(
         fs::read(checkout.0.join("code.ts")).unwrap(),
-        b"A\r\nsame\r\nA\r\n"
+        two_blocks("A", "A")
     );
     let docs = checkout.run(&["weave", "conflicts"]);
     let doc = &docs["conflicts"][0]["document"];
@@ -177,13 +165,57 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
     let term = doc["blocks"][1]["baseValues"][0]["termId"]
         .as_str()
         .unwrap();
+    let human = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .current_dir(&checkout.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let listed = human(&["weave", "conflicts"]);
+    let blocks = listed.lines().filter_map(|l| l.strip_prefix("  block  "));
+    assert_eq!(blocks.collect::<Vec<_>>(), [block]);
+    let names = |line: &str| {
+        Some(
+            line.strip_prefix("  side  ")?
+                .rsplit_once("  ")?
+                .1
+                .to_owned(),
+        )
+    };
+    let mut names: Vec<_> = listed.lines().filter_map(names).collect();
+    let [one, other] = [0, 1].map(|side| names[side].trim_matches(['(', ')']).to_owned());
+    names.sort_unstable();
+    assert_eq!(names, ["(main)", "(topic)"]);
+    let marked = human(&["conflict-variant", conflict, "--layer", "main"]);
+    // The same text goes to a new file, never over another one.
+    let save = [
+        "conflict-variant",
+        conflict,
+        "--output",
+        file,
+        "--layer",
+        "main",
+    ];
+    outcome(&mut layrs(&checkout.0, &save), false);
+    fs::remove_file(&manual).unwrap();
+    checkout.run(&save);
+    assert_eq!(fs::read_to_string(&manual).unwrap(), marked);
+    let marked = marked.replace("\nA\r\n", "\n?\r\n");
+    let marked = marked.replace("\nB\r\n", "\n?\r\n");
+    let open = format!("<<<<<<< {one}\r\n?\r\n=======\r\n?\r\n>>>>>>> {other}");
+    let mut lines = [open.as_str(), "manuel 🦀"];
+    if marked.starts_with("manuel") {
+        lines.reverse();
+    }
+    let [first, last] = lines;
+    assert_eq!(marked.as_bytes(), two_blocks(first, last));
     let done = checkout.run(&["resolve-block", conflict, block, "--term", term]);
     assert_eq!(done["resolution"]["materialized"], true);
     let bytes = fs::read(checkout.0.join("code.ts")).unwrap();
-    assert!(
-        bytes == "manuel 🦀\r\nsame\r\nzero\r\n".as_bytes()
-            || bytes == "zero\r\nsame\r\nmanuel 🦀\r\n".as_bytes()
-    );
+    assert!(bytes == two_blocks("manuel 🦀", "zero") || bytes == two_blocks("zero", "manuel 🦀"));
     fs::remove_file(manual).unwrap();
 }
 

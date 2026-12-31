@@ -317,6 +317,10 @@ impl Layer {
     pub fn space_id(&self) -> &SpaceId {
         &self.space_id
     }
+    pub fn created_at(&self) -> &Timestamp {
+        &self.created_at
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

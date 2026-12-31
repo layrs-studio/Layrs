@@ -77,10 +77,9 @@ impl NativeFileSource<'_> {
 }
 
 impl MergeFileSource for NativeFileSource<'_> {
-    /// Recorded only for Files reachable from a Tree admitted to this Space, or
-    /// whose own FileManifest is. Durable admission is closed by induction (Tree
-    /// -> FileManifest -> Chunks), so such content is present; `load` still
-    /// verifies it.
+    /// Recorded only for Files that a Tree or a Conflict admitted to this Space
+    /// names. Durable admission is closed by induction (-> FileManifest ->
+    /// Chunks), so such content is present; `load` still verifies it.
     fn contains(&self, id: &FileId) -> bool {
         self.available.contains(id)
     }
@@ -251,8 +250,8 @@ impl Loader<'_> {
             return Err(merge_error("object depth limit"));
         }
         match target {
-            // Reached from an admitted Tree: present by admission closure.
-            // Content is read only if the Weave or a checkout needs it.
+            // Reached from an admitted Tree or Conflict: present by admission
+            // closure. Content is read only if the Weave or a checkout needs it.
             TreeEntryTarget::File { file_id } => {
                 self.available.insert(file_id.clone());
             }
@@ -294,9 +293,7 @@ impl Loader<'_> {
             PlannedConflict::from_canonical_bytes(value.canonical_json()).map_err(merge_error)?;
         self.objects.conflicts.insert(id.clone(), conflict.clone());
         let names = conflict.references().map_err(merge_error)?;
-        for file in names.files {
-            self.file(file)?;
-        }
+        self.available.extend(names.files);
         for tree in names.trees {
             self.target(&TreeEntryTarget::tree(tree), depth + 1)?;
         }
@@ -309,13 +306,6 @@ impl Loader<'_> {
                 .origins
                 .iter()
                 .for_each(|step| self.root(step.clone()));
-        }
-        Ok(())
-    }
-    fn file(&mut self, id: FileId) -> Result<()> {
-        if !self.available.contains(&id) {
-            admitted_manifest(self.reader, self.space, &id)?;
-            self.available.insert(id);
         }
         Ok(())
     }

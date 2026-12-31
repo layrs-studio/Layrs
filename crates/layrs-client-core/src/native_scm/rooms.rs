@@ -395,6 +395,21 @@ impl NativeWorkspace {
         last_of(store, &heads)
     }
 
+    /// The Layer, but for `layer`, whose last Step is `step` as a folder sees it: of
+    /// several, the first made, from which the others began.
+    pub(super) fn other_layer_at(&self, step: &StepId, layer: &LayerId) -> Result<Option<LayerId>> {
+        let store = self.session_store()?;
+        let views = Self::views(&store)?;
+        let is_there = |other: &LayerId| {
+            let mut views = views.iter();
+            views.any(|(_, view)| view.heads_of(other).contains(step))
+        };
+        let layers = self.state_with(&store)?.layers.into_iter();
+        let there = layers.filter(|other| other.id() != layer && is_there(other.id()));
+        let first = there.min_by_key(|other| other.created_at().as_str().to_owned());
+        Ok(first.map(|other| other.id().clone()))
+    }
+
     /// The identity of the project's own folder, which holds the Store.
     fn project_identity(&self) -> Result<String> {
         let project = self.store_root().parent();

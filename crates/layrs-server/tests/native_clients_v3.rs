@@ -63,6 +63,8 @@ mod server_restart_drill;
 mod streaming_volume_drill;
 #[path = "support/sync_volume_drill.rs"]
 mod sync_volume_drill;
+#[path = "support/text_merge_drill.rs"]
+mod text_merge_drill;
 #[path = "support/transfer_drill.rs"]
 mod transfer_drill;
 #[path = "support/transfer_expiry_drill.rs"]
@@ -414,6 +416,7 @@ async fn two_native_clients_publish_clone_receive_divergence_and_local_operation
             return provision.space_id;
         }
         semantic_conflict_drill::run(&remote, &client_root, &alice, &lose_response);
+        text_merge_drill::run(&remote, &client_root);
         choose_client_drill::run(&remote, &client_root);
         rename_conflict_drill::run(&remote, &client_root, &alice, &lose_response);
         rewrite_client_drill::run(&remote, &client_root, &rewrite_probe, &alice);

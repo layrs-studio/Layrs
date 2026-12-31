@@ -52,6 +52,16 @@ fn main() {
             let exit_code = exit_code(&cli.command, &rendered.data);
             if json {
                 say(&render::ok_json(rendered.data));
+            } else if matches!(
+                cli.command,
+                CliCommand::ConflictVariant {
+                    term: None,
+                    output: None,
+                    ..
+                }
+            ) {
+                // A file to edit: exactly its bytes.
+                print(&rendered.human);
             } else {
                 say(&rendered.human);
             }
@@ -74,9 +84,15 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Prints an answer. A reader that stops early, as `head` does, is no failure.
+/// Prints an answer.
 fn say(answer: &str) {
-    match writeln!(std::io::stdout(), "{answer}") {
+    print(&format!("{answer}\n"));
+}
+
+/// Prints `text`. A reader that stops early, as `head` does, is no failure.
+fn print(text: &str) {
+    let mut output = std::io::stdout().lock();
+    match (output.write_all(text.as_bytes())).and_then(|()| output.flush()) {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => {
             eprintln!("The answer could not be written: {error}");
             std::process::exit(ExitCode::Runtime.as_i32());

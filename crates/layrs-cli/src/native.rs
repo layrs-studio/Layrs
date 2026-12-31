@@ -270,8 +270,16 @@ fn execute(
         CliCommand::ConflictVariant {
             layer,
             conflict,
-            term,
+            term: None,
+            output,
+            ..
+        } => conflicts::merged_text(workspace, layer, conflict, output.as_deref())?,
+        CliCommand::ConflictVariant {
+            layer,
+            conflict,
+            term: Some(term),
             against,
+            ..
         } => conflicts::variant(workspace, layer, conflict, term, against.as_deref())?,
         CliCommand::Conflicts { layer } => conflicts::list(workspace, layer.as_deref())?,
         CliCommand::OperationHistory {
@@ -706,6 +714,12 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
         CliCommand::Releases => rows(data, "releases", &["version", "targetStepId"]),
         CliCommand::Timeline { .. } => rows(data, "operations", &["summary", "operationId"]),
         CliCommand::Recover => format!("Recovered {} interrupted operation(s).", data["recovered"]),
+        CliCommand::ConflictVariant {
+            output: Some(file), ..
+        } => format!("Wrote {}", file.display()),
+        CliCommand::ConflictVariant { term: None, .. } => {
+            data["text"].as_str().unwrap_or("").into()
+        }
         CliCommand::ConflictVariant { against, .. } => {
             if against.is_none() {
                 format!(

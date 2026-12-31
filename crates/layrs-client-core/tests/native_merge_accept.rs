@@ -1,7 +1,12 @@
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[path = "../../layrs-weave/tests/support/project_lens.rs"]
+#[allow(dead_code)]
+mod project_lens;
 mod temp_dir;
 
 use layrs_client_core::native_scm::*;
 use layrs_core::scm::*;
+use layrs_lens_sdk::{sha256_digest, LensReconcileContent, LensReconcileResult};
 use layrs_store::scm::*;
 use layrs_store_local::scm_v1::{self, materialize::*, NativeScmReader};
 use layrs_sync::v3::ProductEnvelope;
@@ -158,25 +163,6 @@ fn clean(f: &Fixture, w: &NativeWorkspace) -> NativeMergePreview {
 }
 
 #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
-fn wasm_host(limits: layrs_weave::wasm_host::SandboxLimits) -> layrs_weave::wasm_host::WasmHost {
-    let executable = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(if cfg!(windows) {
-            "layrs-lens-worker.exe"
-        } else {
-            "layrs-lens-worker"
-        });
-    let bytes = fs::read(&executable)
-        .expect("build fixture first: cargo build -p layrs-weave --bin layrs-lens-worker");
-    let digest = layrs_lens_sdk::sha256_digest(&bytes);
-    layrs_weave::wasm_host::WasmHost::open(&executable, &digest, limits).unwrap()
-}
-
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn wasm_semantic_acceptance_persists_exact_module_and_enforced_budgets() {
     use layrs_weave::wasm_host::{self, SandboxLimits};
@@ -185,7 +171,9 @@ fn wasm_semantic_acceptance_persists_exact_module_and_enforced_budgets() {
     let source = branch(&f, &w);
     f.write("code.ts", b"a\nb\nC\n");
     w.capture().unwrap();
-    let host = wasm_host(SandboxLimits::default());
+    let answer = LensReconcileContent::present("the Lens\n");
+    let module = project_lens::answering(LensReconcileResult::auto_resolved("", answer));
+    let host = project_lens::host(&module, SandboxLimits::default());
     let preview = w
         .preview_sandboxed_merge(
             &[source],
@@ -197,7 +185,7 @@ fn wasm_semantic_acceptance_persists_exact_module_and_enforced_budgets() {
         .unwrap();
     let accepted = w.accept_merge(&preview).unwrap();
     assert!(accepted.materialized);
-    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"A\nb\nC\n");
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"the Lens\n");
     let store = scm_v1::open(w.store_root()).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
     let product = reader
@@ -211,7 +199,7 @@ fn wasm_semantic_acceptance_persists_exact_module_and_enforced_budgets() {
     assert_eq!(record.lens_executions.len(), 1);
     assert_eq!(
         record.lens_executions[0].implementation_digest.as_str(),
-        wasm_host::module_digest()
+        sha256_digest(&module)
     );
     assert_eq!(
         record.determinism_profile.limits.max_memory_bytes,
@@ -234,10 +222,16 @@ fn wasm_conflict_receipt_preserves_projection_and_failed_budget_changes_nothing(
     f.write("code.ts", b"OTHER\nb\nc\n");
     w.capture().unwrap();
     let before = w.state().unwrap();
-    let low = wasm_host(SandboxLimits {
-        fuel: 1,
-        ..SandboxLimits::default()
-    });
+    let module = project_lens::answering(project_lens::conflict(&[
+        &["a\n", "OTHER\n", "A\n"],
+        &["b\nc\n"],
+    ]));
+    let fuel = 1;
+    let low = SandboxLimits {
+        fuel,
+        ..Default::default()
+    };
+    let low = project_lens::host(&module, low);
     assert!(w
         .preview_sandboxed_merge(
             std::slice::from_ref(&source),
@@ -248,7 +242,7 @@ fn wasm_conflict_receipt_preserves_projection_and_failed_budget_changes_nothing(
         )
         .is_err());
     assert_eq!(w.state().unwrap().operation.id(), before.operation.id());
-    let host = wasm_host(SandboxLimits::default());
+    let host = project_lens::host(&module, SandboxLimits::default());
     let preview = w
         .preview_sandboxed_merge(
             &[source],
@@ -261,6 +255,9 @@ fn wasm_conflict_receipt_preserves_projection_and_failed_budget_changes_nothing(
     let accepted = w.accept_merge(&preview).unwrap();
     assert!(!accepted.materialized);
     assert_eq!(accepted.conflict_ids.len(), 1);
+    let document = &w.layer_conflicts(&layer(&w)).unwrap()[0]["document"];
+    assert_eq!(document["lensPin"]["lensId"], "acme.code");
+    assert_eq!(document["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), b"OTHER\nb\nc\n");
     let store = scm_v1::open(w.store_root()).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
@@ -817,7 +814,7 @@ fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_repla
         code.clone(),
         ConflictReplacement {
             bytes: binary.clone(),
-            executable: cfg!(unix),
+            executable: Some(cfg!(unix)),
         },
     )]);
     assert!(w
@@ -838,7 +835,7 @@ fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_repla
                 unknown,
                 ConflictReplacement {
                     bytes: vec![],
-                    executable: false
+                    executable: Some(false)
                 }
             )]),
             GraphMergeLimits::default()
@@ -849,7 +846,7 @@ fn manual_binary_then_empty_replacements_are_atomic_partial_stale_safe_and_repla
         other.clone(),
         ConflictReplacement {
             bytes: vec![],
-            executable: false,
+            executable: Some(false),
         },
     )]);
     let stale = w
@@ -1037,13 +1034,16 @@ fn a_conflict_whose_origin_steps_are_absent_is_merged() {
     let f = Fixture::new();
     let w = f.workspace();
     let mut objects = Vec::new();
-    for bytes in [&b"A\nb\nc\n"[..], b"OTHER\nb\nc\n"] {
-        let chunk = Chunk::new(bytes.to_vec()).unwrap();
-        let chunks = std::slice::from_ref(&chunk);
-        let manifest = FileManifest::from_chunks(ChunkingDescriptor::single(), chunks).unwrap();
-        objects.push(CanonicalObject::ChunkRaw(chunk));
-        objects.push(CanonicalObject::FileManifest(manifest));
-    }
+    let sides = [&b"A\nb\nc\n"[..], b"OTHER\nb\nc\n"];
+    let sides = sides.map(|bytes| Chunk::new(bytes.to_vec()).unwrap());
+    let manifests = sides.each_ref().map(|chunk| {
+        let chunks = std::slice::from_ref(chunk);
+        FileManifest::from_chunks(ChunkingDescriptor::single(), chunks).unwrap()
+    });
+    let chunks = sides.iter().chain(&bundle.chunks).cloned();
+    objects.extend(chunks.map(CanonicalObject::ChunkRaw));
+    let manifests = manifests.iter().chain(&bundle.file_manifests).cloned();
+    objects.extend(manifests.map(CanonicalObject::FileManifest));
     let conflict = &bundle.conflicts[0];
     let bytes = conflict.canonical_bytes().unwrap();
     let object = CanonicalConflict::new(conflict.id(), bytes).unwrap();

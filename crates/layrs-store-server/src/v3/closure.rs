@@ -22,7 +22,8 @@ const MAX_FILE_CHUNKS: usize = 1 << 24;
 /// Verification work is charged only beyond `AMPLIFICATION` times the
 /// distinct chunk bytes a manifest references: an ordinary file (even a new
 /// version reusing stored chunks) costs nothing, while a manifest repeating a
-/// few chunks consumes this per-transaction allowance (ADR 0027).
+/// few chunks consumes this per-transaction allowance (ADR 0027). So does each
+/// Conflict, for the files that its blocks are compared with.
 const AMPLIFICATION: u64 = 64;
 const MAX_AMPLIFIED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 

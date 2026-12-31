@@ -219,7 +219,6 @@ fn input_byte_limit_counts_resident_bytes_not_unread_closure_files() {
     assert!(merged.conflicts().is_empty());
     assert_eq!(source.total_loads(), 0);
 
-    // Content that must actually be loaded is still charged to the budget.
     let mut big_left = original.clone();
     big_left.insert("big/blob.bin".into(), vec![8u8; 2 * 1024 * 1024]);
     let mut big_right = original.clone();
@@ -227,7 +226,7 @@ fn input_byte_limit_counts_resident_bytes_not_unread_closure_files() {
     let c = snapshot(&mut objects, &big_left, std::slice::from_ref(&base));
     let d = snapshot(&mut objects, &big_right, std::slice::from_ref(&base));
     let (without, source) = lazy(&objects);
-    // A binary leaf has no Lens, so it becomes a structural conflict unread.
+    // Versions that do not fit in the budget become a conflict unread.
     let conflict = merge_from(
         &without,
         Some(&source),
@@ -238,25 +237,6 @@ fn input_byte_limit_counts_resident_bytes_not_unread_closure_files() {
     .unwrap();
     assert_eq!(conflict.conflicts().len(), 1);
     assert_eq!(source.total_loads(), 0);
-    let mut text_left = original.clone();
-    text_left.insert("big/notes.txt".into(), vec![b'l'; 1024 * 1024]);
-    let mut text_base = original.clone();
-    text_base.insert("big/notes.txt".into(), vec![b'b'; 1024 * 1024]);
-    let mut text_right = original;
-    text_right.insert("big/notes.txt".into(), vec![b'r'; 1024 * 1024]);
-    let base2 = snapshot(&mut objects, &text_base, &[]);
-    let e = snapshot(&mut objects, &text_left, std::slice::from_ref(&base2));
-    let f = snapshot(&mut objects, &text_right, std::slice::from_ref(&base2));
-    let (without, source) = lazy(&objects);
-    assert_eq!(
-        merge_from(&without, Some(&source), [&[e], &[f]], policy(), limits).unwrap_err(),
-        GraphMergeError::Limit("input bytes")
-    );
-    assert_eq!(
-        source.total_loads(),
-        1,
-        "rejected at the first oversized load"
-    );
 }
 
 #[test]
@@ -367,7 +347,7 @@ fn replay_and_resolution_with_source_read_no_unchanged_content() {
 /// Every way to merge without a sandbox ends as well, and no version that is too
 /// large is read. A few files may share the whole input budget.
 #[test]
-fn a_file_too_large_for_a_lens_is_kept_whole_and_never_read() {
+fn a_text_that_does_not_fit_is_kept_whole_and_never_read() {
     let mut objects = MergeObjects::default();
     let mut sides = [(); 3].map(|()| BTreeMap::new());
     let large = "text\n".repeat(300_000);

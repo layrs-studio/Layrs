@@ -80,8 +80,11 @@ pub enum CliCommand {
     ConflictVariant {
         layer: String,
         conflict: String,
-        term: String,
+        /// The merged text with its open blocks when there is none.
+        term: Option<String>,
         against: Option<String>,
+        /// Where that text goes, rather than on the screen.
+        output: Option<PathBuf>,
     },
     ResolveFile {
         layer: String,
@@ -402,16 +405,22 @@ fn take_layer(args: &mut Vec<String>, command: &str) -> Result<String, CliParseE
 fn parse_conflict_variant(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let layer = take_layer(&mut args, "conflict-variant")?;
     let against = take_string_option(&mut args, "--against")?;
-    let [conflict, term] = args.as_slice() else {
-        return Err(CliParseError::new(
-            "usage: conflict-variant CONFLICT_ID TERM_ID --layer LAYER [--against TERM_ID]",
-        ));
+    let output = take_string_option(&mut args, "--output")?;
+    let (conflict, term) = match args.as_slice() {
+        [conflict] if against.is_none() => (conflict, None),
+        [conflict, term] if output.is_none() => (conflict, Some(term)),
+        _ => {
+            return Err(CliParseError::new(
+                "usage: conflict-variant CONFLICT_ID [--output FILE | TERM_ID [--against TERM_ID]] --layer LAYER",
+            ));
+        }
     };
     Ok(CliCommand::ConflictVariant {
         layer,
         conflict: conflict.clone(),
-        term: term.clone(),
+        term: term.cloned(),
         against,
+        output: output.map(PathBuf::from),
     })
 }
 

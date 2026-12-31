@@ -72,10 +72,6 @@ impl GraphMergePlan {
     /// Digest of the exact implementation and of every limit and policy it runs
     /// under.
     fn execution_policy_digest(&self) -> MergeResult<Sha256Id> {
-        let pin = |lens| match self.enforced_host {
-            Some(_) => wasm_host::manifest(lens).pin(),
-            None => reconciliation::native_manifest(lens).pin(),
-        };
         let implementation = [
             include_str!("../graph_merge.rs"),
             include_str!("bases.rs"),
@@ -84,16 +80,18 @@ impl GraphMergePlan {
             include_str!("structural.rs"),
             include_str!("semantic_blocks.rs"),
             include_str!("semantic_blocks/build.rs"),
+            include_str!("text.rs"),
             include_str!("renames.rs"),
             include_str!("renames/model.rs"),
             include_str!("renames/shape.rs"),
+            layrs_lens_text::SOURCES[0],
+            layrs_lens_text::SOURCES[1],
+            layrs_lens_text::SOURCES[2],
         ]
         .map(|source| layrs_lens_sdk::sha256_digest(source.replace("\r\n", "\n").as_bytes()));
         let policy = json!({
             "algorithm": "layrs.native-tree-merge.v1",
             "implementation": implementation,
-            "textPin": pin(NativeLens::Text),
-            "codePin": pin(NativeLens::Code),
             "enforcedHost":self.enforced_host,
             "renameAnalysis":renames::POLICY_ID,
             "maxSteps": self.limits.max_steps,

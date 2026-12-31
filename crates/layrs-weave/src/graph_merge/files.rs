@@ -12,6 +12,7 @@
 //! The Lens calls started ahead of the walk read theirs early (`read_ahead`),
 //! within that budget; each File is charged when the walk reaches it.
 //! `max_input_bytes` therefore bounds resident bytes, never unread closure Files.
+//! Texts that were merged into one base stay until the end (`keep`).
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -51,6 +52,8 @@ pub(crate) struct Files<'a> {
     loaded: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
     /// Verified content that planning has not asked for yet, not charged.
     early: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
+    /// Content that only this merge has.
+    kept: RefCell<BTreeMap<FileId, Rc<Vec<u8>>>>,
     /// In-memory Files already verified and charged.
     resident: RefCell<BTreeSet<FileId>>,
     bytes: Cell<usize>,
@@ -68,6 +71,7 @@ impl<'a> Files<'a> {
             source,
             loaded: RefCell::new(BTreeMap::new()),
             early: RefCell::new(BTreeMap::new()),
+            kept: RefCell::new(BTreeMap::new()),
             resident: RefCell::new(BTreeSet::new()),
             bytes: Cell::new(0),
             limit,
@@ -117,11 +121,47 @@ impl<'a> Files<'a> {
         if let Some(bytes) = self.memory.get(id) {
             return Ok(bytes.len());
         }
+        if let Some(bytes) = self.kept.borrow().get(id) {
+            return Ok(bytes.len());
+        }
         let source = self
             .source
             .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
         let length = source.length(id).map_err(invalid)?;
         Ok(usize::try_from(length).unwrap_or(usize::MAX))
+    }
+
+    /// Whether `get` can have all of `ids` at once.
+    pub(crate) fn has_room_for<'i>(
+        &self,
+        ids: impl Iterator<Item = &'i FileId>,
+    ) -> MergeResult<bool> {
+        let mut left = self.limit - self.bytes.get();
+        for id in ids {
+            let is_charged = self.resident.borrow().contains(id)
+                || self.loaded.borrow().contains_key(id)
+                || self.kept.borrow().contains_key(id);
+            if !is_charged {
+                let Some(rest) = left.checked_sub(self.length(id)?) else {
+                    return Ok(false);
+                };
+                left = rest;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Adds `bytes` to what `get` answers, unless there is no room for them.
+    pub(crate) fn keep(&self, id: &FileId, bytes: &[u8]) -> bool {
+        let is_new = !self.kept.borrow().contains_key(id);
+        if is_new {
+            if self.charge(bytes.len()).is_err() {
+                return false;
+            }
+            let bytes = Rc::new(bytes.to_vec());
+            self.kept.borrow_mut().insert(id.clone(), bytes);
+        }
+        true
     }
 
     /// Lets go of the loaded content, once the file or the Conflict that needed
@@ -138,8 +178,10 @@ impl<'a> Files<'a> {
             self.admit_memory(id, bytes, mismatch)?;
             return Ok(FileBytes::Borrowed(bytes));
         }
-        if let Some(bytes) = self.loaded.borrow().get(id) {
-            return Ok(FileBytes::Shared(bytes.clone()));
+        for known in [&self.kept, &self.loaded] {
+            if let Some(bytes) = known.borrow().get(id) {
+                return Ok(FileBytes::Shared(bytes.clone()));
+            }
         }
         if let Some(bytes) = self.early.borrow_mut().remove(id) {
             self.charge(bytes.len())?;

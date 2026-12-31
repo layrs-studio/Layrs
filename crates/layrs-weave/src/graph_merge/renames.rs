@@ -48,9 +48,10 @@ impl Planner<'_> {
         bases: &[StepId],
         sides: &[StepId],
     ) -> MergeResult<()> {
-        let ([base], [_, _]) = (bases, sides) else {
+        let [base] = bases else {
             return Ok(());
         };
+        // A conflict of moved files names one base.
         if self.join || self.plan.merge_bases != bases {
             let (objects, limits) = (self.objects, self.plan.limits);
             let movements = Movements::read(objects, base, sides, limits)?;
@@ -332,8 +333,10 @@ impl Movements {
                 held.any(is_conflict)
             })
         };
-        let groups = self.diverging().into_iter();
-        for paths in groups.filter(|paths| !in_conflict(paths)) {
+        for paths in self.diverging() {
+            if in_conflict(&paths) {
+                continue;
+            }
             if paths.len() > MAX_PLACEMENTS {
                 return Err(GraphMergeError::Limit(
                     "4096 paths in one conflict of moved files",
@@ -372,7 +375,7 @@ impl Movements {
     }
 }
 
-/// Whether two sides changed `paths`, each in its own way.
+/// Whether two of the sides changed `paths`, each in its own way.
 fn diverge(paths: &BTreeSet<&RepoPath>, base: &Snapshot, sides: &[Snapshot]) -> bool {
     let same = |a: &Snapshot, b: &Snapshot| {
         paths
@@ -380,7 +383,7 @@ fn diverge(paths: &BTreeSet<&RepoPath>, base: &Snapshot, sides: &[Snapshot]) -> 
             .all(|path| a.entries.get(*path) == b.entries.get(*path))
     };
     let changed: Vec<_> = sides.iter().filter(|side| !same(side, base)).collect();
-    matches!(changed[..], [one, other, ..] if !same(one, other))
+    changed.iter().any(|side| !same(side, changed[0]))
 }
 
 /// Values of the leaves of `tree` at the paths that `other` does not have, and, if

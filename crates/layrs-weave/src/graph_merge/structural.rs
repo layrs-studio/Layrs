@@ -177,54 +177,59 @@ fn would_split() -> GraphMergeError {
 }
 
 impl Planner<'_> {
-    pub(super) fn expanded_conflict(
-        &mut self,
+    /// The text with markers of an entry that is a Conflict by blocks, as a file:
+    /// what a base is for `git` when its own bases conflict.
+    pub(super) fn marked(&self, entry: &TreeEntry) -> MergeResult<Option<TreeEntry>> {
+        let conflict = entry.target().conflict_id();
+        let conflict = conflict.and_then(|id| self.objects.conflicts.get(id));
+        let Some(conflict) = conflict else {
+            return Ok(None);
+        };
+        let Some(text) = conflict.text_as_base(self.files)? else {
+            return Ok(None);
+        };
+        let id = FileId::from_bytes(&text);
+        let target = TreeEntryTarget::file(id.clone());
+        let file = TreeEntry::new(entry.name().clone(), target, conflict.executable());
+        Ok(self.files.keep(&id, &text).then_some(file))
+    }
+
+    /// The terms of a Conflict between `sides`, with those of the Conflicts among
+    /// them instead of these: none is a value of another one.
+    pub(super) fn expanded(
+        &self,
         path: &str,
-        name: &RepoPathComponent,
-        bases: &[TermEntry],
+        bases: Vec<TermEntry>,
         sides: &[TermEntry],
-    ) -> MergeResult<Option<TreeEntry>> {
-        let mut expanded_bases = vec![];
-        let mut expanded_sides = vec![];
-        for (is_base, terms) in [(true, bases), (false, sides)] {
-            for (step, entry) in terms {
-                if let Some(id) = entry.as_ref().and_then(|e| e.target().conflict_id()) {
-                    let stored = &self.objects.conflicts[id];
-                    self.require_vouched(stored)?;
-                    // The other paths of the Conflict would keep it.
-                    if !is_base && stored.is_multi_placement() {
-                        return Err(would_split());
-                    }
-                    if !stored.0["blocks"].as_array().unwrap().is_empty() {
-                        return Err(GraphMergeError::Unsupported(
-                            "resolve semantic blocks before reconciling this conflict again".into(),
-                        ));
-                    }
-                    expanded_bases.extend(stored.entries_at("bases", path)?);
-                    let retained = stored.entries_at("sides", path)?;
-                    if is_base {
-                        expanded_bases.extend(retained);
-                    } else {
-                        expanded_sides.extend(retained);
-                    }
-                } else if is_base {
-                    expanded_bases.push((step.clone(), entry.clone()));
-                } else {
-                    expanded_sides.push((step.clone(), entry.clone()));
-                }
+    ) -> MergeResult<[Vec<TermEntry>; 2]> {
+        let mut expanded = [vec![], vec![]];
+        let sides = sides.iter().cloned().map(|side| (false, side));
+        for (is_base, (step, entry)) in bases.into_iter().map(|b| (true, b)).chain(sides) {
+            let [expanded_bases, expanded_sides] = &mut expanded;
+            let own = if is_base {
+                &mut *expanded_bases
+            } else {
+                expanded_sides
+            };
+            let Some(id) = entry.as_ref().and_then(|e| e.target().conflict_id()) else {
+                own.push((step, entry));
+                continue;
+            };
+            let stored = &self.objects.conflicts[id];
+            self.require_vouched(stored)?;
+            // The other paths of the Conflict would keep it.
+            if !is_base && stored.is_multi_placement() {
+                return Err(would_split());
             }
+            if !is_base && stored.0["resolutionState"] == "partial" {
+                return Err(GraphMergeError::Unsupported(
+                    "resolve the other blocks of this conflict before merging it again".into(),
+                ));
+            }
+            own.extend(stored.entries_at("sides", path)?);
+            expanded_bases.extend(stored.entries_at("bases", path)?);
         }
-        // No clean side is automatically preferred over retained uncertainty.
-        // Canonical term sets deduplicate repeated provenance/value identities.
-        let value = conflict(path, &expanded_bases, &expanded_sides, None)?;
-        let id = value.id();
-        self.charge(value.canonical_bytes()?.len())?;
-        self.plan.conflicts.insert(id.clone(), value);
-        Ok(Some(TreeEntry::new(
-            name.clone(),
-            TreeEntryTarget::conflict(id),
-            false,
-        )))
+        Ok(expanded)
     }
 
     /// Refuses a Conflict of the input that the result could not publish, or

@@ -13,7 +13,7 @@ pub enum ConflictBlockResolution {
 pub(in crate::graph_merge) struct BlockResult {
     pub conflict: Option<PlannedConflict>,
     pub file: Option<(FileId, bool)>,
-    pub files: BTreeMap<FileId, Vec<u8>>,
+    pub files: Fragments,
 }
 
 pub(in crate::graph_merge) fn resolve_blocks(
@@ -23,8 +23,8 @@ pub(in crate::graph_merge) fn resolve_blocks(
     limit: usize,
 ) -> MergeResult<BlockResult> {
     conflict.validate_payload_in(files)?;
-    let original = originals(&conflict.0)?;
-    let mode = original.values().next().unwrap().1;
+    let original = Originals::of(&conflict.0)?;
+    let mode = original.executable;
     let mut value = conflict.0.clone();
     let mut proposed = BTreeMap::new();
     let mut applied = 0;
@@ -44,7 +44,10 @@ pub(in crate::graph_merge) fn resolve_blocks(
                     .iter()
                     .chain(array(block, "sideValues")?)
                     .find(|v| v["termId"].as_str() == Some(id.as_str()))
-                    .ok_or_else(|| invalid("selected term not in block"))?;
+                    .ok_or_else(|| {
+                        let reason = "this block has no lines of that version: keep another one";
+                        GraphMergeError::Unsupported(reason.into())
+                    })?;
                 json!({"method":"select_term","sourceTermIds":[id],"result":selected["value"]})
             }
             ConflictBlockResolution::Manual {
@@ -59,7 +62,7 @@ pub(in crate::graph_merge) fn resolve_blocks(
                     || source_term_ids.windows(2).any(|w| w[0] >= w[1])
                     || source_term_ids
                         .iter()
-                        .any(|id| !original.contains_key(id.as_str()))
+                        .any(|id| !original.files.contains_key(id.as_str()))
                 {
                     return Err(invalid("manual block bytes/provenance"));
                 }
@@ -93,31 +96,15 @@ pub(in crate::graph_merge) fn resolve_blocks(
             files: proposed,
         });
     }
-    let blocks: BTreeMap<_, _> = array(&value, "blocks")?
-        .iter()
-        .map(|b| (b["blockId"].as_str().unwrap(), b))
-        .collect();
-    let mut result = vec![];
-    for segment in array(&value, "segments")? {
-        let id = if segment["kind"] == "content" {
-            &segment["objectId"]
-        } else {
-            &blocks[text(&segment["blockId"])?]["resolution"]["result"]["objectId"]
-        };
-        let id = FileId::parse(text(id)?).map_err(invalid)?;
-        let bytes = match proposed.get(&id) {
-            Some(bytes) => FileBytes::Borrowed(bytes.as_slice()),
-            None => files.get(&id, "block file hash/text")?,
-        };
-        let next = result
-            .len()
-            .checked_add(bytes.len())
-            .ok_or(GraphMergeError::Limit("resolved file"))?;
-        if next.saturating_add(bytes_used) > limit {
-            return Err(GraphMergeError::Limit("resolved file"));
-        }
-        result.extend_from_slice(&bytes);
-    }
+    let result = assembled(
+        &value,
+        &BTreeMap::new(),
+        limit - bytes_used,
+        |id| match proposed.get(id) {
+            Some(bytes) => Ok(FileBytes::Borrowed(bytes.as_slice())),
+            None => files.get(id, "block file hash/text"),
+        },
+    )?;
     let id = FileId::from_bytes(&result);
     proposed.insert(id.clone(), result);
     Ok(BlockResult {

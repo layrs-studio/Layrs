@@ -12,13 +12,21 @@ fn resolve_blocks(
 
 fn fixture() -> (MergeObjects, GraphMergePlan) {
     let mut objects = MergeObjects::default();
-    let base = file_step(&mut objects, b"prefix\r\nzero\r\nsame\r\nzero\r\nfin", &[]);
+    let base = file_step(
+        &mut objects,
+        b"prefix\r\nzero\r\n1\r\n2\r\n3\r\n4\r\nzero\r\nfin",
+        &[],
+    );
     let a = file_step(
         &mut objects,
-        "prefix\r\né\r\nsame\r\né\r\nfin".as_bytes(),
+        "prefix\r\né\r\n1\r\n2\r\n3\r\n4\r\né\r\nfin".as_bytes(),
         std::slice::from_ref(&base),
     );
-    let b = file_step(&mut objects, b"prefix\r\nB\r\nsame\r\nB\r\nfin", &[base]);
+    let b = file_step(
+        &mut objects,
+        b"prefix\r\nB\r\n1\r\n2\r\n3\r\n4\r\nB\r\nfin",
+        &[base],
+    );
     let merged = plan(&objects, std::slice::from_ref(&a), std::slice::from_ref(&b));
     assert_eq!(merged.conflicts(), plan(&objects, &[b], &[a]).conflicts());
     assert_eq!(
@@ -32,7 +40,7 @@ fn fixture() -> (MergeObjects, GraphMergePlan) {
     (objects, merged)
 }
 
-fn install_bundle(objects: &mut MergeObjects, bundle: &InstallationBundle) {
+pub(super) fn install_bundle(objects: &mut MergeObjects, bundle: &InstallationBundle) {
     objects
         .steps
         .insert(bundle.step.id().clone(), bundle.step.clone());
@@ -280,22 +288,6 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
         ),
         Err(GraphMergeError::Limit(_))
     ));
-}
-
-#[test]
-fn auto_merged_content_that_cannot_reconstruct_every_original_stays_structural() {
-    let mut objects = MergeObjects::default();
-    let base = file_step(&mut objects, b"base\nsame\nbase\n", &[]);
-    let a = file_step(
-        &mut objects,
-        b"A\nsame\nbase\n",
-        std::slice::from_ref(&base),
-    );
-    let b = file_step(&mut objects, b"B\nsame\nnew\n", &[base]);
-    let merged = plan(&objects, &[a], &[b]);
-    let conflict = merged.conflicts.values().next().unwrap();
-    assert!(conflict.0["blocks"].as_array().unwrap().is_empty());
-    assert!(merged.files.is_empty());
 }
 
 /// Whatever object the document of a Conflict mentions, at any depth, the

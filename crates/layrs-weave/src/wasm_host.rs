@@ -451,10 +451,6 @@ impl WasmHost {
         self
     }
 
-    pub(crate) fn allows_native(&self) -> bool {
-        !self.profile.project_selection
-    }
-
     pub(crate) fn selected_package(&self, path: &str) -> Option<&LensManifest> {
         let lens_id = project_lens_id(path, &self.catalogue, &self.profile.associations)?;
         self.packages.get(lens_id).map(|package| &package.manifest)

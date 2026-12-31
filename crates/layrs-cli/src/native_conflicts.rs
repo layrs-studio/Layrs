@@ -3,7 +3,11 @@ use super::*;
 use crate::{input::read_bounded, render::quoted};
 use layrs_client_core::native_scm::{ConflictReplacement, NativeResolutionPreview};
 use layrs_core::scm::{ConflictId, LayerId, ObjectId};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Write,
+};
 
 fn layer_named(workspace: &NativeWorkspace, name: &str) -> Result<LayerId, CliError> {
     workspace.layer_named(name).map_err(error)
@@ -20,8 +24,34 @@ pub(super) fn list(workspace: &NativeWorkspace, layer: Option<&str>) -> Result<V
                 .ok_or_else(|| CliError::runtime("No active Layer"))?
         }
     };
-    let conflicts = workspace.layer_conflicts(&id).map_err(error)?;
+    let mut conflicts = workspace.layer_conflicts(&id).map_err(error)?;
+    for conflict in &mut conflicts {
+        let names = workspace.conflict_side_names(&id, &conflict["document"]);
+        conflict["sideNames"] = json!(names.map_err(error)?);
+    }
     Ok(json!({"layerId":id,"layer":state.layer_label(&id),"conflicts":conflicts}))
+}
+
+/// The merged text of a file, with its open blocks between markers: in the new
+/// file `output` when there is one.
+pub(super) fn merged_text(
+    workspace: &NativeWorkspace,
+    layer: &str,
+    conflict: &str,
+    output: Option<&Path>,
+) -> Result<Value, CliError> {
+    let layer = layer_named(workspace, layer)?;
+    let conflict = ConflictId::parse(conflict).map_err(error)?;
+    let mut data = workspace.conflict_text(&layer, &conflict).map_err(error)?;
+    if let Some(output) = output {
+        let failed = |cause| CliError::runtime(format!("write {}: {cause}", output.display()));
+        let mut file = File::create_new(output).map_err(failed)?;
+        let text = data["text"].take();
+        file.write_all(text.as_str().unwrap_or("").as_bytes())
+            .map_err(failed)?;
+        data["output"] = json!(output);
+    }
+    Ok(data)
 }
 
 /// One version of a conflict, or its difference from the version `against`.
@@ -72,7 +102,10 @@ pub(super) fn resolve_file(
     let bytes = read_bounded(file, 64 * 1024 * 1024, "replacement exceeds 64 MiB")?;
     let choices = BTreeMap::from([(
         ConflictId::parse(conflict).map_err(error)?,
-        ConflictReplacement { bytes, executable },
+        ConflictReplacement {
+            bytes,
+            executable: executable.then_some(true),
+        },
     )]);
     let layer = layer_named(workspace, layer)?;
     let plan = workspace.preview_conflict_replacements(&layer, &choices, Default::default());
@@ -112,16 +145,33 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
     let (step, conflicts) = match command {
         CliCommand::Conflicts { .. } => {
             let conflicts = data["conflicts"].as_array().into_iter().flatten();
-            let conflicts: Vec<_> = conflicts.map(listed).collect();
-            return Some(if conflicts.is_empty() {
-                "None.".into()
-            } else {
-                format!(
-                    "{}\nKeep a version with `layrs resolve-term CONFLICT_ID TERM_ID --layer {}`.",
-                    conflicts.join("\n"),
-                    quoted(&text(&data["layer"]))
-                )
-            });
+            let conflicts: Vec<_> = conflicts.collect();
+            if conflicts.is_empty() {
+                return Some("None.".into());
+            }
+            let mut lines: Vec<_> = conflicts.iter().map(|conflict| listed(conflict)).collect();
+            let layer = quoted(&text(&data["layer"]));
+            let has_blocks = |conflict: &&Value| count(&conflict["document"]["blocks"]) > 0;
+            if conflicts.iter().any(has_blocks) {
+                lines.push(format!(
+                    "The rest of a file with blocks is merged.\n\
+                     Keep a version of a block with `layrs resolve-block CONFLICT_ID BLOCK_ID --term TERM_ID --layer {layer}`.\n\
+                     Or edit the merged text, in a FILE outside of this folder: `layrs conflict-variant CONFLICT_ID --output FILE --layer {layer}`, then `layrs resolve-file CONFLICT_ID FILE --layer {layer}`."
+                ));
+            }
+            let is_whole = |conflict: &&Value| {
+                let kind = conflict["document"]["kind"].as_str();
+                matches!(kind, Some("binary" | "content")) && !has_blocks(conflict)
+            };
+            if conflicts.iter().any(is_whole) {
+                let reason = "A file without blocks is in conflict as a whole: it is not a UTF-8 text, it is too large, or more than two sides changed it.";
+                lines.push(reason.into());
+            }
+            lines.push(format!(
+                "Keep a version of a whole file with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`.\n\
+                 Or give the file to keep with `layrs resolve-file CONFLICT_ID FILE --layer {layer}`."
+            ));
+            return Some(lines.join("\n"));
         }
         CliCommand::ResolveTerm { preview: true, .. }
         | CliCommand::ResolveFile { preview: true, .. } => {
@@ -158,7 +208,8 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
     ))
 }
 
-/// A conflict and its versions, with the ids that `resolve-term` takes.
+/// A conflict, its versions and its open blocks in the order of the text, with
+/// the ids that `resolve-term` and `resolve-block` take.
 fn listed(conflict: &Value) -> String {
     let document = &conflict["document"];
     let places = || document["placements"].as_array().into_iter().flatten();
@@ -189,6 +240,19 @@ fn listed(conflict: &Value) -> String {
             if !absent.is_empty() {
                 output.push_str(&format!("  without {}", absent.join(", ")));
             }
+            let name = term["termId"].as_str().map(|id| &conflict["sideNames"][id]);
+            if let Some(name) = name.and_then(Value::as_str) {
+                output.push_str(&format!("  ({name})"));
+            }
+        }
+    }
+    let blocks = document["blocks"].as_array().into_iter().flatten();
+    let open = blocks.filter(|block| block["resolution"].is_null());
+    let open: BTreeSet<_> = open.filter_map(|block| block["blockId"].as_str()).collect();
+    let segments = document["segments"].as_array().into_iter().flatten();
+    for block in segments.filter_map(|segment| segment["blockId"].as_str()) {
+        if open.contains(block) {
+            output.push_str(&format!("\n  block  {block}"));
         }
     }
     output

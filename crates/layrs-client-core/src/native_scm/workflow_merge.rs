@@ -8,7 +8,7 @@ use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::{
     graph_merge::GraphMergeLimits, reconciliation::FileMergePolicy, wasm_host::WasmHost,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What `NativeWorkspace::plan_merge_steps` finds to do.
 pub enum NativeMergePlan {
@@ -325,6 +325,39 @@ impl NativeWorkspace {
     /// make: each is resolved by the ids found here.
     pub fn layer_conflicts(&self, layer: &LayerId) -> Result<Vec<serde_json::Value>> {
         self.conflicts_at(layer_heads(&self.state()?, layer)?)
+    }
+    /// The names of the Layers that the two sides of a conflict in `layer` come
+    /// from, by term: that of `layer` for the one that this folder had, and of
+    /// another one for the Step where it still is.
+    pub fn conflict_side_names(
+        &self,
+        layer: &LayerId,
+        document: &serde_json::Value,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut sides = BTreeMap::new();
+        for side in document["sides"].as_array().into_iter().flatten() {
+            let step = side["provenance"]["stepId"].as_str().unwrap_or_default();
+            let term = side["termId"].as_str().unwrap_or_default();
+            sides.insert(StepId::parse(step)?, term.to_owned());
+        }
+        let (store, state) = (self.session_store()?, self.state()?);
+        let reader = NativeScmReader::new(&store)?;
+        let mut names = BTreeMap::new();
+        for operation in self.operations(64)? {
+            let view = reader.get_repository_view(operation.resulting_view_id())?;
+            let view = view.ok_or(NativeClientError::Missing("View"))?;
+            let heads = view.heads_of(layer);
+            if let Some(term) = heads.iter().find_map(|head| sides.remove(head)) {
+                names.insert(term, state.layer_label(layer).to_owned());
+                break;
+            }
+        }
+        for (step, term) in sides {
+            if let Some(other) = self.other_layer_at(&step, layer)? {
+                names.insert(term, state.layer_label(&other).to_owned());
+            }
+        }
+        Ok(names)
     }
     /// The conflict documents that `steps` hold, by path.
     pub fn conflicts_at(&self, steps: &[StepId]) -> Result<Vec<serde_json::Value>> {

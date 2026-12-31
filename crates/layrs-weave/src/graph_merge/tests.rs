@@ -6,6 +6,7 @@ mod crossed;
 mod lazy;
 mod renames;
 mod replay;
+mod text;
 
 fn policy() -> FileMergePolicy {
     FileMergePolicy {
@@ -14,7 +15,7 @@ fn policy() -> FileMergePolicy {
         limits: FileMergeLimits::default(),
     }
 }
-/// A merge with `InProcess`, whose File content `source` holds.
+/// A merge without Lens, whose File content `source` holds.
 fn merge_from(
     objects: &MergeObjects,
     source: Option<&dyn MergeFileSource>,
@@ -22,7 +23,7 @@ fn merge_from(
     policy: FileMergePolicy,
     limits: GraphMergeLimits,
 ) -> MergeResult<GraphMergePlan> {
-    plan_with(Some(&InProcess), objects, source, heads, policy, limits)
+    plan_with(None, objects, source, heads, policy, limits)
 }
 fn file(objects: &mut MergeObjects, name: &str, bytes: &[u8]) -> TreeEntry {
     let id = FileId::from_bytes(bytes);
@@ -388,9 +389,14 @@ fn context() -> ReceiptContext {
 
 #[test]
 fn receipt_hashes_profile_executions_and_result_conflict_closure() {
-    let (mut objects, base, a, _) = branches();
-    let b = file_step(&mut objects, b"B\nb\nc\n", &[base]);
-    let mut plan = plan(&objects, &[a], &[b]);
+    let mut objects = MergeObjects::default();
+    let mut step = |text: &str, parents| {
+        let files = BTreeMap::from([("for a Lens.txt".to_owned(), text.into())]);
+        lazy::snapshot(&mut objects, &files, parents)
+    };
+    let base = step("base", &[]);
+    let sides = ["one", "other"].map(|text| step(text, std::slice::from_ref(&base)));
+    let mut plan = ahead::with_lens(&objects, &sides[0], &sides[1]);
     plan.enforced_host = Some(EnforcedProfile {
         module_digest: wasm_host::module_digest(),
         worker_digest: "sha256:none".into(),
@@ -532,7 +538,6 @@ fn partial_file_resolution_produces_descendant_and_preserves_other_conflicts() {
     assert_ne!(resolved.step.root_tree_id(), merged.step.root_tree_id());
     let bundle = merged.installation_bundle().unwrap();
     let bytes = canonical_json(&bundle).unwrap();
-    assert_eq!(bundle.canonical_len().unwrap(), bytes.len());
     let persisted: Value = serde_json::from_slice(&bytes).unwrap();
     let recovered: Step = serde_json::from_value(persisted["step"].clone()).unwrap();
     assert_eq!(recovered, merged.step);
@@ -682,7 +687,7 @@ fn manual_replacements_preserve_exact_bytes_modes_and_parent_conflict() {
             id.clone(),
             ConflictReplacement {
                 bytes: bytes.clone(),
-                executable: true,
+                executable: Some(true),
             },
         )]);
         let bundle = resolve_replacements(
@@ -735,7 +740,7 @@ fn manual_replacements_preserve_exact_bytes_modes_and_parent_conflict() {
                 unknown,
                 ConflictReplacement {
                     bytes: vec![],
-                    executable: false
+                    executable: Some(false)
                 }
             )]),
             GraphMergeLimits::default()

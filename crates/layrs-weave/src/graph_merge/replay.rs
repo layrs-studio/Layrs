@@ -43,7 +43,7 @@ pub fn plan_replay(
     InputValidator::new(objects, &files, limits).steps(sides.iter().chain(&bases))?;
     let heads = [vec![incoming], vec![target.clone()]];
     let plan = GraphMergePlan::unmerged(heads, bases.clone(), file_policy, limits)?;
-    let mut planner = Planner::new(objects, &files, Some(&InProcess), plan);
+    let mut planner = Planner::new(objects, &files, None, plan);
     planner.receipt = false;
     // A replay delta base need not be the sides' DAG merge base. Do not emit
     // a rename Conflict claiming Weave ancestry for that different operation.
@@ -60,9 +60,5 @@ pub fn plan_replay(
     let root = planner.root(&bases, &sides)?;
     planner.plan.step = Step::new(vec![target.clone()], root.clone()).map_err(invalid)?;
     planner.retain_conflicts(&root, 0, None)?;
-    let bundle = planner.plan.installation_bundle()?;
-    if bundle.canonical_len()? > limits.max_output_bytes {
-        return Err(GraphMergeError::Limit("replay output bytes"));
-    }
-    Ok(bundle)
+    planner.plan.installation_bundle()
 }

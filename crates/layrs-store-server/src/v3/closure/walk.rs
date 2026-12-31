@@ -56,6 +56,11 @@ impl<'a> ClosureWalk<'a> {
         }
         self.enter_files().await?;
         for conflict in self.closure.conflict_documents.values() {
+            // Many Conflicts may name the same files.
+            for file in conflict.payload_file_ids().map_err(corrupt)? {
+                let read = self.payload.get(&file).map_or(0, Vec::len);
+                charge_amplified(&mut self.verification_bytes, read as u64)?;
+            }
             conflict
                 .validate_payload(&self.payload, None)
                 .map_err(corrupt)?;
@@ -160,9 +165,8 @@ impl<'a> ClosureWalk<'a> {
         }
         edges.extend(named.files.iter().map(|id| (None, Some(id.clone()))));
         edges.sort();
-        if !conflict.payload_file_ids().map_err(corrupt)?.is_empty() {
-            self.payload_ids.extend(named.files.iter().cloned());
-        }
+        self.payload_ids
+            .extend(conflict.payload_file_ids().map_err(corrupt)?);
         self.files.extend(named.files);
         let id = conflict.id();
         self.closure.conflict_edges.insert(id.clone(), edges);

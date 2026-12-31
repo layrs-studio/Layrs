@@ -2,14 +2,13 @@
 //! acceptance, authorization, recovery journaling and Worktree writes are external.
 
 use crate::reconciliation::{
-    self, FailureAction, FileMergeOutcome, FileMergePlan, FileMergePolicy, NativeLens,
+    self, FailureAction, FileMergeOutcome, FileMergePlan, FileMergePolicy,
 };
 use crate::wasm_host::{self, EnforcedProfile, WasmHost};
 use layrs_core::scm::*;
 use layrs_graph::scm::Ancestry;
 use layrs_lens_sdk::{
-    LensPin, LensReconcileLabelsContract, LensReconcileRequest, LensReconcileResult,
-    LensReconcileSideContract,
+    LensPin, LensReconcileLabelsContract, LensReconcileRequest, LensReconcileSideContract,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -28,11 +27,16 @@ pub use files::MergeFileSource;
 use files::{FileBytes, Files};
 mod receipt;
 use canonical::{conflict, term};
+use text::{Content, Versions};
 pub mod renames;
 mod replay;
 mod resolution;
 mod semantic_blocks;
 mod structural;
+mod text;
+
+/// Sides that one conflict may have.
+const MAX_SIDES: usize = 64;
 pub use receipt::ReceiptContext;
 pub use renames::RenameMerge;
 pub use replay::plan_replay;
@@ -113,10 +117,10 @@ pub struct GraphMergeLimits {
     /// Resident input bytes: Steps, metadata objects, in-memory File content
     /// and content actually loaded from a [`MergeFileSource`]. Unread
     /// source-backed Files are not charged. Input Trees are charged at their
-    /// canonical size (~150 bytes an entry): 64 MiB holds about 400,000
+    /// canonical size (~150 bytes an entry): 256 MiB holds about 1,600,000
     /// entries of distinct input Trees (a Tree shared by the base and a head
-    /// counts once), so this, not `max_input_paths`, bounds a merge of very
-    /// large checkouts.
+    /// counts once). A file whose versions do not fit in what is left is a
+    /// Conflict.
     pub max_input_bytes: usize,
     pub max_output_bytes: usize,
 }
@@ -128,9 +132,10 @@ impl Default for GraphMergeLimits {
             max_paths: 100_000,
             // A base and each head may hold a whole checkout.
             max_input_paths: 4 * layrs_core::scm::MAX_CHECKOUT_ENTRIES,
-            max_depth: 64,
-            max_input_bytes: 64 * 1024 * 1024,
-            max_output_bytes: 64 * 1024 * 1024,
+            // As deep as a capture goes.
+            max_depth: 128,
+            max_input_bytes: 256 * 1024 * 1024,
+            max_output_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -183,25 +188,38 @@ pub struct GraphMergePlan {
     pub(crate) enforced_host: Option<EnforcedProfile>,
 }
 
-/// The Chunks and the Manifests of `files`, in the order of their ids: each
-/// file is one Chunk.
-fn single_chunks<'f>(
+/// The executable bit of a merged file: the one of its `sides`, or the one that a
+/// side changed. `None` when nothing tells it.
+fn merged_bit(sides: impl IntoIterator<Item = bool>, base: Option<bool>) -> Option<bool> {
+    let mut sides = sides.into_iter();
+    let first = sides.next()?;
+    let same = sides.all(|side| side == first).then_some(first);
+    same.or(base.map(|base| !base))
+}
+
+/// The Chunks and the Manifests of `files`, in the order of their ids: those
+/// that a capture of them makes.
+fn captured<'f>(
     files: impl IntoIterator<Item = (&'f FileId, &'f [u8])>,
 ) -> MergeResult<(Vec<Chunk>, Vec<FileManifest>)> {
     let mut chunks = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     for (id, bytes) in files {
-        let descriptor = ChunkingDescriptor::single();
-        let manifest = if bytes.is_empty() {
-            FileManifest::empty(descriptor)
-        } else {
-            let chunk = Chunk::new(bytes.to_vec()).map_err(invalid)?;
-            let length = bytes.len() as u64;
-            let whole = FileChunk::new(chunk.id().clone(), 0, length).map_err(invalid)?;
-            chunks.insert(chunk.id().clone(), chunk);
-            FileManifest::new(id.clone(), length, descriptor, vec![whole])
-        };
-        let manifest = manifest.map_err(invalid)?;
+        let length = bytes.len() as u64;
+        let chunking = capture_chunking(length);
+        let parts = bytes.chunks(fixed_chunk_bytes(length) as usize);
+        let parts = parts.map(|part| match chunking.is_whole() {
+            true => Chunk::whole(part),
+            false => Chunk::new(part),
+        });
+        let parts: Vec<_> = parts
+            .collect::<layrs_core::scm::Result<_>>()
+            .map_err(invalid)?;
+        let manifest = FileManifest::from_chunks(chunking, &parts).map_err(invalid)?;
+        chunks.extend(parts.into_iter().map(|part| (part.id().clone(), part)));
+        if manifest.file_id() != id {
+            return Err(invalid("a merged file under another ID"));
+        }
         manifests.insert(manifest.id().clone(), manifest);
     }
     Ok((
@@ -241,7 +259,7 @@ impl GraphMergePlan {
     /// closure. This transport-neutral bundle is not an acceptance transaction.
     pub fn installation_bundle(&self) -> MergeResult<InstallationBundle> {
         let files = self.files.iter().map(|(id, bytes)| (id, &bytes[..]));
-        let (chunks, file_manifests) = single_chunks(files)?;
+        let (chunks, file_manifests) = captured(files)?;
         Ok(InstallationBundle {
             step: self.step.clone(),
             trees: self.trees.values().cloned().collect(),
@@ -290,22 +308,6 @@ impl InstallationBundle {
         let conflicts = self.conflicts.iter();
         conflicts.filter(|c| self.open.contains(&c.id())).collect()
     }
-    /// The length of its canonical JSON, which only orders the same tokens.
-    pub(crate) fn canonical_len(&self) -> MergeResult<usize> {
-        struct Length(usize);
-        impl std::io::Write for Length {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 += bytes.len();
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut length = Length(0);
-        serde_json::to_writer(&mut length, self).map_err(invalid)?;
-        Ok(length.0)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -317,10 +319,11 @@ pub(crate) struct PendingExecution {
     conflict: Option<ConflictId>,
 }
 
-/// How differing File contents are reconciled.
+/// How File contents that both sides changed are brought together: texts by
+/// their lines, unless a Lens is for them.
 #[derive(Clone, Copy)]
 pub enum MergeMode<'a> {
-    /// No Lens is invoked, including for text.
+    /// No Lens is invoked.
     Structural,
     /// Every Lens call runs in this capability-constrained host; its profile
     /// enters the plan, which exists only if all calls succeeded.
@@ -349,11 +352,10 @@ impl FileExecutor for WasmHost {
         Some(WasmHost::profile(self))
     }
     fn lens_for(&self, path: &str) -> Option<LensPin> {
-        if let Some(package) = self.selected_package(path) {
-            return package.pin();
-        }
-        let lens = native_lens_for(path).filter(|_| self.allows_native())?;
-        wasm_host::manifest(lens).pin()
+        let pin = self.selected_package(path)?.pin()?;
+        // Those of texts add nothing to a merge by lines.
+        let merges_lines = [layrs_lens_text::TEXT_LENS_ID, layrs_lens_code::CODE_LENS_ID];
+        (!merges_lines.contains(&&*pin.lens_id)).then_some(pin)
     }
     fn implementation_digest(&self, pin: &LensPin) -> Option<String> {
         WasmHost::implementation_digest(self, pin).map(str::to_owned)
@@ -368,44 +370,6 @@ impl FileExecutor for WasmHost {
         cancelled: &AtomicBool,
     ) -> MergeResult<FileMergePlan> {
         WasmHost::reconcile(self, request, policy, cancelled).map_err(invalid)
-    }
-}
-
-/// The built-in Lenses in this process, for a rewrite: it leaves no receipt.
-struct InProcess;
-impl FileExecutor for InProcess {
-    fn profile(&self) -> Option<EnforcedProfile> {
-        None
-    }
-    fn lens_for(&self, path: &str) -> Option<LensPin> {
-        reconciliation::native_manifest(native_lens_for(path)?).pin()
-    }
-    fn implementation_digest(&self, pin: &LensPin) -> Option<String> {
-        Some(pin.digest.clone())
-    }
-    fn workers(&self) -> usize {
-        1
-    }
-    fn reconcile(
-        &self,
-        request: &LensReconcileRequest,
-        policy: FileMergePolicy,
-        _: &AtomicBool,
-    ) -> MergeResult<FileMergePlan> {
-        reconciliation::reconcile_file(request, policy)
-            .map_err(|error| invalid(format!("{error:?}")))
-    }
-}
-
-/// The built-in Lens for files of that name, if any.
-fn native_lens_for(path: &str) -> Option<NativeLens> {
-    let extension = path.rsplit('.').next().unwrap_or("");
-    if layrs_lens_code::code_extensions().contains(&extension) {
-        Some(NativeLens::Code)
-    } else if ["txt", "md", "markdown", "rst", "log"].contains(&extension) {
-        Some(NativeLens::Text)
-    } else {
-        None
     }
 }
 
@@ -472,7 +436,7 @@ fn plan_with(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if heads.len() > 64 {
+    if heads.len() > MAX_SIDES {
         return Err(GraphMergeError::Limit("conflict sides"));
     }
     let ancestry = Ancestry::read(&heads, |id| objects.parents(id))?;
@@ -542,9 +506,6 @@ fn plan_with(
     planner.plan.step = Step::new(heads, root.clone()).map_err(invalid)?;
     planner.retain_conflicts(&root, 0, None)?;
     planner.charge(planner.plan.step.identity_bytes().len())?;
-    if planner.plan.installation_bundle()?.canonical_len()? > limits.max_output_bytes {
-        return Err(GraphMergeError::Limit("serialized output bytes"));
-    }
     Ok(planner.plan)
 }
 
@@ -792,6 +753,8 @@ struct Planner<'a> {
     plan: GraphMergePlan,
     paths: usize,
     output_bytes: usize,
+    /// The contents to read to check the Conflicts by blocks.
+    payload_bytes: usize,
     retained_trees: BTreeSet<(TreeId, Option<&'static str>)>,
     /// The paths still to walk that both sides changed around a move, with the
     /// Conflict to place there: none when it could not name the bases.
@@ -817,6 +780,7 @@ impl<'a> Planner<'a> {
             plan,
             paths: 0,
             output_bytes: 0,
+            payload_bytes: 0,
             retained_trees: BTreeSet::new(),
             moved: BTreeMap::new(),
             ahead: None,
@@ -899,20 +863,32 @@ impl<'a> Planner<'a> {
                 entries.push(TreeEntry::new(name.clone(), target, false));
                 continue;
             }
+            let is_moved = moved.is_some();
             let mut real = vec![];
-            if moved.is_some() || b.iter().flatten().any(|base| is_undecided(base)) {
+            if is_moved || b.iter().flatten().any(|base| is_undecided(base)) {
                 let path = joined(prefix, name.as_str());
                 let steps = self.plan.merge_bases.iter();
                 real.extend(steps.map(|step| objects.entry_at(step, &path)));
                 b = &real;
             }
-            if let Some(entry) = settled(b, s).filter(|_| !moved_inside) {
+            // Another side has, elsewhere, the file that a side moved here.
+            let is_free = |entry: &Option<&TreeEntry>| {
+                !is_moved || entry.is_none() || s.iter().all(|side| side == entry)
+            };
+            if let Some(entry) = settled(b, s).filter(|entry| !moved_inside && is_free(entry)) {
                 entries.extend(entry.cloned());
                 continue;
             }
             let steps = sides.iter().map(|(step, _)| step.clone());
-            let s: Vec<_> = steps.zip(s.iter().map(|entry| entry.cloned())).collect();
-            entries.extend(self.entry(&joined(prefix, name.as_str()), name, b, &s, depth)?);
+            let mut s: Vec<_> = steps.zip(s.iter().map(|entry| entry.cloned())).collect();
+            if self.join {
+                for (_, side) in &mut s {
+                    let marked = side.as_ref().map(|side| self.marked(side)).transpose()?;
+                    *side = marked.flatten().or(side.take());
+                }
+            }
+            let path = joined(prefix, name.as_str());
+            entries.extend(self.entry(&path, name, is_moved, b, &s, depth)?);
             self.files.release();
         }
         if entries.is_empty() && !prefix.is_empty() {
@@ -933,11 +909,12 @@ impl<'a> Planner<'a> {
         let next = self.moved.range(folder.clone()..).next();
         next.is_some_and(|(path, _)| path.starts_with(&folder))
     }
-    /// The entry of a name that is not `settled`.
+    /// The entry of a name that is not `settled`: a Conflict if it `is_moved`.
     fn entry(
         &mut self,
         path: &str,
         name: &RepoPathComponent,
+        is_moved: bool,
         bases: &[Option<&TreeEntry>],
         sides: &[TermEntry],
         depth: usize,
@@ -954,53 +931,45 @@ impl<'a> Planner<'a> {
             let folder = folder.map(TreeEntryTarget::tree);
             return Ok(folder.map(|target| TreeEntry::new(name.clone(), target, false)));
         }
-        let terms = match (bases, sides) {
-            ([base], [(_, a), (_, b)]) => Some([*base, a.as_ref(), b.as_ref()]),
+        let marked = match bases {
+            [Some(base)] if !is_moved => self.marked(base)?,
             _ => None,
         };
-        let merged = |file| {
-            let mode = terms.is_some_and(merged_mode);
-            let target = TreeEntryTarget::file(file);
-            Ok(Some(TreeEntry::new(name.clone(), target, mode)))
+        let versions = match &marked {
+            Some(text) => Versions::of(&[Some(text)], sides).map(Versions::over_marked),
+            None => Versions::of(bases, sides).filter(|_| !is_moved),
         };
-        let contents = terms.and_then(file_contents);
-        if let Some(file) = contents.and_then(merged_content) {
-            return merged(file.clone());
-        }
-        let execution = match contents {
-            Some(contents) => self.reconcile(path, contents, [&sides[0].0, &sides[1].0])?,
-            None => None,
+        let (content, lens) = match &versions {
+            Some(versions) => self.content(path, versions, sides)?,
+            None => (Content::Whole, None),
         };
+        let executable = versions.is_some_and(|versions| versions.executable);
         let conflicted = |id| TreeEntry::new(name.clone(), TreeEntryTarget::conflict(id), false);
-        if self.join {
+        if self.join && !matches!(content, Content::Merged(_)) {
             return Ok(Some(conflicted(undecided())));
         }
         let steps = self.plan.merge_bases.iter();
         let bases: Vec<TermEntry> = steps
             .map(|step| (step.clone(), self.objects.entry_at(step, path).cloned()))
             .collect();
-        if (bases.iter().chain(sides)).any(|(_, entry)| entry.as_ref().is_some_and(is_conflict)) {
-            return self.expanded_conflict(path, name, &bases, sides);
+        if let Content::Merged(file) = content {
+            self.record_execution(path, &bases, sides, lens.as_ref(), None)?;
+            let target = TreeEntryTarget::file(file);
+            return Ok(Some(TreeEntry::new(name.clone(), target, executable)));
         }
-        if let Some(bytes) = execution.as_ref().and_then(LensCall::merged) {
-            let file = FileId::from_bytes(bytes);
-            self.output_file(&file, bytes)?;
-            self.record_execution(path, &bases, sides, execution.as_ref(), None)?;
-            return merged(file);
-        }
-        let execution = execution.filter(|_| self.receipt);
-        let id = self.file_conflict(path, &bases, sides, execution.as_ref())?;
-        self.record_execution(path, &bases, sides, execution.as_ref(), Some(&id))?;
+        let [bases, sides] = self.expanded(path, bases, sides)?;
+        let id = self.file_conflict(path, [&bases, &sides], &content, lens.as_ref())?;
+        self.record_execution(path, &bases, &sides, lens.as_ref(), Some(&id))?;
         Ok(Some(conflicted(id)))
     }
-    /// Hands a file whose content both sides changed to its Lens. `None` when no
-    /// Lens reads it.
+    /// What the Lens of a file makes of the contents that both sides changed.
+    /// `None` when there is none, or when it has no answer.
     fn reconcile(
         &mut self,
         path: &str,
         contents: [&FileId; 3],
         sides: [&StepId; 2],
-    ) -> MergeResult<Option<LensCall>> {
+    ) -> MergeResult<Option<(Content, LensCall)>> {
         let (Some(executor), Some(request)) =
             (self.executor, self.lens_call(path, contents, sides)?)
         else {
@@ -1021,46 +990,24 @@ impl<'a> Planner<'a> {
             Some(plan) => plan,
             None => executor.reconcile(&request, policy, &AtomicBool::new(false))?,
         };
-        Ok(Some(LensCall {
+        let content = match &plan.outcome {
+            FileMergeOutcome::Structural(_) => return Ok(None),
+            FileMergeOutcome::Semantic(result) => match &result.resolved {
+                Some(resolved) => self.output_content(&resolved.bytes)?,
+                None => {
+                    let request = &plan.request;
+                    let versions = [&request.base, &request.existing, &request.incoming];
+                    let versions = versions.map(|side| &side.bytes[..]);
+                    let pieces = semantic_blocks::lens_pieces(result, versions);
+                    pieces.map_or(Content::Whole, Content::Blocks)
+                }
+            },
+        };
+        let call = LensCall {
             pin,
             implementation_digest,
-            result: match plan.outcome {
-                FileMergeOutcome::Semantic(result) => Some(result),
-                FileMergeOutcome::Structural(_) => None,
-            },
-        }))
-    }
-    /// Adds the Conflict of an entry that nothing merged, by blocks when a Lens
-    /// found them.
-    fn file_conflict(
-        &mut self,
-        path: &str,
-        bases: &[TermEntry],
-        sides: &[TermEntry],
-        execution: Option<&LensCall>,
-    ) -> MergeResult<ConflictId> {
-        let pin = execution.map(|call| (&call.pin, call.implementation_digest.as_str()));
-        let mut conflict = conflict(path, bases, sides, pin)?;
-        if let Some(result) = execution.and_then(|call| call.result.as_ref()) {
-            let p = placement(path)?;
-            let terms = [
-                term("base", &bases[0].0, &bases[0].1, &p)?,
-                term("side", &sides[0].0, &sides[0].1, &p)?,
-                term("side", &sides[1].0, &sides[1].1, &p)?,
-            ];
-            let ordered = terms.each_ref().map(|t| t["termId"].as_str().unwrap());
-            let max_bytes = self.plan.limits.max_output_bytes;
-            let (upgraded, files) =
-                semantic_blocks::upgrade(conflict, result, ordered, self.files, max_bytes)?;
-            conflict = upgraded;
-            for (id, bytes) in files {
-                self.output_file(&id, &bytes)?;
-            }
-        }
-        let id = conflict.id();
-        self.charge(conflict.canonical_bytes()?.len())?;
-        self.plan.conflicts.insert(id.clone(), conflict);
-        Ok(id)
+        };
+        Ok(Some((content, call)))
     }
     fn output_file(&mut self, id: &FileId, bytes: &[u8]) -> MergeResult<()> {
         if !self.plan.files.contains_key(id) {
@@ -1070,8 +1017,8 @@ impl<'a> Planner<'a> {
         Ok(())
     }
     /// The call that reconciles a file changed on both sides, without the
-    /// contents. `None` keeps the file whole: no Lens is for it, or it is more
-    /// than one may read.
+    /// contents. `None` when no Lens is for it, or when it is more than one may
+    /// read.
     fn lens_call(
         &self,
         path: &str,
@@ -1135,41 +1082,10 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// One Lens call of the plan. No `result` when its file is kept whole.
+/// One Lens call of the plan.
 struct LensCall {
     pin: LensPin,
     implementation_digest: String,
-    result: Option<LensReconcileResult>,
-}
-impl LensCall {
-    /// The content of the file, if nothing in it conflicts.
-    fn merged(&self) -> Option<&[u8]> {
-        let resolved = self.result.as_ref()?.resolved.as_ref()?;
-        Some(&resolved.bytes)
-    }
-}
-
-/// The contents of a base and its two sides, if all three are files.
-fn file_contents(terms: [Option<&TreeEntry>; 3]) -> Option<[&FileId; 3]> {
-    let [base, a, b] = terms.map(|entry| entry?.target().file_id());
-    Some([base?, a?, b?])
-}
-
-/// The content of a file that one side at most changed, or both alike: no Lens
-/// is asked for it.
-fn merged_content([base, a, b]: [&FileId; 3]) -> Option<&FileId> {
-    if a == b || b == base {
-        Some(a)
-    } else {
-        (a == base).then_some(b)
-    }
-}
-
-/// The executable bit of a base and its two sides once merged: the one a side
-/// changed.
-fn merged_mode(terms: [Option<&TreeEntry>; 3]) -> bool {
-    let [base, a, b] = terms.map(|entry| entry.is_some_and(TreeEntry::executable));
-    if b == base { a } else { b }
 }
 
 fn lens_request(pin: LensPin, path: &str, sides: [&StepId; 2]) -> LensReconcileRequest {

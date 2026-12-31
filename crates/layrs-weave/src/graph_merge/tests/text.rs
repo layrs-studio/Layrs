@@ -1,0 +1,436 @@
+//! Files that several sides changed, merged by their lines.
+use super::lazy::snapshot;
+use super::*;
+
+const TEN: &str = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+
+/// A history of one file.
+#[derive(Default)]
+struct History(MergeObjects);
+
+impl History {
+    fn step(&mut self, text: impl AsRef<[u8]>, parents: &[&StepId]) -> StepId {
+        self.named("any name", text, parents)
+    }
+    fn named(&mut self, name: &str, text: impl AsRef<[u8]>, parents: &[&StepId]) -> StepId {
+        let parents: Vec<_> = parents.iter().map(|id| (*id).clone()).collect();
+        let files = BTreeMap::from([(name.to_owned(), text.as_ref().to_vec())]);
+        snapshot(&mut self.0, &files, &parents)
+    }
+    fn merge(&mut self, one: &StepId, other: &StepId) -> GraphMergePlan {
+        let [one, other] = [one, other].map(std::slice::from_ref);
+        let merged = plan(&self.0, one, other);
+        assert_eq!(merged.step(), plan(&self.0, other, one).step());
+        let receipt = merged.accepted_receipt(context()).unwrap();
+        assert!(receipt.lens_executions.is_empty());
+        install(&mut self.0, &merged);
+        merged
+    }
+    /// The one file of `step`.
+    fn text(&self, step: &Step) -> String {
+        let entry = &self.0.trees[step.root_tree_id()].entries()[0];
+        let file = entry.target().file_id().expect("a file");
+        String::from_utf8(self.0.files[file].clone()).unwrap()
+    }
+    /// The one Conflict of `plan`, shown as `git` does: the texts between the blocks,
+    /// and for each block those of the base and of both sides.
+    fn shown(&self, plan: &GraphMergePlan) -> Vec<String> {
+        let [conflict] = plan.open_conflicts()[..] else {
+            panic!("one conflict");
+        };
+        assert!(conflict.0["lensPin"].is_null());
+        conflict.validate_payload(&self.0.files, None).unwrap();
+        let text = |id: &Value| {
+            let id = FileId::parse(id.as_str().unwrap()).unwrap();
+            String::from_utf8(self.0.files[&id].clone()).unwrap()
+        };
+        let segments = conflict.0["segments"].as_array().unwrap().iter();
+        let shown = segments.map(|segment| {
+            let mut blocks = conflict.0["blocks"].as_array().unwrap().iter();
+            let Some(block) = blocks.find(|block| block["blockId"] == segment["blockId"]) else {
+                return text(&segment["objectId"]);
+            };
+            let texts = |key: &str| {
+                let values = block[key].as_array().unwrap().iter();
+                let mut texts: Vec<_> = values.map(|v| text(&v["value"]["objectId"])).collect();
+                texts.sort();
+                texts.concat()
+            };
+            format!("{}|{}", texts("baseValues"), texts("sideValues"))
+        });
+        shown.collect()
+    }
+}
+
+#[test]
+fn only_the_lines_that_both_sides_changed_are_in_conflict() {
+    let mut history = History::default();
+    let base = history.step(TEN, &[]);
+    let one = history.step(TEN.replace('2', "one").replace('9', "end"), &[&base]);
+    let other = history.step(TEN.replace('2', "other").replace('7', "seven"), &[&base]);
+    let merged = history.merge(&one, &other);
+    let expected = ["0\n1\n", "2\n|one\nother\n", "3\n4\n5\n6\nseven\n8\nend\n"];
+    assert_eq!(history.shown(&merged), expected);
+
+    let conflict = merged.open_conflicts()[0];
+    let names = BTreeMap::new();
+    let marked = conflict
+        .marked_text(&history.0.files, None, &names, 1_000)
+        .unwrap();
+    let marked = String::from_utf8(marked).unwrap();
+    let mut texts: Vec<_> = marked.split('\n').collect();
+    let terms = [texts.remove(2), texts.remove(5)];
+    let sides = conflict.0["sides"].as_array().unwrap().iter();
+    let sides: Vec<_> = sides.map(|side| side["termId"].as_str()).collect();
+    assert_eq!(
+        terms.map(|line| line.split_once(' ').map(|line| line.1))[..],
+        sides
+    );
+    texts[2..5].sort_unstable();
+    assert_eq!(
+        texts.join("\n"),
+        "0\n1\n=======\none\nother\n3\n4\n5\n6\nseven\n8\nend\n"
+    );
+
+    // Resolving the block gives the whole file.
+    let block = &conflict.0["blocks"][0];
+    let [id, term] = [&block["blockId"], &block["baseValues"][0]["termId"]]
+        .map(|id| ObjectId::parse(id.as_str().unwrap()).unwrap());
+    let choice = BTreeMap::from([(id, ConflictBlockResolution::SelectTerm(term))]);
+    let choices = BTreeMap::from([(conflict.id(), choice)]);
+    let choices = ConflictChoices::Blocks(&choices);
+    let limits = GraphMergeLimits::default();
+    let resolved = resolve_conflicts(&history.0, None, merged.step().id(), choices, limits);
+    let resolved = resolved.unwrap();
+    let chunk = resolved
+        .chunks
+        .iter()
+        .find(|chunk| chunk.bytes().starts_with(b"0\n1\n2\n3"));
+    assert_eq!(
+        chunk.unwrap().bytes(),
+        b"0\n1\n2\n3\n4\n5\n6\nseven\n8\nend\n"
+    );
+}
+
+/// The bases of sides that crossed are merged by lines too: what they agree on is
+/// not changed by anyone.
+#[test]
+fn sides_that_crossed_merge_as_with_one_base() {
+    let mut history = History::default();
+    let start = history.step(TEN, &[]);
+    let one = history.step(TEN.replace('1', "one"), &[&start]);
+    let other = history.step(TEN.replace('8', "other"), &[&start]);
+    let both = TEN.replace('1', "one").replace('8', "other");
+    let left = history.step(both.replace('3', "left"), &[&one, &other]);
+    let right = history.step(both.replace('6', "right"), &[&one, &other]);
+    let merged = history.merge(&left, &right);
+    assert_eq!(merged.merge_bases().len(), 2);
+    assert_eq!(
+        history.text(merged.step()),
+        both.replace('3', "left").replace('6', "right")
+    );
+
+    // A block of them has no base: several do.
+    let right = history.step(
+        both.replace('3', "right").replace('6', "clean"),
+        &[&one, &other],
+    );
+    let merged = history.merge(&left, &right);
+    let shown = history.shown(&merged);
+    assert_eq!(shown[1], "|left\nright\n");
+    assert!(shown[2].contains("clean"));
+    // They are not needed to check it, whatever their size.
+    let conflict = merged.open_conflicts()[0];
+    let needed = conflict.payload_file_ids().unwrap();
+    let named = conflict.references().unwrap().files;
+    assert_eq!(named.difference(&needed).count(), 2);
+    let mut files = history.0.files.clone();
+    files.retain(|id, _| needed.contains(id));
+    conflict.validate_payload(&files, None).unwrap();
+
+    // The bases conflict: each side resolved it.
+    let one = history.step(TEN.replace('1', "one"), &[&start]);
+    let other = history.step(TEN.replace('1', "two"), &[&start]);
+    let left = history.step(TEN.replace('1', "one"), &[&one, &other]);
+    let right = history.step(
+        TEN.replace('1', "one").replace('8', "right"),
+        &[&one, &other],
+    );
+    let merged = history.merge(&left, &right);
+    assert_eq!(
+        history.text(merged.step()),
+        TEN.replace('1', "one").replace('8', "right")
+    );
+    let right = history.step(TEN.replace('1', "two"), &[&one, &other]);
+    let merged = history.merge(&left, &right);
+    assert_eq!(history.shown(&merged)[1], "|one\ntwo\n");
+}
+
+/// Nothing in the Conflict would tell which bit the result has.
+#[test]
+fn a_conflict_over_two_bases_has_no_blocks_if_a_side_changed_the_executable_bit() {
+    let mut objects = MergeObjects::default();
+    let mut step = |text: &str, executable: bool, parents: &[&StepId]| {
+        let entry = file(&mut objects, "script", text.as_bytes());
+        let entry = TreeEntry::new(entry.name().clone(), entry.target().clone(), executable);
+        let parents: Vec<_> = parents.iter().map(|id| (*id).clone()).collect();
+        super::step(&mut objects, vec![entry], &parents)
+    };
+    let start = step(TEN, false, &[]);
+    let one = step(&TEN.replace('1', "one"), false, &[&start]);
+    let other = step(&TEN.replace('8', "other"), false, &[&start]);
+    let left = step(&TEN.replace('3', "left"), true, &[&one, &other]);
+    let right = step(&TEN.replace('3', "right"), false, &[&one, &other]);
+    let merged = plan(&objects, &[left], &[right]);
+    let conflict = merged.conflicts.values().next().unwrap();
+    assert_eq!(conflict.0["blocks"], json!([]));
+    assert_eq!(conflict.0["bases"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_file_that_both_sides_add_is_merged_without_base() {
+    let mut history = History::default();
+    let base = history.named("other", "", &[]);
+    let one = history.step(TEN, &[&base]);
+    let other = history.step(TEN.replace('5', "five"), &[&base]);
+    let merged = history.merge(&one, &other);
+    assert_eq!(history.shown(&merged)[1], "|5\nfive\n");
+}
+
+#[test]
+fn more_than_two_sides_merge_while_nothing_conflicts() {
+    let mut history = History::default();
+    let base = history.step(TEN, &[]);
+    let sides = [('0', "a"), ('4', "b"), ('8', "c")];
+    let sides = sides.map(|(from, to)| history.step(TEN.replace(from, to), &[&base]));
+    let merged = plan(&history.0, &sides[..1], &sides[1..]);
+    install(&mut history.0, &merged);
+    let all = TEN.replace('0', "a").replace('4', "b").replace('8', "c");
+    assert_eq!(history.text(merged.step()), all);
+    let last = history.step(TEN.replace('0', "other"), &[&base]);
+    let merged = plan(&history.0, &sides[..2], &[last]);
+    let conflict = merged.open_conflicts()[0];
+    assert_eq!(conflict.0["sides"].as_array().unwrap().len(), 3);
+    assert_eq!(conflict.0["blocks"], json!([]));
+}
+
+#[test]
+fn what_is_not_a_text_or_not_utf8_has_no_blocks() {
+    let mut history = History::default();
+    let latin = |text: &str| [text.as_bytes(), b"\xe9\n"].concat();
+    let base = history.step(latin(TEN), &[]);
+    let one = history.step(latin(&TEN.replace('0', "one")), &[&base]);
+    let other = history.step(latin(&TEN.replace('5', "five")), &[&base]);
+    let merged = history.merge(&one, &other);
+    let both = latin(&TEN.replace('0', "one").replace('5', "five"));
+    assert_eq!(merged.files.values().next(), Some(&both));
+    let other = history.step(latin(&TEN.replace('0', "other")), &[&base]);
+    let merged = history.merge(&one, &other);
+    assert_eq!(history.shown(&merged).len(), 0);
+    let binary = |text: &str| [text.as_bytes(), b"\0"].concat();
+    let base = history.step(binary(TEN), &[]);
+    let one = history.step(binary(&TEN.replace('0', "one")), &[&base]);
+    let other = history.step(binary(&TEN.replace('5', "five")), &[&base]);
+    let merged = history.merge(&one, &other);
+    assert_eq!(history.shown(&merged).len(), 0);
+}
+
+/// A Conflict by blocks is merged again as any other one, until a part of it is
+/// resolved.
+#[test]
+fn a_conflict_by_blocks_merges_with_a_third_version() {
+    let mut history = History::default();
+    let base = history.step(TEN, &[]);
+    let one = history.step(TEN.replace('2', "one"), &[&base]);
+    let other = history.step(TEN.replace('2', "other"), &[&base]);
+    let merged = history.merge(&one, &other);
+    let third = history.step(TEN.replace('8', "third"), &[&base]);
+    let again = history.merge(merged.step().id(), &third);
+    let conflict = again.open_conflicts()[0];
+    assert_eq!(conflict.0["sides"].as_array().unwrap().len(), 3);
+}
+
+/// A Conflict that both sides settled is, as a base, its text with markers: what they
+/// agree on is not in conflict again.
+#[test]
+fn sides_that_settled_a_conflict_are_merged_by_lines() {
+    let mut history = History::default();
+    let base = history.step(TEN, &[]);
+    let one = history.step(TEN.replace(['1', '8'], "one"), &[&base]);
+    let other = history.step(TEN.replace(['1', '8'], "two"), &[&base]);
+    let conflicted = history.merge(&one, &other);
+    // One block of two is resolved before both sides go on.
+    let conflict = conflicted.open_conflicts()[0];
+    let id = |value: &Value| ObjectId::parse(value.as_str().unwrap()).unwrap();
+    let block = id(&conflict.0["blocks"][0]["blockId"]);
+    let term = id(&conflict.0["sides"][0]["termId"]);
+    let choice = BTreeMap::from([(block, ConflictBlockResolution::SelectTerm(term))]);
+    let choices = BTreeMap::from([(conflict.id(), choice)]);
+    let choices = ConflictChoices::Blocks(&choices);
+    let limits = GraphMergeLimits::default();
+    let step = conflicted.step().id();
+    let partial = resolve_conflicts(&history.0, None, step, choices, limits).unwrap();
+    blocks::install_bundle(&mut history.0, &partial);
+
+    for start in [step, partial.step.id()] {
+        let settled = TEN.replace(['1', '8'], "same");
+        let left = history.step(settled.replace('4', "left"), &[start]);
+        let right = history.step(settled.replace('6', "right"), &[start]);
+        let merged = history.merge(&left, &right);
+        let both = settled.replace('4', "left").replace('6', "right");
+        assert_eq!(history.text(merged.step()), both);
+
+        let left = history.step(TEN.replace('1', "left"), &[start]);
+        let right = history.step(TEN.replace('1', "right").replace('6', "clean"), &[start]);
+        let merged = history.merge(&left, &right);
+        let shown = history.shown(&merged);
+        assert_eq!(shown[1], "|left\nright\n");
+        assert!(shown[2].contains("clean"));
+    }
+}
+
+/// Unless it says one, the bit that a side changed.
+#[test]
+fn a_text_written_for_a_conflict_keeps_the_executable_bit() {
+    let mut objects = MergeObjects::default();
+    let mut step = |text: &str, executable: bool, parents: &[StepId]| {
+        let entry = file(&mut objects, "script", text.as_bytes());
+        let entry = TreeEntry::new(entry.name().clone(), entry.target().clone(), executable);
+        super::step(&mut objects, vec![entry], parents)
+    };
+    let base = step("0", false, &[]);
+    let left = step("left", true, std::slice::from_ref(&base));
+    let right = step("right", false, &[base]);
+    let merged = plan(&objects, &[left], &[right]);
+    install(&mut objects, &merged);
+    let conflict = merged.open_conflicts()[0].id();
+    let bit = |executable| {
+        let bytes = b"both".to_vec();
+        let replacement = ConflictReplacement { bytes, executable };
+        let choices = BTreeMap::from([(conflict.clone(), replacement)]);
+        let choices = ConflictChoices::Replacements(&choices);
+        let limits = GraphMergeLimits::default();
+        let step = merged.step().id();
+        let resolved = resolve_conflicts(&objects, None, step, choices, limits).unwrap();
+        resolved.trees[0].entries()[0].executable()
+    };
+    assert_eq!(
+        [None, Some(true), Some(false)].map(bit),
+        [true, true, false]
+    );
+}
+
+/// The text to edit is that of `git`, with the line ends of the file.
+#[test]
+fn the_markers_end_as_the_lines_of_the_file() {
+    let mut history = History::default();
+    let text = |line: &str| TEN.replace('5', line).replace('\n', "\r\n");
+    let base = history.step(text("5"), &[]);
+    let [one, other] = ["one", "other"].map(|line| history.step(text(line), &[&base]));
+    let merged = history.merge(&one, &other);
+    let conflict = merged.open_conflicts()[0];
+    let terms = conflict.0["sides"].as_array().unwrap().iter();
+    let terms: Vec<_> = terms.map(|side| side["termId"].as_str().unwrap()).collect();
+    let names = BTreeMap::from([(terms[0].into(), "a".into()), (terms[1].into(), "b".into())]);
+    let marked = |limit| conflict.marked_text(&history.0.files, None, &names, limit);
+    let shown = String::from_utf8(marked(1_000).unwrap()).unwrap();
+    assert!(shown.contains("4\r\n<<<<<<< a\r\no"));
+    assert!(shown.contains("\r\n=======\r\no"));
+    assert!(shown.contains("\r\n>>>>>>> b\r\n6\r\n"));
+    assert_eq!(
+        marked(shown.len() - 1),
+        Err(GraphMergeError::Limit("resolved file"))
+    );
+}
+
+/// What the Conflict names is counted as it is.
+#[test]
+fn a_large_text_is_in_conflict_by_blocks() {
+    let mut history = History::default();
+    let large = format!("{}\n", "a".repeat(1 << 20)).repeat(12);
+    let base = history.step(format!("{TEN}{large}"), &[]);
+    let sides = ["one", "other"].map(|line| {
+        let text = format!("{}{large}", TEN.replace('1', line));
+        history.step(text, &[&base])
+    });
+    let merged = history.merge(&sides[0], &sides[1]);
+    assert_eq!(history.shown(&merged)[1], "1\n|one\nother\n");
+}
+
+/// What does not fit in the result is a Conflict: the rest still merges.
+#[test]
+fn a_text_that_the_result_has_no_room_for_is_a_conflict() {
+    let mut objects = MergeObjects::default();
+    let large = format!("{TEN}{}", "more\n".repeat(40_000));
+    let versions = [("0", "4"), ("a", "4"), ("0", "b")].map(|(first, fifth)| {
+        let text = |text: &str| {
+            text.replacen('0', first, 1)
+                .replacen('4', fifth, 1)
+                .into_bytes()
+        };
+        BTreeMap::from([
+            ("large".to_owned(), text(&large)),
+            ("small".to_owned(), text(TEN)),
+        ])
+    });
+    let base = snapshot(&mut objects, &versions[0], &[]);
+    let [a, b] = [1, 2].map(|i| snapshot(&mut objects, &versions[i], std::slice::from_ref(&base)));
+    let limits = GraphMergeLimits {
+        max_output_bytes: 100_000,
+        ..GraphMergeLimits::default()
+    };
+    let merged = merge(&objects, &[a], &[b], policy(), limits).unwrap();
+    let root = &merged.trees[merged.step().root_tree_id()];
+    assert!(is_conflict(&root.entries()[0]));
+    assert!(root.entries()[1].target().file_id().is_some());
+}
+
+/// A result is stored as a capture of the same file stores it.
+#[test]
+fn a_large_result_is_made_of_the_chunks_of_a_capture() {
+    let mut history = History::default();
+    let large = format!("{TEN}{}", "a longer line\n".repeat(200_000));
+    let base = history.step(&large, &[]);
+    let one = history.step(large.replacen('0', "one", 1), &[&base]);
+    let other = history.step(large.replacen('5', "five", 1), &[&base]);
+    let bundle = history.merge(&one, &other).installation_bundle().unwrap();
+    let manifest = &bundle.file_manifests[0];
+    assert_eq!(manifest.chunking(), &fixed_chunking(manifest.byte_length()));
+    assert_eq!(manifest.chunks().len(), 3);
+    assert_eq!(bundle.chunks.len(), 3);
+}
+
+#[test]
+fn a_reverted_change_conflicts_only_where_a_later_one_is() {
+    let mut history = History::default();
+    let start = history.step(TEN, &[]);
+    let changed = TEN.replace('1', "one").replace('8', "eight");
+    let change = history.step(&changed, &[&start]);
+    let latest = history.step(changed.replace("one", "later"), &[&change]);
+    let revert = |history: &History, latest| {
+        let limits = GraphMergeLimits::default();
+        plan_replay(
+            &history.0,
+            None,
+            &change,
+            None,
+            latest,
+            true,
+            policy(),
+            limits,
+        )
+        .unwrap()
+    };
+    let reverted = revert(&history, &latest);
+    let blocks = reverted.open_conflicts()[0].0["blocks"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(blocks, 1);
+    let latest = history.step(changed.replace('4', "later"), &[&change]);
+    let reverted = revert(&history, &latest);
+    assert_eq!(
+        reverted.chunks[0].bytes(),
+        TEN.replace('4', "later").as_bytes()
+    );
+}

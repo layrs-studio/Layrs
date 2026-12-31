@@ -525,7 +525,7 @@ fn replacement(
         conflict,
         super::ConflictReplacement {
             bytes: text.into_bytes(),
-            executable,
+            executable: Some(executable),
         },
     )]);
     workspace.preview_conflict_replacements(

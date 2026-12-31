@@ -156,7 +156,7 @@ fn concurrent_move_modify_delete_and_destination_divergence_are_one_complete_con
                     parsed.id(),
                     ConflictReplacement {
                         bytes: b"manual".to_vec(),
-                        executable: false
+                        executable: Some(false)
                     }
                 )]),
                 GraphMergeLimits::default()
@@ -590,4 +590,64 @@ fn a_folder_repeated_at_every_level_is_read_once() {
     let sides = [base.clone(), added];
     let found = rename_conflicts(&objects, &base, &sides, Default::default());
     assert_eq!(found, Ok(vec![]));
+}
+
+/// With more than two sides too, a file that two of them moved apart is in neither
+/// place alone, whatever the others do.
+#[test]
+fn a_file_that_two_of_three_sides_moved_apart_is_in_a_conflict() {
+    let mut objects = MergeObjects::default();
+    let base = snapshot(&mut objects, &[("a", b"text"), ("b", b"0")], &[]);
+    let mut side =
+        |files: &[(&str, &[u8])]| snapshot(&mut objects, files, std::slice::from_ref(&base));
+    let sides = [
+        side(&[("b", b"0"), ("one", b"text")]),
+        side(&[("b", b"0"), ("other", b"text")]),
+        side(&[("a", b"text"), ("b", b"1")]),
+        side(&[("a", b"changed"), ("b", b"0")]),
+    ];
+    let merge = |sides: &[StepId]| plan(&objects, &sides[..1], &sides[1..]);
+    let conflicts = |sides: &[StepId]| {
+        let merged = merge(sides);
+        let entries = merged.trees[merged.step.root_tree_id()].entries();
+        let conflicts = entries.iter().filter(|entry| is_conflict(entry));
+        let names = conflicts.map(|entry| entry.name().to_string());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(conflicts(&sides[..3]), ["a", "one", "other"]);
+    assert_eq!(conflicts(&sides), ["a", "one", "other"]);
+    // A move that no other side touched is one.
+    let moved = [&sides[0], &sides[2]].map(Clone::clone);
+    assert!(conflicts(&moved).is_empty());
+
+    // It is one Conflict, and one version of it leaves the file in one place.
+    let merged = merge(&sides);
+    let mut objects = objects.clone();
+    install(&mut objects, &merged);
+    let [conflict] = merged.open_conflicts()[..] else {
+        panic!("one conflict");
+    };
+    validate(&objects, conflict).unwrap();
+    let mut kept = BTreeSet::new();
+    for side in conflict.0["sides"].as_array().unwrap() {
+        let term = ObjectId::parse(side["termId"].as_str().unwrap()).unwrap();
+        let choices = BTreeMap::from([(conflict.id(), term)]);
+        let choices = ConflictChoices::Terms(&choices);
+        let limits = GraphMergeLimits::default();
+        let resolved = resolve_conflicts(&objects, None, merged.step().id(), choices, limits);
+        let resolved = resolved.unwrap();
+        let root = resolved.step.root_tree_id();
+        let root = resolved
+            .trees
+            .iter()
+            .find(|tree| tree.id() == root)
+            .unwrap();
+        let names = root.entries().iter().map(|entry| entry.name().as_str());
+        kept.insert(names.collect::<Vec<_>>().join(" "));
+    }
+    assert!(
+        kept.iter()
+            .map(String::as_str)
+            .eq(["a b", "b one", "b other"])
+    );
 }
