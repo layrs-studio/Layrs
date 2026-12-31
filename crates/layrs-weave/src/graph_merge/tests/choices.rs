@@ -3,6 +3,8 @@ use super::crossed::{CONFLICT, Files, History};
 use super::text::Random;
 use super::*;
 
+const FILE: &str = "folder/file";
+
 /// What a file has, and whether it is executable.
 type State = (Option<&'static str>, bool);
 
@@ -10,7 +12,7 @@ const WITH: State = (Some("1\n2\nline\n3\n4\n"), false);
 const WITHOUT: State = (Some("1\n2\n3\n4\n"), false);
 
 fn write(history: &mut History, from: &StepId, (text, executable): State) -> StepId {
-    let step = history.write(from, "file", text);
+    let step = history.write(from, FILE, text);
     match executable {
         true => history.executable(&step),
         false => step,
@@ -50,8 +52,21 @@ fn a_change_made_again_by_who_knows_that_it_was_taken_back_is_not_lost() {
         let again = write(&mut history, &back, after);
         let again = history.merge(&again, &second);
         let merged = history.merge(&again, &all);
-        assert_eq!(history.files(&merged)["file"], CONFLICT, "{before:?}");
+        assert_eq!(history.files(&merged)[FILE], CONFLICT, "{before:?}");
     }
+}
+
+/// Someone brings a project of their own, whose first Step has the file as they have it.
+#[test]
+fn the_first_step_of_a_project_chose_all_that_it_has() {
+    let mut history = History::default();
+    let [gone, plain] = [(None, false), (Some("0"), false)];
+    let [second, back, all] = taken_back(&mut history, gone, plain);
+    let brought = history.merge(&second, &back);
+    let project = history.start(&[(FILE, "0")]);
+    let both = history.merge(&brought, &project);
+    let merged = history.merge(&both, &all);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
 }
 
 /// A merge without a conflict writes nothing: the change that was taken back stays so.
@@ -60,11 +75,11 @@ fn what_a_merge_alone_brought_is_no_choice() {
     let mut history = History::default();
     let [second, back, all] = taken_back(&mut history, WITHOUT, WITH);
     let brought = history.merge(&second, &back);
-    assert_eq!(history.files(&brought)["file"], WITH.0.unwrap());
+    assert_eq!(history.files(&brought)[FILE], WITH.0.unwrap());
     let brought = history.write(&brought, "other", Some("1"));
     let brought = history.write(&brought, "other", Some("2"));
     let merged = history.merge(&brought, &all);
-    assert_eq!(history.files(&merged)["file"], WITHOUT.0.unwrap());
+    assert_eq!(history.files(&merged)[FILE], WITHOUT.0.unwrap());
     // Unless nothing can tell: some of the history cannot be read.
     let heads = [brought, all];
     let read = history.read(&heads);
@@ -77,24 +92,48 @@ fn what_a_merge_alone_brought_is_no_choice() {
 #[test]
 fn a_conflict_settled_with_the_version_of_a_side_is_a_choice() {
     let mut history = History::default();
-    let start = history.start(&[("file", "0")]);
-    let one = history.write(&start, "file", Some("1"));
+    let start = history.start(&[(FILE, "0")]);
+    let one = history.write(&start, FILE, Some("1"));
     let other = history.write(&start, "beside", Some("other"));
-    let back = history.write(&one, "file", Some("0"));
+    let back = history.write(&one, FILE, Some("0"));
     let back = history.merge(&back, &other);
-    let third = history.write(&other, "file", Some("3"));
+    let third = history.write(&other, FILE, Some("3"));
     let recorded = history.merge(&third, &one);
     let mut files = history.files(&third);
-    files.insert("file".into(), "1".into());
+    files.insert(FILE.into(), "1".into());
     for parents in [&[&third, &one][..], &[&recorded]] {
         let settled = history.step(&files, parents);
         let merged = history.merge(&settled, &back);
-        assert_eq!(history.files(&merged)["file"], CONFLICT);
+        assert_eq!(history.files(&merged)[FILE], CONFLICT);
     }
     // The same without a conflict.
     let brought = history.merge(&other, &one);
     let merged = history.merge(&brought, &back);
-    assert_eq!(history.files(&merged)["file"], "0");
+    assert_eq!(history.files(&merged)[FILE], "0");
+}
+
+/// The limit has room for what is merged, not for all the versions of the history at once.
+#[test]
+fn a_large_file_has_as_many_versions_as_it_needs() {
+    let mut history = History::default();
+    let long = "a long line\n".repeat(10_000);
+    let limits = GraphMergeLimits {
+        max_input_bytes: 5 * long.len(),
+        ..Default::default()
+    };
+    let [with, without] = [WITH, WITHOUT].map(|(text, _)| -> State {
+        let text = format!("{}{long}", text.unwrap());
+        (Some(String::leak(text)), false)
+    });
+    let [second, back, all] = taken_back(&mut history, without, with);
+    let mut brought = history.merge(&second, &back);
+    for n in 0..6 {
+        let text = history.files(&brought)[FILE].clone();
+        brought = history.write(&brought, FILE, Some(&format!("{text}{n}\n")));
+    }
+    let merged = history.merge_within(limits, &brought, &all);
+    let expected = without.0.unwrap().to_owned() + "0\n1\n2\n3\n4\n5\n";
+    assert!(history.files(&merged)[FILE] == expected);
 }
 
 /// By who settled a conflict with an executable bit, or who saw another version. What the
@@ -102,19 +141,19 @@ fn a_conflict_settled_with_the_version_of_a_side_is_a_choice() {
 #[test]
 fn a_file_that_someone_chose_to_delete_is_not_back() {
     let mut history = History::default();
-    let start = history.start(&[("file", "0")]);
+    let start = history.start(&[(FILE, "0")]);
     let beside = history.write(&start, "beside", Some("beside"));
-    let gone = history.write(&start, "file", None);
+    let gone = history.write(&start, FILE, None);
     let executable = write(&mut history, &start, (Some("0"), true));
     let settled = history.step(&history.files(&gone), &[&gone, &executable]);
-    let again = history.write(&gone, "file", Some("1"));
-    let again = history.write(&again, "file", None);
+    let again = history.write(&gone, FILE, Some("1"));
+    let again = history.write(&again, FILE, None);
     for (deleted, bit) in [(settled, false), (again, true)] {
         let deleted = history.merge(&deleted, &beside);
         let back = write(&mut history, &gone, (Some("0"), bit));
         let back = history.merge(&back, &beside);
         let merged = history.merge(&deleted, &back);
-        assert_eq!(history.files(&merged)["file"], CONFLICT, "{bit}");
+        assert_eq!(history.files(&merged)[FILE], CONFLICT, "{bit}");
     }
 }
 
@@ -130,26 +169,26 @@ fn opposed_choices_on_a_choice_that_would_be_lost_are_in_conflict() {
         history.step(&files, &[&again, &all])
     });
     let merged = history.merge(&with, &without);
-    assert_eq!(history.files(&merged)["file"], CONFLICT);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
 }
 
 /// Also when a merge changed the line next to it since then, and both are dropped.
 #[test]
 fn a_choice_next_to_a_line_that_a_merge_changed_since_is_not_lost() {
     let mut history = History::default();
-    let start = history.start(&[("file", "1\n2\n")]);
+    let start = history.start(&[(FILE, "1\n2\n")]);
     let mut write = |from: &StepId, name: &str, text: &str| history.write(from, name, Some(text));
     let beside = write(&start, "beside", "beside");
-    let one = write(&start, "file", "1\nline\n2\n");
-    let next = write(&one, "file", "1\nline\nnext\n2\n");
-    let third = write(&start, "file", "1\nthird\n2\n");
-    let back = write(&next, "file", "1\n2\n");
+    let one = write(&start, FILE, "1\nline\n2\n");
+    let next = write(&one, FILE, "1\nline\nnext\n2\n");
+    let third = write(&start, FILE, "1\nthird\n2\n");
+    let back = write(&next, FILE, "1\n2\n");
     let recorded = history.merge(&third, &one);
-    let settled = history.write(&recorded, "file", Some("1\nline\n2\n"));
+    let settled = history.write(&recorded, FILE, Some("1\nline\n2\n"));
     let [settled, back] = [history.merge(&settled, &next), back];
     let [settled, back] = [settled, back].map(|side| history.merge(&side, &beside));
     let merged = history.merge(&settled, &back);
-    assert_eq!(history.files(&merged)["file"], CONFLICT);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
 }
 
 /// Who kept `x` against `y` chose nothing against what someone made of `x` since: this is
@@ -157,19 +196,19 @@ fn a_choice_next_to_a_line_that_a_merge_changed_since_is_not_lost() {
 #[test]
 fn a_change_of_the_version_that_settled_a_conflict_is_no_conflict() {
     let mut history = History::default();
-    let start = history.start(&[("file", "0")]);
+    let start = history.start(&[(FILE, "0")]);
     let beside = history.write(&start, "beside", Some("beside"));
-    let [x, y] = ["x", "y"].map(|text| history.write(&start, "file", Some(text)));
+    let [x, y] = ["x", "y"].map(|text| history.write(&start, FILE, Some(text)));
     let recorded = history.merge(&x, &y);
-    let settled = history.write(&recorded, "file", Some("x"));
-    let changed = history.write(&x, "file", Some("z"));
+    let settled = history.write(&recorded, FILE, Some("x"));
+    let changed = history.write(&x, FILE, Some("z"));
     let later = [&settled, &changed].map(|side| history.merge(side, &beside));
     for (heads, bases) in [([settled, changed], 1), (later, 2)] {
         let ancestry = Ancestry::read(&heads, |id| history.0.parents(id)).unwrap();
         let found = ancestry.merge_bases(|id| history.0.parents(id)).unwrap();
         assert_eq!(found.len(), bases);
         let merged = history.merge(&heads[0], &heads[1]);
-        assert_eq!(history.files(&merged)["file"], "z");
+        assert_eq!(history.files(&merged)[FILE], "z");
     }
 }
 

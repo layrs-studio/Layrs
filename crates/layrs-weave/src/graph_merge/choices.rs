@@ -12,89 +12,99 @@ use layrs_lens_text::{Block, Piece, merge};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+type Paths = BTreeSet<RepoPath>;
+
 /// A result with a change that it does not have, and as it is.
 type Dropped = [Vec<u8>; 2];
 
-/// The Steps that a side has beyond some bases.
-type Beyond = BTreeMap<(StepId, Vec<StepId>), Rc<[StepId]>>;
+/// The Steps that a side has beyond some bases, by the path that they touched.
+type Beyond = Rc<BTreeMap<RepoPath, Vec<StepId>>>;
 
 /// What the Steps have at one path.
 struct Versions<'p> {
     planner: &'p Planner<'p>,
     path: &'p RepoPath,
-    beyond: &'p RefCell<Beyond>,
-    read: RefCell<BTreeMap<StepId, Option<TreeEntry>>>,
+    /// All the paths to look at: the history is read once for all.
+    asked: &'p Paths,
+    beyond: &'p RefCell<BTreeMap<(StepId, Vec<StepId>), Beyond>>,
     /// Whether each merge would have dropped a choice.
     whole: RefCell<BTreeMap<StepId, bool>>,
 }
 
 impl Planner<'_> {
     /// The paths where the result `root` drops what one of the `sides` chose.
-    pub(super) fn overruled(
-        &self,
-        root: &TreeId,
-        sides: &[StepId],
-    ) -> MergeResult<BTreeSet<RepoPath>> {
-        let mut paths = BTreeSet::new();
-        if self.plan.merge_bases.len() > 1 {
-            let root = |side| self.objects.steps[side].root_tree_id();
-            let roots = sides
-                .iter()
-                .map(|side| Some(&self.objects.trees[root(side)]));
-            self.differing("", &roots.collect::<Vec<_>>(), &mut paths)?;
+    pub(super) fn overruled(&self, root: &TreeId, sides: &[StepId]) -> MergeResult<Paths> {
+        let bases = &self.plan.merge_bases;
+        let mut paths = Paths::new();
+        if bases.len() > 1 {
+            for side in each(sides, |side| self.root_of(side))? {
+                // Elsewhere the result has all that this side changed since any of them.
+                let mut changed = Paths::new();
+                for base in each(bases, |base| self.root_of(base))? {
+                    changed.extend(self.differing("", &[side.clone(), base], None)?);
+                }
+                let roots = [side, Some(root.clone())];
+                paths.extend(self.differing("", &roots, Some(&changed))?);
+            }
         }
         let beyond = RefCell::default();
-        paths.retain(|path| {
-            let merged = self.placed(root, path);
+        let is_overruled = |path: &&RepoPath| {
             let versions = Versions {
                 planner: self,
                 path,
+                asked: &paths,
                 beyond: &beyond,
-                read: RefCell::default(),
                 whole: RefCell::default(),
             };
-            let drops = |side| -> MergeResult<bool> {
-                let is_same = versions.at(side)?.as_ref() == merged;
-                let bases = &self.plan.merge_bases;
-                Ok(!is_same && versions.drops(&self.lines_of(merged)?, side, bases)?)
+            let drops = || -> MergeResult<bool> {
+                let merged = self.lines_of(self.placed(root, path))?;
+                let dropped = each(sides, |side| versions.drops(&merged, side, bases))?;
+                Ok(dropped.contains(&true))
             };
             // What cannot be read may be a choice.
-            sides.iter().any(|side| drops(side).unwrap_or(true))
-        });
-        Ok(paths)
+            let is_overruled = drops().unwrap_or(true);
+            self.files.release();
+            is_overruled
+        };
+        Ok(paths.iter().filter(is_overruled).cloned().collect())
     }
 
-    /// Adds the paths, but those of folders, where `folders` do not all have the same.
+    /// The paths, but those of folders, that are not the same in all `folders`, which are at
+    /// `prefix`. With `asked`, looks only for those paths.
     fn differing(
         &self,
         prefix: &str,
-        folders: &[Option<&Tree>],
-        paths: &mut BTreeSet<RepoPath>,
-    ) -> MergeResult<()> {
-        let names = folders.iter().flatten().flat_map(|tree| tree.entries());
-        for name in names.map(TreeEntry::name).collect::<BTreeSet<_>>() {
-            let entries = folders
-                .iter()
-                .map(|tree| (*tree)?.entry_named(name.as_str()));
-            let entries: Vec<_> = entries.collect();
-            if entries.iter().all(|entry| *entry == entries[0]) {
+        folders: &[Option<TreeId>],
+        asked: Option<&Paths>,
+    ) -> MergeResult<Paths> {
+        let mut paths = Paths::new();
+        let read = |id: &Option<_>| id.as_ref().map(|id| self.folder(id)).transpose();
+        let trees = each(folders, read)?;
+        let entries = trees.iter().flatten().flat_map(|tree| tree.entries());
+        let mut entries: Vec<_> = entries.collect();
+        entries.sort_by_key(|entry| entry.name());
+        for named in entries.chunk_by(|one, other| one.name() == other.name()) {
+            if named.len() == trees.len() && named.iter().all(|entry| *entry == named[0]) {
                 continue;
             }
-            let path = joined(prefix, name.as_str());
-            let ids = entries.iter().map(|entry| (*entry)?.target().tree_id());
-            let inside: Vec<_> = ids.map(|id| Some(&self.objects.trees[id?])).collect();
-            if inside.iter().any(Option::is_some) {
-                self.differing(&path, &inside, paths)?;
+            let path = joined(prefix, named[0].name().as_str());
+            let path = RepoPath::parse(path).map_err(invalid)?;
+            // Those inside come right after a folder.
+            let is_near = |next: &RepoPath| next.as_str().starts_with(path.as_str());
+            if asked.is_some_and(|asked| !asked.range(&path..).next().is_some_and(is_near)) {
+                continue;
             }
-            if entries.iter().flatten().count() > inside.iter().flatten().count() {
-                paths.insert(RepoPath::parse(&path).map_err(invalid)?);
+            let mut inside = vec![None; trees.len() - named.len()];
+            inside.extend(named.iter().map(|entry| entry.target().tree_id().cloned()));
+            let has_file = named.iter().any(|entry| entry.target().tree_id().is_none());
+            if inside.iter().any(Option::is_some) {
+                paths.extend(self.differing(path.as_str(), &inside, asked)?);
+            }
+            if asked.map_or(has_file, |asked| asked.contains(&path)) {
+                paths.insert(path);
             }
         }
-        Ok(())
-    }
-
-    fn parents_of(&self, id: &StepId) -> MergeResult<Vec<StepId>> {
-        Ok(self.step(id)?.parent_step_ids().to_vec())
+        Ok(paths)
     }
 
     fn step(&self, id: &StepId) -> MergeResult<Step> {
@@ -102,11 +112,17 @@ impl Planner<'_> {
         known.map_or_else(|| self.files.step(id), Ok)
     }
 
-    fn entry_named(&self, folder: &TreeId, name: &str) -> MergeResult<Option<TreeEntry>> {
-        Ok(match self.objects.trees.get(folder) {
-            Some(tree) => tree.entry_named(name).cloned(),
-            None => self.files.tree(folder)?.entry_named(name).cloned(),
-        })
+    fn parents_of(&self, id: &StepId) -> MergeResult<Vec<StepId>> {
+        Ok(self.step(id)?.parent_step_ids().to_vec())
+    }
+
+    fn root_of(&self, id: &StepId) -> MergeResult<Option<TreeId>> {
+        Ok(Some(self.step(id)?.root_tree_id().clone()))
+    }
+
+    fn folder(&self, id: &TreeId) -> MergeResult<Rc<Tree>> {
+        let known = self.objects.trees.get(id).or(self.plan.trees.get(id));
+        self.files.tree(id, known)
     }
 
     /// The text of an entry, also of a Conflict by blocks. `None` if it has none.
@@ -122,7 +138,12 @@ impl Planner<'_> {
         };
         let bytes = match self.plan.files.get(id) {
             Some(bytes) => bytes.clone(),
-            None => self.files.get(id, "File content ID mismatch")?.to_vec(),
+            None => {
+                if !self.files.has_room_for([id].into_iter())? {
+                    self.files.release();
+                }
+                self.files.get(id, "File content ID mismatch")?.to_vec()
+            }
         };
         Ok(Some(bytes).filter(|bytes| text.is_some() || is_mergeable(bytes)))
     }
@@ -132,14 +153,14 @@ impl Planner<'_> {
     /// the other.
     fn lines_of(&self, entry: Option<&TreeEntry>) -> MergeResult<Vec<u8>> {
         let whole = format!("\0{:?}\n", entry.map(TreeEntry::target)).into_bytes();
-        let mode = match entry.is_some_and(is_conflict) {
-            true => whole.clone(),
-            false => format!("\0{:?}\n", entry.map(TreeEntry::executable)).into_bytes(),
+        let mut lines = match entry {
+            Some(entry) if !is_conflict(entry) => format!("\0{}\n", entry.executable()).into(),
+            _ => whole.clone(),
         };
-        let between = b"\0 1\n\0 2\n\0 3\n\0 4\n".to_vec();
+        lines.extend(b"\0 1\n\0 2\n\0 3\n\0 4\n");
         let text = entry.map(|entry| self.text_at(entry)).transpose()?;
-        self.files.release();
-        Ok([mode, between, text.flatten().unwrap_or(whole)].concat())
+        lines.extend(text.flatten().unwrap_or(whole));
+        Ok(lines)
     }
 }
 
@@ -170,25 +191,20 @@ fn compared(lines: &[u8], [with, without]: &Dropped) -> Vec<u8> {
     })
 }
 
-fn each<T>(steps: &[StepId], read: impl Fn(&StepId) -> MergeResult<T>) -> MergeResult<Vec<T>> {
-    steps.iter().map(read).collect()
+fn each<I, T>(ids: &[I], read: impl Fn(&I) -> MergeResult<T>) -> MergeResult<Vec<T>> {
+    ids.iter().map(read).collect()
 }
 
 impl Versions<'_> {
-    fn at(&self, step: &StepId) -> MergeResult<Option<TreeEntry>> {
-        if let Some(entry) = self.read.borrow().get(step) {
-            return Ok(entry.clone());
-        }
-        let mut folder = Some(self.planner.step(step)?.root_tree_id().clone());
-        let mut found = None;
+    fn lines_at(&self, step: &StepId) -> MergeResult<Vec<u8>> {
+        let (mut folder, mut found) = (self.planner.root_of(step)?, None);
         for name in self.path.as_str().split('/') {
-            let named = folder.map(|folder| self.planner.entry_named(&folder, name));
-            found = named.transpose()?.flatten();
+            let tree = folder.map(|id| self.planner.folder(&id)).transpose()?;
+            found = tree.and_then(|tree| tree.entry_named(name).cloned());
             let target = found.as_ref().map(TreeEntry::target);
             folder = target.and_then(|target| target.tree_id().cloned());
         }
-        self.read.borrow_mut().insert(step.clone(), found.clone());
-        Ok(found)
+        self.planner.lines_of(found.as_ref())
     }
 
     /// Whether `merged` drops what `side` chose since the `bases`.
@@ -204,15 +220,8 @@ impl Versions<'_> {
         if dropped.is_empty() {
             return Ok(false);
         }
-        let key = (side.clone(), bases.to_vec());
-        if !self.beyond.borrow().contains_key(&key) {
-            let bases = bases.iter().cloned().collect();
-            let parents_of = |id: &StepId| self.planner.parents_of(id);
-            let beyond = steps_beyond(vec![side.clone()], &bases, parents_of)?;
-            self.beyond.borrow_mut().insert(key.clone(), beyond.into());
-        }
-        let beyond = self.beyond.borrow()[&key].clone();
-        for step in beyond.iter() {
+        let beyond = self.beyond(side, bases)?;
+        for step in beyond.get(self.path).into_iter().flatten() {
             if self.chose(step, &has, &dropped)? {
                 return Ok(true);
             }
@@ -220,15 +229,34 @@ impl Versions<'_> {
         Ok(false)
     }
 
+    fn beyond(&self, side: &StepId, bases: &[StepId]) -> MergeResult<Beyond> {
+        let key = (side.clone(), bases.to_vec());
+        if let Some(known) = self.beyond.borrow().get(&key) {
+            return Ok(known.clone());
+        }
+        let mut beyond = BTreeMap::<_, Vec<_>>::new();
+        let bases = bases.iter().cloned().collect();
+        let parents_of = |id: &StepId| self.planner.parents_of(id);
+        for step in steps_beyond(vec![side.clone()], &bases, parents_of)? {
+            let mut roots = each(&parents_of(&step)?, |id| self.planner.root_of(id))?;
+            // Before the first Step, there was nothing.
+            roots.resize(roots.len().max(1), None);
+            roots.push(self.planner.root_of(&step)?);
+            let touched = self.planner.differing("", &roots, Some(self.asked))?;
+            for path in touched {
+                beyond.entry(path).or_default().push(step.clone());
+            }
+        }
+        let beyond = Rc::new(beyond);
+        self.beyond.borrow_mut().insert(key, beyond.clone());
+        Ok(beyond)
+    }
+
     /// Whether whoever made `step` wrote some of what a side `has` and was `dropped`, or
     /// settled a conflict on it: a merge of the parents does not give it.
     fn chose(&self, step: &StepId, has: &[u8], dropped: &[Dropped]) -> MergeResult<bool> {
-        let parents = self.planner.parents_of(step)?;
-        let (entry, had) = (self.at(step)?, each(&parents, |parent| self.at(parent))?);
-        if !had.is_empty() && had.iter().all(|had| *had == entry) {
-            return Ok(false);
-        }
         // Merged as bases are.
+        let parents = self.planner.parents_of(step)?;
         let merge = MergeBases::of(parents, |id| self.planner.parents_of(id))?;
         let was_whole = self.was_whole(step, &merge)?;
         let own = self.lines_at(step)?;
@@ -264,10 +292,6 @@ impl Versions<'_> {
         }
         self.whole.borrow_mut().insert(step.clone(), is_whole);
         Ok(is_whole)
-    }
-
-    fn lines_at(&self, step: &StepId) -> MergeResult<Vec<u8>> {
-        self.planner.lines_of(self.at(step)?.as_ref())
     }
 
     /// What `merge` gives of the lines that each Step has, `seen` so.

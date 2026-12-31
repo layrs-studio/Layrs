@@ -18,6 +18,9 @@ use layrs_lens_text::is_text;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+/// Of the Trees of the history: some 50 MiB.
+const MAX_HELD_ENTRIES: usize = 1 << 17;
+
 /// Lazily loaded immutable File content.
 pub trait MergeFileSource {
     /// Presence claim made without reading content. Return true only when the
@@ -69,8 +72,8 @@ pub struct Files<'a> {
     resident: RefCell<BTreeSet<FileId>>,
     /// Those that `text` proved to be texts.
     texts: RefCell<BTreeSet<FileId>>,
-    /// Those of the history that `tree` read.
-    trees: RefCell<BTreeMap<TreeId, Rc<Tree>>>,
+    /// The last that `tree` gave, and how many entries they have.
+    trees: RefCell<(BTreeMap<TreeId, Rc<Tree>>, usize)>,
     bytes: Cell<usize>,
     limit: usize,
 }
@@ -90,7 +93,7 @@ impl<'a> Files<'a> {
             kept: RefCell::new(BTreeMap::new()),
             resident: RefCell::new(BTreeSet::new()),
             texts: RefCell::new(BTreeSet::new()),
-            trees: RefCell::new(BTreeMap::new()),
+            trees: RefCell::default(),
             bytes: Cell::new(0),
             limit,
         }
@@ -154,13 +157,22 @@ impl<'a> Files<'a> {
         self.history(id)?.step(id).map_err(invalid)
     }
 
-    /// A Tree of one, read once.
-    pub(crate) fn tree(&self, id: &TreeId) -> MergeResult<Rc<Tree>> {
-        if let Some(tree) = self.trees.borrow().get(id) {
+    /// A Tree of one, unless it is `known`. A long history has more than what can be held.
+    pub(crate) fn tree(&self, id: &TreeId, known: Option<&Tree>) -> MergeResult<Rc<Tree>> {
+        if let Some(tree) = self.trees.borrow().0.get(id) {
             return Ok(tree.clone());
         }
-        let tree = Rc::new(self.history(id)?.tree(id).map_err(invalid)?);
-        self.trees.borrow_mut().insert(id.clone(), tree.clone());
+        let tree = Rc::new(match known {
+            Some(tree) => tree.clone(),
+            None => self.history(id)?.tree(id).map_err(invalid)?,
+        });
+        let (trees, held) = &mut *self.trees.borrow_mut();
+        *held += tree.entries().len();
+        if *held > MAX_HELD_ENTRIES {
+            trees.clear();
+            *held = tree.entries().len();
+        }
+        trees.insert(id.clone(), tree.clone());
         Ok(tree)
     }
 

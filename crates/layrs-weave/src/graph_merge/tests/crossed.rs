@@ -34,18 +34,27 @@ impl History {
         self.step(&files, &[from])
     }
 
-    /// `step` with every file of its root executable.
+    /// `step` with every file executable.
     pub(super) fn executable(&mut self, step: &StepId) -> StepId {
         let step = self.0.steps[step].clone();
-        let entries = self.0.trees[step.root_tree_id()].entries().iter();
-        let entries =
-            entries.map(|entry| TreeEntry::new(entry.name().clone(), entry.target().clone(), true));
-        let tree = Tree::new(entries.collect()).unwrap();
-        let parents = step.parent_step_ids().to_vec();
-        let step = Step::new(parents, tree.id().clone()).unwrap();
-        self.0.trees.insert(tree.id().clone(), tree);
+        let root = self.executable_in(step.root_tree_id());
+        let step = Step::new(step.parent_step_ids().to_vec(), root).unwrap();
         self.0.steps.insert(step.id().clone(), step.clone());
         step.id().clone()
+    }
+
+    fn executable_in(&mut self, folder: &TreeId) -> TreeId {
+        let mut entries = self.0.trees[folder].entries().to_vec();
+        for entry in &mut entries {
+            let inside = entry.target().tree_id().cloned();
+            let inside = inside.map(|id| TreeEntryTarget::tree(self.executable_in(&id)));
+            let is_file = inside.is_none();
+            let target = inside.unwrap_or(entry.target().clone());
+            *entry = TreeEntry::new(entry.name().clone(), target, is_file);
+        }
+        let tree = Tree::new(entries).unwrap();
+        self.0.trees.insert(tree.id().clone(), tree.clone());
+        tree.id().clone()
     }
 
     /// What `MergeBases` and `RenameMerge` say that a merge reads.
@@ -66,16 +75,22 @@ impl History {
         read
     }
 
-    /// Merges with only that, and what it asks for of the history.
     pub(super) fn merge(&mut self, one: &StepId, other: &StepId) -> StepId {
+        self.merge_within(Default::default(), one, other)
+    }
+
+    /// Merges with only what `read` gives, and what it asks for of the history.
+    pub(super) fn merge_within(
+        &mut self,
+        limits: GraphMergeLimits,
+        one: &StepId,
+        other: &StepId,
+    ) -> StepId {
         let mut heads = [one.clone(), other.clone()];
         heads.sort();
         let (read, mut source) = lazy::lazy(&self.read(&heads));
         source.past = self.0.clone();
-        let plan = |heads| {
-            let limits = GraphMergeLimits::default();
-            merge_from(&read, Some(&source), heads, policy(), limits).unwrap()
-        };
+        let plan = |heads| merge_from(&read, Some(&source), heads, policy(), limits).unwrap();
         let merged = plan([&heads[..1], &heads[1..]]);
         let reverse = plan([&heads[1..], &heads[..1]]);
         assert_eq!(merged.step(), reverse.step());

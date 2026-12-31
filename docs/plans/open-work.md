@@ -97,6 +97,9 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Une personne règle un conflit entre X et Y et garde X ; de l'autre côté, une autre
   change X en Z. La fusion donne Z sans conflit, avec un ancêtre commun comme avec
   plusieurs : garder X était un choix contre Y, pas contre Z.
+- Avec plusieurs ancêtres communs, savoir si un choix serait perdu demande de lire
+  l'historique depuis ces ancêtres. Un dossier de 5 000 fichiers que 500 Steps ont
+  changé y ajoute environ une seconde.
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par
