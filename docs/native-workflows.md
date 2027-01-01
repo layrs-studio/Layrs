@@ -399,17 +399,18 @@ layrs resolve-file CONFLICT_ID ../fusion.txt --layer main
 ```
 
 Dans un texte, seules les lignes changées des deux côtés sont en conflit, par
-blocs ; le reste est déjà fusionné. `weave conflicts` donne l'ID de chaque bloc,
-dans l'ordre du texte. Sans `TERM_ID`, `conflict-variant` donne ce texte fusionné,
-avec les deux versions de chaque bloc ouvert, celle de ce dossier d'abord, entre
-des marqueurs qui portent le nom de leur Layer, ou l'ID de leur Step si elle n'est
-pas connue : enregistrez-le hors de ce dossier, corrigez-le, puis rendez-le avec
-`resolve-file`. Le fichier garde son mode exécutable ; `--executable` ou
-`--not-executable` le choisit, ce qu'il faut faire quand les versions ne
-s'accordent pas dessus. `resolve-block` garde une version d'un seul bloc ;
-`resolve-term` remplace tout le fichier par une version. Avec un `TERM_ID`,
-`conflict-variant --output` écrit cette version telle quelle dans un nouveau
-fichier : une image, ou un texte trop long pour l'écran.
+blocs ; le reste est déjà fusionné. `weave conflicts` donne l'ID de chaque bloc, dans
+l'ordre du texte. Sans `TERM_ID`, `conflict-variant` donne ce texte fusionné, avec
+les deux versions de chaque bloc ouvert, entre des marqueurs qui portent le nom de
+leur Layer, ou l'ID de leur Step si elle n'est pas connue. Celle de ce dossier est
+la première, quand l'histoire la reconnaît. Enregistrez ce texte hors de ce dossier,
+corrigez-le, puis rendez-le avec `resolve-file`. Un conflit sur tout le fichier n'a
+pas de bloc : donnez le `TERM_ID` de la version à écrire. Le fichier garde son mode
+exécutable ; `--executable` ou `--not-executable` le choisit, ce qu'il faut faire
+quand les versions ne s'accordent pas dessus. `resolve-block` garde une version d'un
+seul bloc ; `resolve-term` remplace tout le fichier par une version. Avec un
+`TERM_ID`, `conflict-variant --output` écrit cette version telle quelle dans un
+nouveau fichier : une image, ou un texte trop long pour l'écran.
 
 La comparaison est en lecture seule, avec IDs et diff textuel borné. Les contenus
 binaires, structurels ou dépassant les limites restent identifiés explicitement.

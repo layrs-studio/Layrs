@@ -139,11 +139,14 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Avec plusieurs ancêtres communs, un seul qui a un conflit, ou plus de deux têtes,
   savoir si un choix serait perdu demande de lire l'historique depuis ces ancêtres. Un
   dossier de 5 000 fichiers que 500 Steps ont changé y ajoute environ une seconde. Un
-  texte de 20 000 lignes que 60 Steps ont changé y ajoute environ une seconde, un de 100
-  000 lignes et 40 Steps, cinq secondes et 280 Mio (sur une machine occupée). Avec plus
-  de deux têtes, l'historique est relu à chaque tête réunie : trois têtes qui ont chacune
-  60 Steps sur ce texte de 20 000 lignes y ajoutent trois secondes, cinq têtes neuf
-  secondes ; 64 têtes sur 1 000 fichiers, un quart de seconde.
+  texte de 20 000 lignes que 60 Steps ont changé y ajoute environ une seconde, un de
+  100 000 lignes et 40 Steps, cinq secondes et 280 Mio (sur une machine occupée). Pour
+  une fusion passée qui avait elle-même plusieurs ancêtres, les textes réunis entre
+  eux, 64 au plus, restent en mémoire, hors de la limite de 256 Mio, le temps de la
+  relire. Avec plus de deux têtes, l'historique est relu à chaque tête réunie : trois
+  têtes qui ont chacune 60 Steps sur ce texte de 20 000 lignes y ajoutent trois
+  secondes, cinq têtes neuf secondes ; 64 têtes sur 1 000 fichiers, un quart de
+  seconde.
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par

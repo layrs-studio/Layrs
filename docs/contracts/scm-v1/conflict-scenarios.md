@@ -60,8 +60,9 @@ different occurrences have different anchors and therefore different
 ## CF-001 — clean text auto-merge
 
 **Given** a base text file for which the project selects no Lens, whose versions
-fit in the limits of the merge, and two heads that modify line ranges that
-neither overlap nor touch, **when** an accepted Weave reconciles those heads,
+fit in the limits of the merge, and two heads whose changes, as the comparison of
+lines of ADR 0010 finds them, neither overlap nor touch (past its limit, all that
+differs is one change), **when** an accepted Weave reconciles those heads,
 **then** it creates one clean result Step with both modifications, a Weave
 receipt with outcome `clean`, no ConflictObject and no Lens execution record.
 The name of the file changes nothing.
