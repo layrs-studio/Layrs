@@ -14,6 +14,8 @@ node scripts/package-native.mjs --output dist/native-candidate
 
 Avant chaque archive CLI/serveur et chaque MSI, le script exécute le test réel `wasm_host::tests::real_compiled_guest_has_no_imports_and_executes_deterministically` avec `--exact` et exige exactement un test passé. Cette garde vérifie le module embarqué, son digest, l'absence d'imports et sa compatibilité avec la requête/pin actuelle. Elle ne réécrit aucun guest ni manifeste : en cas d'échec, auditer/reconstruire explicitement le guest, puis reprendre la livraison dans un nouveau dossier. La commande isolée est `node scripts/check-packaged-wasm.mjs --offline` lorsque les dépendances sont déjà disponibles.
 
+Chaque archive, image et MSI contient `THIRD-PARTY.txt`, les licences des bibliothèques qu'ils embarquent. Après un changement de dépendance, `node scripts/third-party.mjs` le réécrit ; la CI refuse un fichier qui n'est pas à jour, et une licence que ce script n'accepte pas encore.
+
 Le répertoire doit être neuf. `--offline` impose un cache Cargo déjà rempli. Le profil normal est `release` ; `--profile dev` sert aux essais et reste identifié comme tel dans le nom et le manifeste. La commande compile les sources courantes, refuse un binaire absent, copie uniquement les fichiers explicitement autorisés, vérifie leur contenu puis crée une archive `tar.gz` et `SHA256SUMS`. Elle n'inclut aucune configuration, base, clé ou donnée de travail. Un échec peut laisser un dossier incomplet : ne pas le distribuer, recommencer dans un autre dossier.
 
 Sur Linux, vérifier `sha256sum -c SHA256SUMS`. Sur Windows, comparer `Get-FileHash -Algorithm SHA256 CHEMIN_ARCHIVE` à `SHA256SUMS`. Extraire dans un dossier neuf, puis exécuter :
