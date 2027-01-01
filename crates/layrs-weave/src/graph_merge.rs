@@ -867,9 +867,11 @@ impl<'a> Planner<'a> {
                 real.extend(steps.map(|step| objects.entry_at(step, &path)));
                 b = &real;
             }
-            // Another side has, elsewhere, the file that a side moved here.
+            // Another side has, elsewhere, the file that a side moved here. Of more than two,
+            // one may have put back what is removed.
             let is_free = |entry: &Option<&TreeEntry>| {
-                !is_moved || entry.is_none() || s.iter().all(|side| side == entry)
+                let is_removed = entry.is_none() && s.len() < 3;
+                !is_moved || is_removed || s.iter().all(|side| side == entry)
             };
             if let Some(entry) = settled(b, s).filter(|entry| !moved_inside && is_free(entry)) {
                 entries.extend(entry.cloned());

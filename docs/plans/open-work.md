@@ -107,8 +107,9 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   fichier en conflit, et `git` non : une ligne ajoutée compte où qu'elle soit, car elle
   a pu être déplacée. De même, après avoir réglé un conflit sur un fichier entier, une
   fusion suivante peut en donner un de trop.
-- Un côté revenu exactement à ce que tous les ancêtres communs avaient compte comme un
-  côté qui n'a rien changé, comme dans `git` : la fusion prend ce que l'autre a changé.
+- Entre deux côtés, celui qui est revenu exactement à ce que tous les ancêtres communs
+  avaient compte comme n'ayant rien changé, comme dans `git` : la fusion prend ce que
+  l'autre a changé. Entre plus de deux, c'est un conflit si quelqu'un l'a choisi.
   Exemple : deux personnes annulent le même Step avec `revert`, en conflit ; l'une garde
   le texte qu'elle avait, l'autre prend l'ancien ; la fusion donne l'ancien.
 - Une ligne déplacée est une ligne retirée et une ligne ajoutée, comme dans `git` : si
@@ -128,8 +129,8 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   prend celui qui a un texte, sans conflit, comme `git`. C'est aussi le cas après un
   déplacement : `main` et `lea` ont le même conflit dans `f` ; `main` le règle avec un
   fichier vide, `lea` avec `q` ; chacun renomme `f` en `g` ; le résultat est `g` avec `q`.
-- Avec plusieurs ancêtres communs, ou un seul qui a un conflit, savoir si un choix serait
-  perdu demande de lire l'historique depuis ces ancêtres. Un dossier de 5 000 fichiers
+- Avec plusieurs ancêtres communs, un seul qui a un conflit, ou plus de deux côtés, savoir
+  si un choix serait perdu demande de lire l'historique depuis ces ancêtres. Un dossier de 5 000 fichiers
   que 500 Steps ont changé y ajoute environ une seconde. Un texte de 20 000 lignes que
   60 Steps ont changé y ajoute environ une seconde, un de 100 000 lignes et 40 Steps,
   cinq secondes et 280 Mio (sur une machine occupée).

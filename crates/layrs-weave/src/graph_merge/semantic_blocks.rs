@@ -363,6 +363,11 @@ impl PlannedConflict {
         }
     }
 
+    /// Whether nothing of it is merged.
+    pub(super) fn is_whole(&self) -> bool {
+        self.0["blocks"] == json!([])
+    }
+
     /// The Steps whose versions are in conflict.
     pub(super) fn sides(&self) -> MergeResult<Vec<StepId>> {
         array(&self.0, "sides")?.iter().map(origin).collect()

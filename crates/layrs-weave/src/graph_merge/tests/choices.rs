@@ -581,3 +581,91 @@ fn rooms_are_never_in_conflict_with_their_own_work() {
     }
     assert!(crossed > 50, "{crossed}");
 }
+
+/// A file took the place of a folder, which came back. Taking back that Step is a conflict
+/// on the folder, with nothing at the path of the file.
+#[test]
+fn a_file_refused_in_a_conflict_of_its_folder_is_not_back() {
+    let mut history = History::default();
+    let with = |extra: &[&str]| {
+        let paths = extra
+            .iter()
+            .map(|path| (path.to_string(), format!("of {path}")));
+        paths.collect::<Files>()
+    };
+    let start = history.step(&with(&[FILE]), &[]);
+    let replaced = history.step(&with(&["folder"]), &[&start]);
+    let folder = history.step(&with(&[FILE]), &[&replaced]);
+    let gone = history.step(&with(&["other"]), &[&folder]);
+    let back = history.step(&with(&["other", FILE]), &[&gone]);
+    let also = history.step(&with(&[FILE, "beside"]), &[&folder]);
+    let also = history.step(&with(&["beside"]), &[&also]);
+    let has = history.merge(&gone, &also);
+    let has = history.merge(&has, &back);
+    assert_eq!(history.files(&has), with(&["other", "beside", FILE]));
+    let without = history.merge(&back, &also);
+    let open = history.revert(&replaced, &without);
+    assert_eq!(history.files(&open)["folder"], CONFLICT);
+    let refused = history.step(&with(&["other", "beside"]), &[&open]);
+    let merged = history.merge(&refused, &has);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
+}
+
+/// Who settles such a conflict did not choose a file that all versions of the folder have.
+#[test]
+fn a_file_alike_in_all_versions_of_its_folder_is_no_choice() {
+    let mut history = History::default();
+    let with = |[first, last]: [&str; 2], beside: &str| {
+        let text = format!("{first}\n2\n3\n4\n{last}\n");
+        let folder = [(FILE, text), ("folder/beside", beside.to_owned())];
+        Files::from(folder.map(|(path, text)| (path.to_owned(), text)))
+    };
+    let start = history.step(&with(["one", "five"], "old"), &[]);
+    let replaced = history.start(&[("folder", "a file")]);
+    let replaced = history.step(&history.files(&replaced), &[&start]);
+    let folder = history.step(&with(["1", "5"], "new"), &[&replaced]);
+    let first = history.step(&with(["one", "5"], "new"), &[&folder]);
+    let last = history.step(&with(["1", "five"], "new"), &[&folder]);
+    let one = history.step(&with(["two", "5"], "new"), &[&first]);
+    let [one, other] = [history.merge(&one, &last), history.merge(&last, &first)];
+    let open = history.revert(&replaced, &other);
+    assert_eq!(history.files(&open)["folder"], CONFLICT);
+    let other = history.step(&with(["one", "five"], "new"), &[&open]);
+    let other = history.step(&with(["one", "six"], "new"), &[&other]);
+    let merged = history.merge(&one, &other);
+    assert_eq!(history.files(&merged), with(["two", "six"], "new"));
+}
+
+/// Of three Layers merged at once, two share what the ancestor of all does not have: who
+/// took it back looks like who did not change anything.
+#[test]
+fn what_one_of_three_sides_took_back_from_another_is_not_lost() {
+    let [gone, plain] = [(None, false), (Some("0"), false)];
+    for [before, after] in [
+        [WITHOUT, WITH],
+        [WITH, WITHOUT],
+        [plain, gone],
+        [gone, plain],
+    ] {
+        for is_taken_back in [false, true] {
+            let mut history = History::default();
+            let start = history.start(&[("other", "0")]);
+            let start = write(&mut history, &start, before);
+            let change = write(&mut history, &start, after);
+            let third = history.write(&start, "other", Some("1"));
+            let [one, mut two] = ["one", "two"].map(|path| history.write(&change, path, Some("1")));
+            if is_taken_back {
+                two = write(&mut history, &two, before);
+            }
+            let merged = plan(&history.0, &[one], &[two, third]);
+            install(&mut history.0, &merged);
+            let files = history.files(merged.step().id());
+            let expected = if is_taken_back {
+                Some(CONFLICT)
+            } else {
+                after.0
+            };
+            assert_eq!(files.get(FILE).map(String::as_str), expected, "{before:?}");
+        }
+    }
+}

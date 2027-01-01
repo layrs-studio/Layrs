@@ -206,10 +206,18 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 lines.push(reason.into());
             }
             lines.push(format!(
-                "Keep a version of a whole file with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`."
+                "Keep a version of a whole file or folder with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`."
             ));
             let paths = |conflict: &&Value| count(&conflict["document"]["placements"]);
-            if conflicts.iter().any(|conflict| paths(conflict) == 1) {
+            let is_folder = |conflict: &&Value| {
+                let sides = conflict["document"]["sides"]
+                    .as_array()
+                    .into_iter()
+                    .flatten();
+                let mut values = sides.map(|side| &side["values"][0]["value"]["kind"]);
+                values.any(|kind| kind == "tree")
+            };
+            if (conflicts.iter()).any(|conflict| paths(conflict) == 1 && !is_folder(conflict)) {
                 let moved = conflicts.iter().any(|conflict| paths(conflict) > 1);
                 let but = if moved { ", unless it was moved," } else { "" };
                 lines.push(format!(

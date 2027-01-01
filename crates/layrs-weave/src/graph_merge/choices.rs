@@ -1,7 +1,7 @@
 //! What a side chose, and a merge would drop: the bases do not always tell what a side
 //! changed. One may have again what another had replaced, and what a side chose since then
 //! looks like an old version. The history tells it: where the result does not have what a
-//! Step of one side alone chose, and that this side still has, the file is a Conflict. A
+//! Step beyond the bases chose, and that its side still has, the file is a Conflict. A
 //! merge without a conflict chooses nothing.
 use super::text::is_mergeable;
 use super::*;
@@ -22,43 +22,42 @@ type Beyond = Rc<BTreeMap<RepoPath, Vec<StepId>>>;
 struct PathHistory<'p> {
     planner: &'p Planner<'p>,
     path: &'p RepoPath,
+    side: &'p StepId,
+    /// Two of more sides may have settled between them what the bases do not have.
+    has_two_sides: bool,
     /// All the paths to look at: the history is read once for all.
     asked: &'p Paths,
-    beyond: &'p RefCell<BTreeMap<StepId, Beyond>>,
+    beyond: &'p RefCell<Option<Beyond>>,
 }
 
 impl Planner<'_> {
     /// The paths where the result `root` drops what one of the `sides` chose.
     pub(super) fn overruled(&self, root: &TreeId, sides: &[StepId]) -> MergeResult<Paths> {
-        let bases = &self.plan.merge_bases;
         let (mut paths, mut overruled) = (Paths::new(), Paths::new());
-        if bases.len() < 2 && self.objects.conflicts.is_empty() {
+        let has_two_sides = sides.len() < 3;
+        if has_two_sides && self.plan.merge_bases.len() < 2 && self.objects.conflicts.is_empty() {
             return Ok(overruled);
         }
-        for side in each(sides, |side| self.root_of(side))? {
-            // Elsewhere the result has all that this side changed since any of them.
-            let mut changed = Paths::new();
-            for base in bases {
-                changed.extend(self.differing("", &[side.clone(), self.root_of(base)?], None)?);
-            }
-            paths.extend(self.differing("", &[side, Some(root.clone())], Some(&changed))?);
+        for side in sides {
+            paths.extend(self.differing("", &[self.root_of(side)?, Some(root.clone())], None)?);
         }
-        let beyond = RefCell::default();
-        for path in &paths {
-            let history = PathHistory {
-                planner: self,
-                path,
-                asked: &paths,
-                beyond: &beyond,
-            };
-            let is_dropped = any(sides.iter(), |side| {
-                let merged = history.merged_for(side, self.placed(root, path))?;
-                history.drops(&merged, side)
-            });
-            self.files.release();
-            // What is not there may be a choice.
-            if matches!(is_dropped, Err(GraphMergeError::Missing(_))) || is_dropped? {
-                overruled.insert(path.clone());
+        for side in sides {
+            let beyond = RefCell::default();
+            for path in &paths - &overruled {
+                let history = PathHistory {
+                    planner: self,
+                    path: &path,
+                    side,
+                    has_two_sides,
+                    asked: &paths,
+                    beyond: &beyond,
+                };
+                let is_dropped = history.drops(self.placed(root, &path));
+                self.files.release();
+                // What is not there may be a choice.
+                if matches!(is_dropped, Err(GraphMergeError::Missing(_))) || is_dropped? {
+                    overruled.insert(path);
+                }
             }
         }
         Ok(overruled)
@@ -85,14 +84,19 @@ impl Planner<'_> {
             let path = joined(prefix, named[0].name().as_str());
             let path = RepoPath::parse(path).map_err(invalid)?;
             // Those inside come right after a folder.
-            let is_near = |next: &RepoPath| next.as_str().starts_with(path.as_str());
-            if asked.is_some_and(|asked| !asked.range(&path..).next().is_some_and(is_near)) {
+            let is_near = |next: &&RepoPath| next.as_str().starts_with(path.as_str());
+            let mut near = asked.map(|asked| asked.range(&path..).take_while(is_near).peekable());
+            if near.as_mut().is_some_and(|near| near.peek().is_none()) {
                 continue;
             }
             let mut inside = vec![None; trees.len() - named.len()];
             inside.extend(named.iter().map(|entry| entry.target().tree_id().cloned()));
-            let has_file = named.iter().any(|entry| entry.target().tree_id().is_none());
             paths.extend(self.differing(path.as_str(), &inside, asked)?);
+            if named.iter().any(|entry| is_conflict(entry)) {
+                // It is one on all that is inside.
+                paths.extend(near.into_iter().flatten().cloned());
+            }
+            let has_file = named.iter().any(|entry| entry.target().tree_id().is_none());
             if asked.map_or(has_file, |asked| asked.contains(&path)) {
                 paths.insert(path);
             }
@@ -124,32 +128,10 @@ impl Planner<'_> {
             return Ok(None);
         };
         self.files.release();
-        let known = self.objects.conflicts.get(id).cloned();
+        let (input, merged) = (&self.objects.conflicts, &self.plan.conflicts);
+        let known = input.get(id).or(merged.get(id)).cloned();
         known.map_or_else(|| self.files.conflict(id), Ok).map(Some)
     }
-
-    fn lines_of(&self, entry: Option<&TreeEntry>) -> MergeResult<Text> {
-        let target = entry.map(TreeEntry::target);
-        let whole = format!("\0{target:?}\n");
-        let (mut text, mut bit) = (None, entry.map(TreeEntry::executable));
-        if let Some(id) = target.and_then(|target| target.file_id()) {
-            let known = self.plan.files.get(id).cloned();
-            let read = || Ok(self.files.get_if_room(id)?.map(|bytes| bytes.to_vec()));
-            text = known.map_or_else(read, |bytes| Ok(Some(bytes)))?;
-            text = text.filter(|bytes| is_mergeable(bytes));
-        } else if let Some(conflict) = self.conflict_in(entry)? {
-            (text, bit) = conflict.file_with(None, self.files)?.unzip();
-        }
-        let bit = bit.map_or(whole.clone(), |bit| bit.to_string());
-        Ok(in_lines(&bit, text.as_deref().unwrap_or(whole.as_bytes())))
-    }
-}
-
-/// An entry as one text, to compare and merge all that it is by lines: whether it is there
-/// and executable, then its content, far enough for a change of one not to touch the other.
-fn in_lines(bit: &str, text: &[u8]) -> Text {
-    let bit = format!("\0{bit}\n\0 1\n\0 2\n\0 3\n\0 4\n");
-    [bit.as_bytes(), text].concat()
 }
 
 /// Brings `sides` together over `base`, with what `conflict` gives where they conflict.
@@ -208,17 +190,19 @@ fn each<I, T>(ids: &[I], read: impl Fn(&I) -> MergeResult<T>) -> MergeResult<Vec
 }
 
 /// Whether one of them `is`, read up to this one.
-fn any<I: Iterator>(ids: I, is: impl Fn(I::Item) -> MergeResult<bool>) -> MergeResult<bool> {
-    let mut known = ids.map(is);
-    let found = known.find(|is| !matches!(is, Ok(false)));
+fn any<I>(ids: impl Iterator<Item = I>, is: impl Fn(I) -> MergeResult<bool>) -> MergeResult<bool> {
+    let found = ids.map(is).find(|is| !matches!(is, Ok(false)));
     found.unwrap_or(Ok(false))
 }
 
 impl PathHistory<'_> {
+    /// What `step` has, or the Conflict that it has above.
     fn entry_at(&self, step: &StepId) -> MergeResult<Option<TreeEntry>> {
         let (mut folder, mut found) = (self.planner.root_of(step)?, None);
         for name in self.path.as_str().split('/') {
-            let Some(id) = &folder else { return Ok(None) };
+            let Some(id) = &folder else {
+                return Ok(found.filter(is_conflict));
+            };
             found = self.planner.folder(id)?.entry_named(name).cloned();
             let target = found.as_ref().map(TreeEntry::target);
             folder = target.and_then(|target| target.tree_id().cloned());
@@ -227,57 +211,68 @@ impl PathHistory<'_> {
     }
 
     fn lines_at(&self, step: &StepId) -> MergeResult<Text> {
-        self.planner.lines_of(self.entry_at(step)?.as_ref())
+        self.lines_of(self.entry_at(step)?.as_ref(), None)
     }
 
-    /// The lines of a file in conflict, with those of `side` in each `open` block.
-    fn version(&self, open: &PlannedConflict, side: &StepId, files: &Files) -> MergeResult<Text> {
-        match open.file_with(Some(side), files)? {
-            Some((text, bit)) => Ok(in_lines(&bit.to_string(), &text)),
-            None => self.lines_at(side),
+    /// An entry as one text, to compare and merge all that it is by lines: whether it is there
+    /// and executable, then its content, far enough for a change of one not to touch the other.
+    /// With a `side`, what is in conflict is as this one has it.
+    fn lines_of(&self, entry: Option<&TreeEntry>, side: Option<&StepId>) -> MergeResult<Text> {
+        let (planner, target) = (self.planner, entry.map(TreeEntry::target));
+        let whole = format!("\0{target:?}\n");
+        let (mut text, mut bit) = (None, entry.map(TreeEntry::executable));
+        if let Some(id) = target.and_then(|target| target.file_id()) {
+            let known = planner.plan.files.get(id).cloned();
+            let read = || Ok(planner.files.get_if_room(id)?.map(|bytes| bytes.to_vec()));
+            text = known.map_or_else(read, |bytes| Ok(Some(bytes)))?;
+            text = text.filter(|bytes| is_mergeable(bytes));
+        } else if let Some(conflict) = planner.conflict_in(entry)? {
+            let merged = Files::new(&planner.plan.files, None, usize::MAX);
+            let is_merged = planner.plan.conflicts.contains_key(&conflict.id());
+            let files = if is_merged { &merged } else { planner.files };
+            (text, bit) = conflict.file_with(side, files)?.unzip();
+            if let (None, Some(side)) = (&text, side) {
+                return self.lines_at(side);
+            }
         }
+        let bit = bit.map_or(whole.clone(), |bit| bit.to_string());
+        let bit = format!("\0{bit}\n\0 1\n\0 2\n\0 3\n\0 4\n");
+        Ok([bit.as_bytes(), text.as_deref().unwrap_or(whole.as_bytes())].concat())
     }
 
-    /// The lines of a merged entry, with those of `side` where it is in conflict.
-    fn merged_for(&self, side: &StepId, entry: Option<&TreeEntry>) -> MergeResult<Text> {
-        let plan = &self.planner.plan;
-        let files = Files::new(&plan.files, None, usize::MAX);
-        let conflict = entry.and_then(|entry| plan.conflicts.get(entry.target().conflict_id()?));
-        let version = conflict.map(|conflict| self.version(conflict, side, &files));
-        version.unwrap_or_else(|| self.planner.lines_of(entry))
-    }
-
-    /// Whether `merged` drops what `side` chose since the bases. One base tells all that was
-    /// changed, but for a conflict in it: each side has settled that.
-    fn drops(&self, merged: &[u8], side: &StepId) -> MergeResult<bool> {
-        let bases = &self.planner.plan.merge_bases;
-        let is_open = |base| Ok(self.entry_at(base)?.as_ref().is_some_and(is_conflict));
-        let is_open = any(bases.iter(), is_open)?;
-        if bases.len() < 2 && !is_open {
+    /// Whether a merge to this entry drops what the side chose since the bases. One base tells
+    /// all that was changed, but for a conflict in it: each side has settled that.
+    fn drops(&self, merged: Option<&TreeEntry>) -> MergeResult<bool> {
+        let bases = each(&self.planner.plan.merge_bases, |base| self.entry_at(base))?;
+        let has = self.entry_at(self.side)?;
+        let is_told = self.has_two_sides && !bases.iter().flatten().any(is_conflict);
+        if is_told && (bases.len() < 2 || bases.iter().all(|base| *base == has)) {
             return Ok(false);
         }
-        let has = self.lines_at(side)?;
+        let has = self.lines_of(has.as_ref(), None)?;
+        let merged = self.lines_of(merged, Some(self.side))?;
         if has == merged {
             return Ok(false);
         }
-        let replaced = Replaced::new(&has, merged);
-        let changed = |base| Ok(replaced.has_some_of(&self.lines_at(base)?, &has));
-        if !is_open && !any(bases.iter(), changed)? {
+        let replaced = Replaced::new(&has, &merged);
+        let base = |base: &Option<_>| self.lines_of(base.as_ref(), None);
+        let changed = |from| Ok(replaced.has_some_of(&base(from)?, &has));
+        if is_told && !any(bases.iter(), changed)? {
             return Ok(false);
         }
-        let beyond = self.beyond(side)?;
+        let beyond = self.beyond()?;
         let steps = beyond.get(self.path).into_iter().flatten();
         any(steps, |step| self.chose(step, &replaced))
     }
 
-    fn beyond(&self, side: &StepId) -> MergeResult<Beyond> {
-        if let Some(known) = self.beyond.borrow().get(side) {
+    fn beyond(&self) -> MergeResult<Beyond> {
+        if let Some(known) = &*self.beyond.borrow() {
             return Ok(known.clone());
         }
         let mut beyond = BTreeMap::<_, Vec<_>>::new();
         let bases = self.planner.plan.merge_bases.iter().cloned().collect();
         let parents_of = |id: &StepId| self.planner.parents_of(id);
-        for step in steps_beyond(vec![side.clone()], &bases, parents_of)? {
+        for step in steps_beyond(vec![self.side.clone()], &bases, parents_of)? {
             let mut roots = each(&parents_of(&step)?, |id| self.planner.root_of(id))?;
             // Before the first Step, there was nothing.
             roots.resize(roots.len().max(1), None);
@@ -286,34 +281,35 @@ impl PathHistory<'_> {
                 beyond.entry(path).or_default().push(step.clone());
             }
         }
-        let beyond = Rc::new(beyond);
         let mut known = self.beyond.borrow_mut();
-        known.insert(side.clone(), beyond.clone());
-        Ok(beyond)
+        Ok(known.insert(Rc::new(beyond)).clone())
     }
 
     /// Whether whoever made `step` wrote some of what is `replaced`, or settled a conflict
     /// on it: one of the versions that were there before does not have it.
     fn chose(&self, step: &StepId, replaced: &Replaced) -> MergeResult<bool> {
-        let own = self.lines_at(step)?;
+        let entry = self.entry_at(step)?;
+        let left = self.planner.conflict_in(entry.as_ref())?;
+        if left.is_some_and(|open| open.is_whole()) {
+            return Ok(false);
+        }
+        let own = self.lines_of(entry.as_ref(), None)?;
         let made = |other: Text| Ok(other != own && replaced.has_some_of(&other, &own));
         let parents = self.planner.parents_of(step)?;
-        let open = match &parents[..] {
-            [parent] => self.planner.conflict_in(self.entry_at(parent)?.as_ref())?,
-            _ => None,
-        };
-        if let Some(open) = open {
-            let version = |side: &StepId| self.version(&open, side, self.planner.files);
-            return any(open.sides()?.iter(), |side| made(version(side)?));
+        if let [parent] = &parents[..] {
+            let before = self.entry_at(parent)?;
+            if let Some(open) = self.planner.conflict_in(before.as_ref())? {
+                let version = |side| self.lines_of(before.as_ref(), Some(side));
+                return any(open.sides()?.iter(), |side| made(version(side)?));
+            }
+        }
+        if let [] | [_, _] = &parents[..] {
+            // Merged as bases are.
+            let merge = MergeBases::of(parents, |id| self.planner.parents_of(id))?;
+            return any(0..2, |side| made(self.brought(&merge, side)?));
         }
         // Of more than two, nothing tells what was in conflict.
-        if parents.len() > 2 {
-            return any(parents.iter(), |parent| made(self.lines_at(parent)?));
-        }
-        // Merged as bases are.
-        let merge = MergeBases::of(parents, |id| self.planner.parents_of(id))?;
-        let mut sides = 0..merge.steps.len().max(1);
-        any(&mut sides, |side| made(self.brought(&merge, side)?))
+        any(parents.iter(), |parent| made(self.lines_at(parent)?))
     }
 
     /// What `merge` gives, with the version of this `side` where it is in conflict.
