@@ -347,6 +347,25 @@ fn a_folder_with_too_many_names_is_refused_by_its_name() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_folder_with_too_many_names_is_refused_before_its_files_are_read() {
+    let root = TestRoot::created("wide");
+    fs::write(root.0.join("file"), "read").unwrap();
+    for name in 0..262_144 {
+        std::os::unix::fs::symlink("x", root.0.join(format!("{name:06}"))).unwrap();
+    }
+    let reader = CheckoutReader::open(&root.0, None).unwrap();
+    let mut read = 0;
+    let mut count = |_| {
+        read += 1;
+        Ok(())
+    };
+    let error = capture(&reader, &BTreeSet::new(), &mut count).unwrap_err();
+    assert!(error.to_string().contains("names in one folder"), "{error}");
+    assert_eq!(read, 0);
+}
+
 /// What stands where a file was observed is refused, not waited for.
 #[cfg(unix)]
 #[test]

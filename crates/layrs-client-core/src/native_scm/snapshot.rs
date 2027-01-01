@@ -7,10 +7,12 @@ use std::{collections::BTreeMap, sync::Arc};
 mod builder;
 mod content;
 mod folders;
+#[cfg(test)]
+mod lot_tests;
 mod spool;
 #[cfg(any(test, feature = "test-support"))]
 pub use builder::SnapshotBuilder;
-pub(super) use content::CapturedContent;
+pub(super) use content::{CapturedContent, Lot};
 pub(super) use folders::Base;
 pub use spool::SnapshotChunkSpool;
 

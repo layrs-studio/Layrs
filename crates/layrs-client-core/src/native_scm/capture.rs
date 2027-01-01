@@ -1,6 +1,7 @@
 //! Captures the folder of a Workspace as a new Step.
 use super::filesystem::{open_folder, IndexedCapture, NextIndex, PendingProjection};
 use super::restore::retry_if;
+use super::worktree_operations::{check_ready, own_worktree};
 use super::*;
 use layrs_core::scm::{CaptureReason, StepId, TreeId};
 use layrs_store::scm::{ScmReader, StoreError};
@@ -302,6 +303,8 @@ impl<'a> Capture<'a> {
         if self.expected.is_some_and(|(expected, _)| expected != &base) {
             return Err(NativeClientError::StaleCapture);
         }
+        // Before the folder is read too: nothing is stored of what is then refused.
+        check_ready(own_worktree(&state)?)?;
         let base_root = NativeScmReader::new(&store)?
             .get_step(&step)?
             .ok_or(NativeClientError::Missing("base Step"))?

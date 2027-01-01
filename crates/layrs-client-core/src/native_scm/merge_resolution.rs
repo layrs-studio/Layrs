@@ -104,3 +104,67 @@ impl NativeWorkspace {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_scm::{temp_dir::TempDir, ConflictReplacement};
+    use layrs_store_local::scm_v1::materialize::{MaterializationFaults, MaterializationPoint};
+
+    struct Stop;
+    impl MaterializationFaults for Stop {
+        fn check(&self, point: MaterializationPoint) -> std::io::Result<()> {
+            match point {
+                MaterializationPoint::AfterJournal => Err(std::io::Error::other("stopped")),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// The folder is still on the conflict, but what a capture must tell is that
+    /// the write of its resolution stopped, or to wait for it.
+    #[test]
+    fn a_capture_tells_a_stopped_resolution_from_its_conflict() {
+        let root = TempDir::new("stopped-resolution");
+        let write = |text: &str| std::fs::write(root.join("file"), text).unwrap();
+        write("one");
+        let workspace = NativeWorkspace::initialize(&*root, "Stopped").unwrap();
+        write("two");
+        workspace.capture().unwrap();
+        let state = workspace.state().unwrap();
+        let second = crate::native_scm::references::base_step(&state).unwrap();
+        write("three");
+        workspace.capture().unwrap();
+        let revert = workspace.prepare_revert(&second, None).unwrap();
+        workspace.apply_rewrite(&revert).unwrap();
+
+        let conflict = revert.conflicts()[0].id().clone();
+        let answer = ConflictReplacement {
+            bytes: b"four".to_vec(),
+            executable: false,
+        };
+        let layer = own_worktree(&state).unwrap().active_layer_id().unwrap();
+        let answers = BTreeMap::from([(conflict, answer)]);
+        let preview = workspace
+            .preview_conflict_replacements(layer, &answers, GraphMergeLimits::default())
+            .unwrap();
+        let result = PlannedResult {
+            source: &preview.state,
+            target: layer,
+            stamp: &preview.stamp,
+            bundle: preview.bundle.clone(),
+            product: None,
+            kind: OperationKind::ResolveConflict,
+            summary: "Resolve canonical conflicts",
+        };
+        assert!(workspace.install_result(result, &Stop).is_err());
+        let refused = workspace.capture().err().unwrap();
+        assert!(matches!(refused, NativeClientError::NeedsRepair));
+        workspace.recover().unwrap();
+        let refused = workspace.capture().err().unwrap();
+        assert!(
+            matches!(refused, NativeClientError::Refused(_)),
+            "{refused}"
+        );
+    }
+}

@@ -94,6 +94,10 @@ proof that a Step is closed rests on that.
   are not content are read only from packs registered before it (the **durable
   horizon**). Its own new Steps must not look durable, or a missing parent would
   pass.
+- A large capture takes several batches: each full lot of new content (125,000
+  objects or 1 GiB) is admitted before the Step that will name it, a Tree after
+  all it names. A capture that stops leaves content that no Step names, and the
+  next one does not store it again.
 - Every reference is checked by the writer (`scm_v1/references.rs`) and by
   `fsck`: SQLite holds no row for the objects, hence no foreign key to them. Only
   the Steps a Conflict comes from may be missing: a clone brings those that its

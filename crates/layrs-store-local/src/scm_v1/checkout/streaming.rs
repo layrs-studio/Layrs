@@ -55,7 +55,7 @@ impl CheckoutReader {
     ) -> io::Result<TrustedCapture> {
         let _span = crate::perf::span("checkout.capture");
         // The caller's projection only: a pass is compared with the previous
-        // one, whose new content no Store holds.
+        // one, whose new content the Store may not hold.
         let stored = expected
             .filter(|_| self.expected_stored)
             .and_then(SortedPaths::new);
