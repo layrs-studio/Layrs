@@ -211,9 +211,9 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
             let paths = |conflict: &&Value| count(&conflict["document"]["placements"]);
             let takes_file = |conflict: &&Value| {
                 let sides = conflict["document"]["sides"].as_array();
-                let first = |side: &'_ Value| side["values"][0]["value"]["kind"].clone();
-                let mut kinds = sides.into_iter().flatten().map(first);
-                paths(conflict) == 1 && kinds.any(|kind| kind != "absent" && kind != "tree")
+                let mut sides = sides.into_iter().flatten();
+                let is_file = |side: &Value| side["values"][0]["value"]["kind"] == "file";
+                paths(conflict) == 1 && sides.any(is_file)
             };
             if conflicts.iter().any(takes_file) {
                 let moved = conflicts.iter().any(|conflict| paths(conflict) > 1);
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn a_file_is_asked_for_where_a_version_is_one() {
         let side = |kind: &str| json!({"termId": kind, "values": [{"value": {"kind": kind}}]});
-        for (kind, is_asked) in [("tree", false), ("file", true)] {
+        for (kind, is_asked) in [("tree", false), ("symlink", false), ("file", true)] {
             let sides = [side("tree"), side(kind), side("absent")];
             let placements = [json!({"path": "path"})];
             let document = json!({"sides": sides, "placements": placements});
