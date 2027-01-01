@@ -194,20 +194,16 @@ impl NativeWorkspace {
     pub fn open_session(
         root: impl AsRef<Path>,
     ) -> Result<(Self, scm_v1::NativeStoreOpen, WorkspaceState)> {
-        Self::open_session_pinned(root, None)
+        let span = layrs_store_local::perf::span("discover.checkout");
+        let checkout = scm_v1::checkout::CheckoutReader::open(root, None)?;
+        drop(span);
+        Self::open_session_in(checkout)
     }
 
-    /// `open_session`, reusing `pinned` when it is the checkout at `root`.
-    fn open_session_pinned(
-        root: impl AsRef<Path>,
-        pinned: Option<scm_v1::checkout::CheckoutReader>,
+    fn open_session_in(
+        checkout: scm_v1::checkout::CheckoutReader,
     ) -> Result<(Self, scm_v1::NativeStoreOpen, WorkspaceState)> {
-        let span = layrs_store_local::perf::span("discover.checkout");
-        let absolute = std::path::absolute(root.as_ref())?;
-        let checkout = match pinned {
-            Some(pinned) if pinned.root() == absolute => pinned,
-            _ => scm_v1::checkout::CheckoutReader::open(&absolute, None)?,
-        };
+        let span = layrs_store_local::perf::span("discover.locator");
         let root = checkout.root();
         let marker = std::fs::symlink_metadata(root.join(".layrs"))?;
         let locator = if marker.is_dir() && !marker.file_type().is_symlink() {
@@ -285,25 +281,17 @@ impl NativeWorkspace {
     pub fn discover_session(
         start: impl AsRef<Path>,
     ) -> Result<(Self, scm_v1::NativeStoreOpen, WorkspaceState)> {
-        // Asked as it was given: the system refuses `FILE/.`.
+        let span = layrs_store_local::perf::span("discover.checkout");
+        // Asked as it was given: the system refuses `FILE/` and `FILE/.`.
         let is_file = std::fs::symlink_metadata(&start)?.is_file();
         let start = std::path::absolute(start)?;
-        let directory = if is_file {
-            start
-                .parent()
-                .ok_or(NativeClientError::InvalidState("missing parent directory"))?
-        } else {
-            &start
-        };
-        let pinned = scm_v1::checkout::CheckoutReader::open(directory, None)?;
-        for root in directory.ancestors() {
-            match std::fs::symlink_metadata(root.join(".layrs")) {
-                Ok(_) => return Self::open_session_pinned(root, Some(pinned)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(NativeClientError::Missing("checkout .layrs directory"))
+        let file = start.file_name().filter(|_| is_file);
+        let folder = file.and(start.parent()).unwrap_or(&start);
+        let checkout = scm_v1::checkout::CheckoutReader::open(folder, None)?.holder(file)?;
+        drop(span);
+        Self::open_session_in(
+            checkout.ok_or(NativeClientError::Missing("checkout .layrs directory"))?,
+        )
     }
 
     pub fn client(&self) -> &NativeClient {

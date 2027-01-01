@@ -304,6 +304,39 @@ impl PinnedDirectory {
         &self.display_path
     }
 
+    /// The identity of what this folder holds as `name`, if it does.
+    pub(crate) fn held(&self, name: &OsStr) -> io::Result<Option<FileIdentity>> {
+        validate_name(name)?;
+        match platform::open_any_at(&self.file, name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            found => file_identity(&found?).map(Some),
+        }
+    }
+
+    /// The nearest folder that holds `name`, from this one up. Each is opened from
+    /// the one below it, and must hold it under the name that its path gives: once a
+    /// folder has moved, the one found further up may be another project.
+    pub(crate) fn nearest_with(mut self, name: &str) -> io::Result<Option<Self>> {
+        while self.held(name.as_ref())?.is_none() {
+            let path = &self.display_path;
+            let (Some(above), Some(own)) = (path.parent(), path.file_name()) else {
+                return Ok(None);
+            };
+            // Windows opens no `..`: the folder at the path, or an error if none is there.
+            let file = if cfg!(windows) {
+                open_directory_path(above)?
+            } else {
+                platform::open_any_at(&self.file, "..".as_ref())?
+            };
+            let parent = Self::from_opened(file, above.to_path_buf())?;
+            if parent.held(own)? != Some(self.identity) {
+                return Err(moved(path));
+            }
+            self = parent;
+        }
+        Ok(Some(self))
+    }
+
     /// Refuses `opened` when the disk opened the real `.git` or `.layrs` of this
     /// folder by another `name`. Only a name that the rule refuses can do that, or
     /// one that holds a `~`, as every short name that a disk makes up does.
@@ -317,11 +350,7 @@ impl PinnedDirectory {
         }
         let opened = file_identity(opened)?;
         for real in METADATA {
-            let found = match platform::open_any_at(&self.file, real.as_ref()) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                found => file_identity(&found?)?,
-            };
-            if found == opened {
+            if self.held(real.as_ref())? == Some(opened) {
                 let path = self.display_path.join(name);
                 return Err(io::Error::other(format!(
                     "this disk opens `{real}` under the name {}: Layrs neither reads nor writes there",
@@ -819,6 +848,14 @@ fn file_identity(file: &File) -> io::Result<FileIdentity> {
             "pinned filesystem identities are unsupported on this platform",
         ))
     }
+}
+
+/// What was at `path` is no longer there.
+pub(crate) fn moved(path: &Path) -> io::Error {
+    let path = path.display();
+    io::Error::other(format!(
+        "{path} moved or was deleted while the command started: run it again"
+    ))
 }
 
 fn open_directory_path(path: &Path) -> io::Result<File> {
