@@ -755,21 +755,176 @@ fn told_by(text: Option<&String>) -> BTreeSet<[&str; 2]> {
     told.chain(text.map(|_| ["", ""])).collect()
 }
 
-/// Merging many heads at once gives what merging two at a time gives, or a conflict. Where
-/// there is none, a head has lost, or got, only what one of the others alone would change.
+/// The Steps on the way to `head`, which has no merge in it, from the last one.
+fn way_to(history: &History, head: &StepId) -> Vec<StepId> {
+    let parent = |step: &StepId| history.0.parents(step).unwrap().pop();
+    std::iter::successors(Some(head.clone()), parent).collect()
+}
+
+/// The last Step on `way` that wrote or removed a line of the file at `path`, if `fact` is
+/// on one, or that turned the two lines that it is on.
+fn chosen_by<'w>(
+    history: &History,
+    way: &'w [StepId],
+    path: &str,
+    fact: &[&str; 2],
+) -> Option<&'w StepId> {
+    let [first, then] = *fact;
+    let tells = |step: &StepId| {
+        let files = history.files(step);
+        let told = told_by(files.get(path));
+        [told.contains(fact), told.contains(&[then, first])]
+    };
+    let has_chosen = |pair: &&[StepId]| match [tells(&pair[0]), tells(&pair[1])] {
+        [[now, _], [before, _]] if first == then => now != before,
+        [now, before] => now == [true, false] && before == [false, true],
+    };
+    way.windows(2).find(has_chosen).map(|pair| &pair[0])
+}
+
+/// Whether each line of `fact` that `step` put somewhere is still between the same two lines,
+/// from `own` to `given`: others went past it.
+fn are_still_beside(
+    history: &History,
+    step: &StepId,
+    path: &str,
+    fact: &[&str; 2],
+    [own, given]: [&str; 2],
+) -> bool {
+    let before = history.0.parents(step).unwrap().pop().unwrap();
+    let [now, before] = [step, &before].map(|step| history.files(step)[path].clone());
+    let put = layrs_lens_text::changed_lines(now.as_bytes(), before.as_bytes());
+    let lines: Vec<_> = now.lines().collect();
+    let mut put = put.into_iter().flat_map(|range| &lines[range]);
+    put.all(|line| {
+        let beside = |text: &str| {
+            let lines: Vec<_> = ["", text, ""]
+                .join("\n")
+                .lines()
+                .map(String::from)
+                .collect();
+            let at = lines.iter().position(|other| other == line);
+            at.map(|at| [lines.get(at - 1).cloned(), lines.get(at + 1).cloned()])
+        };
+        !fact.contains(line) || beside(own) == beside(given)
+    })
+}
+
+/// Merges many heads at once, and two at a time in the same order. Where there is no
+/// conflict, a head has lost, or got, only what one of the others alone would change, or
+/// changed knowing what this one chose. Gives the result, and whether two at a time too are
+/// in conflict.
+fn merge_many(history: &mut History, heads: &[StepId]) -> (StepId, bool) {
+    let mut heads = heads.to_vec();
+    heads.sort();
+    let merged = history.merge_within(Default::default(), &heads.iter().collect::<Vec<_>>());
+    let mut last = heads[0].clone();
+    let is_open = heads[1..].iter().any(|head| {
+        last = history.merge(&last, head);
+        history.is_open(&last)
+    });
+    let given = history.files(&merged);
+    let is_open_at = |files: &Files, path: &str| {
+        let mut open = files.iter().filter(|(_, text)| *text == CONFLICT);
+        open.any(|(open, _)| path == open || path.starts_with(&format!("{open}/")))
+    };
+    for head in &heads {
+        let others = heads.iter().filter(|other| *other != head);
+        let pairs = others.map(|other| (other, history.merge(head, other)));
+        let pairs: Vec<_> = pairs.collect();
+        let (own, way) = (history.files(head), way_to(history, head));
+        let paths: BTreeSet<_> = own.keys().chain(given.keys()).collect();
+        for path in paths.into_iter().filter(|path| !is_open_at(&given, path)) {
+            let [has, gets] = [&own, &given].map(|files| told_by(files.get(path)));
+            for changed in has.symmetric_difference(&gets) {
+                let chosen = chosen_by(history, &way, path, changed);
+                // What others wrote or moved gives an order that nobody chose.
+                let texts = [&own, &given].map(|files| files.get(path).map_or("", String::as_str));
+                let is_kept = |step| are_still_beside(history, step, path, changed, texts);
+                let is_order = changed[0] != changed[1];
+                if is_order && (gets.contains(changed) || chosen.is_none_or(is_kept)) {
+                    continue;
+                }
+                let is_changed = |(other, pair): &(&StepId, StepId)| {
+                    let changes = |step: &StepId| {
+                        let files = history.files(step);
+                        told_by(files.get(path)).contains(changed) != has.contains(changed)
+                    };
+                    // Only who knew it may have settled a conflict otherwise.
+                    let knows = |step| way_to(history, other).contains(step);
+                    match is_open_at(&history.files(pair), path) {
+                        true => changes(other) && chosen.is_none_or(knows),
+                        false => changes(pair),
+                    }
+                };
+                assert!(
+                    pairs.iter().any(is_changed),
+                    "{path}: {changed:?} of {own:?}, in {given:?}"
+                );
+            }
+        }
+    }
+    if !history.is_open(&merged) {
+        assert!(!is_open);
+        assert_eq!(given, history.files(&last));
+    }
+    (merged, is_open)
+}
+
+/// Moves one of those lines, or some that follow each other.
+fn move_some(random: &mut Random, lines: &mut Vec<&str>) {
+    let line = random.below(lines.len());
+    let most = [1, lines.len() - line][random.below(2)];
+    let size = 1 + random.below(most);
+    let moved: Vec<_> = lines.splice(line..line + size, []).collect();
+    let to = random.below(lines.len() + 1);
+    lines.splice(to..to, moved);
+}
+
+/// Writes, removes or moves some of those lines, or has `text` again.
+fn edit<'t>(random: &mut Random, lines: &mut Vec<&'t str>, text: &'t str) {
+    let line = random.below(lines.len().max(1));
+    match random.below(8) {
+        0 if line > 0 => lines.swap(line - 1, line),
+        1 if !lines.is_empty() => drop(lines.remove(line)),
+        2 => *lines = text.lines().collect(),
+        3..=5 if !lines.is_empty() => move_some(random, lines),
+        _ => lines.insert(line, ["6", "7"][random.below(2)]),
+    }
+}
+
+/// Random histories of three or four heads: what each of them chose is in the result, or in a
+/// conflict.
 #[test]
 fn many_heads_are_merged_as_two_at_a_time() {
     let mut random = Random(1);
     let (mut merged_ones, mut open_ones, mut unsure) = (0, 0, 0);
-    for _ in 0..400 {
+    for _ in 0..50 {
         let mut history = History::default();
-        let text = "1\n2\n3\n4\n";
+        let long = "1\n2\n3\n4\n5\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n";
+        let text = ["1\n2\n3\n4\n", long][random.below(2)];
         let start = history.start(&[("a", text), ("b", "0\n"), ("folder/a", text)]);
-        let mut heads = vec![start; 3 + random.below(2)];
+        let mut heads = vec![start.clone(); 3 + random.below(2)];
+        let all = |lines: &[&str]| lines.iter().flat_map(|line| [line, "\n"]).collect();
         let paths = ["a", "b", "folder/a", "folder/b", "folder", "new"];
         // Or one file, where they all meet.
         let paths = &paths[..[1, 6][random.below(2)]];
-        for _ in 0..random.below(12) {
+        if random.below(2) == 0 {
+            // Two people have the same from someone, and another wrote it alone. One of the
+            // two goes on.
+            let mut lines = text.lines().collect();
+            move_some(&mut random, &mut lines);
+            let written: String = all(&lines);
+            let alone = history.write(&start, "alone", Some("0"));
+            heads = [&start, &start, &alone]
+                .map(|from| history.write(from, "a", Some(&written)))
+                .to_vec();
+            edit(&mut random, &mut lines, text);
+            heads[1] = history.write(&heads[1], "a", Some(&all(&lines)));
+        }
+        // Few Steps, where each counts, or many.
+        let steps = [3, 12][random.below(2)];
+        for _ in 0..random.below(steps) {
             let at = random.below(heads.len());
             if random.below(3) == 0 {
                 // Goes on from what someone else has.
@@ -780,79 +935,66 @@ fn many_heads_are_merged_as_two_at_a_time() {
             // What someone else may write too, or takes back.
             let content = files.remove(from).unwrap_or_else(|| "0\n".into());
             let mut lines: Vec<_> = content.lines().collect();
-            let line = random.below(lines.len().max(1));
             let to = match random.below(8) {
                 0 => None,
                 1 => Some(to),
-                edit => {
-                    match edit {
-                        2 | 3 if line > 0 => lines.swap(line - 1, line),
-                        4 if !lines.is_empty() => drop(lines.remove(line)),
-                        5 if from != "b" => lines = text.lines().collect(),
-                        _ => lines.insert(line, ["6", "7"][random.below(2)]),
-                    }
+                _ => {
+                    edit(&mut random, &mut lines, text);
                     Some(from)
                 }
             };
             if let Some(to) = to {
                 files.retain(|path, _| !path.starts_with(&format!("{to}/")));
                 files.retain(|path, _| !to.starts_with(&format!("{path}/")));
-                let text = lines.iter().map(|line| format!("{line}\n"));
-                files.insert(to.into(), text.collect());
+                files.insert(to.into(), all(&lines));
             }
             heads[at] = history.step(&files, &[&heads[at]]);
         }
-        for (at, head) in heads.iter_mut().enumerate() {
-            *head = history.write(head, &format!("own{at}"), Some("1"));
-        }
-        heads.sort();
-        let merged = history.merge_within(Default::default(), &heads.iter().collect::<Vec<_>>());
-        let mut last = heads[0].clone();
-        let is_open = heads[1..].iter().any(|head| {
-            last = history.merge(&last, head);
-            history.is_open(&last)
-        });
-        let given = history.files(&merged);
-        let is_open_at = |files: &Files, path: &str| {
-            let mut open = files.iter().filter(|(_, text)| *text == CONFLICT);
-            open.any(|(open, _)| path == open || path.starts_with(&format!("{open}/")))
-        };
-        for head in &heads {
-            let others = heads.iter().filter(|other| *other != head);
-            let pairs: Vec<_> = others.map(|other| history.merge(head, other)).collect();
-            let pairs: Vec<_> = pairs.iter().map(|pair| history.files(pair)).collect();
-            let own = history.files(head);
-            let paths: BTreeSet<_> = own.keys().chain(given.keys()).collect();
-            for path in paths.into_iter().filter(|path| !is_open_at(&given, path)) {
-                let [has, gets] = [&own, &given].map(|files| told_by(files.get(path)));
-                for changed in has.symmetric_difference(&gets) {
-                    let is_changed = |pair: &Files| {
-                        is_open_at(pair, path)
-                            || told_by(pair.get(path)).contains(changed) != has.contains(changed)
-                    };
-                    // Two others may have brought two lines.
-                    let is_of_two = gets.contains(changed) && changed[0] != changed[1];
-                    assert!(
-                        is_of_two || pairs.iter().any(is_changed),
-                        "{path}: {changed:?} of {own:?}, in {given:?}"
-                    );
-                }
+        // Whatever the order of their IDs, they give the same, or a conflict.
+        let mut given = BTreeSet::new();
+        for order in ["1", "2", "3"] {
+            let own = heads.iter().enumerate();
+            let own = own.map(|(at, head)| history.write(head, &format!("own{at}"), Some(order)));
+            let own: Vec<_> = own.collect();
+            let (merged, is_open) = merge_many(&mut history, &own);
+            if history.is_open(&merged) {
+                open_ones += 1;
+                unsure += usize::from(!is_open);
+                continue;
             }
-        }
-        if history.is_open(&merged) {
-            open_ones += 1;
-            unsure += usize::from(!is_open);
-        } else {
             merged_ones += 1;
-            assert!(!is_open);
-            assert_eq!(given, history.files(&last));
+            let mut files = history.files(&merged);
+            files.retain(|path, _| !path.starts_with("own"));
+            given.insert(files);
         }
+        assert!(given.len() < 2, "{given:?}");
     }
     let counts = [merged_ones, open_ones, unsure];
     assert!(
-        merged_ones > 50 && open_ones > 50 && unsure < 30,
+        merged_ones > 50 && open_ones > 50 && unsure < 40,
         "{counts:?}"
     );
+}
+
+/// Two people each put the same part of a text before another one. Someone who has that from
+/// the first then moves a line of it to the end: the place where the second has it is not
+/// lost without a conflict, whatever the order of the three.
+#[test]
+fn a_part_that_one_of_three_sides_moved_alone_stays_whole() {
+    let [one, other, end] = ["1\n2\nline\n3\n4\n", "5\n6\n7\n8\n9\n10\n", "11\n12\n"];
+    for n in 0..8 {
+        let mut history = History::default();
+        let start = history.start(&[("file", &[other, one, end].concat())]);
+        let turned = [one, other, end].concat();
+        let shared = history.write(&start, "file", Some(&turned));
+        let kept = history.write(&shared, "own", Some("1"));
+        let moved = turned.replace("line\n", "") + "line\n";
+        let moved = history.write(&shared, "file", Some(&moved));
+        let alone = history.write(&start, "beside", Some(&n.to_string()));
+        let alone = history.write(&alone, "file", Some(&turned));
+        let (merged, _) = merge_many(&mut history, &[kept, moved, alone]);
+        assert_eq!(history.files(&merged)["file"], CONFLICT);
+    }
 }
 
 /// One removed a line alone. Of two others, who have that from someone else, one puts it

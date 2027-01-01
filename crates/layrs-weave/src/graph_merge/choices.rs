@@ -164,17 +164,6 @@ impl<'t> Replaced<'t> {
         Self { has, places, lines }
     }
 
-    /// Whether both texts have those lines, and what the side has there and beside, alike.
-    fn is_far_from(&self, texts: [&[u8]; 2]) -> bool {
-        let has: Vec<_> = lines(self.has).collect();
-        let beside = |at: &Range<usize>| has[at.start.max(1) - 1..].iter().take(at.len() + 2);
-        let near = self.places.iter().flat_map(beside).chain(self.lines.keys());
-        let near: HashSet<_> = near.collect();
-        let is_near = |(one, next): &(&[u8], &[u8])| near.contains(one) || near.contains(next);
-        let [before, own] = texts.map(|text| lines(text).zip(lines(text).skip(1)).filter(is_near));
-        before.eq(own)
-    }
-
     /// Whether the change of `before` to `own`, which the side has, made some of it, or what
     /// is beside. The place of a line that was moved, or is there twice, is not sure: it
     /// counts wherever it is.
@@ -299,10 +288,7 @@ impl PathHistory<'_> {
             return Ok(false);
         }
         let own = self.lines_of(entry.as_ref(), None)?;
-        let made = |other: Text| {
-            let is_far = self.planner.join && replaced.is_far_from([&other, &own]);
-            Ok(!is_far && other != own && replaced.has_some_of(&other, &own))
-        };
+        let made = |other: Text| Ok(other != own && replaced.has_some_of(&other, &own));
         let parents = self.planner.parents_of(step)?;
         let [parent] = &parents[..] else {
             // Merged as bases are.
