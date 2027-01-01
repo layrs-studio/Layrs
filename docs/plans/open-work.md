@@ -99,13 +99,14 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   garder X était un choix contre Y, pas contre Z. Avec plusieurs, c'est un conflit : la
   fusion ne distingue pas ce cas d'un choix qui serait perdu. Sur des histoires tirées
   au hasard, 0,08 % des fichiers changés des deux côtés sont ainsi en conflit entier, et
-  0,15 % quand toutes leurs lignes se touchent. Sur des histoires tirées au hasard où
-  chacun reste dans ses lignes, aucun ; mais c'est une mesure, pas une garantie. Exemple :
-  sur un texte de 40 lignes, `main` change la ligne 4 (A), ajoute `return None` après la 5,
-  puis le retire ; `sud` ajoute `return None` après la 34 (B), puis le retire ; `main` prend
-  B et `sud` prend A. Fusionner les deux met le fichier en conflit, et `git` non : une
-  ligne ajoutée compte où qu'elle soit, car elle a pu être déplacée. De même, après avoir
-  réglé un conflit sur un fichier entier, une fusion suivante peut en donner un de trop.
+  de 0,1 à 0,2 % quand toutes leurs lignes se touchent. Sur des histoires tirées au
+  hasard où chacun reste dans ses lignes, aucun ; mais c'est une mesure, pas une
+  garantie. Exemple : sur un texte de 40 lignes, `main` change la ligne 4 (A), ajoute
+  `return None` après la 5, puis le retire ; `sud` ajoute `return None` après la 34 (B),
+  puis le retire ; `main` prend B et `sud` prend A. Fusionner les deux met le fichier en
+  conflit, et `git` non : une ligne ajoutée compte où qu'elle soit, car elle a pu être
+  déplacée. De même, après avoir réglé un conflit sur un fichier entier, une fusion
+  suivante peut en donner un de trop.
 - Un côté revenu exactement à ce que tous les ancêtres communs avaient compte comme un
   côté qui n'a rien changé, comme dans `git` : la fusion prend ce que l'autre a changé.
 - Une ligne déplacée est une ligne retirée et une ligne ajoutée, comme dans `git` : si
@@ -121,11 +122,15 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   ajoute `A` ; l'autre, après R, retire `p`, puis prend Q (`p a`). Le résultat est
   `p a p a A` : le `p` retiré est là. Compter les copies le verrait, mais mettrait en
   conflit une personne qui retire un `}` et une autre qui en ajoute un ailleurs.
-- Avec plusieurs ancêtres communs, savoir si un choix serait perdu demande de lire
-  l'historique depuis ces ancêtres. Un dossier de 5 000 fichiers que 500 Steps ont
-  changé y ajoute environ une seconde. Un texte de 20 000 lignes que 60 Steps
-  ont changé y ajoute 0,7 seconde ; un de 100 000 lignes et 40 Steps, 3 secondes et
-  350 Mio.
+- Quand chaque côté ajoute un fichier du même nom, l'un vide et l'autre non, la fusion
+  prend celui qui a un texte, sans conflit, comme `git`. C'est aussi le cas après un
+  déplacement : `main` et `lea` ont le même conflit dans `f` ; `main` le règle avec un
+  fichier vide, `lea` avec `q` ; chacun renomme `f` en `g` ; le résultat est `g` avec `q`.
+- Avec plusieurs ancêtres communs, ou un seul qui a un conflit, savoir si un choix serait
+  perdu demande de lire l'historique depuis ces ancêtres. Un dossier de 5 000 fichiers
+  que 500 Steps ont changé y ajoute environ une seconde. Un texte de 20 000 lignes que
+  60 Steps ont changé y ajoute environ une seconde, un de 100 000 lignes et 40 Steps,
+  cinq secondes et 280 Mio (sur une machine occupée).
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par
