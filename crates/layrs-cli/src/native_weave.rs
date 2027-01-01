@@ -37,7 +37,7 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
         let workspace = &here.folder.workspace;
         let (turn, waited) = workspace.lock_merges().map_err(error)?;
         if waited || workspace.rooms().map_err(error)? != here.rooms {
-            here = Here::find(&start)?;
+            here = here.again(&start)?;
         }
         Some(turn)
     };
