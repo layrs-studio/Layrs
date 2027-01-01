@@ -1,7 +1,6 @@
 //! What a merge makes of a file that the sides changed.
 use super::*;
 use layrs_lens_text::{Piece, is_text, merge};
-use std::borrow::Cow;
 
 /// What the Conflicts of one merge may give to read, for who checks their blocks.
 pub(super) const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -104,17 +103,16 @@ impl Planner<'_> {
                 return Ok((content, Some(lens)));
             }
         }
-        let merged = self.merged_text(path, base, &changed, sides.len())?;
+        let merged = self.merged_text(path, base, &changed)?;
         Ok((merged, None))
     }
 
-    /// Merges texts by lines, one side after the other.
+    /// Merges two texts by lines.
     fn merged_text(
         &mut self,
         path: &str,
         base: Option<&FileId>,
         changed: &[&FileId],
-        sides: usize,
     ) -> MergeResult<Content> {
         let (mut texts, mut lines) = (vec![], 0);
         for id in base.iter().chain(changed) {
@@ -127,26 +125,17 @@ impl Planner<'_> {
             texts.push(text);
         }
         let texts: Vec<_> = texts.iter().map(|text| &text[..]).collect();
-        let (base, texts) = texts.split_at(base.iter().len());
-        let base = base.first().copied();
-        let mut merged = Cow::Borrowed(texts[0]);
-        for text in &texts[1..] {
-            let both = [&merged[..], text];
-            let pieces = merge(base.unwrap_or_default(), both);
-            let conflicts = pieces
-                .iter()
-                .any(|piece| matches!(piece, Piece::Conflict(_)));
-            if conflicts && !self.join {
-                return Ok(match sides {
-                    2 => Content::Blocks(pieces),
-                    _ => Content::Whole,
-                });
-            }
-            let name = conflicts.then(|| self.undecided(path)).transpose()?;
-            let name = name.as_ref().map_or("", ConflictId::as_str);
-            merged = as_base(&pieces, both, name).into();
+        let (base, sides) = texts.split_at(base.iter().len());
+        let &[one, other] = sides else {
+            return Ok(Content::Whole);
+        };
+        let pieces = merge(base.first().copied().unwrap_or_default(), [one, other]);
+        let is_conflict = |piece: &Piece| matches!(piece, Piece::Conflict(_));
+        if !self.join && pieces.iter().any(is_conflict) {
+            return Ok(Content::Blocks(pieces));
         }
-        self.output_content(&merged)
+        let name = self.undecided(path)?;
+        self.output_content(&as_base(&pieces, [one, other], name.as_str()))
     }
 
     /// Adds a merged content to the result, unless it has no room for it.

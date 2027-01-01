@@ -62,10 +62,15 @@ impl Planner<'_> {
             return Ok(());
         }
         for conflict in conflicts(self.objects, base, sides, self.plan.limits)? {
-            let id = conflict.id();
-            for path in conflict.anchor_paths()? {
+            let (id, paths) = (conflict.id(), conflict.anchor_paths()?);
+            // Of many sides, two may have settled it.
+            let is_open = |path: &RepoPath| self.moved.contains_key(path.as_str());
+            if sides.len() > 2 && !paths.iter().any(is_open) {
+                continue;
+            }
+            for path in paths {
                 let other = self.moved.insert(path.to_string(), Some(id.clone()));
-                if other.is_some() {
+                if other.flatten().is_some() {
                     return Err(invalid("overlapping rename conflict anchors"));
                 }
             }
@@ -125,7 +130,8 @@ impl Planner<'_> {
         // One that this merge made has what both sides hold there.
         let is_open = |entry: &TreeEntry| {
             let conflict = entry.target().conflict_id();
-            conflict.is_some_and(|id| self.plan.conflicts.contains_key(id))
+            let is_made = conflict.is_some_and(|id| self.plan.conflicts.contains_key(id));
+            is_made || self.is_undecided(entry)
         };
         for value in &apart {
             let (a, b) = (&in_one[value], &in_other[value]);

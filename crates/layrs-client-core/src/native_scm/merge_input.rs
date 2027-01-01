@@ -193,7 +193,7 @@ pub(in crate::native_scm) fn load_objects<'r>(
             let unique: BTreeSet<_> = heads.into_iter().collect();
             let unique: Vec<_> = unique.into_iter().collect();
             let bases = loader.merge_bases(&unique)?;
-            let bases = MergeBases::of(bases, |id| loader.parents(id))?;
+            let bases = MergeBases::of(&unique, bases, |id| loader.parents(id))?;
             roots.extend(bases.to_read().into_iter().cloned());
         }
     }

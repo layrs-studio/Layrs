@@ -23,8 +23,6 @@ struct PathHistory<'p> {
     planner: &'p Planner<'p>,
     path: &'p RepoPath,
     side: &'p StepId,
-    /// Two of more sides may have settled between them what the bases do not have.
-    has_two_sides: bool,
     /// All the paths to look at: the history is read once for all.
     asked: &'p Paths,
     beyond: &'p RefCell<Option<Beyond>>,
@@ -34,8 +32,7 @@ impl Planner<'_> {
     /// The paths where the result `root` drops what one of the `sides` chose.
     pub(super) fn overruled(&self, root: &TreeId, sides: &[StepId]) -> MergeResult<Paths> {
         let (mut paths, mut overruled) = (Paths::new(), Paths::new());
-        let has_two_sides = sides.len() < 3;
-        if has_two_sides && self.plan.merge_bases.len() < 2 && self.objects.conflicts.is_empty() {
+        if self.plan.merge_bases.len() < 2 && self.objects.conflicts.is_empty() {
             return Ok(overruled);
         }
         for side in sides {
@@ -48,7 +45,6 @@ impl Planner<'_> {
                     planner: self,
                     path: &path,
                     side,
-                    has_two_sides,
                     asked: &paths,
                     beyond: &beyond,
                 };
@@ -83,9 +79,14 @@ impl Planner<'_> {
             }
             let path = joined(prefix, named[0].name().as_str());
             let path = RepoPath::parse(path).map_err(invalid)?;
-            // Those inside come right after a folder.
+            // It, and those inside.
             let is_near = |next: &&RepoPath| next.as_str().starts_with(path.as_str());
-            let mut near = asked.map(|asked| asked.range(&path..).take_while(is_near).peekable());
+            let is_in = |next: &&RepoPath| {
+                let inside = &next.as_str()[path.as_str().len()..];
+                inside.is_empty() || inside.starts_with('/')
+            };
+            let near = asked.map(|asked| asked.range(&path..).take_while(is_near).filter(is_in));
+            let mut near = near.map(Iterator::peekable);
             if near.as_mut().is_some_and(|near| near.peek().is_none()) {
                 continue;
             }
@@ -243,9 +244,12 @@ impl PathHistory<'_> {
     /// Whether a merge to this entry drops what the side chose since the bases. One base tells
     /// all that was changed, but for a conflict in it: each side has settled that.
     fn drops(&self, merged: Option<&TreeEntry>) -> MergeResult<bool> {
+        if self.planner.join && merged.is_some_and(|entry| self.planner.is_undecided(entry)) {
+            return Ok(false);
+        }
         let bases = each(&self.planner.plan.merge_bases, |base| self.entry_at(base))?;
         let has = self.entry_at(self.side)?;
-        let is_told = self.has_two_sides && !bases.iter().flatten().any(is_conflict);
+        let is_told = !bases.iter().flatten().any(is_conflict);
         if is_told && (bases.len() < 2 || bases.iter().all(|base| *base == has)) {
             return Ok(false);
         }
@@ -296,20 +300,17 @@ impl PathHistory<'_> {
         let own = self.lines_of(entry.as_ref(), None)?;
         let made = |other: Text| Ok(other != own && replaced.has_some_of(&other, &own));
         let parents = self.planner.parents_of(step)?;
-        if let [parent] = &parents[..] {
-            let before = self.entry_at(parent)?;
-            if let Some(open) = self.planner.conflict_in(before.as_ref())? {
-                let version = |side| self.lines_of(before.as_ref(), Some(side));
-                return any(open.sides()?.iter(), |side| made(version(side)?));
-            }
-        }
-        if let [] | [_, _] = &parents[..] {
+        let [parent] = &parents[..] else {
             // Merged as bases are.
-            let merge = MergeBases::of(parents, |id| self.planner.parents_of(id))?;
+            let merge = MergeBases::of(&[], parents, |id| self.planner.parents_of(id))?;
             return any(0..2, |side| made(self.brought(&merge, side)?));
-        }
-        // Of more than two, nothing tells what was in conflict.
-        any(parents.iter(), |parent| made(self.lines_at(parent)?))
+        };
+        let before = self.entry_at(parent)?;
+        let Some(open) = self.planner.conflict_in(before.as_ref())? else {
+            return made(self.lines_of(before.as_ref(), None)?);
+        };
+        let version = |side| self.lines_of(before.as_ref(), Some(side));
+        any(open.sides()?.iter(), |side| made(version(side)?))
     }
 
     /// What `merge` gives, with the version of this `side` where it is in conflict.

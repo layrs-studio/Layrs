@@ -459,24 +459,52 @@ fn plan_with(
     if bases.len() > 64 {
         return Err(GraphMergeError::Limit("conflict bases"));
     }
-    let bases = MergeBases::of(bases, |id| objects.parents(id))?;
+    let bases = MergeBases::of(&heads, bases, |id| objects.parents(id))?;
     InputValidator::new(objects, &files, limits).steps(heads.iter().chain(bases.to_read()))?;
     let joined = bases.merged(objects, &files, file_policy, limits)?;
-    let objects = joined.as_ref().unwrap_or(objects);
+    let given = objects;
+    let objects = joined.as_ref().unwrap_or(given);
     let mut unmerged =
         GraphMergePlan::unmerged([sources, targets], bases.steps.clone(), file_policy, limits)?;
     unmerged.enforced_host = executor.and_then(FileExecutor::profile);
     // A receipt lets a Lens read one real base only.
     let executor = executor.filter(|_| bases.steps.len() == 1);
-    let bases = &bases.walked[..];
-    let sides = &heads;
-    let mut misplaced = BTreeSet::new();
-    let (mut planner, root) = loop {
-        let mut planner = Planner::new(objects, &files, executor, unmerged.clone());
+    let planner = || Planner::new(objects, &files, executor, unmerged.clone());
+    let (mut planner, root) = if heads.len() > 2 {
+        let mut planner = planner();
+        let root = planner.of_all(given, &bases, &heads)?;
+        (planner, root)
+    } else {
+        without_loss(planner, &bases.walked, &heads)?
+    };
+    if planner.moved.values().any(Option::is_some) {
+        return Err(invalid(
+            "a conflict of moved files is not on all of its paths",
+        ));
+    }
+    planner.plan.step = Step::new(heads, root.clone()).map_err(invalid)?;
+    planner.retain_conflicts(&root, 0, None)?;
+    planner.charge(planner.plan.step.identity_bytes().len())?;
+    Ok(planner.plan)
+}
+
+/// Merges two `sides` with a planner that `new` makes, and again with a Conflict where the
+/// result would lose what one of them placed or chose.
+fn without_loss<'a>(
+    new: impl Fn() -> Planner<'a>,
+    bases: &[StepId],
+    sides: &[StepId],
+) -> MergeResult<(Planner<'a>, TreeId)> {
+    let mut lost = BTreeSet::new();
+    loop {
+        let mut planner = new();
         planner.install_renames(bases, sides)?;
-        let known = misplaced.iter().map(RepoPath::to_string);
-        planner.moved.extend(known.map(|path| (path, None)));
-        let lens_files = match (executor, bases, &sides[..]) {
+        for path in lost.iter().map(RepoPath::to_string) {
+            let id = planner.join.then(|| planner.undecided(&path)).transpose()?;
+            planner.moved.insert(path, id);
+        }
+        let (executor, file_policy) = (planner.executor, planner.plan.file_policy);
+        let lens_files = match (executor, bases, sides) {
             (Some(_), [base], [a, b]) => planner.lens_files([base, a, b]),
             _ => Default::default(),
         };
@@ -488,26 +516,16 @@ fn plan_with(
             (planner, root)
         });
         let root = root?;
-        // Merged again, with a Conflict at each of these.
         let mut found = planner.misplaced(&root, sides)?;
-        found.extend(&planner.overruled(&root, sides)? - &misplaced);
+        found.extend(&planner.overruled(&root, sides)? - &lost);
         if found.is_empty() {
-            break (planner, root);
+            return Ok((planner, root));
         }
-        if found.is_subset(&misplaced) {
+        if found.is_subset(&lost) {
             return Err(invalid("a file that both sides have would be lost"));
         }
-        misplaced.extend(found);
-    };
-    if planner.moved.values().any(Option::is_some) {
-        return Err(invalid(
-            "a conflict of moved files is not on all of its paths",
-        ));
+        lost.extend(found);
     }
-    planner.plan.step = Step::new(heads, root.clone()).map_err(invalid)?;
-    planner.retain_conflicts(&root, 0, None)?;
-    planner.charge(planner.plan.step.identity_bytes().len())?;
-    Ok(planner.plan)
 }
 
 fn checked_heads(input: &[StepId]) -> MergeResult<Vec<StepId>> {
@@ -755,6 +773,8 @@ struct Planner<'a> {
     /// The paths still to walk that both sides changed around a move, with the
     /// Conflict to place there: none when it could not name the bases.
     moved: BTreeMap<String, Option<ConflictId>>,
+    /// Of many sides, what merging two at a time gave, and what there was before.
+    joined: Option<(&'a MergeObjects, TreeId)>,
     ahead: Option<ahead::Ahead>,
     /// Whether the result is only a base: what nothing merges is `undecided`.
     join: bool,
@@ -779,6 +799,7 @@ impl<'a> Planner<'a> {
             payload_bytes: 0,
             retained_trees: BTreeSet::new(),
             moved: BTreeMap::new(),
+            joined: None,
             ahead: None,
             join: false,
             receipt: true,
@@ -873,8 +894,19 @@ impl<'a> Planner<'a> {
                 let is_removed = entry.is_none() && s.len() < 3;
                 !is_moved || is_removed || s.iter().all(|side| side == entry)
             };
-            if let Some(entry) = settled(b, s).filter(|entry| !moved_inside && is_free(entry)) {
-                entries.extend(entry.cloned());
+            let decided = match &self.joined {
+                Some((_, root)) if !is_moved => {
+                    let path = RepoPath::parse(joined(prefix, name.as_str())).map_err(invalid)?;
+                    Some(self.placed(root, &path))
+                }
+                _ => settled(b, s),
+            };
+            if let Some(entry) = decided.filter(|entry| !moved_inside && is_free(entry)) {
+                let entry = entry.cloned();
+                if let (Some((given, _)), Some(entry)) = (self.joined.clone(), &entry) {
+                    self.taken(given, entry)?;
+                }
+                entries.extend(entry);
                 continue;
             }
             let steps = sides.iter().map(|(step, _)| step.clone());
@@ -894,11 +926,15 @@ impl<'a> Planner<'a> {
         }
         let tree = Tree::new(entries).map_err(invalid)?;
         let id = tree.id().clone();
-        if !self.plan.trees.contains_key(&id) {
-            self.charge(tree.identity_len().map_err(invalid)?)?;
-            self.plan.trees.insert(id.clone(), tree);
-        }
+        self.output_tree(tree)?;
         Ok(Some(id))
+    }
+    fn output_tree(&mut self, tree: Tree) -> MergeResult<()> {
+        if !self.plan.trees.contains_key(tree.id()) {
+            self.charge(tree.identity_len().map_err(invalid)?)?;
+            self.plan.trees.insert(tree.id().clone(), tree);
+        }
+        Ok(())
     }
     /// Whether both sides changed, around a move, a path of the folder at `path`:
     /// even a folder that a single side changed may have one.
@@ -919,8 +955,10 @@ impl<'a> Planner<'a> {
     ) -> MergeResult<Option<TreeEntry>> {
         let tree = |entry: &TreeEntry| entry.target().tree_id().cloned();
         let present = sides.iter().filter_map(|(_, entry)| entry.as_ref());
-        // A side without this folder has none of its files.
-        if (bases.iter().copied().flatten().chain(present)).all(|entry| tree(entry).is_some()) {
+        let mut all = bases.iter().copied().flatten().chain(present);
+        // A side without this folder has none of its files. Of many, two had a file there.
+        let is_open = is_moved && self.joined.is_some();
+        if !is_open && all.all(|entry| tree(entry).is_some()) {
             let bases: Vec<_> = bases.iter().map(|base| base.and_then(tree)).collect();
             let sides: Vec<_> = (sides.iter())
                 .map(|(step, entry)| (step.clone(), entry.as_ref().and_then(tree)))

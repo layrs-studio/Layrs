@@ -136,26 +136,40 @@ fn what_a_merge_alone_brought_is_no_choice() {
     assert_eq!(merged.open_conflicts().len(), 1);
 }
 
-/// Of three Steps at once too.
+/// Of three Steps at once too. Who settles what one of them has against another chooses.
 #[test]
-fn a_merge_of_three_steps_is_a_choice_where_they_differ() {
-    let mut history = History::default();
-    let [second, back, all] = taken_back(&mut history, WITHOUT, WITH);
-    let brought = history.merge(&second, &back);
-    let brought = history.files(&brought)[FILE].clone();
-    let mut room = |end: &str| {
-        let text = format!("{brought}5\n6\n7\n{end}\n");
-        let step = history.step(&[(FILE.into(), text)].into(), &[&second, &back]);
-        (history.files(&step), step)
-    };
-    let [(_, one), (_, two), (files, three)] = ["one", "two", "three"].map(&mut room);
-    let of_three = history.step(&files, &[&one, &two, &three]);
-    let merged = history.merge(&of_three, &all);
-    assert_eq!(history.files(&merged)[FILE], "1\n2\n3\n4\n5\n6\n7\nthree\n");
-    // `all` does not have the line, `second` has it: whoever merges them chooses.
-    let of_three = history.step(&files, &[&one, &second, &back]);
-    let merged = history.merge(&of_three, &all);
-    assert_eq!(history.files(&merged)[FILE], CONFLICT);
+fn what_a_merge_of_three_steps_does_not_give_is_a_choice() {
+    for is_settled in [false, true] {
+        let mut history = History::default();
+        let [second, back, all] = taken_back(&mut history, WITHOUT, WITH);
+        let start = history.start(&[("other", "0")]);
+        let start = write(&mut history, &start, WITHOUT);
+        let third = is_settled.then_some("1\n2\nother\n3\n4\n");
+        let heads = [(&second, None), (&back, None), (&start, third)];
+        let heads = heads.map(|(head, text)| {
+            let own = history.write(head, "own", Some(head.as_str()));
+            text.map_or(own.clone(), |text| history.write(&own, FILE, Some(text)))
+        });
+        let [one, two, three] = &heads;
+        let given = plan(&history.0, &heads[..1], &heads[1..]);
+        install(&mut history.0, &given);
+        let given = history.files(given.step().id())[FILE].clone();
+        let expected = if is_settled {
+            CONFLICT
+        } else {
+            WITH.0.unwrap()
+        };
+        assert_eq!(given, expected);
+        // As `git` has it, in the merge itself.
+        let of_three = history.step(&history.files(&second), &[one, two, three]);
+        let merged = history.merge(&of_three, &all);
+        let expected = if is_settled {
+            CONFLICT
+        } else {
+            WITHOUT.0.unwrap()
+        };
+        assert_eq!(history.files(&merged)[FILE], expected);
+    }
 }
 
 /// The one who removed it for good had it from the one who moved the other line.
@@ -434,7 +448,7 @@ fn a_large_file_has_as_many_versions_as_it_needs() {
         let text = history.files(&brought)[FILE].clone();
         brought = history.write(&brought, FILE, Some(&format!("{text}{n}\n")));
     }
-    let merged = history.merge_within(limits, &brought, &all);
+    let merged = history.merge_within(limits, &[&brought, &all]);
     let expected = without.0.unwrap().to_owned() + "0\n1\n2\n3\n4\n5\n";
     assert!(history.files(&merged)[FILE] == expected);
 }
@@ -660,11 +674,7 @@ fn what_one_of_three_sides_took_back_from_another_is_not_lost() {
             let merged = plan(&history.0, &[one], &[two, third]);
             install(&mut history.0, &merged);
             let files = history.files(merged.step().id());
-            let expected = if is_taken_back {
-                Some(CONFLICT)
-            } else {
-                after.0
-            };
+            let expected = if is_taken_back { before.0 } else { after.0 };
             assert_eq!(files.get(FILE).map(String::as_str), expected, "{before:?}");
         }
     }

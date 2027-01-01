@@ -209,15 +209,7 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 "Keep a version of a whole file or folder with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`."
             ));
             let paths = |conflict: &&Value| count(&conflict["document"]["placements"]);
-            let is_folder = |conflict: &&Value| {
-                let sides = conflict["document"]["sides"]
-                    .as_array()
-                    .into_iter()
-                    .flatten();
-                let mut values = sides.map(|side| &side["values"][0]["value"]["kind"]);
-                values.any(|kind| kind == "tree")
-            };
-            if (conflicts.iter()).any(|conflict| paths(conflict) == 1 && !is_folder(conflict)) {
+            if conflicts.iter().any(|conflict| paths(conflict) == 1) {
                 let moved = conflicts.iter().any(|conflict| paths(conflict) > 1);
                 let but = if moved { ", unless it was moved," } else { "" };
                 lines.push(format!(
@@ -279,8 +271,8 @@ fn listed(conflict: &Value, names: &Value) -> String {
     let was_there = paths.len() == 1 && bases.any(has_file);
     for terms in ["bases", "sides"] {
         for term in document[terms].as_array().into_iter().flatten() {
-            let values = term["values"].as_array().into_iter().flatten();
-            let absent = values.filter(|value| value["value"]["kind"] == "absent");
+            let values = || term["values"].as_array().into_iter().flatten();
+            let absent = values().filter(|value| value["value"]["kind"] == "absent");
             let absent = absent.filter_map(|value| {
                 let place = places().find(|place| place["placementId"] == value["placementId"]);
                 place?["path"].as_str()
@@ -299,7 +291,10 @@ fn listed(conflict: &Value, names: &Value) -> String {
                 let verb = if is_deleted { "deleted" } else { "without" };
                 output.push_str(&format!("  {verb} {}", absent.join(", ")));
             }
-            let mut values = term["values"].as_array().into_iter().flatten();
+            let mut values = values();
+            if values.clone().any(|value| value["value"]["kind"] == "tree") {
+                output.push_str("  a folder");
+            }
             if values.any(|value| value["value"]["executable"] == true) {
                 output.push_str("  executable");
             }

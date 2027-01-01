@@ -298,6 +298,52 @@ fn a_file_deleted_again_is_in_a_conflict_that_says_who_deleted_it() {
 }
 
 #[test]
+fn a_conflict_of_a_file_and_a_folder_tells_them_apart_and_takes_either() {
+    let checkout = Checkout::new();
+    let path = checkout.0.join("path");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("inside"), "0").unwrap();
+    checkout.run(&["init", "Mixed"]);
+    checkout.run(&["layer", "create", "topic"]);
+    fs::write(path.join("inside"), "1").unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "topic"]);
+    fs::remove_dir_all(&path).unwrap();
+    fs::write(&path, "file").unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "main"]);
+    checkout.conflicted(&["weave", "topic"]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
+    let listed = command
+        .current_dir(&checkout.0)
+        .args(["weave", "conflicts"]);
+    let listed = String::from_utf8(listed.output().unwrap().stdout).unwrap();
+    let side = |name: &str| listed.lines().find(|line| line.ends_with(name));
+    assert!(side("  a folder  (main)").is_some(), "{listed}");
+    let side = side("  (topic)").unwrap();
+    assert!(!side.contains("a folder"), "{listed}");
+    assert!(listed.contains("`layrs resolve-file "), "{listed}");
+
+    let conflicts = checkout.run(&["weave", "conflicts"]);
+    let id = conflicts["conflicts"][0]["conflictId"].as_str().unwrap();
+    let outside = Checkout::new();
+    let kept = outside.0.join("kept");
+    fs::write(&kept, "kept").unwrap();
+    checkout.run(&[
+        "resolve-file",
+        id,
+        kept.to_str().unwrap(),
+        "--layer",
+        "main",
+    ]);
+    assert_eq!(fs::read(&path).unwrap(), b"kept");
+    checkout.run(&["undo"]);
+    let term = side.split_whitespace().nth(1).unwrap();
+    checkout.run(&["resolve-term", id, term, "--layer", "main"]);
+    assert_eq!(fs::read(&path).unwrap(), b"file");
+}
+
+#[test]
 fn a_version_of_a_conflict_is_written_byte_for_byte() {
     let checkout = Checkout::new();
     let file = checkout.0.join("file");

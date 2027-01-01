@@ -1,5 +1,6 @@
 //! Merges of whole histories, those of sides that took the same work apart and
 //! so have several merge bases. Each must give what `git` gives on the same one.
+use super::text::Random;
 use super::*;
 
 /// The content of a file that is one line, and of one in Conflict.
@@ -62,7 +63,7 @@ impl History {
         let parents = |id: &StepId| self.0.parents(id);
         let ancestry = Ancestry::read(heads, parents).unwrap();
         let bases = ancestry.merge_bases(parents).unwrap();
-        let bases = MergeBases::of(bases, parents).unwrap();
+        let bases = MergeBases::of(heads, bases, parents).unwrap();
         let mut read = self.0.clone();
         read.trees.clear();
         let moved = RenameMerge::of(self.0.conflicts.values());
@@ -81,17 +82,12 @@ impl History {
     }
 
     pub(super) fn merge(&mut self, one: &StepId, other: &StepId) -> StepId {
-        self.merge_within(Default::default(), one, other)
+        self.merge_within(Default::default(), &[one, other])
     }
 
     /// Merges with only what `read` gives, and what it asks for of the history.
-    pub(super) fn merge_within(
-        &mut self,
-        limits: GraphMergeLimits,
-        one: &StepId,
-        other: &StepId,
-    ) -> StepId {
-        let mut heads = [one.clone(), other.clone()];
+    pub(super) fn merge_within(&mut self, limits: GraphMergeLimits, heads: &[&StepId]) -> StepId {
+        let mut heads: Vec<_> = heads.iter().map(|id| (*id).clone()).collect();
         heads.sort();
         let (read, mut source) = lazy::lazy(&self.read(&heads));
         source.past = self.0.clone();
@@ -141,6 +137,10 @@ impl History {
                 }
             }
         }
+    }
+
+    fn is_open(&self, step: &StepId) -> bool {
+        !self.open(step).is_empty()
     }
 
     pub(super) fn files(&self, step: &StepId) -> Files {
@@ -635,4 +635,108 @@ fn sides_that_cross_each_time_are_still_merged() {
     let merged = history.merge(&sides[0], &sides[1]);
     let expected = ["left", "right"].map(|side| (side.into(), CONFLICT.into()));
     assert_eq!(history.files(&merged), Files::from(expected));
+}
+
+/// Two of three people have a file that the third never saw, and what the last ancestor of
+/// all has does not tell what they made of it.
+#[test]
+fn a_file_that_two_of_three_sides_got_later_is_not_there_twice() {
+    for before in [None, Some("0")] {
+        let mut history = History::default();
+        let start = history.start(&[("beside", "0")]);
+        let start = history.write(&start, "file", before);
+        let shared = history.write(&start, "file", Some("1"));
+        let third = history.write(&start, "beside", Some("1"));
+        let mut moved = |to: &str| {
+            let files = [("beside", "0"), (to, "1")];
+            let files = files.map(|(path, text)| (path.to_owned(), text.to_owned()));
+            history.step(&Files::from(files), &[&shared])
+        };
+        let [one, other] = ["one", "other"].map(&mut moved);
+        let gone = history.write(&shared, "file", None);
+        let kept = history.write(&shared, "own", Some("1"));
+        for (second, is_open) in [(&other, true), (&gone, true), (&kept, false)] {
+            let two = history.merge(&one, second);
+            assert_eq!(history.is_open(&two), is_open);
+            let merged = history.merge_within(Default::default(), &[&one, second, &third]);
+            let files = history.files(&merged);
+            let expected = if is_open { CONFLICT } else { "1" };
+            assert_eq!(files["one"], expected, "{before:?}");
+            assert_eq!(files["beside"], "1");
+        }
+    }
+}
+
+/// Merging many heads at once gives what merging two at a time gives. Any conflict there, or
+/// between any two of them, is one.
+#[test]
+fn many_heads_are_merged_as_two_at_a_time() {
+    let mut random = Random(1);
+    let (mut merged_ones, mut open_ones) = (0, 0);
+    for _ in 0..400 {
+        let mut history = History::default();
+        let text = "1\n2\n3\n";
+        let start = history.start(&[("a", text), ("b", "0"), ("folder/a", text)]);
+        let mut heads = vec![start; 3 + random.below(2)];
+        for _ in 0..random.below(12) {
+            let at = random.below(heads.len());
+            if random.below(3) == 0 {
+                // Goes on from what someone else has.
+                heads[at] = heads[random.below(heads.len())].clone();
+            }
+            let mut files = history.files(&heads[at]);
+            let paths = ["a", "b", "folder/a", "folder/b", "folder"];
+            let [from, to] = [0, 1].map(|_| paths[random.below(paths.len())]);
+            let Some(mut content) = files.get(from).cloned() else {
+                continue;
+            };
+            match random.below(4) {
+                0 => drop(files.remove(from)),
+                1 => {
+                    files.remove(from);
+                    files.retain(|path, _| !path.starts_with(&format!("{to}/")));
+                    files.retain(|path, _| !to.starts_with(&format!("{path}/")));
+                    files.insert(to.into(), content);
+                }
+                _ => {
+                    let line = random.below(3) * 2;
+                    let end = (line + 1).min(content.len());
+                    content.replace_range(line.min(end)..end, &random.below(4).to_string());
+                    files.insert(from.into(), content);
+                }
+            }
+            heads[at] = history.step(&files, &[&heads[at]]);
+        }
+        for (at, head) in heads.iter_mut().enumerate() {
+            *head = history.write(head, &format!("own{at}"), Some("1"));
+        }
+        heads.sort();
+        let all: Vec<_> = heads.iter().collect();
+        let merged = history.merge_within(Default::default(), &all);
+        let mut is_open = false;
+        for (at, one) in all.iter().enumerate() {
+            for other in &all[..at] {
+                let both = history.merge(one, other);
+                is_open |= history.is_open(&both);
+            }
+        }
+        let mut last = heads[0].clone();
+        for head in &heads[1..] {
+            if !is_open {
+                last = history.merge(&last, head);
+                is_open = history.is_open(&last);
+            }
+        }
+        assert_eq!(history.is_open(&merged), is_open);
+        if is_open {
+            open_ones += 1;
+        } else {
+            merged_ones += 1;
+            assert_eq!(history.files(&merged), history.files(&last));
+        }
+    }
+    assert!(
+        merged_ones > 50 && open_ones > 50,
+        "{merged_ones} {open_ones}"
+    );
 }

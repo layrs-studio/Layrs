@@ -239,6 +239,12 @@ impl<'a> Files<'a> {
         self.kept.borrow().contains_key(id)
     }
 
+    /// Whether that is a text with an open conflict.
+    pub(crate) fn is_open(&self, id: &FileId) -> bool {
+        let kept = self.kept.borrow();
+        kept.get(id).is_some_and(|bytes| !is_text(bytes))
+    }
+
     /// Lets go of the loaded content, once the file or the Conflict that needed
     /// it is settled: few share theirs.
     pub(crate) fn release(&self) {
