@@ -811,9 +811,8 @@ fn are_still_beside(
 }
 
 /// Merges many heads at once, and two at a time in the same order. Where there is no
-/// conflict, a head has lost, or got, only what one of the others alone would change, or
-/// changed knowing what this one chose. Gives the result, and whether two at a time too are
-/// in conflict.
+/// conflict, a head has lost, or got, only what one of the others changes, who knew what this
+/// one chose there. Gives the result, and whether two at a time too are in conflict.
 fn merge_many(history: &mut History, heads: &[StepId]) -> (StepId, bool) {
     let mut heads = heads.to_vec();
     heads.sort();
@@ -850,12 +849,9 @@ fn merge_many(history: &mut History, heads: &[StepId]) -> (StepId, bool) {
                         let files = history.files(step);
                         told_by(files.get(path)).contains(changed) != has.contains(changed)
                     };
-                    // Only who knew it may have settled a conflict otherwise.
+                    let is_open = is_open_at(&history.files(pair), path);
                     let knows = |step| way_to(history, other).contains(step);
-                    match is_open_at(&history.files(pair), path) {
-                        true => changes(other) && chosen.is_none_or(knows),
-                        false => changes(pair),
-                    }
+                    changes(if is_open { other } else { pair }) && chosen.is_none_or(knows)
                 };
                 assert!(
                     pairs.iter().any(is_changed),
