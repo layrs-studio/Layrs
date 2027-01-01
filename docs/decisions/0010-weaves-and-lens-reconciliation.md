@@ -111,7 +111,9 @@ More than two sides are merged as two at a time, in the order of their IDs: two 
 have settled between them what the ancestor of all does not have. What is in conflict on the
 way is one Conflict of them all, which names their ancestors and not what was merged on the
 way. There, the history is read with one base too: this base may have what someone wrote and
-another took back, when one of the sides wrote the same alone.
+another took back, when one of the sides wrote the same alone. An order of lines that two
+sides chose alike may count once, as in `git`: when someone who had it from one of them
+changes it, the result has the new order or is a Conflict, by the order of the IDs.
 
 A Conflict of moved files that a side still has is merged whole. When the other
 side changed a part of it, the Weave is rejected until it is resolved.

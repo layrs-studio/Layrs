@@ -116,9 +116,16 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   réuni ; une troisième, qui n'a que celui de la première, retire cette ligne. La fusion
   la retire, sans conflit, comme `git` : rien ne dit plus qu'elle a été écrite deux
   fois. Quand plus de deux têtes sont réunies d'un coup, c'est un conflit.
-- Quand deux têtes sur trois ou plus renomment autrement un fichier que leur ancêtre
-  commun n'a pas, chaque nouveau nom est un conflit à part : en garder deux donne deux
-  fichiers.
+- Deux personnes rangent, chacune de son côté, les mêmes lignes dans le même ordre ; une
+  troisième, qui a reçu le travail de la première, change cet ordre. Réunies d'un coup,
+  les trois têtes donnent le nouvel ordre, comme `git`, ou un conflit : cela dépend de
+  leurs identifiants. Aucune ligne ne se perd. Exemple : un fichier a un bloc `b` de six
+  lignes puis un bloc `a` de cinq ; `lea` met `a` devant et retire deux lignes de `b` ;
+  `sud` fait de même, en deux Steps ; `est`, qui a reçu le Step de `lea`, met une ligne
+  de `a` à la fin : elle peut y rester sans conflit.
+- Quand deux têtes sur trois ou plus renomment un fichier, chaque nom peut être un conflit
+  à part, qui ne dit rien de l'autre : en garder deux donne deux fichiers, n'en garder
+  aucun retire le fichier.
 - Une ligne déplacée est une ligne retirée et une ligne ajoutée, comme dans `git` : si
   l'autre côté la retire, elle reste à sa nouvelle place. Avec plusieurs ancêtres
   communs, elle peut aussi être deux fois dans le résultat, à l'ancienne place et à la

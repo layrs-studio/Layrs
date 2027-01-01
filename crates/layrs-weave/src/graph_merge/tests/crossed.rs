@@ -816,7 +816,8 @@ fn are_still_beside(
 
 /// Merges many heads at once, and two at a time in the same order. Where there is no
 /// conflict, a head has lost, or got, only what one of the others changes, who knew what this
-/// one chose there. Gives the result, and whether two at a time too are in conflict.
+/// one chose there, or had the same order of lines. Gives the result, and whether two at a
+/// time too are in conflict.
 fn merge_many(history: &mut History, heads: &[StepId]) -> (StepId, bool) {
     let mut heads = heads.to_vec();
     heads.sort();
@@ -854,7 +855,12 @@ fn merge_many(history: &mut History, heads: &[StepId]) -> (StepId, bool) {
                         told_by(files.get(path)).contains(changed) != has.contains(changed)
                     };
                     let is_open = is_open_at(&history.files(pair), path);
-                    let knows = |step| way_to(history, other).contains(step);
+                    // Two people who chose the same order made one change, as in `git`.
+                    let has_it = |step: &StepId| {
+                        is_order && told_by(history.files(step).get(path)).contains(changed)
+                    };
+                    let way = way_to(history, other);
+                    let knows = |chosen| way.iter().any(|step| step == chosen || has_it(step));
                     changes(if is_open { other } else { pair }) && chosen.is_none_or(knows)
                 };
                 assert!(
@@ -905,19 +911,25 @@ fn many_heads_are_merged_as_two_at_a_time() {
         let text = ["1\n2\n3\n4\n", long][random.below(2)];
         let start = history.start(&[("a", text), ("b", "0\n"), ("folder/a", text)]);
         let mut heads = vec![start.clone(); 3 + random.below(2)];
-        let all = |lines: &[&str]| lines.iter().flat_map(|line| [line, "\n"]).collect();
+        let all = |lines: &[&str]| -> String {
+            let lines = lines.iter().flat_map(|line| [line, "\n"]);
+            lines.collect()
+        };
         let paths = ["a", "b", "folder/a", "folder/b", "folder", "new"];
         // Or one file, where they all meet.
         let paths = &paths[..[1, 6][random.below(2)]];
         if random.below(2) == 0 {
-            // Two people have the same from someone, and another wrote it alone. One of the
-            // two goes on.
+            // Two people have the same from someone, and another wrote it alone, maybe in
+            // several Steps. One of the two goes on.
             let mut lines = text.lines().collect();
             move_some(&mut random, &mut lines);
-            let written: String = all(&lines);
-            let alone = history.write(&start, "alone", Some("0"));
+            let mut alone = history.write(&start, "alone", Some("0"));
+            for _ in 0..random.below(3) {
+                alone = history.write(&alone, "a", Some(&all(&lines)));
+                edit(&mut random, &mut lines, text);
+            }
             heads = [&start, &start, &alone]
-                .map(|from| history.write(from, "a", Some(&written)))
+                .map(|from| history.write(from, "a", Some(&all(&lines))))
                 .to_vec();
             edit(&mut random, &mut lines, text);
             heads[1] = history.write(&heads[1], "a", Some(&all(&lines)));
