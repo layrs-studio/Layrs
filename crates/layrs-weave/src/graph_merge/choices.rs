@@ -164,11 +164,12 @@ impl<'t> Replaced<'t> {
         Self { has, places, lines }
     }
 
-    /// Whether both texts have what the side has there and beside, in the same order.
+    /// Whether both texts have those lines, and what the side has there and beside, alike.
     fn is_far_from(&self, texts: [&[u8]; 2]) -> bool {
         let has: Vec<_> = lines(self.has).collect();
         let beside = |at: &Range<usize>| has[at.start.max(1) - 1..].iter().take(at.len() + 2);
-        let near: HashSet<_> = self.places.iter().flat_map(beside).collect();
+        let near = self.places.iter().flat_map(beside).chain(self.lines.keys());
+        let near: HashSet<_> = near.collect();
         let is_near = |(one, next): &(&[u8], &[u8])| near.contains(one) || near.contains(next);
         let [before, own] = texts.map(|text| lines(text).zip(lines(text).skip(1)).filter(is_near));
         before.eq(own)
@@ -266,8 +267,7 @@ impl PathHistory<'_> {
         if is_told && !any(bases.iter(), changed)? {
             return Ok(false);
         }
-        let beyond = self.beyond()?;
-        let steps = beyond.get(self.path).into_iter().flatten();
+        let steps = self.beyond()?.get(self.path).into_iter().flatten();
         any(steps, |step| self.chose(step, &replaced))
     }
 

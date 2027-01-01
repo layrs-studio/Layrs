@@ -854,3 +854,21 @@ fn many_heads_are_merged_as_two_at_a_time() {
         "{counts:?}"
     );
 }
+
+/// One removed a line alone. Of two others, who have that from someone else, one puts it
+/// back further on: a removal counts wherever the line is.
+#[test]
+fn what_one_of_three_sides_removed_alone_is_not_back_elsewhere() {
+    for n in 0..8 {
+        let mut history = History::default();
+        let start = [("file", "line\n1\n2\n3\n4\n"), ("beside", &n.to_string())];
+        let start = history.start(&start);
+        let shared = history.write(&start, "file", Some("1\n2\n3\n4\n"));
+        let kept = history.write(&shared, "own", Some("1"));
+        let back = history.write(&shared, "file", Some("1\n2\n3\nline\n4\n"));
+        let alone = history.write(&start, "other", Some("1"));
+        let alone = history.write(&alone, "file", Some("1\n2\n3\n4\n"));
+        let merged = history.merge_within(Default::default(), &[&kept, &back, &alone]);
+        assert_eq!(history.files(&merged)["file"], CONFLICT);
+    }
+}
