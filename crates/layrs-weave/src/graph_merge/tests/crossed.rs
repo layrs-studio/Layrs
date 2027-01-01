@@ -783,7 +783,8 @@ fn chosen_by<'w>(
 }
 
 /// Whether each line of `fact` that `step` put somewhere is in `given`, between the same two
-/// lines as in `own`, but those that only one of both has: others went past it.
+/// lines as in `own`, but those that only one of both has: others went past it. If the other
+/// line of `fact` is gone, they have no order any more.
 fn are_still_beside(
     history: &History,
     step: &StepId,
@@ -805,9 +806,11 @@ fn are_still_beside(
         let places = places.map(|lines| [lines[0].to_owned(), lines[2].to_owned()]);
         places.collect::<BTreeSet<_>>()
     };
+    let is_there = |line: &&str| given.lines().any(|other| other == *line);
+    let have_order = fact.iter().all(is_there);
     put.all(|line| {
-        let [has, gets] = [beside(own, given, line), beside(given, own, line)];
-        !fact.contains(line) || !has.is_empty() && has.is_subset(&gets)
+        let is_beside = || beside(own, given, line).is_subset(&beside(given, own, line));
+        !fact.contains(line) || is_there(line) && (!have_order || is_beside())
     })
 }
 
