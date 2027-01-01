@@ -51,7 +51,7 @@ export function ReviewValidations({
   const [scopeFilter, setScopeFilter] = useState<"capture" | "project">("capture");
 
   function load(next = false) {
-    return tasks.run(
+    return tasks.read(
       "runs",
       async (alive) => {
         setError(null);
@@ -182,7 +182,7 @@ export function RunDetail({
   const [cancelKey, setCancelKey] = useState({ signature: "", key: "" });
 
   function load() {
-    return tasks.run(
+    return tasks.read(
       "run",
       async (alive) => {
         setError(null);

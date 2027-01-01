@@ -371,7 +371,11 @@ l'organisation possédant aussi `policy.administer` peuvent appliquer ce choix.
 Il ne modifie pas le checkout local ; utilisez ensuite `remote receive`.
 
 Les brouillons Web/Desktop restent sur l'appareil, isolés par serveur, compte,
-projet, revue et version. Leur restauration est explicite ; aucun envoi automatique.
+projet et revue. Ce qui est écrit dans une fenêtre y reste quand on change de page,
+quand on se reconnecte au même compte, quand une version arrive, ou quand une autre
+fenêtre envoie ou supprime ce texte. Un brouillon écrit pour une version précédente
+reste proposé sur l'actuelle. La restauration est explicite ; rien n'est envoyé
+automatiquement, ni supprimé avec le temps.
 Une notification ouvre la version concernée, en lecture seule si elle est ancienne.
 Une correction de commentaire crée une révision auditée et conserve le texte initial,
 son auteur, sa version et son ancrage. Seul l'auteur encore autorisé peut la publier :

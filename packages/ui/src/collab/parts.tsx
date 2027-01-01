@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState, type KeyboardEvent, type MouseEvent, type SyntheticEvent } from "react";
 import { Check, Copy, Lock } from "lucide-react";
 import { Button } from "../components/Button";
 import { Banner, Skeleton, TechnicalId, useDelayedFlag } from "../components/Feedback";
+import { When } from "../components/RelativeTime";
+import type { LocalDraft } from "../native-draft-storage";
 import { explainCollabError, type CollabErrorInfo } from "./model";
 
 /** Error that says what failed, what is kept and what to do; the code stays in details. */
@@ -33,6 +35,86 @@ export function CollabError({
       )}
     </Banner>
   );
+}
+
+/** The button where the last press of each kind began, if any: of "touch", "pen" and "mouse", and of " ", the space bar. Two fingers at once make no click. */
+const began = new Map<string, Element | null>();
+/** The kind of the press that just ended, until its click. */
+let ended: string | undefined;
+/** The last click. */
+let last = { timeStamp: -Infinity, clientX: 0, clientY: 0 };
+/** Whether the click that is going on goes to no button. */
+let stray = false;
+const button = (target: EventTarget | null) => (target instanceof Element ? target.closest("button") : null);
+window.addEventListener("pointerdown", ({ pointerType, target }) => began.set(pointerType, button(target)), true);
+window.addEventListener("pointerup", (event) => event.button || (ended = event.pointerType), true); // Only the main button clicks.
+window.addEventListener("keydown", ({ key, repeat, target }) => {
+  if (repeat) return;
+  ended = undefined; // Enter clicks at once. The space bar clicks when it is lifted, as a pointer does.
+  if (key === " ") began.set(key, button(target));
+}, true);
+window.addEventListener("keyup", ({ key, target }) => key === " " && button(target) && (ended = key), true);
+window.addEventListener("click", ({ detail, target, timeStamp, clientX, clientY }) => {
+  const near = Math.hypot(clientX - last.clientX, clientY - last.clientY) < 48 && timeStamp - last.timeStamp < 500;
+  // Safari takes each tap of a finger, or of a pen, for the first one. A reading aid clicks without a press.
+  stray = detail > 1 || (!!ended && ((near && ["touch", "pen"].includes(ended)) || began.get(ended) !== button(target)));
+  ended = undefined;
+  last = { timeStamp, clientX, clientY };
+}, true);
+/**
+ * For the root of a panel, where a button can take the place of another at any moment.
+ * A press that began elsewhere, the second one of a double click or a double tap, and
+ * Enter held down go to no button.
+ */
+export const firstPress = {
+  onClickCapture: (event: MouseEvent) => stray && stop(event),
+  onKeyDownCapture: (event: KeyboardEvent) => event.repeat && event.key === "Enter" && stop(event),
+};
+/** What the buttons of such a panel act on. Once it changed, what is still pressed goes to no button. */
+export function useActsOn(...shown: unknown[]) {
+  useLayoutEffect(() => began.clear(), [JSON.stringify(shown)]);
+}
+function stop(event: SyntheticEvent) {
+  if (!button(event.target)) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+/** Drafts kept on this device for one form: several when two windows wrote at the same time. */
+export function AvailableDrafts<Scope, Input>({
+  drafts,
+  title,
+  text,
+  disabled,
+  onRestore,
+  onDiscard,
+}: {
+  drafts: LocalDraft<Scope, Input>[];
+  title: (draft: LocalDraft<Scope, Input>) => string;
+  text: (input: Input) => string;
+  disabled: boolean;
+  onRestore: (draft: LocalDraft<Scope, Input>) => void;
+  onDiscard: (draft: LocalDraft<Scope, Input>) => void;
+}) {
+  return drafts.map((draft) => (
+    <Banner
+      key={draft.id}
+      tone="info"
+      title={title(draft)}
+      actions={
+        <>
+          <Button size="sm" disabled={disabled} onClick={() => onRestore(draft)}>
+            Restaurer le brouillon
+          </Button>
+          <Button size="sm" variant="ghost" disabled={disabled} onClick={() => onDiscard(draft)}>
+            Supprimer le brouillon
+          </Button>
+        </>
+      }
+    >
+      Enregistré sur cet appareil <When value={new Date(draft.updatedAt).toISOString()} /> : « {text(draft.input).slice(0, 160)} »
+    </Banner>
+  ));
 }
 
 /** Skeleton rows shown only after a short delay, so fast answers never flash. */

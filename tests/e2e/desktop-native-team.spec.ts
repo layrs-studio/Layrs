@@ -71,7 +71,7 @@ test("Desktop shared collaboration and administration use the real TLS server", 
     await discussion.getByRole("textbox", { name: "Commentaire" }).fill(comment);
     await discussion.getByText("Ancrer à un fichier (facultatif)").click();
     await discussion.getByRole("textbox", { name: "Chemin exact" }).fill("docs/readme.txt");
-    await expect(discussion.getByText("Brouillon enregistré sur cet appareil pendant 30 jours", { exact: false })).toBeVisible();
+    await expect(discussion.getByText("Brouillon enregistré sur cet appareil.", { exact: true })).toBeVisible();
 
     // The session is rechecked on reload. Drafts never send themselves.
     await page.reload();
@@ -135,8 +135,7 @@ test("Desktop shared collaboration and administration use the real TLS server", 
     await proposal.getByRole("textbox", { name: "Référence de la capture proposée" }).fill(fixture.stepId);
     await proposal.getByLabel("Fermer", { exact: true }).click();
     await page.getByRole("button", { name: "Proposer une revue" }).first().click();
-    await expect(proposal.getByText("Brouillon de proposition disponible")).toBeVisible();
-    await proposal.getByRole("button", { name: "Restaurer la proposition" }).click();
+    // What was being written is still there: it belongs to the window.
     await expect(proposal.getByRole("textbox", { name: "Titre" })).toHaveValue(title);
     await proposal.getByRole("button", { name: "Créer la revue" }).click();
     await expect(page.getByRole("heading", { name: title })).toBeVisible();

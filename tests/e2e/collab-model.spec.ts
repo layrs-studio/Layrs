@@ -92,6 +92,7 @@ test("folders are browsed within loaded entries and forbidden content stays opaq
   expect(accessLabel(root.find((row) => row.name === "README.md")!).label).toBe("Lecture seule");
   expect(searchFiles(entries, "GUIDE").map((row) => row.path)).toEqual(["docs/guide.md"]);
   expect(searchFiles(entries, "  ")).toEqual([]);
+  expect(searchFiles(Array.from({ length: 250 }, (_, index) => entry(`docs/guide-${index}.md`, "file")), "guide")).toHaveLength(250);
 });
 
 test("history filters are sent as RFC 3339 instants of the local calendar", () => {

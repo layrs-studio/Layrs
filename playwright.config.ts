@@ -52,7 +52,7 @@ export default defineConfig({
     },
     {
       name: "Studio Web renderer - Chromium",
-      testMatch: /(studio-web-renderer|collab-model|lens-runtime)\.spec\.ts/,
+      testMatch: /(studio-web-renderer|collab-model|collab-panels|lens-runtime)\.spec\.ts/,
       use: {
         ...devices["Desktop Chrome"],
         baseURL: `http://127.0.0.1:${studioWebPort}`
