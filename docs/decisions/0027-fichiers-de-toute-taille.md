@@ -41,7 +41,8 @@ borne.
 
 - Les nombres d'objets restent bornés :
   - 4 000 000 d'entrées par checkout ;
-  - 262 144 objets par lot ;
+  - 262 144 objets par écriture dans le Store. Une capture en fait autant qu'il
+    en faut ([ADR 0029](0029-store-format.md)) ;
   - 2^24 morceaux par fichier.
 - La taille maximale d'un objet canonique reste 64 Mio, ce qui donne environ
   500 000 morceaux par manifeste.
@@ -129,4 +130,5 @@ fusion à 5 Gio.
 - **Mémoire de capture** : jusqu'à 16 Mio par morceau, multipliés par les
   4 workers et le canal, soit environ 200 Mio au pire.
 - **Spool sur TEMP** : il est encore dans le dossier temporaire, et non sur le
-  volume du Store. Un fichier plus grand que l'espace libre de TEMP échoue.
+  volume du Store. Il y prend au plus un lot, environ 1 Gio ; pour
+  `layrs init` et dans une Room virtuelle, tout le contenu nouveau de la capture.

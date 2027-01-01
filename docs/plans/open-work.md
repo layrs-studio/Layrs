@@ -38,6 +38,12 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 
 ## Limites annoncées du moteur
 
+- La première capture d'un projet (`layrs init`) et celles d'une Room virtuelle
+  portent au plus 262 144 objets nouveaux.
+- Rien ne retire du Store le contenu qu'aucun Step ne nomme : celui d'une capture
+  coupée, puis de fichiers ignorés ou changés avant la suivante.
+- Une capture garde en mémoire environ 2 Kio par fichier du dossier : 1,7 Go pour
+  un million de fichiers, où `git` prend 0,25 Go.
 - La synchronisation refuse les révisions de définition d'un Layer.
 - Un clone, une réception ou une publication porte au plus 100 000 objets.
 - Ses métadonnées (Steps, dossiers, manifestes) tiennent dans 256 Mio.

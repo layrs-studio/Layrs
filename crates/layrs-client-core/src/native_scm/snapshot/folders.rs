@@ -36,7 +36,7 @@ pub(in super::super) struct Base<'a> {
     pub(in super::super) read_tree: ReadTree<'a>,
 }
 
-struct Folders<'a> {
+struct Folders<'a, 'c> {
     /// The files and the links of each folder to build.
     leaves: BTreeMap<&'a str, Vec<&'a CheckoutProjectionEntry>>,
     /// The names of its subfolders.
@@ -44,11 +44,12 @@ struct Folders<'a> {
     /// The folders that differ from the base, and what reads its Trees. Without a
     /// base, every folder is built.
     base: Option<(BTreeSet<&'a str>, ReadTree<'a>)>,
-    /// The Trees and the links.
+    content: CapturedContent<'c>,
+    /// The Trees and the links not stored yet.
     objects: BTreeMap<String, CanonicalObject>,
 }
 
-impl<'a> Folders<'a> {
+impl<'a> Folders<'a, '_> {
     fn is_built(&self, folder: &str) -> bool {
         let base = self.base.as_ref();
         base.is_none_or(|(changed, _)| changed.contains(folder))
@@ -70,10 +71,14 @@ impl<'a> Folders<'a> {
         Ok(())
     }
 
-    fn object(&mut self, object: CanonicalObject) {
+    fn object(&mut self, object: CanonicalObject) -> Result<()> {
         self.objects
             .entry(object.object_id().as_str().to_owned())
             .or_insert(object);
+        if self.objects.len() >= Lot::limits().0 {
+            self.content.store_lot(&mut self.objects)?;
+        }
+        Ok(())
     }
 
     /// Builds the folder `path`, whose Tree was `base`.
@@ -112,7 +117,7 @@ impl<'a> Folders<'a> {
         }
         let tree = Tree::new(children)?;
         let id = tree.id().clone();
-        self.object(CanonicalObject::Tree(tree));
+        self.object(CanonicalObject::Tree(tree))?;
         Ok(id)
     }
 
@@ -129,7 +134,7 @@ impl<'a> Folders<'a> {
             CheckoutProjectionContent::Symlink { target } => {
                 let link = Symlink::new(target)?;
                 let id = link.id().clone();
-                self.object(CanonicalObject::Symlink(link));
+                self.object(CanonicalObject::Symlink(link))?;
                 child(&entry.path, TreeEntryTarget::symlink(id), false)
             }
         }
@@ -148,11 +153,11 @@ fn child(path: &str, target: TreeEntryTarget, executable: bool) -> Result<TreeEn
 
 impl PreparedSnapshot {
     /// The snapshot of `entries`, whose new files `content` holds. Any other
-    /// file is a reference to content of the Space, which the change index
-    /// vouches for (ADR 0025): admission of the Tree requires that content, so a
-    /// stale reference fails the capture instead of producing a dangling Step.
-    /// With a `base`, the folders that did not change keep the Tree they have
-    /// there.
+    /// file is a reference to content of the Space: stored ahead by this
+    /// capture, or vouched for by its change index (ADR 0025). Admission of the
+    /// Tree requires that content, so a stale reference fails the capture
+    /// instead of producing a dangling Step. With a `base`, the folders that did
+    /// not change keep the Tree they have there.
     pub(in super::super) fn from_streaming<'a>(
         entries: &'a [CheckoutProjectionEntry],
         mut content: CapturedContent<'_>,
@@ -167,13 +172,14 @@ impl PreparedSnapshot {
             leaves: BTreeMap::new(),
             subfolders: BTreeMap::new(),
             base,
+            content,
             objects: BTreeMap::new(),
         };
         for entry in entries {
             folders.add(entry)?;
         }
         let root_tree_id = folders.build("", root)?;
-        Ok(content.into_snapshot(root_tree_id, folders.objects))
+        Ok(folders.content.into_snapshot(root_tree_id, folders.objects))
     }
 
     /// The Trees and links of `entries`, whose files are in the Store.

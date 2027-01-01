@@ -196,6 +196,7 @@ impl<'a> Scan<'a> {
                 Vec::new()
             },
         });
+        let mut leaves = 0;
         for (name, metadata) in listed {
             if self.context.totals.is_stopped() {
                 return Err(stopped());
@@ -213,6 +214,7 @@ impl<'a> Scan<'a> {
             if depth == MAX_CHECKOUT_DEPTH {
                 check_depth(&path)?;
             }
+            leaves += usize::from(!metadata.is_dir());
             if metadata.file_type().is_symlink() {
                 let link = directory.handle.display_path().join(&name);
                 let target = read_link(&link);
@@ -237,6 +239,8 @@ impl<'a> Scan<'a> {
                 )));
             }
         }
+        // Before any file of it is read.
+        check_folder(relative, leaves)?;
         Ok(directory)
     }
 

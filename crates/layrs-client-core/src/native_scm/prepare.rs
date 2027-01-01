@@ -1,3 +1,4 @@
+use super::snapshot::Lot;
 use super::worktree_operations::{capture_layer_heads, check_ready, moved_view, Frontier};
 use super::{NativeClientError, PreparedSnapshot, Result, SnapshotChunkSpool};
 use layrs_core::scm::{
@@ -62,6 +63,18 @@ impl NewChunks {
             content,
         })
     }
+
+    /// Applies `batch`, which stores them.
+    fn apply(
+        &self,
+        batch: &WriteBatch,
+        mut repository: NativeScmRepository,
+    ) -> Result<ApplyBatchOutcome> {
+        #[cfg(test)]
+        super::overtaken_tests::before_write();
+        let read = |id: &ChunkId| self.content.read(id);
+        Ok(repository.apply_batch_with_chunks(batch, &self.descriptors, read)?)
+    }
 }
 
 impl PreparedMutation {
@@ -70,17 +83,6 @@ impl PreparedMutation {
     }
     pub fn step_id(&self) -> &StepId {
         &self.step_id
-    }
-
-    fn apply(&self, mut repository: NativeScmRepository) -> Result<ApplyBatchOutcome> {
-        #[cfg(test)]
-        super::overtaken_tests::before_write();
-        let NewChunks {
-            descriptors,
-            content,
-        } = &self.chunks;
-        let read = |id: &ChunkId| content.read(id);
-        Ok(repository.apply_batch_with_chunks(&self.batch, descriptors, read)?)
     }
 }
 
@@ -260,13 +262,34 @@ impl NativeClient {
 
     /// Applies exactly `change`: refuses once any Worktree has moved.
     pub fn accept(&self, change: &PreparedMutation) -> Result<ApplyBatchOutcome> {
-        change.apply(self.repository())
+        change.chunks.apply(change.batch(), self.repository())
     }
 
     /// Applies `change`, on the references as other Worktrees left them if they
     /// overtook it.
     pub(super) fn record(&self, change: &PreparedMutation) -> Result<ApplyBatchOutcome> {
-        change.apply(self.repository().following_others())
+        let repository = self.repository().following_others();
+        change.chunks.apply(change.batch(), repository)
+    }
+
+    /// Stores a lot of a capture in `space`. If the command stops, no Step names
+    /// this content, and the next capture finds it.
+    pub(super) fn store_lot(&self, space: &SpaceId, lot: Lot) -> Result<()> {
+        let _span = layrs_store_local::perf::span("capture.store_lot");
+        let store = self.open_store()?;
+        let reader = NativeScmReader::new(&store)?.with_positive_evidence();
+        let content = Arc::new(lot.chunks);
+        let (objects, chunks) = new_content(&reader, space, lot.objects, content)?;
+        drop(reader);
+        drop(store);
+        let admissions = admissions_with_chunks(space, &objects, &chunks);
+        if admissions.is_empty() {
+            return Ok(());
+        }
+        let transaction = TransactionId::new(format!("transaction:{}", uuid::Uuid::new_v4()))?;
+        let batch = WriteBatch::new(transaction, objects, vec![], admissions, vec![])?;
+        chunks.apply(&batch, self.repository())?;
+        Ok(())
     }
 
     /// What `space` holds in this Store.

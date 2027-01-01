@@ -8,6 +8,7 @@ use layrs_store_local::scm_v1::change_index::{ChangeIndex, IndexEntry, StatKey};
 use layrs_store_local::scm_v1::checkout::{
     CheckoutProjectionContent, CheckoutProjectionEntry, CheckoutReader, Passes, TrustedFile,
 };
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs::Metadata;
 use std::path::Path;
@@ -138,7 +139,15 @@ impl super::NativeWorkspace {
                 .map(|refs| refs as &dyn scm_v1::projection_cache::FileRefs),
         );
         let index = &*index;
-        let mut content = CapturedContent::new(|| self.client.space_content(state.space.id()));
+        let space = state.space.id();
+        // The Trees of the base are read in it, and it is closed before a lot is stored.
+        let session = RefCell::new(None);
+        let mut store = |lot| {
+            drop(session.take());
+            self.client.store_lot(space, lot)
+        };
+        let content = CapturedContent::new(|| self.client.space_content(space));
+        let mut content = content.in_lots(&mut store);
         // Taken before the listing: no hashed content is credited later than
         // the metadata observed for it.
         let verified_at = listings
@@ -183,12 +192,30 @@ impl super::NativeWorkspace {
         // projection cache: trusted as git trusts its index, and checked in
         // debug builds.
         let incremental = !damaged && base_tree.as_ref() == Some(base_root);
-        let session = incremental.then(|| self.open_store()).transpose()?;
         let entries = captured.entries;
-        let snapshot = match &session {
-            Some(store) => incremental_snapshot(store, &base, base_root, &entries, content)?,
-            None => PreparedSnapshot::from_streaming(&entries, content, None)?,
+        let folders = Base {
+            entries: &base,
+            root: base_root,
+            read_tree: &mut |id| {
+                let mut session = session.borrow_mut();
+                let store = match &mut *session {
+                    Some(store) => store,
+                    none => none.insert(self.open_store()?),
+                };
+                let reader = scm_v1::NativeScmReader::new(store)?;
+                layrs_store::scm::ScmReader::get_tree(&reader, id)?
+                    .ok_or(NativeClientError::Missing("base Tree"))
+            },
         };
+        let folders = incremental.then_some(folders);
+        let snapshot = PreparedSnapshot::from_streaming(&entries, content, folders)?;
+        if incremental && cfg!(debug_assertions) {
+            assert_eq!(
+                &scm_v1::checkout::projection_tree_id(&entries)?,
+                snapshot.root_tree_id(),
+                "an incremental capture builds the Tree of its projection"
+            );
+        }
         Ok(IndexedCapture {
             next: Some(NextIndex::Deferred(proof)),
             pending: Some(PendingProjection {
@@ -197,7 +224,7 @@ impl super::NativeWorkspace {
                 refs,
             }),
             snapshot,
-            session,
+            session: session.into_inner(),
         })
     }
 }
@@ -235,34 +262,6 @@ pub(super) fn file_ids<'a>(
         CheckoutProjectionContent::File { file_id, .. } => Some(file_id),
         CheckoutProjectionContent::Symlink { .. } => None,
     })
-}
-
-/// The snapshot of `entries`, from the folders of `base` that did not change.
-fn incremental_snapshot(
-    store: &scm_v1::NativeStoreOpen,
-    base: &[CheckoutProjectionEntry],
-    base_root: &TreeId,
-    entries: &[CheckoutProjectionEntry],
-    content: CapturedContent<'_>,
-) -> Result<PreparedSnapshot> {
-    let reader = scm_v1::NativeScmReader::new(store)?;
-    let base = Base {
-        entries: base,
-        root: base_root,
-        read_tree: &mut |id| {
-            layrs_store::scm::ScmReader::get_tree(&reader, id)?
-                .ok_or(NativeClientError::Missing("base Tree"))
-        },
-    };
-    let snapshot = PreparedSnapshot::from_streaming(entries, content, Some(base))?;
-    if cfg!(debug_assertions) {
-        assert_eq!(
-            &scm_v1::checkout::projection_tree_id(entries)?,
-            snapshot.root_tree_id(),
-            "an incremental capture builds the Tree of its projection"
-        );
-    }
-    Ok(snapshot)
 }
 
 /// The projection of the Tree a capture builds, to record in the projection

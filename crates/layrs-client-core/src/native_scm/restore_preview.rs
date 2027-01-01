@@ -222,8 +222,9 @@ impl NativeWorkspace {
     }
 
     /// Captures the folder before a restore of `target`, if both are still as
-    /// `expected`: nothing is stored before that is known. Returns the Step the
-    /// folder stood on, and the state after the capture.
+    /// `expected`: nothing is stored before that is known. A folder that changes
+    /// from then on is refused too, and what was stored of it stays without a Step.
+    /// Returns the Step the folder stood on, and the state after the capture.
     fn capture_to_restore(
         &self,
         target: Target<'_>,

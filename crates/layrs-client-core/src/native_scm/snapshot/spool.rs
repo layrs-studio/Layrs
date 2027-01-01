@@ -54,6 +54,13 @@ impl SnapshotChunkSpool {
         self.length = next;
         Ok(())
     }
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+    /// The bytes it takes on the disk.
+    pub(super) fn bytes(&self) -> u64 {
+        self.length
+    }
     pub fn descriptors(&self) -> Vec<(ChunkId, u64)> {
         self.entries
             .iter()
@@ -64,35 +71,36 @@ impl SnapshotChunkSpool {
         self.entries.contains_key(id)
     }
     pub fn read(&self, id: &ChunkId) -> layrs_store::scm::Result<Vec<u8>> {
-        let result = (|| -> io::Result<Vec<u8>> {
-            let (offset, len, whole) = self
-                .entries
-                .get(id)
-                .ok_or_else(|| io::Error::other("prepared chunk absent"))?;
-            let mut file = self
-                .file
-                .lock()
-                .map_err(|_| io::Error::other("capture spool poisoned"))?;
-            let bytes = match file.as_mut() {
-                Some(file) => {
-                    file.seek(SeekFrom::Start(*offset))?;
-                    let mut bytes = vec![0; *len];
-                    file.read_exact(&mut bytes)?;
-                    bytes
-                }
-                None => usize::try_from(*offset)
-                    .ok()
-                    .and_then(|start| self.memory.get(start..start.checked_add(*len)?))
-                    .ok_or_else(|| io::Error::other("prepared chunk absent"))?
-                    .to_vec(),
-            };
-            let chunk = Chunk::verified(id, bytes, *whole)
-                .map_err(|_| io::Error::other("prepared chunk identity changed"))?;
-            Ok(chunk.bytes().to_vec())
-        })();
-        result.map_err(|e| layrs_store::scm::StoreError::Corruption {
+        let chunk = self.chunk(id);
+        let chunk = chunk.map_err(|e| layrs_store::scm::StoreError::Corruption {
             message: e.to_string(),
-        })
+        })?;
+        Ok(chunk.bytes().to_vec())
+    }
+    pub(super) fn chunk(&self, id: &ChunkId) -> io::Result<Chunk> {
+        let (offset, len, whole) = self
+            .entries
+            .get(id)
+            .ok_or_else(|| io::Error::other("prepared chunk absent"))?;
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("capture spool poisoned"))?;
+        let bytes = match file.as_mut() {
+            Some(file) => {
+                file.seek(SeekFrom::Start(*offset))?;
+                let mut bytes = vec![0; *len];
+                file.read_exact(&mut bytes)?;
+                bytes
+            }
+            None => usize::try_from(*offset)
+                .ok()
+                .and_then(|start| self.memory.get(start..start.checked_add(*len)?))
+                .ok_or_else(|| io::Error::other("prepared chunk absent"))?
+                .to_vec(),
+        };
+        Chunk::verified(id, bytes, *whole)
+            .map_err(|_| io::Error::other("prepared chunk identity changed"))
     }
     pub(super) fn retain(&mut self, ids: &BTreeSet<&ChunkId>) {
         self.entries.retain(|id, _| ids.contains(id));

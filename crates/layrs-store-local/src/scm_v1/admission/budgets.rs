@@ -2,8 +2,8 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// A first capture carries two objects per small file, its manifest and its chunk,
-// and the Trees.
+// A file is two objects (manifest and chunk). A capture stores the rest of a
+// larger folder ahead of its Step, in batches of its own.
 pub const MAX_BATCH_OBJECTS: usize = 262_144;
 const MAX_BATCH_ENTITIES: usize = 16_384;
 // One admission per new object (spooled chunks included): same bound.
@@ -18,15 +18,15 @@ pub(super) const MAX_GRAPH_EDGES: usize = 16_384;
 pub const MAX_OBJECT_DEPENDENCIES: usize = 262_144;
 pub(super) const MAX_ANCESTOR_QUERIES: usize = 4_096;
 pub(super) const MAX_ANCESTOR_RELATIONS: usize = 1_000_000;
-// Twice `MAX_BATCH_ADMISSIONS`. Validating a batch adds what its objects name; the
-// closure of a Weave has this alone.
-pub(super) const MAX_ADMISSION_VISITS: usize = 524_288;
+// What a batch admits, and as much again that the Store holds. A batch for one Space
+// adds what its objects name; the closure of a Weave has this alone.
+pub(super) const MAX_ADMISSION_VISITS: usize = 2 * MAX_BATCH_ADMISSIONS;
 // References of the objects a walk reads from the Store and keeps in memory.
 pub(super) const MAX_ADMISSION_EDGE_VISITS: usize = 1_048_576;
 
 /// Pure static preflight, before CAS preparation as well as inside admission.
 /// This does not relax Step/Operation DAG limits or validate authority/closure.
-/// Returns how many references its objects hold.
+/// Returns how many references its objects hold, but those of a Conflict.
 pub fn preflight_batch_budgets(batch: &WriteBatch) -> Result<usize> {
     require_budget(
         "batch objects",

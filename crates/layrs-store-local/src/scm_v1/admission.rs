@@ -157,6 +157,11 @@ impl<'a> CompositeAdmissionResolver<'a> {
         };
         let objects = batch.canonical_objects().iter();
         let entities = batch.entity_records().iter();
+        let admissions = admissions_by_space(batch);
+        // Each object counts once per Space, stored already or not. What a batch for
+        // one Space names, in memory already, comes on top of the limit.
+        let named = if admissions.len() == 1 { references } else { 0 };
+        let visits = MAX_ADMISSION_VISITS + named;
         Ok(Self {
             reader,
             chunk_source: None,
@@ -166,7 +171,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
             entities: entities
                 .map(|record| ((entity_kind(record), record.id_str().to_owned()), record))
                 .collect(),
-            admissions: admissions_by_space(batch),
+            admissions,
             manifests_by_file: manifests_by_file(batch),
             history,
             durable_operation_heads,
@@ -182,13 +187,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
             ancestor_cache: Mutex::default(),
             ancestor_queries: Budget::new("ancestor queries", MAX_ANCESTOR_QUERIES),
             ancestor_relations: Budget::new("ancestor relations", MAX_ANCESTOR_RELATIONS),
-            // Each object counts once per Space, stored already or not. The limit
-            // grows once by what the batch names, in memory already, whatever its
-            // Spaces: a Step names any number of files.
-            admission_visits: Budget::new(
-                "admission object visits",
-                MAX_ADMISSION_VISITS + references,
-            ),
+            admission_visits: Budget::new("admission object visits", visits),
             admission_edge_visits: Budget::new("admission edge visits", MAX_ADMISSION_EDGE_VISITS),
             failure: Mutex::default(),
             memo_scope: None,
