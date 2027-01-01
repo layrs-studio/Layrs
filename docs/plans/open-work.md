@@ -112,6 +112,14 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   l'autre a changé. Exemple : deux personnes annulent le même Step avec `revert`, en
   conflit ; l'une garde le texte qu'elle avait, l'autre prend l'ancien ; la fusion donne
   l'ancien.
+- Deux personnes écrivent chacune la même ligne, ou le même fichier ; leur travail est
+  réuni ; une troisième, qui n'a que celui de la première, retire cette ligne. La fusion
+  la retire, sans conflit, comme `git` : rien ne dit plus qu'elle a été écrite deux
+  fois. Quand plus de deux têtes sont réunies d'un coup, c'est un conflit, sauf pour une
+  ligne qui est plusieurs fois dans le texte.
+- Quand deux têtes sur trois ou plus renomment autrement un fichier que leur ancêtre
+  commun n'a pas, chaque nouveau nom est un conflit à part : en garder deux donne deux
+  fichiers.
 - Une ligne déplacée est une ligne retirée et une ligne ajoutée, comme dans `git` : si
   l'autre côté la retire, elle reste à sa nouvelle place. Avec plusieurs ancêtres
   communs, elle peut aussi être deux fois dans le résultat, à l'ancienne place et à la

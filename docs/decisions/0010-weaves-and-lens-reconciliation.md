@@ -110,7 +110,10 @@ time nor a name, and with one base that has no Conflict nothing of this is read.
 More than two sides are merged as two at a time, in the order of their IDs: two of them may
 have settled between them what the ancestor of all does not have. What is in conflict on the
 way, or between any two of them alone, is one Conflict of them all, which names their
-ancestors and not what was merged on the way.
+ancestors and not what was merged on the way. Merged in another order, they may give
+something else: someone may have written what another took back. So a file is a Conflict too
+where the result drops or brings a line that merging one of the sides with any one of the
+others leaves as it is.
 
 A Conflict of moved files that a side still has is merged whole. When the other
 side changed a part of it, the Weave is rejected until it is resolved.

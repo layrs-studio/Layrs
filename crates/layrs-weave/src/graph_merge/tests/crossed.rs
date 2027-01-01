@@ -667,12 +667,72 @@ fn a_file_that_two_of_three_sides_got_later_is_not_there_twice() {
     }
 }
 
+/// One of three people took back what they had given to another. The third, who never saw
+/// it, wrote the same: nobody took that back, whatever the order of the three.
+#[test]
+fn what_one_of_three_sides_wrote_alone_is_not_lost() {
+    for (before, after) in [(None, "1"), (Some("1\n3\n"), "1\n2\n3\n")] {
+        for n in 1..9 {
+            let mut history = History::default();
+            let start = history.start(&[("beside", "0")]);
+            let start = history.write(&start, "file", before);
+            let shared = history.write(&start, "file", Some(after));
+            let kept = history.write(&shared, "own", Some("1"));
+            let gone = history.write(&shared, "file", before);
+            let alone = history.write(&start, "beside", Some(&n.to_string()));
+            let alone = history.write(&alone, "file", Some(after));
+            let merged = history.merge_within(Default::default(), &[&kept, &gone, &alone]);
+            let file = history.files(&merged)["file"].clone();
+            assert!([after, CONFLICT].contains(&&*file), "{n}: {file:?}");
+        }
+    }
+}
+
+/// However many they are, heads that all have the same two ancestors read one merge of them.
+#[test]
+fn many_heads_over_two_bases_are_merged() {
+    let mut history = History::default();
+    let start = history.start(&[("beside", "0")]);
+    let [one, other] = ["one", "other"].map(|name| history.write(&start, name, Some("1")));
+    let both = history.merge(&one, &other);
+    let mut expected = history.files(&both);
+    let heads = [0; 12].map(|_| {
+        let own = format!("own{}", expected.len());
+        expected.insert(own.clone(), "1".into());
+        let head = history.write(&one, &own, Some("1"));
+        history.merge(&head, &other)
+    });
+    let merged = history.merge_within(Default::default(), &heads.each_ref());
+    assert_eq!(history.files(&merged), expected);
+}
+
+/// Two of three people moved a file into a folder, or removed it, that the third has: what
+/// was moved there is in the conflict of this folder.
+#[test]
+fn a_file_moved_into_a_folder_in_conflict_is_merged_with_many_heads() {
+    let mut history = History::default();
+    let start = [("a", "1"), ("b", "0"), ("folder/a", "1")];
+    let start = history.start(&start);
+    let third = history.write(&start, "own", Some("1"));
+    let mut step = |files: &[(&str, &str)], parent: &StepId| {
+        let files = files
+            .iter()
+            .map(|(path, text)| (path.to_string(), text.to_string()));
+        history.step(&files.collect(), &[parent])
+    };
+    let shared = step(&[("a", "1"), ("folder", "0")], &start);
+    let moved = step(&[("folder/b", "1")], &shared);
+    let gone = step(&[("a", "1")], &shared);
+    let merged = history.merge_within(Default::default(), &[&moved, &gone, &third]);
+    assert_eq!(history.files(&merged)["folder"], CONFLICT);
+}
+
 /// Merging many heads at once gives what merging two at a time gives. Any conflict there, or
-/// between any two of them, is one.
+/// between any two of them, is one, and so is a loss of what each of these two would keep.
 #[test]
 fn many_heads_are_merged_as_two_at_a_time() {
     let mut random = Random(1);
-    let (mut merged_ones, mut open_ones) = (0, 0);
+    let (mut merged_ones, mut open_ones, mut unsure) = (0, 0, 0);
     for _ in 0..400 {
         let mut history = History::default();
         let text = "1\n2\n3\n";
@@ -686,6 +746,14 @@ fn many_heads_are_merged_as_two_at_a_time() {
             }
             let mut files = history.files(&heads[at]);
             let paths = ["a", "b", "folder/a", "folder/b", "folder"];
+            if random.below(3) == 0 {
+                // What someone else may have written too, or takes back.
+                if files.remove("new").is_none() {
+                    files.insert("new".into(), "0".into());
+                }
+                heads[at] = history.step(&files, &[&heads[at]]);
+                continue;
+            }
             let [from, to] = [0, 1].map(|_| paths[random.below(paths.len())]);
             let Some(mut content) = files.get(from).cloned() else {
                 continue;
@@ -713,12 +781,16 @@ fn many_heads_are_merged_as_two_at_a_time() {
         heads.sort();
         let all: Vec<_> = heads.iter().collect();
         let merged = history.merge_within(Default::default(), &all);
-        let mut is_open = false;
-        for (at, one) in all.iter().enumerate() {
-            for other in &all[..at] {
-                let both = history.merge(one, other);
-                is_open |= history.is_open(&both);
-            }
+        let (mut is_open, mut kept) = (false, vec![]);
+        for one in &all {
+            let others = all.iter().filter(|other| other != &one);
+            let pairs: Vec<_> = others.map(|other| history.merge(one, other)).collect();
+            is_open |= pairs.iter().any(|pair| history.is_open(pair));
+            let pairs: Vec<_> = pairs.iter().map(|pair| history.files(pair)).collect();
+            let mut own = history.files(one);
+            // What each of the others alone leaves as it is.
+            own.retain(|path, text| pairs.iter().all(|pair| pair.get(path) == Some(text)));
+            kept.extend(own);
         }
         let mut last = heads[0].clone();
         for head in &heads[1..] {
@@ -727,16 +799,24 @@ fn many_heads_are_merged_as_two_at_a_time() {
                 is_open = history.is_open(&last);
             }
         }
-        assert_eq!(history.is_open(&merged), is_open);
+        let given = history.files(&last);
+        is_open |= kept
+            .iter()
+            .any(|(path, text)| given.get(path) != Some(text));
         if is_open {
+            assert!(history.is_open(&merged));
             open_ones += 1;
+        } else if history.is_open(&merged) {
+            // The lines repeat: where one was replaced is not always sure.
+            unsure += 1;
         } else {
             merged_ones += 1;
-            assert_eq!(history.files(&merged), history.files(&last));
+            assert_eq!(history.files(&merged), given);
         }
     }
+    let counts = [merged_ones, open_ones, unsure];
     assert!(
-        merged_ones > 50 && open_ones > 50,
-        "{merged_ones} {open_ones}"
+        merged_ones > 50 && open_ones > 50 && unsure < 5,
+        "{counts:?}"
     );
 }

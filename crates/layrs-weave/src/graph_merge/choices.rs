@@ -12,20 +12,20 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
-type Paths = BTreeSet<RepoPath>;
+pub(super) type Paths = BTreeSet<RepoPath>;
 type Text = Vec<u8>;
 
 /// The Steps that a side has beyond the bases, by the path that they touched.
-type Beyond = Rc<BTreeMap<RepoPath, Vec<StepId>>>;
+pub(super) type Beyond = Rc<BTreeMap<RepoPath, Vec<StepId>>>;
 
 /// What the Steps have at one path.
-struct PathHistory<'p> {
-    planner: &'p Planner<'p>,
-    path: &'p RepoPath,
-    side: &'p StepId,
+pub(super) struct PathHistory<'p> {
+    pub(super) planner: &'p Planner<'p>,
+    pub(super) path: &'p RepoPath,
+    pub(super) side: &'p StepId,
     /// All the paths to look at: the history is read once for all.
-    asked: &'p Paths,
-    beyond: &'p RefCell<Option<Beyond>>,
+    pub(super) asked: &'p Paths,
+    pub(super) beyond: &'p RefCell<Option<Beyond>>,
 }
 
 impl Planner<'_> {
@@ -61,7 +61,7 @@ impl Planner<'_> {
 
     /// The paths, but those of folders, that are not the same in all `folders`, which are at
     /// `prefix`. With `asked`, looks only for those paths.
-    fn differing(
+    pub(super) fn differing(
         &self,
         prefix: &str,
         folders: &[Option<TreeId>],
@@ -147,7 +147,7 @@ fn together(base: &[u8], sides: [&[u8]; 2], conflict: impl Fn(&Block) -> Text) -
     text
 }
 
-fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split_inclusive(|byte| *byte == b'\n')
 }
 
@@ -186,7 +186,7 @@ impl<'t> Replaced<'t> {
     }
 }
 
-fn each<I, T>(ids: &[I], read: impl Fn(&I) -> MergeResult<T>) -> MergeResult<Vec<T>> {
+pub(super) fn each<I, T>(ids: &[I], read: impl Fn(&I) -> MergeResult<T>) -> MergeResult<Vec<T>> {
     ids.iter().map(read).collect()
 }
 
@@ -211,14 +211,18 @@ impl PathHistory<'_> {
         Ok(found)
     }
 
-    fn lines_at(&self, step: &StepId) -> MergeResult<Text> {
+    pub(super) fn lines_at(&self, step: &StepId) -> MergeResult<Text> {
         self.lines_of(self.entry_at(step)?.as_ref(), None)
     }
 
     /// An entry as one text, to compare and merge all that it is by lines: whether it is there
     /// and executable, then its content, far enough for a change of one not to touch the other.
     /// With a `side`, what is in conflict is as this one has it.
-    fn lines_of(&self, entry: Option<&TreeEntry>, side: Option<&StepId>) -> MergeResult<Text> {
+    pub(super) fn lines_of(
+        &self,
+        entry: Option<&TreeEntry>,
+        side: Option<&StepId>,
+    ) -> MergeResult<Text> {
         let (planner, target) = (self.planner, entry.map(TreeEntry::target));
         let whole = format!("\0{target:?}\n");
         let (mut text, mut bit) = (None, entry.map(TreeEntry::executable));

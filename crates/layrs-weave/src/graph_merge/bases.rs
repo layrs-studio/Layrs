@@ -9,10 +9,12 @@
 //!
 //! More than two sides are merged two at a time in the same way, with what makes sure
 //! that two sides lose nothing.
+use super::choices::{PathHistory, Paths, each, lines};
 use super::*;
+use std::collections::HashSet;
 
-/// Merges of bases that one plan may make. Bases beyond it are read as they are:
-/// an entry that differs between the sides is then a Conflict.
+/// Merges of bases that one of two sides may make. Bases beyond it are read as they
+/// are: an entry that differs between the sides is then a Conflict.
 const MAX_JOINS: usize = 64;
 
 impl<'a> Planner<'a> {
@@ -37,7 +39,8 @@ impl<'a> Planner<'a> {
     }
 
     /// Merges many `sides`, as merging two at a time does. What is in conflict there, or
-    /// between any two of them alone, is in a Conflict of them all.
+    /// between any two of them alone, is in a Conflict of them all, and so is what none
+    /// of the others alone would change of what a side has.
     pub(super) fn of_all(
         &mut self,
         given: &'a MergeObjects,
@@ -49,10 +52,66 @@ impl<'a> Planner<'a> {
         for join in joins {
             self.mark_open(given, objects.steps[&join.id].root_tree_id(), "")?;
         }
-        self.install_renames(&bases.steps, sides)?;
         let root = objects.steps[&bases.walked[0]].root_tree_id();
+        for path in self.unexplained(bases, sides, root)? {
+            self.moved.insert(path.to_string(), None);
+        }
+        self.install_renames(&bases.steps, sides)?;
         self.joined = Some((given, root.clone()));
         self.root(&bases.steps, sides)
+    }
+
+    /// The paths where the result `root` drops or brings a line that merging one of many
+    /// `sides` with any one of the others leaves as it is.
+    fn unexplained(
+        &self,
+        bases: &MergeBases,
+        sides: &[StepId],
+        root: &TreeId,
+    ) -> MergeResult<Paths> {
+        let mut paths = Paths::new();
+        let (asked, beyond) = Default::default();
+        let root_of = |id| self.objects.steps[id].root_tree_id();
+        for side in sides {
+            let is_pair = |join: &&Join| {
+                join.sides.contains(side) && join.sides.iter().all(|side| sides.contains(side))
+            };
+            let pairs: Vec<_> = bases.joins.iter().filter(is_pair).collect();
+            let changed = [side, &bases.walked[0]].map(|id| Some(root_of(id).clone()));
+            for path in self.differing("", &changed, None)? {
+                let history = PathHistory {
+                    planner: self,
+                    path: &path,
+                    side,
+                    asked: &asked,
+                    beyond: &beyond,
+                };
+                let merged = self.placed(root, &path);
+                let given = pairs
+                    .iter()
+                    .map(|join| self.placed(root_of(&join.id), &path));
+                let given: Vec<_> = given.collect();
+                let is_open = |entry: &Option<&_>| entry.is_some_and(|e| self.is_undecided(e));
+                if given.contains(&merged) || given.iter().chain([&merged]).any(is_open) {
+                    continue;
+                }
+                let texts = each(&given, |entry| history.lines_of(*entry, None))?;
+                let given: Vec<HashSet<_>> =
+                    texts.iter().map(|text| lines(text).collect()).collect();
+                let (has, merged) = (history.lines_at(side)?, history.lines_of(merged, None)?);
+                let [has, merged] = [&has, &merged].map(|text| lines(text).collect::<HashSet<_>>());
+                let is_changed = |line: &&[u8]| {
+                    given
+                        .iter()
+                        .any(|one| one.contains(line) != has.contains(line))
+                };
+                if !has.symmetric_difference(&merged).all(is_changed) {
+                    paths.insert(path);
+                }
+                self.files.release();
+            }
+        }
+        Ok(paths)
     }
 
     /// Marks the paths that are undecided in the Tree `id` of a join.
@@ -186,19 +245,21 @@ struct Joiner<P> {
 
 impl<E, P: FnMut(&StepId) -> std::result::Result<Vec<StepId>, E>> Joiner<P> {
     fn join(&mut self, bases: &[StepId], of_heads: bool) -> std::result::Result<Vec<StepId>, E> {
-        if !of_heads {
-            if bases.len() < 2 || bases.len() > self.left {
-                return Ok(bases.to_vec());
-            }
-            self.left -= bases.len() - 1;
-        }
-        let mut joined = bases[0].clone();
-        for other in &bases[1..] {
+        let [first, others @ ..] = bases else {
+            return Ok(vec![]);
+        };
+        let mut joined = first.clone();
+        for other in others {
             let mut sides = vec![joined, other.clone()];
             sides.sort();
             let id = digest("layrs-joined-bases-v1", &json!(sides)).expect("two IDs");
             let id = StepId::parse(id.as_str()).expect("a valid ID");
             if self.joins.iter().all(|join| join.id != id) {
+                self.left = match self.left {
+                    _ if of_heads => MAX_JOINS,
+                    0 => return Ok(bases.to_vec()),
+                    left => left - 1,
+                };
                 let bases = self.merge_bases(&sides)?;
                 let walked = self.join(&bases, false)?;
                 self.joins.push(Join {

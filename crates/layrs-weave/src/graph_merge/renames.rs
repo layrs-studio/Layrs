@@ -63,10 +63,22 @@ impl Planner<'_> {
         }
         for conflict in conflicts(self.objects, base, sides, self.plan.limits)? {
             let (id, paths) = (conflict.id(), conflict.anchor_paths()?);
-            // Of many sides, two may have settled it.
-            let is_open = |path: &RepoPath| self.moved.contains_key(path.as_str());
-            if sides.len() > 2 && !paths.iter().any(is_open) {
-                continue;
+            if sides.len() > 2 {
+                let is_open = |path: &str| self.moved.contains_key(path);
+                // Two of them may have settled it, or have it in a conflict of a folder.
+                if !paths.iter().any(|path| is_open(path.as_str())) {
+                    continue;
+                }
+                let is_in_one = |path: &RepoPath| {
+                    let mut folders = path.as_str().match_indices('/');
+                    folders.any(|(end, _)| is_open(&path.as_str()[..end]))
+                };
+                if paths.iter().any(is_in_one) {
+                    for path in paths {
+                        self.moved.entry(path.to_string()).or_default();
+                    }
+                    continue;
+                }
             }
             for path in paths {
                 let other = self.moved.insert(path.to_string(), Some(id.clone()));
@@ -83,37 +95,23 @@ impl Planner<'_> {
     /// The places of the values that two sides hold and that the result `root` lost,
     /// or has twice though a base had them: the join of several bases does not tell
     /// which side moved them.
+    /// A loss that the sides made is left, as with one base: a base had every copy and
+    /// each side removed those of the other, or each wrote something else over them.
     pub(super) fn misplaced(
         &self,
         root: &TreeId,
         sides: &[StepId],
     ) -> MergeResult<BTreeSet<RepoPath>> {
         let mut paths = BTreeSet::new();
-        if self.plan.merge_bases.len() > 1 {
-            for (at, one) in sides.iter().enumerate() {
-                for other in &sides[..at] {
-                    self.misplaced_by(root, one, other, &mut paths)?;
-                }
-            }
-        }
-        Ok(paths)
-    }
-
-    /// A loss that the sides made is left, as with one base: a base had every copy and
-    /// each side removed those of the other, or each wrote something else over them.
-    fn misplaced_by(
-        &self,
-        root: &TreeId,
-        one: &StepId,
-        other: &StepId,
-        paths: &mut BTreeSet<RepoPath>,
-    ) -> MergeResult<()> {
+        let ([one, other], [_, _, ..]) = (sides, &self.plan.merge_bases[..]) else {
+            return Ok(paths);
+        };
         let (objects, limits) = (self.objects, self.plan.limits);
         let [a, b] = [one, other].map(|side| objects.steps[side].root_tree_id());
         let apart = &values_only_in(objects, a, b, true, content, limits)?
             & &values_only_in(objects, b, a, true, content, limits)?;
         if apart.is_empty() {
-            return Ok(());
+            return Ok(paths);
         }
         let read = |step| {
             let files = Snapshot::read(objects, step, limits)?.entries;
@@ -162,7 +160,7 @@ impl Planner<'_> {
                 paths.extend(a.iter().chain(b).cloned());
             }
         }
-        Ok(())
+        Ok(paths)
     }
 
     /// What the result `root` has at `path`, or the Conflict that it has above.
