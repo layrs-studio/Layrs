@@ -1,5 +1,5 @@
 use crate::{Error, Result, checked_range};
-use layrs_core::scm::{FileId, RepoPath};
+use layrs_core::scm::{FileId, RepoPath, refuse_metadata};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc,
@@ -175,15 +175,10 @@ pub(crate) fn validate_path(path: &RepoPath) -> Result<()> {
     if !name.is_ascii() || name.len() > 1024 || name.split('/').count() > 64 {
         return Err(Error::InvalidCatalog(format!("unsupported path: {name}")));
     }
+    // Only a Session's exact attached control capability can bypass this fence,
+    // during enumeration.
+    refuse_metadata(name).map_err(|error| Error::InvalidCatalog(error.to_string()))?;
     for part in name.split('/') {
-        // RepoPath validates syntax only. Match ordinary checkout/projection
-        // metadata fences here; only Session's exact attached control capability
-        // can bypass this validator during enumeration.
-        if part.eq_ignore_ascii_case(".layrs") || part.eq_ignore_ascii_case(".git") {
-            return Err(Error::InvalidCatalog(format!(
-                "reserved metadata component: {name}"
-            )));
-        }
         let stem = part
             .split('.')
             .next()

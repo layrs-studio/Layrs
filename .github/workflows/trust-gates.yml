@@ -412,6 +412,15 @@ jobs:
       - name: Tauri shell tests
         run: pnpm test:tauri
 
+      # On the files on demand of Windows itself, whose driver runs on this image,
+      # but on none of its volumes.
+      - name: Virtual Room tests
+        env:
+          LAYRS_VFS_TEST_PARENT: ${{ runner.temp }}
+        run: |
+          fltmc attach cldflt $env:LAYRS_VFS_TEST_PARENT.Substring(0, 2)
+          cargo test --locked -p layrs-cli --test native_rooms_virtual -- --ignored --test-threads=1
+
       # The installer job runs this audit first; without it, this job does,
       # offline from the root workspace.
       - name: Fetch Rust workspace dependencies

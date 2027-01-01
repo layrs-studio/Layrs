@@ -156,7 +156,7 @@ fn base_step_of(worktree: &WorktreeViewState) -> Result<StepId> {
     step.ok_or(NativeClientError::Missing("base Step"))
 }
 
-fn is_empty_folder(path: &Path) -> std::io::Result<bool> {
+pub(super) fn is_empty_folder(path: &Path) -> std::io::Result<bool> {
     // Never the folder a link leads to.
     Ok(std::fs::symlink_metadata(path)?.is_dir() && std::fs::read_dir(path)?.next().is_none())
 }
@@ -601,9 +601,15 @@ impl NativeWorkspace {
         if let Some(index) = &mut index {
             index.resolve(&kept);
         }
+        let checkout = checkout::CheckoutReader::open(root, Some(identity))?;
+        #[cfg(windows)]
+        if room.kind == RoomKind::Virtual {
+            drop(checkout);
+            return super::vfs_worktree::lost_with_left_root(self, root, kept, index.as_ref());
+        }
         let tracked = checkout::SortedPaths::new(&kept)
             .ok_or(NativeClientError::InvalidState("unsorted Step projection"))?;
-        let found = checkout::CheckoutReader::open(root, Some(identity))?.observe(
+        let found = checkout.observe(
             &tracked,
             Some(&kept),
             Some(&|path, listed| super::filesystem::trusted_file(index.as_ref()?, path, listed)),

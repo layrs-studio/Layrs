@@ -364,7 +364,7 @@ impl Scan<'_> {
 pub(super) struct KeptOut(Arc<Mutex<BTreeSet<String>>>);
 
 impl KeptOut {
-    fn paths(&self) -> MutexGuard<'_, BTreeSet<String>> {
+    pub(super) fn paths(&self) -> MutexGuard<'_, BTreeSet<String>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -404,7 +404,7 @@ impl KeptOut {
 }
 
 /// What `index` proves of a listed file, unread.
-fn vouch(index: &ChangeIndex, path: &RepoPath, listed: &ListedFile) -> Option<Vouch> {
+pub(super) fn vouch(index: &ChangeIndex, path: &RepoPath, listed: &ListedFile) -> Option<Vouch> {
     let entry = index.entry(path.as_str())?;
     match (entry.native, listed.placeholder) {
         (Some(native), Some(placeholder)) => {
@@ -462,7 +462,16 @@ fn capture_filter(
         }
         Err(error) => return Err(error.into()),
     };
-    let rules = scm_v1::checkout_ignore::IgnoreRules::parse_bytes(&bytes)?;
+    ignore_filter(&bytes, accepted)
+}
+
+/// The rules of a `.layrsignore` that holds `bytes`, beside the tracked paths of
+/// `accepted`. `None` without rules.
+pub(super) fn ignore_filter(
+    bytes: &[u8],
+    accepted: &mut dyn FnMut() -> Result<Vec<CheckoutProjectionEntry>>,
+) -> Result<Option<CaptureFilter>> {
+    let rules = scm_v1::checkout_ignore::IgnoreRules::parse_bytes(bytes)?;
     if rules.is_empty() {
         return Ok(None);
     }

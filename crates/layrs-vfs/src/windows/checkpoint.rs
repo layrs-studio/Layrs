@@ -1,10 +1,11 @@
-use super::{ChangeSentinel, InspectionPurpose, Session, fs};
+use super::{ChangeSentinel, InspectionPurpose, Session, api::Api, fs};
 use crate::{CaptureEvidence, Error, Inspection, ListedFile, ListedPlaceholder, Result, Vouch};
 use layrs_core::scm::RepoPath;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
+    path::Path,
 };
 use windows_sys::Win32::Storage::{CloudFilters::*, FileSystem::*};
 
@@ -262,117 +263,145 @@ impl Session {
         })
     }
 
-    /// Walks the namespace through retained directory guards, enumerating
-    /// each directory by its handle: no child file is opened (the control
-    /// entry excepted). Files must be ordinary or CFAPI placeholders.
     fn guarded_namespace(
         &self,
         filter: Option<&CaptureFilter>,
     ) -> Result<(Namespace, Listing, Vec<File>)> {
-        let mut state = BTreeMap::new();
-        let mut listing = BTreeMap::new();
-        let mut guards = Vec::new();
-        let mut pending = vec![String::new()];
-        let mut budget = crate::catalog::NamespaceBudget::default();
-        while let Some(relative) = pending.pop() {
-            let dir = fs::open(
-                &self.root.root.join(&relative),
-                FILE_SHARE_READ,
-                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-            )?;
-            let attributes = fs::attributes(&dir)?;
-            if attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-                || (!relative.is_empty()
-                    && attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-            {
-                return Err(Error::Unsupported(
-                    "checkpoint directory changed type or became reparse point",
-                ));
-            }
-            let identity = fs::identity(&dir)?;
-            state.insert(
-                relative.clone(),
-                Node {
-                    volume: identity.dwVolumeSerialNumber,
-                    index: fs::index(&identity),
-                    directory: true,
-                },
-            );
-            let volume = identity.dwVolumeSerialNumber;
-            let listed = fs::enumerate(&dir)?;
-            guards.push(dir);
-            for item in listed {
-                let path = if relative.is_empty() {
-                    item.name.clone()
-                } else {
-                    format!("{relative}/{}", item.name)
-                };
-                // The provider reserves `.layrs` beyond RepoPath's syntax
-                // checks. Only this exact attached capability may be excluded.
-                if path == ".layrs" && self.control.is_some() {
-                    let file = fs::open(
-                        &self.root.root.join(&path),
-                        fs::ALL_SHARING,
-                        FILE_READ_ATTRIBUTES,
-                    )?;
-                    if self.is_control(&path, &file)? {
-                        budget.verified_control_entry()?;
-                        continue;
+        guarded_namespace(&self.root.root, &self.api, Some(self), filter)
+    }
+}
+
+/// Listing facts of every regular file of a root that its provider left, but
+/// for what `filter` leaves out. Nothing is opened but the directories.
+pub fn list_left_root(
+    root: &Path,
+    filter: Option<&CaptureFilter>,
+) -> Result<BTreeMap<String, ListedFile>> {
+    let root = fs::RootGuard::open(root, true)?;
+    Ok(guarded_namespace(&root.root, &Api::load()?, None, filter)?.1)
+}
+
+/// Walks the namespace through retained directory guards, enumerating
+/// each directory by its handle: no child file is opened (the control
+/// entry excepted). Files must be ordinary or CFAPI placeholders. Without a
+/// `session`, the root is one that its provider left, and `.layrs` its own.
+fn guarded_namespace(
+    root: &Path,
+    api: &Api,
+    session: Option<&Session>,
+    filter: Option<&CaptureFilter>,
+) -> Result<(Namespace, Listing, Vec<File>)> {
+    let has_control = session.is_none_or(|session| session.control.is_some());
+    let mut state = BTreeMap::new();
+    let mut listing = BTreeMap::new();
+    let mut guards = Vec::new();
+    let mut pending = vec![String::new()];
+    let mut budget = crate::catalog::NamespaceBudget::default();
+    while let Some(relative) = pending.pop() {
+        let dir = fs::open(
+            &root.join(&relative),
+            FILE_SHARE_READ,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        )?;
+        let attributes = fs::attributes(&dir)?;
+        if attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || (!relative.is_empty()
+                && attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        {
+            return Err(Error::Unsupported(
+                "checkpoint directory changed type or became reparse point",
+            ));
+        }
+        let identity = fs::identity(&dir)?;
+        state.insert(
+            relative.clone(),
+            Node {
+                volume: identity.dwVolumeSerialNumber,
+                index: fs::index(&identity),
+                directory: true,
+            },
+        );
+        let volume = identity.dwVolumeSerialNumber;
+        let listed = fs::enumerate(&dir)?;
+        guards.push(dir);
+        for item in listed {
+            let path = if relative.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{relative}/{}", item.name)
+            };
+            // The provider reserves `.layrs` beyond RepoPath's syntax
+            // checks. Only this exact attached capability may be excluded.
+            if path == ".layrs" && has_control {
+                const NOT_PLAIN: u32 = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+                let is_control = match session {
+                    Some(session) => {
+                        let file = root.join(&path);
+                        let file = fs::open(&file, fs::ALL_SHARING, FILE_READ_ATTRIBUTES)?;
+                        session.is_control(&path, &file)?
                     }
-                }
-                let directory = item.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-                if filter.is_some_and(|ignored| ignored(&path, directory))
-                    && !self.tracked(&path, directory)
-                {
+                    None => item.attributes & NOT_PLAIN == 0,
+                };
+                if is_control {
+                    budget.verified_control_entry()?;
                     continue;
                 }
-                budget.user_entry()?;
-                let repo_path = RepoPath::parse(&path)
-                    .map_err(|_| Error::Unsupported("invalid checkpoint path"))?;
-                crate::catalog::validate_path(&repo_path)?;
-                if directory {
-                    if item.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        return Err(Error::Unsupported("checkpoint reparse directory"));
-                    }
-                    pending.push(path);
-                } else {
-                    let placeholder = unsafe { (self.api.state)(item.attributes, item.tag) };
-                    if placeholder == CF_PLACEHOLDER_STATE_INVALID
-                        || (item.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                            && placeholder & CF_PLACEHOLDER_STATE_PLACEHOLDER == 0)
-                    {
-                        return Err(Error::Unsupported("checkpoint unsupported file type"));
-                    }
-                    listing.insert(
-                        path.clone(),
-                        ListedFile {
-                            native_index: item.index,
-                            size: item.size,
-                            attributes: item.attributes,
-                            last_write: item.last_write,
-                            creation: item.creation,
-                            change: item.change,
-                            placeholder: (placeholder & CF_PLACEHOLDER_STATE_PLACEHOLDER != 0)
-                                .then_some(ListedPlaceholder {
-                                    in_sync: placeholder & CF_PLACEHOLDER_STATE_IN_SYNC != 0,
-                                    partial: placeholder & CF_PLACEHOLDER_STATE_PARTIAL != 0,
-                                }),
-                        },
-                    );
-                    state.insert(
-                        path,
-                        Node {
-                            volume,
-                            index: item.index,
-                            directory: false,
-                        },
-                    );
+            }
+            let directory = item.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            if filter.is_some_and(|ignored| ignored(&path, directory))
+                && !session.is_some_and(|session| session.tracked(&path, directory))
+            {
+                continue;
+            }
+            budget.user_entry()?;
+            let repo_path = RepoPath::parse(&path)
+                .map_err(|_| Error::Unsupported("invalid checkpoint path"))?;
+            crate::catalog::validate_path(&repo_path)?;
+            if directory {
+                if item.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(Error::Unsupported("checkpoint reparse directory"));
                 }
+                pending.push(path);
+            } else {
+                let placeholder = unsafe { (api.state)(item.attributes, item.tag) };
+                if placeholder == CF_PLACEHOLDER_STATE_INVALID
+                    || (item.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                        && placeholder & CF_PLACEHOLDER_STATE_PLACEHOLDER == 0)
+                {
+                    return Err(Error::Unsupported("checkpoint unsupported file type"));
+                }
+                listing.insert(
+                    path.clone(),
+                    ListedFile {
+                        native_index: item.index,
+                        size: item.size,
+                        attributes: item.attributes,
+                        last_write: item.last_write,
+                        creation: item.creation,
+                        change: item.change,
+                        placeholder: (placeholder & CF_PLACEHOLDER_STATE_PLACEHOLDER != 0)
+                            .then_some(ListedPlaceholder {
+                                in_sync: placeholder & CF_PLACEHOLDER_STATE_IN_SYNC != 0,
+                                partial: placeholder & CF_PLACEHOLDER_STATE_PARTIAL != 0,
+                            }),
+                    },
+                );
+                state.insert(
+                    path,
+                    Node {
+                        volume,
+                        index: item.index,
+                        directory: false,
+                    },
+                );
             }
         }
-        budget.finish(self.control.is_some())?;
-        Ok((state, listing, guards))
     }
+    // A deletion that stopped part way may have begun with it.
+    if session.is_some() {
+        budget.finish(has_control)?;
+    }
+    Ok((state, listing, guards))
 }
 
 impl Checkpoint<'_> {

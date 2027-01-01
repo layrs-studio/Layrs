@@ -19,7 +19,7 @@ use crate::{
 };
 use api::{Api, check};
 pub use callback::{CallbackFailure, HydrationRequest};
-pub use checkpoint::{CaptureFilter, Checkpoint, TrustHook};
+pub use checkpoint::{CaptureFilter, Checkpoint, TrustHook, list_left_root};
 pub use control::read_control_file;
 pub use export::ExportCheckpoint;
 use layrs_core::scm::RepoPath;
