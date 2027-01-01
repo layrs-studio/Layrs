@@ -99,14 +99,28 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   garder X était un choix contre Y, pas contre Z. Avec plusieurs, c'est un conflit : la
   fusion ne distingue pas ce cas d'un choix qui serait perdu. Sur des histoires tirées
   au hasard, 0,08 % des fichiers changés des deux côtés sont ainsi en conflit entier, et
-  0,17 % quand toutes leurs lignes se touchent ; aucun quand chacun reste dans ses lignes.
+  0,15 % quand toutes leurs lignes se touchent. Sur des histoires tirées au hasard où
+  chacun reste dans ses lignes, aucun ; mais c'est une mesure, pas une garantie. Exemple :
+  sur un texte de 40 lignes, `main` change la ligne 4 (A), ajoute `return None` après la 5,
+  puis le retire ; `sud` ajoute `return None` après la 34 (B), puis le retire ; `main` prend
+  B et `sud` prend A. Fusionner les deux met le fichier en conflit, et `git` non : une
+  ligne ajoutée compte où qu'elle soit, car elle a pu être déplacée. De même, après avoir
+  réglé un conflit sur un fichier entier, une fusion suivante peut en donner un de trop.
 - Un côté revenu exactement à ce que tous les ancêtres communs avaient compte comme un
   côté qui n'a rien changé, comme dans `git` : la fusion prend ce que l'autre a changé.
 - Une ligne déplacée est une ligne retirée et une ligne ajoutée, comme dans `git` : si
   l'autre côté la retire, elle reste à sa nouvelle place. Avec plusieurs ancêtres
   communs, elle peut aussi être deux fois dans le résultat, à l'ancienne place et à la
-  nouvelle ; de même, d'une ligne présente deux fois, la copie qu'un côté a retirée peut
-  y rester.
+  nouvelle, là où `git` donne parfois un conflit. Exemple : les ancêtres ont `p b a` et
+  `p a b` ; un côté a retiré `b` en réglant un conflit, puis l'a remis en tête (`b p a`),
+  l'autre a `p a b` ; le résultat est `b p a b`.
+- Avec plusieurs ancêtres communs, quand une ligne est présente deux fois et qu'un côté
+  en retire une copie, ce retrait peut ne pas être suivi, sans conflit, là où `git` en
+  met un. Exemple : on part de `a a` ; P écrit `a p a`, Q écrit `p a a`, R retire après P
+  le premier `a` (`p a`). Un côté fusionne P et Q (`p a p a`), prend R en gardant tout et
+  ajoute `A` ; l'autre, après R, retire `p`, puis prend Q (`p a`). Le résultat est
+  `p a p a A` : le `p` retiré est là. Compter les copies le verrait, mais mettrait en
+  conflit une personne qui retire un `}` et une autre qui en ajoute un ailleurs.
 - Avec plusieurs ancêtres communs, savoir si un choix serait perdu demande de lire
   l'historique depuis ces ancêtres. Un dossier de 5 000 fichiers que 500 Steps ont
   changé y ajoute environ une seconde. Un texte de 20 000 lignes que 60 Steps

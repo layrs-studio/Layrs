@@ -184,8 +184,7 @@ impl Planner<'_> {
         let Some(conflict) = conflict else {
             return Ok(None);
         };
-        let text = conflict.text_with(None, self.files)?;
-        let Some((text, executable)) = text.zip(conflict.executable()) else {
+        let Some((text, executable)) = conflict.file_with(None, self.files)? else {
             return Ok(None);
         };
         let file = self.files.keep(text)?.map(TreeEntryTarget::file);

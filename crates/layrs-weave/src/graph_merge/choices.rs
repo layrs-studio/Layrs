@@ -122,35 +122,32 @@ impl Planner<'_> {
         self.files.tree(id, known)
     }
 
-    /// The text of an entry, or of a Conflict by blocks, if it has one that there is room for.
+    /// The content of a file, if it is a text that there is room for.
     fn text_at(&self, entry: &TreeEntry) -> MergeResult<Option<Text>> {
-        let text = self.as_base(entry)?;
-        let Some(id) = text.as_ref().unwrap_or(entry).target().file_id() else {
+        let Some(id) = entry.target().file_id() else {
             return Ok(None);
         };
         let bytes = match self.plan.files.get(id) {
-            Some(bytes) => bytes.clone(),
-            None => {
-                let has_room = || self.files.has_room_for([id].into_iter());
-                if !has_room()? {
-                    self.files.release();
-                }
-                if !has_room()? {
-                    return Ok(None);
-                }
-                self.files.get(id, "File content ID mismatch")?.to_vec()
-            }
+            Some(bytes) => Some(bytes.clone()),
+            None => self.files.get_if_room(id)?.map(|bytes| bytes.to_vec()),
         };
-        Ok(Some(bytes).filter(|bytes| text.is_some() || is_mergeable(bytes)))
+        Ok(bytes.filter(|bytes| is_mergeable(bytes)))
     }
 
     fn lines_of(&self, entry: Option<&TreeEntry>) -> MergeResult<Text> {
-        let whole = format!("{:?}", entry.map(TreeEntry::target));
-        let text = entry.map(|entry| self.text_at(entry)).transpose()?;
-        let text = text.flatten().unwrap_or(format!("\0{whole}\n").into());
-        let file = entry.filter(|entry| !is_conflict(entry));
-        let bit = file.map_or(whole, |file| file.executable().to_string());
-        Ok(in_lines(&bit, &text))
+        let whole = format!("\0{:?}\n", entry.map(TreeEntry::target));
+        let (text, bit) = match entry.map(|entry| (entry, entry.target().conflict_id())) {
+            Some((_, Some(id))) => {
+                let known = self.objects.conflicts.get(id).cloned();
+                let conflict = known.map_or_else(|| self.files.conflict(id), Ok)?;
+                self.files.release();
+                conflict.file_with(None, self.files)?.unzip()
+            }
+            Some((entry, None)) => (self.text_at(entry)?, Some(entry.executable())),
+            None => (None, None),
+        };
+        let bit = bit.map_or(whole.clone(), |bit| bit.to_string());
+        Ok(in_lines(&bit, text.as_deref().unwrap_or(whole.as_bytes())))
     }
 }
 
@@ -216,6 +213,13 @@ fn each<I, T>(ids: &[I], read: impl Fn(&I) -> MergeResult<T>) -> MergeResult<Vec
     ids.iter().map(read).collect()
 }
 
+/// Whether one of them `is`, read up to this one.
+fn any<I: Iterator>(ids: I, is: impl Fn(I::Item) -> MergeResult<bool>) -> MergeResult<bool> {
+    let mut known = ids.map(is);
+    let found = known.find(|is| !matches!(is, Ok(false)));
+    found.unwrap_or(Ok(false))
+}
+
 impl PathHistory<'_> {
     fn lines_at(&self, step: &StepId) -> MergeResult<Text> {
         let (mut folder, mut found) = (self.planner.root_of(step)?, None);
@@ -235,8 +239,7 @@ impl PathHistory<'_> {
         let Some(conflict) = conflict else {
             return self.planner.lines_of(entry);
         };
-        let text = conflict.text_with(Some(side), &Files::new(&plan.files, None, usize::MAX))?;
-        match text.zip(conflict.executable()) {
+        match conflict.file_with(Some(side), &Files::new(&plan.files, None, usize::MAX))? {
             Some((text, bit)) => Ok(in_lines(&bit.to_string(), &text)),
             None => self.lines_at(side),
         }
@@ -246,18 +249,13 @@ impl PathHistory<'_> {
     fn drops(&self, merged: &[u8], side: &StepId, bases: &[StepId]) -> MergeResult<bool> {
         let has = self.lines_at(side)?;
         let replaced = Replaced::new(&has, merged);
-        let bases_have = each(bases, |base| self.lines_at(base))?;
-        let is_new = |base: &Text| replaced.has_some_of(base, &has);
-        if !bases_have.iter().any(is_new) {
+        let changed = |base| Ok(replaced.has_some_of(&self.lines_at(base)?, &has));
+        if has == merged || !any(bases.iter(), changed)? {
             return Ok(false);
         }
         let beyond = self.beyond(side, bases)?;
-        for step in beyond.get(self.path).into_iter().flatten() {
-            if self.chose(step, &replaced)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let steps = beyond.get(self.path).into_iter().flatten();
+        any(steps, |step| self.chose(step, &replaced))
     }
 
     fn beyond(&self, side: &StepId, bases: &[StepId]) -> MergeResult<Beyond> {
@@ -308,10 +306,9 @@ impl PathHistory<'_> {
         }
         let mut is_whole = false;
         if let Some(last) = merge.joins.last().filter(|last| last.bases.len() > 1) {
-            for (n, side) in last.sides.iter().enumerate() {
-                let merged = self.brought(merge, n)?;
-                is_whole = is_whole || self.drops(&merged, side, &last.bases)?;
-            }
+            is_whole = any(last.sides.iter().enumerate(), |(n, side)| {
+                self.drops(&self.brought(merge, n)?, side, &last.bases)
+            })?;
         }
         self.whole.borrow_mut().insert(step.clone(), is_whole);
         Ok(is_whole)

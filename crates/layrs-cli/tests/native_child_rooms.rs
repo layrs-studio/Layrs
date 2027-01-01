@@ -630,6 +630,48 @@ fn a_side_of_a_conflict_has_the_name_of_its_room() {
     }
 }
 
+/// The one who settles a block did not choose the rest of the file: both folders took what
+/// the other had before.
+#[test]
+fn a_file_merges_by_lines_after_a_block_was_settled() {
+    let family = Family::new();
+    let (main, text) = (&family.project, ["first", "1", "2", "3", "4", "last"]);
+    let with = |changes: [(usize, &str); 2]| {
+        let mut lines = text;
+        changes.map(|(line, new)| lines[line] = new);
+        lines.map(|line| format!("{line}\n")).concat()
+    };
+    step(main, "a.txt", &with([(0, "first"), (5, "last")]));
+    let lea = family.room(main, "lea");
+    let ours = step(main, "a.txt", &with([(0, "main"), (5, "last")]));
+    step(main, "a.txt", &with([(0, "main again"), (5, "last")]));
+    let theirs = step(&lea, "a.txt", &with([(0, "first"), (5, "lea")]));
+    run(main, &["weave", theirs.as_str().unwrap()], true);
+    run(&lea, &["weave", ours.as_str().unwrap()], true);
+    let tom = family.room(&lea, "tom");
+    step(&lea, "a.txt", &with([(0, "main"), (5, "lea again")]));
+    step(&tom, "a.txt", &with([(0, "main"), (5, "tom")]));
+    let open = conflicted(&mut layrs(&lea, &["weave", "tom"]));
+    let conflict = &open["conflicts"][0];
+    let [id, block] = [&conflict["conflictId"], &conflict["blocks"][0]["blockId"]];
+    let term = &conflict["blocks"][0]["sideValues"][0]["termId"];
+    let [id, block, term] = [id, block, term].map(|id| id.as_str().unwrap());
+    let settle = [
+        "resolve-block",
+        id,
+        block,
+        "--term",
+        term,
+        "--layer",
+        "room/lea",
+    ];
+    run(&lea, &settle, true);
+    let settled = fs::read_to_string(lea.join("a.txt")).unwrap();
+    run(main, &["weave", "lea"], true);
+    let merged = fs::read_to_string(main.join("a.txt")).unwrap();
+    assert_eq!(merged, settled.replace("main\n", "main again\n"));
+}
+
 /// Each waits for the one before, whichever folder it runs in.
 #[test]
 fn rooms_merge_into_their_parent_all_at_once() {

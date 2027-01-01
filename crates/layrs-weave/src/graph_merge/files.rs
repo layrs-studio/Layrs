@@ -32,10 +32,12 @@ pub trait MergeFileSource {
     /// Exact content bytes. The planner re-derives and checks the FileId of
     /// every loaded value; a mismatch rejects the plan.
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String>;
-    /// A Step of the history of the heads, and a Tree of one, that are not in the closure:
-    /// a merge over several bases may ask for some. None if they are not there.
+    /// A Step of the history of the heads, a Tree of one and a Conflict in it, that are not
+    /// in the closure: a merge over several bases may ask for some. None if they are not
+    /// there.
     fn step(&self, id: &StepId) -> std::result::Result<Option<Step>, String>;
     fn tree(&self, id: &TreeId) -> std::result::Result<Option<Tree>, String>;
+    fn conflict(&self, id: &ConflictId) -> std::result::Result<Option<PlannedConflict>, String>;
 }
 
 /// Whether a block can have `bytes`.
@@ -157,6 +159,11 @@ impl<'a> Files<'a> {
         self.of_history(id, |source| source.step(id))
     }
 
+    /// A Conflict in one.
+    pub(crate) fn conflict(&self, id: &ConflictId) -> MergeResult<PlannedConflict> {
+        self.of_history(id, |source| source.conflict(id))
+    }
+
     /// A Tree of one, unless it is `known`. A long history has more than what can be held.
     pub(crate) fn tree(&self, id: &TreeId, known: Option<&Tree>) -> MergeResult<Rc<Tree>> {
         if let Some(tree) = self.trees.borrow().0.get(id) {
@@ -271,6 +278,19 @@ impl<'a> Files<'a> {
         let bytes = Rc::new(bytes);
         self.loaded.borrow_mut().insert(id.clone(), bytes.clone());
         Ok(FileBytes::Shared(bytes))
+    }
+
+    /// As `get`, after it lets go of the others if there is no room for all. None if there
+    /// still is none.
+    pub(crate) fn get_if_room(&self, id: &FileId) -> MergeResult<Option<FileBytes<'a>>> {
+        let has_room = || self.has_room_for([id].into_iter());
+        if !has_room()? {
+            self.release();
+            if !has_room()? {
+                return Ok(None);
+            }
+        }
+        self.get(id, "File content ID mismatch").map(Some)
     }
 
     /// The content of `id`, which has to be a UTF-8 text.

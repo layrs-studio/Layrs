@@ -102,6 +102,16 @@ impl MergeFileSource for NativeFileSource<'_> {
         self.available.borrow_mut().extend(files);
         Ok(tree)
     }
+    fn conflict(&self, id: &ConflictId) -> std::result::Result<Option<PlannedConflict>, String> {
+        let Some(value) = if_there(admitted_conflict(self.reader, &self.space, id))? else {
+            return Ok(None);
+        };
+        let conflict = PlannedConflict::from_canonical_bytes(value.canonical_json());
+        let conflict = conflict.map_err(|error| error.to_string())?;
+        let names = conflict.references().map_err(|error| error.to_string())?;
+        self.available.borrow_mut().extend(names.files);
+        Ok(Some(conflict))
+    }
 }
 
 fn if_there<T>(read: Result<T>) -> std::result::Result<Option<T>, String> {
@@ -123,6 +133,16 @@ fn admitted_tree(reader: &NativeScmReader<'_>, space: &SpaceId, id: &TreeId) -> 
     admitted(reader, space, StoreObjectId::Tree(id.clone()))?;
     let tree = reader.get_tree(id)?;
     tree.ok_or(NativeClientError::Missing("merge Tree"))
+}
+
+fn admitted_conflict(
+    reader: &NativeScmReader<'_>,
+    space: &SpaceId,
+    id: &ConflictId,
+) -> Result<CanonicalConflict> {
+    admitted(reader, space, StoreObjectId::Conflict(id.clone()))?;
+    let conflict = reader.get_conflict(id)?;
+    conflict.ok_or(NativeClientError::Missing("merge Conflict"))
 }
 
 fn admitted_manifest(
@@ -306,11 +326,7 @@ impl Loader<'_> {
         if self.objects.conflicts.contains_key(id) {
             return Ok(());
         }
-        self.admitted(StoreObjectId::Conflict(id.clone()))?;
-        let value = self
-            .reader
-            .get_conflict(id)?
-            .ok_or(NativeClientError::Missing("merge Conflict"))?;
+        let value = admitted_conflict(self.reader, self.space, id)?;
         self.charge(value.canonical_json().len())?;
         let conflict =
             PlannedConflict::from_canonical_bytes(value.canonical_json()).map_err(merge_error)?;

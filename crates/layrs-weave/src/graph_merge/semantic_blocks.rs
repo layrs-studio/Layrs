@@ -366,19 +366,20 @@ impl PlannedConflict {
         }
     }
 
-    /// Its text, unless it has no blocks or there is no room for it: an open one is there
-    /// as this `side` has it, or else as in a base.
-    pub(super) fn text_with(
+    /// Its text and its executable bit, unless it has no blocks, there is no room for it or
+    /// its versions do not agree on the bit: an open block is there as this `side` has it,
+    /// or else as in a base.
+    pub(super) fn file_with(
         &self,
         side: Option<&StepId>,
         files: &Files,
-    ) -> MergeResult<Option<Vec<u8>>> {
-        if array(&self.0, "blocks")?.is_empty() {
+    ) -> MergeResult<Option<(Vec<u8>, bool)>> {
+        let has_blocks = !array(&self.0, "blocks")?.is_empty();
+        let Some(executable) = self.executable().filter(|_| has_blocks) else {
             return Ok(None);
-        }
-        let is_side = |term: &&Value| {
-            Some(&term["provenance"]["stepId"]) == side.map(|id| json!(id.as_str())).as_ref()
         };
+        let is_side =
+            |term: &&Value| side.is_some_and(|side| term["provenance"]["stepId"] == side.as_str());
         let term = array(&self.0, "sides")?.iter().find(is_side);
         let term = term.and_then(|term| term["termId"].as_str());
         let open = |block: &Value, output: &mut Vec<u8>| {
@@ -392,7 +393,7 @@ impl PlannedConflict {
         };
         match assembled(&self.0, files.room(), |id| files.text(id), open) {
             Err(GraphMergeError::Limit(_)) => Ok(None),
-            text => text.map(Some),
+            text => Ok(Some((text?, executable))),
         }
     }
 

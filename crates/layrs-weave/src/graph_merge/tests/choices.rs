@@ -234,6 +234,34 @@ fn rooms_that_go_on_in_their_own_lines_are_never_in_conflict() {
     }
 }
 
+/// The one who settled a block did not choose the rest of the file.
+#[test]
+fn a_settled_block_is_a_choice_in_its_own_lines_only() {
+    let mut history = History::default();
+    let mut lines: Vec<_> = (0..40).map(|line| format!("{line}\n")).collect();
+    let mut with = |line: usize, new: &str| {
+        lines[line] = format!("{new}\n");
+        lines.concat()
+    };
+    let start = history.start(&[(FILE, &with(0, "0"))]);
+    let one = history.write(&start, FILE, Some(&with(4, "one")));
+    let ours = with(4, "ours");
+    let ours = history.write(&one, FILE, Some(&ours));
+    with(4, "4");
+    let other = history.write(&start, FILE, Some(&with(34, "other")));
+    let ours = history.merge(&ours, &other);
+    let other = history.merge(&other, &one);
+    with(4, "one");
+    let theirs = history.write(&other, FILE, Some(&with(34, "theirs")));
+    let kept = with(34, "kept");
+    let other = history.write(&other, FILE, Some(&kept));
+    let open = history.merge(&other, &theirs);
+    assert_eq!(history.files(&open)[FILE], CONFLICT);
+    let settled = history.write(&open, FILE, Some(&kept));
+    let merged = history.merge(&settled, &ours);
+    assert_eq!(history.files(&merged)[FILE], with(4, "ours"));
+}
+
 /// A damaged version of the history is not one that is not there.
 #[test]
 fn a_damaged_version_of_the_history_refuses_the_merge() {

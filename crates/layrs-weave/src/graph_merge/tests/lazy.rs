@@ -33,6 +33,9 @@ impl MergeFileSource for Counting {
     fn tree(&self, id: &TreeId) -> std::result::Result<Option<Tree>, String> {
         Ok(self.past.trees.get(id).cloned())
     }
+    fn conflict(&self, id: &ConflictId) -> std::result::Result<Option<PlannedConflict>, String> {
+        Ok(self.past.conflicts.get(id).cloned())
+    }
 }
 impl Counting {
     fn total_loads(&self) -> usize {

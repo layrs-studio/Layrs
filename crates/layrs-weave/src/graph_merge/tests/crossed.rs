@@ -72,6 +72,11 @@ impl History {
         for step in heads.iter().chain(bases.to_read()).chain(moved) {
             self.trees_under(self.0.steps[step].root_tree_id(), true, &mut read.trees);
         }
+        let entries = read.trees.values().flat_map(Tree::entries);
+        let open: BTreeSet<_> = entries
+            .filter_map(|entry| entry.target().conflict_id())
+            .collect();
+        read.conflicts.retain(|id, _| open.contains(id));
         read
     }
 
