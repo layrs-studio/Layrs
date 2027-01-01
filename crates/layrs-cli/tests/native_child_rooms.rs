@@ -129,6 +129,46 @@ fn a_step_that_the_project_took_back_is_not_the_last_of_its_layer() {
     assert_eq!(history["steps"][0]["stepId"], main, "{history}");
 }
 
+/// Another folder saw it, and that is all.
+#[test]
+fn a_step_taken_back_stays_so_when_its_folder_goes_on() {
+    let last_of = |folder: &Path, layer: &str| {
+        let mut history = run(folder, &["history", layer, "--limit", "1"], true);
+        history["steps"][0]["stepId"].take()
+    };
+    let undo = |folder: &Path, file: &str| {
+        while read(folder, file).is_some() {
+            run(folder, &["undo"], true);
+        }
+    };
+    for (is_dropped, is_squashed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let family = Family::new();
+        let main = &family.project;
+        let first = step(main, "one.txt", "one\n");
+        step(main, "two.txt", "two\n");
+        family.room(main, "lea");
+        if is_dropped {
+            run(main, &["room", "drop", "lea"], true);
+        }
+        if is_squashed {
+            run(main, &["squash", first.as_str().unwrap()], true);
+        } else {
+            undo(main, "two.txt");
+        }
+        let last = step(main, "three.txt", "three\n");
+        let case = format!("dropped: {is_dropped}, squashed: {is_squashed}");
+        assert_eq!(last_of(main, "main"), last, "{case}");
+    }
+    // The project has merged it.
+    let family = Family::new();
+    let lea = family.room(&family.project, "lea");
+    step(&lea, "one.txt", "one\n");
+    run(&lea, &["weave"], true);
+    undo(&lea, "one.txt");
+    let last = step(&lea, "two.txt", "two\n");
+    assert_eq!(last_of(&lea, "room/lea"), last);
+}
+
 #[test]
 fn a_room_starts_from_its_parent_and_merges_into_it() {
     let family = Family::new();

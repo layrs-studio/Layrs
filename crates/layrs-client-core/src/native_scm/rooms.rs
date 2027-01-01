@@ -123,6 +123,42 @@ fn follows(worktree: &Worktree, view: &RepositoryView, layer: &LayerId) -> bool 
     state.and_then(WorktreeViewState::active_layer_id) == Some(layer)
 }
 
+/// The identity of the project's own folder, which holds the Store.
+fn project_identity(store: &NativeStoreOpen) -> Result<String> {
+    let project = store.layout().root().parent();
+    let project = project.ok_or(NativeClientError::Missing("folder of the project"))?;
+    Ok(ordinary_identity(project)?)
+}
+
+/// The Worktrees, with what each sees.
+fn views(store: &NativeStoreOpen) -> Result<Vec<(Worktree, RepositoryView)>> {
+    let mut views = Vec::new();
+    for worktree in registered_worktrees(store)? {
+        let view = NativeClient::view_of_worktree(store, worktree.id())?;
+        views.push((worktree, view));
+    }
+    Ok(views)
+}
+
+/// The heads of `layer` for the other folders than `own`: those whose files follow it, and
+/// the project, where the merges into a Layer that no folder follows are recorded. The
+/// others have what they saw when they were made, which may be undone since.
+pub(super) fn heads_beside(
+    store: &NativeStoreOpen,
+    own: &WorktreeId,
+    layer: &LayerId,
+) -> Result<BTreeSet<StepId>> {
+    let project = project_identity(store)?;
+    let mut heads = BTreeSet::new();
+    for (worktree, view) in views(store)? {
+        let is_project = project == worktree.filesystem_identity();
+        if worktree.id() != own && (is_project || follows(&worktree, &view, layer)) {
+            heads.extend(view.heads_of(layer).iter().cloned());
+        }
+    }
+    Ok(heads)
+}
+
 /// `steps`, without any that another one holds.
 fn last_of(store: &NativeStoreOpen, steps: &BTreeSet<StepId>) -> Result<Vec<StepId>> {
     let reader = NativeScmReader::new(store)?;
@@ -368,7 +404,7 @@ impl NativeWorkspace {
         store: &NativeStoreOpen,
         layer: &LayerId,
     ) -> Result<Vec<(Worktree, RepositoryView)>> {
-        let mut following = Self::views(store)?;
+        let mut following = views(store)?;
         following.retain(|(worktree, view)| follows(worktree, view, layer));
         following.sort_by_key(|(worktree, _)| is_gone(worktree));
         Ok(following)
@@ -381,9 +417,9 @@ impl NativeWorkspace {
         store: &NativeStoreOpen,
         layer: &LayerId,
     ) -> Result<Vec<StepId>> {
-        let project = self.project_identity()?;
+        let project = project_identity(store)?;
         let mut heads = BTreeSet::new();
-        for (worktree, view) in Self::views(store)? {
+        for (worktree, view) in views(store)? {
             let is_there = || project == worktree.filesystem_identity() || !is_gone(&worktree);
             if follows(&worktree, &view, layer) && is_there() {
                 heads.extend(view.heads_of(layer).iter().cloned());
@@ -395,23 +431,6 @@ impl NativeWorkspace {
         last_of(store, &heads)
     }
 
-    /// The identity of the project's own folder, which holds the Store.
-    fn project_identity(&self) -> Result<String> {
-        let project = self.store_root().parent();
-        let project = project.ok_or(NativeClientError::Missing("folder of the project"))?;
-        Ok(ordinary_identity(project)?)
-    }
-
-    /// The Worktrees, with what each sees.
-    fn views(store: &NativeStoreOpen) -> Result<Vec<(Worktree, RepositoryView)>> {
-        let mut views = Vec::new();
-        for worktree in registered_worktrees(store)? {
-            let view = NativeClient::view_of_worktree(store, worktree.id())?;
-            views.push((worktree, view));
-        }
-        Ok(views)
-    }
-
     /// The heads of `layer` that this folder sees (it may have received later
     /// ones), those of the folders whose files follow it, and those of the project,
     /// where the merges into a Layer that no folder follows are recorded, without
@@ -419,14 +438,8 @@ impl NativeWorkspace {
     pub fn latest_heads(&self, layer: &LayerId) -> Result<Vec<StepId>> {
         let store = self.session_store()?;
         let state = self.state_with(&store)?;
-        let project = self.project_identity()?;
-        let mut heads: BTreeSet<_> = state.view.heads_of(layer).iter().cloned().collect();
-        for (worktree, view) in Self::views(&store)? {
-            let is_project = project == worktree.filesystem_identity();
-            if is_project || follows(&worktree, &view, layer) {
-                heads.extend(view.heads_of(layer).iter().cloned());
-            }
-        }
+        let mut heads = heads_beside(&store, self.worktree_id(), layer)?;
+        heads.extend(state.view.heads_of(layer).iter().cloned());
         last_of(&store, &heads)
     }
 
