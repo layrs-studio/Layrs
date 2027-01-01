@@ -1,13 +1,19 @@
-//! The single-placement text subset of the normative Conflict schema.
+//! The single-placement text subset of the normative Conflict schema: what
+//! merged, and between that the blocks where the two sides conflict.
 //! Every fragment is a File object, including empty fragments. Original terms
 //! remain immutable and anchors are byte offsets in those original files.
+use super::text::{MAX_PAYLOAD_BYTES, open_line};
 use super::*;
+use layrs_lens_text::{mark, marker_end};
 
 mod build;
 mod resolve;
-pub(super) use build::upgrade;
+pub(super) use build::{Version, in_blocks, lens_pieces};
 pub use resolve::ConflictBlockResolution;
 pub(super) use resolve::resolve_blocks;
+
+/// The contents that a Conflict names.
+type Fragments = BTreeMap<FileId, Vec<u8>>;
 
 pub(super) fn reidentify(value: &mut Value) -> MergeResult<()> {
     value.as_object_mut().unwrap().remove("conflictId");
@@ -42,45 +48,86 @@ fn text(value: &Value) -> MergeResult<&str> {
 }
 
 fn file_value(value: &Value, executable: bool) -> MergeResult<FileId> {
-    let id = FileId::parse(text(&value["objectId"])?).map_err(invalid)?;
+    let id = file_id(value)?;
     if value != &json!({"kind":"file","objectId":id,"executable":executable}) {
         return Err(invalid("block requires exact file value and common mode"));
     }
     Ok(id)
 }
 
-fn originals(value: &Value) -> MergeResult<BTreeMap<String, (FileId, bool)>> {
-    let bases = array(value, "bases")?;
-    let sides = array(value, "sides")?;
-    if bases.len() != 1
-        || sides.len() != 2
-        || value["kind"] != "content"
-        || value["lensPin"].is_null()
-    {
-        return Err(GraphMergeError::Unsupported(
-            "blocks require one real base, two file sides and a Lens pin".into(),
-        ));
+/// The versions that the blocks of a Conflict are made of.
+struct Originals {
+    /// By term: both sides, and the base if it is alone and a file.
+    files: BTreeMap<String, FileId>,
+    base: Option<String>,
+    /// The executable bit of the result.
+    executable: bool,
+}
+
+impl Originals {
+    /// `None` when the Conflict is not between two files, or does not tell which
+    /// executable bit the result has.
+    fn try_of(conflict: &Value) -> MergeResult<Option<Self>> {
+        let file = |term: &Value| -> MergeResult<Option<(String, FileId)>> {
+            let value = &term["values"][0]["value"];
+            let Some(executable) = value["executable"].as_bool() else {
+                return Ok(None);
+            };
+            let id = file_value(value, executable)?;
+            Ok(Some((text(&term["termId"])?.to_owned(), id)))
+        };
+        let base = match &array(conflict, "bases")?[..] {
+            [base] => file(base)?,
+            _ => None,
+        };
+        let sides = array(conflict, "sides")?.iter().map(file);
+        let sides: Vec<_> = sides.collect::<MergeResult<_>>()?;
+        let sides = sides.into_iter().collect::<Option<Vec<_>>>();
+        let sides = sides.filter(|sides| sides.len() == 2);
+        let (Some(sides), Some(executable)) = (sides, executable(conflict)) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            executable,
+            base: base.as_ref().map(|base| base.0.clone()),
+            files: base.into_iter().chain(sides).collect(),
+        }))
     }
-    let mode = bases[0]["values"][0]["value"]["executable"]
-        .as_bool()
-        .ok_or_else(|| invalid("block original mode"))?;
-    bases
-        .iter()
-        .chain(sides)
-        .map(|term| {
-            Ok((
-                text(&term["termId"])?.to_owned(),
-                (file_value(&term["values"][0]["value"], mode)?, mode),
-            ))
+
+    fn of(conflict: &Value) -> MergeResult<Self> {
+        let content = conflict["kind"] == "content";
+        let original = content.then(|| Self::try_of(conflict)).transpose()?;
+        original.flatten().ok_or_else(|| {
+            let reason = "blocks require two file sides with one executable bit";
+            GraphMergeError::Unsupported(reason.into())
         })
-        .collect()
+    }
+}
+
+/// The executable bit of what replaces the file of a Conflict: the merged one, over
+/// that of the bases when they have the same. `None` when nothing tells it.
+fn executable(conflict: &Value) -> Option<bool> {
+    let bits = |role: &str| {
+        let terms = conflict[role].as_array().into_iter().flatten();
+        let bits = terms.map(|term| term["values"][0]["value"]["executable"].as_bool());
+        bits.flatten().collect::<Vec<_>>()
+    };
+    let (bases, sides) = (bits("bases"), bits("sides"));
+    let base = bases.first().copied();
+    merged_bit(
+        sides,
+        base.filter(|bit| bases.iter().all(|base| base == bit)),
+    )
 }
 
 /// Validate exact shape and all intrinsic identities without loading file bytes.
 /// Contextual reconstruction is performed separately after loading the closure.
 pub(super) fn validate_shape(value: &Value, expected: &mut Value) -> MergeResult<()> {
-    let original = originals(value)?;
-    let mode = original.values().next().unwrap().1;
+    let original = Originals::of(value)?;
+    let mode = original.executable;
+    let sides = array(value, "sides")?.iter();
+    let sides = sides.map(|term| text(&term["termId"]));
+    let sides = sides.collect::<MergeResult<Vec<_>>>()?;
     let blocks = array(value, "blocks")?;
     let segments = array(value, "segments")?;
     if blocks.is_empty() || blocks.len() > 100_000 || segments.len() > 200_000 {
@@ -97,32 +144,28 @@ pub(super) fn validate_shape(value: &Value, expected: &mut Value) -> MergeResult
         previous = Some(id.clone());
         ids.insert(id);
         let mut values = BTreeMap::new();
-        for (role, key) in [("bases", "baseValues"), ("sides", "sideValues")] {
-            let terms = array(value, role)?;
+        // Without the base where it is not all that the block replaces.
+        let base = original.base.as_deref();
+        let base = base.filter(|_| block["baseValues"] != json!([]));
+        for (key, terms) in [("baseValues", base.as_slice()), ("sideValues", &sides[..])] {
             let fragments = array(block, key)?;
             if fragments.len() != terms.len() {
                 return Err(invalid("block term set"));
             }
             for (fragment, term) in fragments.iter().zip(terms) {
-                if fragment["termId"] != term["termId"] {
-                    return Err(invalid("block term order"));
-                }
                 file_value(&fragment["value"], mode)?;
-                if fragment != &json!({"termId":term["termId"],"value":fragment["value"]}) {
-                    return Err(invalid("block term fields"));
+                if fragment != &json!({"termId":term,"value":fragment["value"]}) {
+                    return Err(invalid("block term order/fields"));
                 }
-                values.insert(
-                    text(&fragment["termId"])?.to_owned(),
-                    fragment["value"].clone(),
-                );
+                values.insert((*term).to_owned(), fragment["value"].clone());
             }
         }
         let anchor = &block["occurrenceAnchor"];
         let spans = array(anchor, "spans")?;
-        if spans.len() != original.len() {
+        if spans.len() != values.len() {
             return Err(invalid("block span term set"));
         }
-        for (span, term) in spans.iter().zip(original.keys()) {
+        for (span, term) in spans.iter().zip(values.keys()) {
             let start = span["startByte"]
                 .as_u64()
                 .ok_or_else(|| invalid("block start"))?;
@@ -145,13 +188,14 @@ pub(super) fn validate_shape(value: &Value, expected: &mut Value) -> MergeResult
             let names = sources.iter().map(text).collect::<MergeResult<Vec<_>>>()?;
             if names.is_empty()
                 || names.windows(2).any(|w| w[0] >= w[1])
-                || names.iter().any(|id| !original.contains_key(*id))
+                || names.iter().any(|id| !original.files.contains_key(*id))
             {
                 return Err(invalid("block resolution source set"));
             }
             file_value(&resolution["result"], mode)?;
             match text(&resolution["method"])? {
-                "select_term" if names.len() == 1 && resolution["result"] == values[names[0]] => {}
+                "select_term"
+                    if names.len() == 1 && values.get(names[0]) == Some(&resolution["result"]) => {}
                 "manual" => {}
                 _ => return Err(invalid("unsupported block resolution method/result")),
             }
@@ -173,7 +217,7 @@ pub(super) fn validate_shape(value: &Value, expected: &mut Value) -> MergeResult
     for segment in segments {
         match text(&segment["kind"])? {
             "content" => {
-                FileId::parse(text(&segment["objectId"])?).map_err(invalid)?;
+                file_id(segment)?;
                 if segment != &json!({"kind":"content","objectId":segment["objectId"]}) {
                     return Err(invalid("content segment fields"));
                 }
@@ -204,26 +248,28 @@ pub(super) fn validate_shape(value: &Value, expected: &mut Value) -> MergeResult
 }
 
 impl PlannedConflict {
-    /// Additional immutable File closure needed for semantic display/resolution.
+    /// The files that its blocks are checked, shown and resolved with: the
+    /// versions they are made of, and what they name. None without blocks.
     pub fn payload_file_ids(&self) -> MergeResult<BTreeSet<FileId>> {
-        let mut ids = BTreeSet::new();
-        for block in array(&self.0, "blocks")? {
+        let blocks = array(&self.0, "blocks")?;
+        if blocks.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut ids: BTreeSet<_> = Originals::of(&self.0)?.files.into_values().collect();
+        for block in blocks {
             for fragment in array(block, "baseValues")?
                 .iter()
                 .chain(array(block, "sideValues")?)
             {
-                ids.insert(FileId::parse(text(&fragment["value"]["objectId"])?).map_err(invalid)?);
+                ids.insert(file_id(&fragment["value"])?);
             }
             if !block["resolution"].is_null() {
-                ids.insert(
-                    FileId::parse(text(&block["resolution"]["result"]["objectId"])?)
-                        .map_err(invalid)?,
-                );
+                ids.insert(file_id(&block["resolution"]["result"])?);
             }
         }
         for segment in array(&self.0, "segments")? {
             if segment["kind"] == "content" {
-                ids.insert(FileId::parse(text(&segment["objectId"])?).map_err(invalid)?);
+                ids.insert(file_id(segment)?);
             }
         }
         Ok(ids)
@@ -239,18 +285,14 @@ impl PlannedConflict {
             .iter()
             .chain(array(&self.0, "sides")?)
         {
-            let origin = text(&term["provenance"]["stepId"])?;
-            names
-                .origins
-                .insert(StepId::parse(origin).map_err(invalid)?);
+            names.origins.insert(origin(term)?);
             for placed in array(term, "values")? {
                 let value = &placed["value"];
                 let object = || text(&value["objectId"]);
                 match text(&value["kind"])? {
                     "absent" => {}
                     "file" => {
-                        let file = FileId::parse(object()?).map_err(invalid)?;
-                        names.files.insert(file);
+                        names.files.insert(file_id(value)?);
                     }
                     "tree" => {
                         let tree = TreeId::parse(object()?).map_err(invalid)?;
@@ -267,81 +309,166 @@ impl PlannedConflict {
         Ok(names)
     }
 
-    /// Check that immutable fragments and spans reconstruct all three originals
-    /// exactly. Never use a search for an ambiguous repeated substring.
-    pub fn validate_payload(
-        &self,
-        files: &BTreeMap<FileId, Vec<u8>>,
-        source: Option<&dyn MergeFileSource>,
-    ) -> MergeResult<()> {
-        self.validate_payload_in(&Files::new(files, source, usize::MAX))
-    }
-
-    /// [`PlannedConflict::validate_payload`] over resident and lazily loaded
-    /// content. Every File read is verified against its FileId.
-    pub(in crate::graph_merge) fn validate_payload_in(&self, files: &Files) -> MergeResult<()> {
+    /// Checks that the versions in each block are what the originals have there,
+    /// each after those of the blocks before. The rest is the merged text. Returns how
+    /// many bytes it compared: `files` verifies each file once.
+    pub fn validate_payload(&self, files: &Files) -> MergeResult<u64> {
+        let mut compared = 0;
         if array(&self.0, "blocks")?.is_empty() {
-            return Ok(());
+            return Ok(compared);
         }
-        let original = originals(&self.0)?;
         let blocks: BTreeMap<_, _> = array(&self.0, "blocks")?
             .iter()
             .map(|b| (b["blockId"].as_str().unwrap(), b))
             .collect();
-        for (term, (id, _)) in original {
-            let bytes = file_bytes(files, &id)?;
-            let mut cursor = 0usize;
+        for (term, id) in Originals::of(&self.0)?.files {
+            let original = files.text(&id)?;
+            let mut at = 0;
             for segment in array(&self.0, "segments")? {
-                let fragment = if segment["kind"] == "content" {
-                    FileId::parse(text(&segment["objectId"])?).map_err(invalid)?
-                } else {
-                    let block = blocks[text(&segment["blockId"])?];
-                    let span = array(&block["occurrenceAnchor"], "spans")?
-                        .iter()
-                        .find(|s| s["termId"] == term)
-                        .unwrap();
-                    if span["startByte"].as_u64() != Some(cursor as u64) {
-                        return Err(invalid("block anchor position"));
-                    }
-                    let fragment = array(block, "baseValues")?
-                        .iter()
-                        .chain(array(block, "sideValues")?)
-                        .find(|v| v["termId"] == term)
-                        .unwrap();
-                    let id =
-                        FileId::parse(text(&fragment["value"]["objectId"])?).map_err(invalid)?;
-                    if span["endByte"].as_u64()
-                        != Some(cursor as u64 + file_bytes(files, &id)?.len() as u64)
-                    {
-                        return Err(invalid("block anchor length"));
-                    }
-                    id
+                let Some(id) = segment["blockId"].as_str() else {
+                    continue;
                 };
-                let fragment = file_bytes(files, &fragment)?;
-                let end = cursor
-                    .checked_add(fragment.len())
-                    .ok_or(GraphMergeError::Limit("block offset"))?;
-                if bytes.get(cursor..end) != Some(&*fragment) {
-                    return Err(invalid("block original reconstruction"));
+                let block = blocks[id];
+                let Some(span) = of_term(&block["occurrenceAnchor"]["spans"], &term) else {
+                    continue;
+                };
+                let value = of_term(&block["baseValues"], &term)
+                    .or_else(|| of_term(&block["sideValues"], &term));
+                let id = file_id(&value.expect("a value for each span")["value"])?;
+                let position = |key: &str| span[key].as_u64().and_then(|at| at.try_into().ok());
+                let lines = position("startByte").zip(position("endByte"));
+                let (start, end): (usize, usize) = lines.ok_or_else(|| invalid("block anchor"))?;
+                if start < at || original.get(start..end) != Some(&*files.text(&id)?) {
+                    return Err(invalid("block anchor position/content"));
                 }
-                cursor = end;
-            }
-            if cursor != bytes.len() {
-                return Err(invalid("truncated conflict original"));
+                compared += (end - start) as u64;
+                at = end;
             }
         }
         for id in self.payload_file_ids()? {
-            file_bytes(files, &id)?;
+            files.text(&id)?;
         }
-        Ok(())
+        Ok(compared)
+    }
+
+    /// The executable bit of a text written for it. `None` when its versions do not
+    /// agree on it.
+    pub(super) fn executable(&self) -> Option<bool> {
+        let mut sides = self.0["sides"].as_array().into_iter().flatten();
+        let is_file = |side: &Value| side["values"][0]["value"]["kind"] == "file";
+        if sides.any(is_file) {
+            executable(&self.0)
+        } else {
+            Some(false)
+        }
+    }
+
+    /// Whether nothing of it is merged.
+    pub(super) fn is_whole(&self) -> bool {
+        self.0["blocks"] == json!([])
+    }
+
+    /// The Steps whose versions are in conflict.
+    pub(super) fn sides(&self) -> MergeResult<Vec<StepId>> {
+        array(&self.0, "sides")?.iter().map(origin).collect()
+    }
+
+    /// Its text and its executable bit, unless it has no blocks, there is no room for it or
+    /// its versions do not agree on the bit: an open block is there as this `side` has it,
+    /// or else as in a base.
+    pub(super) fn file_with(
+        &self,
+        side: Option<&StepId>,
+        files: &Files,
+    ) -> MergeResult<Option<(Vec<u8>, bool)>> {
+        let has_blocks = !array(&self.0, "blocks")?.is_empty();
+        let Some(executable) = self.executable().filter(|_| has_blocks) else {
+            return Ok(None);
+        };
+        let is_side =
+            |term: &&Value| side.is_some_and(|side| term["provenance"]["stepId"] == side.as_str());
+        let term = array(&self.0, "sides")?.iter().find(is_side);
+        let term = term.and_then(|term| term["termId"].as_str());
+        let open = |block: &Value, output: &mut Vec<u8>| {
+            match term.and_then(|term| of_term(&block["sideValues"], term)) {
+                Some(version) => {
+                    output.extend_from_slice(&files.text(&file_id(&version["value"])?)?)
+                }
+                None => output.extend(open_line(text(&block["blockId"])?)),
+            }
+            Ok(())
+        };
+        match assembled(&self.0, files.room(), |id| files.text(id), open) {
+            Err(GraphMergeError::Limit(_)) => Ok(None),
+            text => Ok(Some((text?, executable))),
+        }
+    }
+
+    /// The merged text of a Conflict by blocks whose payload is valid, with the
+    /// versions of each open block between markers: those of these two terms, in this
+    /// order, each with a name.
+    pub fn marked_text(&self, files: &Files, sides: [(&str, &str); 2]) -> MergeResult<Vec<u8>> {
+        let original = Originals::of(&self.0)?.files;
+        let read = |(term, _): (&str, &str)| {
+            files.text(
+                original
+                    .get(term)
+                    .ok_or_else(|| invalid("block term set"))?,
+            )
+        };
+        let end = marker_end([&read(sides[0])?, &read(sides[1])?]);
+        let open = |block: &Value, text: &mut Vec<u8>| {
+            let version = |(term, _)| {
+                let version = of_term(&block["sideValues"], term);
+                let version = version.ok_or_else(|| invalid("block term set"))?;
+                files.text(&file_id(&version["value"])?)
+            };
+            let versions = [&*version(sides[0])?, &*version(sides[1])?];
+            mark(text, versions, sides.map(|side| side.1), end);
+            Ok(())
+        };
+        assembled(&self.0, MAX_PAYLOAD_BYTES, |id| files.text(id), open)
     }
 }
 
-/// `Files::get` verifies the FileId of every resident or loaded value.
-fn file_bytes<'a>(files: &Files<'a>, id: &FileId) -> MergeResult<FileBytes<'a>> {
-    let bytes = files.get(id, "block file hash/text")?;
-    if std::str::from_utf8(&bytes).is_err() || bytes.contains(&0) {
-        return Err(invalid("block file hash/text"));
+fn origin(term: &Value) -> MergeResult<StepId> {
+    StepId::parse(text(&term["provenance"]["stepId"])?).map_err(invalid)
+}
+
+/// The one of `values` that is of this term.
+fn of_term<'v>(values: &'v Value, term: &str) -> Option<&'v Value> {
+    let mut values = values.as_array()?.iter();
+    values.find(|value| value["termId"] == term)
+}
+
+/// The File that a value or a segment names.
+fn file_id(value: &Value) -> MergeResult<FileId> {
+    FileId::parse(text(&value["objectId"])?).map_err(invalid)
+}
+
+/// The text of a Conflict by blocks, up to `limit` bytes, with what `open` adds for
+/// each open block.
+fn assembled<'a>(
+    conflict: &Value,
+    limit: usize,
+    read: impl Fn(&FileId) -> MergeResult<FileBytes<'a>>,
+    open: impl Fn(&Value, &mut Vec<u8>) -> MergeResult<()>,
+) -> MergeResult<Vec<u8>> {
+    let blocks = array(conflict, "blocks")?.iter();
+    let blocks: BTreeMap<_, _> = blocks.map(|b| (b["blockId"].as_str(), b)).collect();
+    let mut output = vec![];
+    for segment in array(conflict, "segments")? {
+        let block = segment["blockId"].as_str().map(|id| blocks[&Some(id)]);
+        match block {
+            Some(block) if block["resolution"].is_null() => open(block, &mut output)?,
+            _ => {
+                let settled = block.map_or(segment, |block| &block["resolution"]["result"]);
+                output.extend_from_slice(&read(&file_id(settled)?)?);
+            }
+        }
+        if output.len() > limit {
+            return Err(GraphMergeError::Limit("resolved file"));
+        }
     }
-    Ok(bytes)
+    Ok(output)
 }

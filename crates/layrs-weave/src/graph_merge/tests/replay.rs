@@ -18,7 +18,7 @@ fn revert_after_a_resolution(
     let base = save(&mut objects, base, &[]);
     let a = save(&mut objects, left, std::slice::from_ref(&base));
     let b = save(&mut objects, right, &[base]);
-    let merged = plan(&objects, std::slice::from_ref(&a), &[b]);
+    let merged = ahead::with_lens(&objects, &a, &b);
     assert_eq!(merged.conflicts().len(), 1);
     install(&mut objects, &merged);
     let woven = merged.step().id();
@@ -45,9 +45,9 @@ fn revert_after_a_resolution(
 #[test]
 fn a_rewrite_brings_back_only_a_conflict_that_needs_no_receipt() {
     let lens: [Files; 3] = [
-        &[("code.ts", b"zero")],
-        &[("code.ts", b"one")],
-        &[("code.ts", b"two")],
+        &[("code.txt", b"zero")],
+        &[("code.txt", b"one")],
+        &[("code.txt", b"two")],
     ];
     let rename: [Files; 3] = [&[("a", b"same")], &[("b", b"same")], &[("c", b"same")]];
     let whole: [Files; 3] = [&[("a", b"zero")], &[("a", b"one")], &[("a", b"two")]];

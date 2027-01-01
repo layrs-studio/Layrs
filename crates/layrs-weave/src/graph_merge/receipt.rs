@@ -4,6 +4,28 @@
 use super::*;
 use layrs_sync::v3::*;
 
+/// Every source of the merge. Those of the merge of lines are in `layrs_lens_text`.
+pub(super) const SOURCES: [&str; 18] = [
+    include_str!("../graph_merge.rs"),
+    include_str!("ahead.rs"),
+    include_str!("bases.rs"),
+    include_str!("canonical.rs"),
+    include_str!("choices.rs"),
+    include_str!("conflict_layout.rs"),
+    include_str!("files.rs"),
+    include_str!("receipt.rs"),
+    include_str!("renames.rs"),
+    include_str!("renames/model.rs"),
+    include_str!("renames/shape.rs"),
+    include_str!("replay.rs"),
+    include_str!("resolution.rs"),
+    include_str!("semantic_blocks.rs"),
+    include_str!("semantic_blocks/build.rs"),
+    include_str!("semantic_blocks/resolve.rs"),
+    include_str!("structural.rs"),
+    include_str!("text.rs"),
+];
+
 pub struct ReceiptContext {
     pub space_id: SpaceId,
     pub operation_id: OperationId,
@@ -72,28 +94,13 @@ impl GraphMergePlan {
     /// Digest of the exact implementation and of every limit and policy it runs
     /// under.
     fn execution_policy_digest(&self) -> MergeResult<Sha256Id> {
-        let pin = |lens| match self.enforced_host {
-            Some(_) => wasm_host::manifest(lens).pin(),
-            None => reconciliation::native_manifest(lens).pin(),
-        };
-        let implementation = [
-            include_str!("../graph_merge.rs"),
-            include_str!("bases.rs"),
-            include_str!("canonical.rs"),
-            include_str!("conflict_layout.rs"),
-            include_str!("structural.rs"),
-            include_str!("semantic_blocks.rs"),
-            include_str!("semantic_blocks/build.rs"),
-            include_str!("renames.rs"),
-            include_str!("renames/model.rs"),
-            include_str!("renames/shape.rs"),
-        ]
-        .map(|source| layrs_lens_sdk::sha256_digest(source.replace("\r\n", "\n").as_bytes()));
+        let sources = SOURCES.iter().chain(&layrs_lens_text::SOURCES);
+        let implementation = sources
+            .map(|source| layrs_lens_sdk::sha256_digest(source.replace("\r\n", "\n").as_bytes()));
+        let implementation: Vec<_> = implementation.collect();
         let policy = json!({
             "algorithm": "layrs.native-tree-merge.v1",
             "implementation": implementation,
-            "textPin": pin(NativeLens::Text),
-            "codePin": pin(NativeLens::Code),
             "enforcedHost":self.enforced_host,
             "renameAnalysis":renames::POLICY_ID,
             "maxSteps": self.limits.max_steps,

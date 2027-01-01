@@ -1,3 +1,15 @@
+mod diff;
+mod merge;
+pub use merge::{Block, Piece, changed_lines, changes_touch, is_text, mark, marker_end, merge};
+
+/// The sources of `merge`, for who records what merged a text: the manifest has the
+/// exact version of the library that it calls.
+pub const SOURCES: [&str; 3] = [
+    include_str!("diff.rs"),
+    include_str!("merge.rs"),
+    include_str!("../Cargo.toml"),
+];
+
 use layrs_lens_sdk::{
     AnalyzerContract, DiffKind, InspectorField, InspectorValueType, LensCapability,
     LensConflictBlock, LensConflictSegment, LensConflictSegmentKind, LensManifest,

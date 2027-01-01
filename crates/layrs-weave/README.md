@@ -1,9 +1,10 @@
 # Native reconciliation and supervised WASM
 
-`reconcile_file` is the pure text/code engine. A semantic Weave uses `WasmHost`:
-the exact bundled module runs without imports, with fuel and linear memory limits
-inside a separately supervised, explicitly pinned [worker](WORKER.md). A replay or
-a revert leaves no receipt, and runs the same Lenses in this process.
+A merge brings folders together by their entries and texts by their lines, in this
+process ([ADR 0010](../../docs/decisions/0010-weaves-and-lens-reconciliation.md)).
+The Lens that a project has for a file runs in `WasmHost`: its exact module, without
+imports, with fuel and linear memory limits, inside a separately supervised,
+explicitly pinned [worker](WORKER.md). A replay or a revert calls no Lens.
 
 `WasmHost::open(path, expected_sha256, limits)` supports Windows and Linux x86_64.
 The executable path and expected digest are trusted deployment inputs, never

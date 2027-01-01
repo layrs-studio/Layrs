@@ -1,4 +1,3 @@
-#![cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 mod temp_dir;
 
 use layrs_client_core::native_scm::*;
@@ -8,18 +7,26 @@ use layrs_store_local::scm_v1::{open, NativeScmReader};
 use layrs_weave::{
     graph_merge::{ConflictBlockResolution, GraphMergeLimits},
     reconciliation::*,
-    wasm_host::*,
 };
 use std::{collections::BTreeMap, fs};
 use temp_dir::TempDir;
 
+/// A text with `word` in two places, too far apart for one block.
+fn text(word: &str) -> Vec<u8> {
+    format!("{word}\r\n1\r\n2\r\n3\r\n4\r\n{word}\r\n").into_bytes()
+}
+
 fn fixture() -> (TempDir, NativeWorkspace, LayerId, serde_json::Value) {
+    fixture_at("code.ts")
+}
+fn fixture_at(path: &str) -> (TempDir, NativeWorkspace, LayerId, serde_json::Value) {
     let root = TempDir::best_effort("blocks");
-    fs::write(root.join("code.ts"), b"zero\r\nsame\r\nzero\r\n").unwrap();
+    fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+    fs::write(root.join(path), text("zero")).unwrap();
     let w = NativeWorkspace::initialize(&root, "blocks").unwrap();
     w.create_layer("topic").unwrap();
     w.switch_layer("topic").unwrap();
-    fs::write(root.join("code.ts"), "é\r\nsame\r\né\r\n").unwrap();
+    fs::write(root.join(path), text("é")).unwrap();
     w.capture().unwrap();
     let source = w
         .state()
@@ -33,7 +40,7 @@ fn fixture() -> (TempDir, NativeWorkspace, LayerId, serde_json::Value) {
         .unwrap()
         .clone();
     w.switch_layer("main").unwrap();
-    fs::write(root.join("code.ts"), b"B\r\nsame\r\nB\r\n").unwrap();
+    fs::write(root.join(path), text("B")).unwrap();
     w.capture().unwrap();
     let target = w
         .state()
@@ -44,34 +51,13 @@ fn fixture() -> (TempDir, NativeWorkspace, LayerId, serde_json::Value) {
         .unwrap()
         .id()
         .clone();
-    let executable = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(if cfg!(windows) {
-            "layrs-lens-worker.exe"
-        } else {
-            "layrs-lens-worker"
-        });
-    let digest = layrs_lens_sdk::sha256_digest(
-        &fs::read(&executable).expect("build layrs-lens-worker first"),
-    );
-    let host = WasmHost::open(&executable, &digest, SandboxLimits::default()).unwrap();
     let policy = FileMergePolicy {
         unsupported: FailureAction::StructuralFallback,
         quota: FailureAction::Reject,
         limits: FileMergeLimits::default(),
     };
     let preview = w
-        .preview_sandboxed_merge(
-            &[source],
-            &target,
-            policy,
-            GraphMergeLimits::default(),
-            &host,
-        )
+        .preview_structural_merge(&[source], &target, policy, GraphMergeLimits::default())
         .unwrap();
     let document = preview
         .plan()
@@ -102,6 +88,21 @@ fn select(
     )])
 }
 
+/// A capture takes paths of 128 names: so do a merge and a resolution.
+#[test]
+fn the_deepest_file_of_a_capture_is_merged_and_resolved() {
+    let path = "d/".repeat(127) + "code.ts";
+    let (root, w, target, document) = fixture_at(&path);
+    let mut choices = select(&document, 0);
+    let other = select(&document, 1).into_values().next().unwrap();
+    choices.values_mut().next().unwrap().extend(other);
+    let limits = GraphMergeLimits::default();
+    let preview = w.preview_conflict_blocks(&target, &choices, limits);
+    let resolved = w.accept_conflict_resolution(&preview.unwrap()).unwrap();
+    assert!(resolved.materialized);
+    assert_eq!(fs::read(root.join(&path)).unwrap(), text("zero"));
+}
+
 #[test]
 fn canonical_blocks_survive_store_reopen_and_final_resolution_is_exact_and_idempotent() {
     let (f, w, target, original) = fixture();
@@ -111,10 +112,7 @@ fn canonical_blocks_survive_store_reopen_and_final_resolution_is_exact_and_idemp
     let preview_bytes = canonical_json(preview.bundle()).unwrap();
     let partial = w.accept_conflict_resolution(&preview).unwrap();
     assert!(!partial.materialized);
-    assert_eq!(
-        fs::read(f.0.join("code.ts")).unwrap(),
-        b"B\r\nsame\r\nB\r\n"
-    );
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), text("B"));
     assert_eq!(canonical_json(preview.bundle()).unwrap(), preview_bytes);
     assert!(
         w.accept_conflict_resolution(&preview)
@@ -133,15 +131,12 @@ fn canonical_blocks_survive_store_reopen_and_final_resolution_is_exact_and_idemp
     let resolved = w.accept_conflict_resolution(&preview).unwrap();
     assert!(resolved.materialized);
     assert!(resolved.conflict_ids.is_empty());
-    assert_eq!(
-        fs::read(f.0.join("code.ts")).unwrap(),
-        b"zero\r\nsame\r\nzero\r\n"
-    );
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), text("zero"));
     let store = open(w.store_root()).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
     // The resolution rebuilt the first File: the Store keeps one form of it.
     let forms = reader
-        .file_manifest_ids_metadata(&FileId::from_bytes(b"zero\r\nsame\r\nzero\r\n"))
+        .file_manifest_ids_metadata(&FileId::from_bytes(&text("zero")))
         .unwrap()
         .len();
     assert_eq!(forms, 1);
@@ -184,7 +179,7 @@ fn block_preview_rejects_dirty_projection_and_stale_operation_without_capture() 
         fs::read(f.0.join("code.ts")).unwrap(),
         b"unrecorded exact bytes\0\xff"
     );
-    fs::write(f.0.join("code.ts"), b"B\r\nsame\r\nB\r\n").unwrap();
+    fs::write(f.0.join("code.ts"), text("B")).unwrap();
     w.accept_conflict_resolution(&first).unwrap();
     assert!(matches!(
         w.accept_conflict_resolution(&stale),
@@ -237,10 +232,7 @@ fn manual_block_fragment_is_persisted_before_reopen_and_whole_term_escape_still_
         .preview_conflict_resolution(&target, &terms, GraphMergeLimits::default())
         .unwrap();
     w.accept_conflict_resolution(&preview).unwrap();
-    assert_eq!(
-        fs::read(f.0.join("code.ts")).unwrap(),
-        b"zero\r\nsame\r\nzero\r\n"
-    );
+    assert_eq!(fs::read(f.0.join("code.ts")).unwrap(), text("zero"));
 }
 
 #[test]

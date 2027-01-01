@@ -606,6 +606,72 @@ fn a_room_is_not_let_go_for_what_a_dropped_one_holds() {
     assert_eq!(drop(&["zoe"], true)["unmergedKept"], false);
 }
 
+/// Also a Room made after the one that merges it, which does not see its Layer.
+#[test]
+fn a_side_of_a_conflict_has_the_name_of_its_room() {
+    let names = ["lea", "tom"];
+    for (at, other) in [(0, "tom"), (1, "lea")] {
+        let family = Family::new();
+        let rooms = names.map(|name| family.room(&family.project, name));
+        for (name, room) in names.iter().zip(&rooms) {
+            step(room, "a.txt", name);
+        }
+        let layer = format!("room/{}", names[at]);
+        let room = &rooms[at];
+        let merged = conflicted(&mut layrs(room, &["merge", other, "--into", &layer]));
+        let conflict = merged["conflicts"][0]["conflictId"].as_str().unwrap();
+        let shown = ["conflict-variant", conflict, "--layer", &layer];
+        let shown = run(room, &shown, true);
+        let text = format!(
+            "<<<<<<< {layer}\n{}\n=======\n{other}\n>>>>>>> room/{other}\n",
+            names[at]
+        );
+        assert_eq!(shown["text"], text);
+    }
+}
+
+/// The one who settles a block did not choose the rest of the file: both folders took what
+/// the other had before.
+#[test]
+fn a_file_merges_by_lines_after_a_block_was_settled() {
+    let family = Family::new();
+    let (main, text) = (&family.project, ["first", "1", "2", "3", "4", "last"]);
+    let with = |changes: [(usize, &str); 2]| {
+        let mut lines = text;
+        changes.map(|(line, new)| lines[line] = new);
+        lines.map(|line| format!("{line}\n")).concat()
+    };
+    step(main, "a.txt", &with([(0, "first"), (5, "last")]));
+    let lea = family.room(main, "lea");
+    let ours = step(main, "a.txt", &with([(0, "main"), (5, "last")]));
+    step(main, "a.txt", &with([(0, "main again"), (5, "last")]));
+    let theirs = step(&lea, "a.txt", &with([(0, "first"), (5, "lea")]));
+    run(main, &["weave", theirs.as_str().unwrap()], true);
+    run(&lea, &["weave", ours.as_str().unwrap()], true);
+    let tom = family.room(&lea, "tom");
+    step(&lea, "a.txt", &with([(0, "main"), (5, "lea again")]));
+    step(&tom, "a.txt", &with([(0, "main"), (5, "tom")]));
+    let open = conflicted(&mut layrs(&lea, &["weave", "tom"]));
+    let conflict = &open["conflicts"][0];
+    let [id, block] = [&conflict["conflictId"], &conflict["blocks"][0]["blockId"]];
+    let term = &conflict["blocks"][0]["sideValues"][0]["termId"];
+    let [id, block, term] = [id, block, term].map(|id| id.as_str().unwrap());
+    let settle = [
+        "resolve-block",
+        id,
+        block,
+        "--term",
+        term,
+        "--layer",
+        "room/lea",
+    ];
+    run(&lea, &settle, true);
+    let settled = fs::read_to_string(lea.join("a.txt")).unwrap();
+    run(main, &["weave", "lea"], true);
+    let merged = fs::read_to_string(main.join("a.txt")).unwrap();
+    assert_eq!(merged, settled.replace("main\n", "main again\n"));
+}
+
 /// Each waits for the one before, whichever folder it runs in.
 #[test]
 fn rooms_merge_into_their_parent_all_at_once() {

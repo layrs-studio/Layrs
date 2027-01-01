@@ -1,9 +1,15 @@
 //! The conflicts of a Layer: listed, compared and resolved as whole files.
 use super::*;
 use crate::{input::read_bounded, render::quoted};
-use layrs_client_core::native_scm::{ConflictReplacement, NativeResolutionPreview};
+use layrs_client_core::native_scm::{
+    ConflictReplacement, NativeClientError, NativeResolutionPreview,
+};
 use layrs_core::scm::{ConflictId, LayerId, ObjectId};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Write,
+};
 
 fn layer_named(workspace: &NativeWorkspace, name: &str) -> Result<LayerId, CliError> {
     workspace.layer_named(name).map_err(error)
@@ -21,20 +27,82 @@ pub(super) fn list(workspace: &NativeWorkspace, layer: Option<&str>) -> Result<V
         }
     };
     let conflicts = workspace.layer_conflicts(&id).map_err(error)?;
-    Ok(json!({"layerId":id,"layer":state.layer_label(&id),"conflicts":conflicts}))
+    let documents = conflicts.iter().map(|conflict| &conflict["document"]);
+    let names = workspace.conflict_side_names(&id, documents);
+    Ok(json!({
+        "layerId": id,
+        "layer": state.layer_label(&id),
+        "conflicts": conflicts,
+        "sideNames": names.map_err(error)?,
+    }))
 }
 
-/// One version of a conflict, or its difference from the version `against`.
+/// The merged text of a file, with its open blocks between markers: in the new
+/// file `output` when there is one.
+pub(super) fn merged_text(
+    workspace: &NativeWorkspace,
+    layer: &str,
+    conflict: &str,
+    output: Option<&Path>,
+) -> Result<Value, CliError> {
+    let layer = layer_named(workspace, layer)?;
+    let conflict = ConflictId::parse(conflict).map_err(error)?;
+    let mut data = workspace.conflict_text(&layer, &conflict).map_err(error)?;
+    if let Some(output) = output {
+        let text = data["text"].take();
+        let text = text.as_str().unwrap_or("").as_bytes();
+        save(workspace, output, |file| Ok(file.write_all(text)?))?;
+        data["output"] = json!(output);
+    }
+    Ok(data)
+}
+
+/// Makes the new file `output` of what `write` puts in it, or none.
+fn save(
+    workspace: &NativeWorkspace,
+    output: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), NativeClientError>,
+) -> Result<(), CliError> {
+    let failed = |cause: NativeClientError| {
+        CliError::runtime(format!("write {}: {cause}", output.display()))
+    };
+    let folder = output.parent().filter(|folder| *folder != Path::new(""));
+    let folder = folder.unwrap_or(Path::new(".")).canonicalize();
+    let folder = folder.map_err(|cause| failed(cause.into()))?;
+    let own = workspace.checkout_root().map_err(error)?.canonicalize();
+    if folder.starts_with(own.map_err(error)?) {
+        return Err(CliError::usage(
+            "give a FILE outside of this folder, where it would stop the resolution",
+        ));
+    }
+    let mut file = File::create_new(output).map_err(|cause| failed(cause.into()))?;
+    let written = write(&mut file);
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(output);
+    }
+    written.map_err(failed)
+}
+
+/// One version of a conflict, in the new file `output` when there is one, or its
+/// difference from the version `against`.
 pub(super) fn variant(
     workspace: &NativeWorkspace,
     layer: &str,
     conflict: &str,
     term: &str,
     against: Option<&str>,
+    output: Option<&Path>,
 ) -> Result<Value, CliError> {
     let layer = layer_named(workspace, layer)?;
     let conflict = ConflictId::parse(conflict).map_err(error)?;
     let term = ObjectId::parse(term).map_err(error)?;
+    if let Some(output) = output {
+        save(workspace, output, |file| {
+            workspace.write_conflict_file(&layer, &conflict, &term, file)
+        })?;
+        return Ok(json!({"conflictId":conflict, "termId":term, "output":output}));
+    }
     match against {
         Some(before) => {
             let before = ObjectId::parse(before).map_err(error)?;
@@ -66,10 +134,11 @@ pub(super) fn resolve_file(
     layer: &str,
     conflict: &str,
     file: &Path,
-    executable: bool,
+    executable: Option<bool>,
     preview: bool,
 ) -> Result<Value, CliError> {
-    let bytes = read_bounded(file, 64 * 1024 * 1024, "replacement exceeds 64 MiB")?;
+    // What a merge can write, once encoded and with room for the folders of the file.
+    let bytes = read_bounded(file, 188 * 1024 * 1024, "replacement exceeds 188 MiB")?;
     let choices = BTreeMap::from([(
         ConflictId::parse(conflict).map_err(error)?,
         ConflictReplacement { bytes, executable },
@@ -112,16 +181,51 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
     let (step, conflicts) = match command {
         CliCommand::Conflicts { .. } => {
             let conflicts = data["conflicts"].as_array().into_iter().flatten();
-            let conflicts: Vec<_> = conflicts.map(listed).collect();
-            return Some(if conflicts.is_empty() {
-                "None.".into()
-            } else {
-                format!(
-                    "{}\nKeep a version with `layrs resolve-term CONFLICT_ID TERM_ID --layer {}`.",
-                    conflicts.join("\n"),
-                    quoted(&text(&data["layer"]))
-                )
-            });
+            let conflicts: Vec<_> = conflicts.collect();
+            if conflicts.is_empty() {
+                return Some("None.".into());
+            }
+            let mut lines: Vec<_> = (conflicts.iter())
+                .map(|conflict| listed(conflict, &data["sideNames"]))
+                .collect();
+            let layer = quoted(&text(&data["layer"]));
+            let has_blocks = |conflict: &&Value| count(&conflict["document"]["blocks"]) > 0;
+            if conflicts.iter().any(has_blocks) {
+                lines.push(format!(
+                    "The rest of a file with blocks is merged.\n\
+                     Keep a version of a block with `layrs resolve-block CONFLICT_ID BLOCK_ID --term TERM_ID --layer {layer}`.\n\
+                     Or edit the merged text, in a FILE outside of this folder: `layrs conflict-variant CONFLICT_ID --output FILE --layer {layer}`, then `layrs resolve-file CONFLICT_ID FILE --layer {layer}`."
+                ));
+            }
+            let is_whole = |conflict: &&Value| {
+                let kind = conflict["document"]["kind"].as_str();
+                matches!(kind, Some("binary" | "content")) && !has_blocks(conflict)
+            };
+            if conflicts.iter().any(is_whole) {
+                let reason = "A file without blocks is in conflict as a whole: it is not a UTF-8 text, it is too large, more than two sides changed it, they do not agree whether it is executable, or a merge would drop what one of them chose.";
+                lines.push(format!(
+                    "{reason}\n\
+                     Each version is the one of its side alone: to keep one drops what the others changed in the file. See it with `layrs conflict-variant CONFLICT_ID TERM_ID --against OTHER_TERM_ID --layer {layer}`."
+                ));
+            }
+            lines.push(format!(
+                "Keep a version of a whole file or folder with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`."
+            ));
+            let paths = |conflict: &&Value| count(&conflict["document"]["placements"]);
+            let takes_file = |conflict: &&Value| {
+                let sides = conflict["document"]["sides"].as_array();
+                let mut sides = sides.into_iter().flatten();
+                let is_file = |side: &Value| side["values"][0]["value"]["kind"] == "file";
+                paths(conflict) == 1 && sides.any(is_file)
+            };
+            if conflicts.iter().any(takes_file) {
+                let moved = conflicts.iter().any(|conflict| paths(conflict) > 1);
+                let but = if moved { ", unless it was moved," } else { "" };
+                lines.push(format!(
+                    "Or give the file to keep{but} with `layrs resolve-file CONFLICT_ID FILE --layer {layer}`; `layrs conflict-variant CONFLICT_ID TERM_ID --output FILE --layer {layer}` writes a version of it to a new FILE outside of this folder."
+                ));
+            }
+            return Some(lines.join("\n"));
         }
         CliCommand::ResolveTerm { preview: true, .. }
         | CliCommand::ResolveFile { preview: true, .. } => {
@@ -158,8 +262,9 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
     ))
 }
 
-/// A conflict and its versions, with the ids that `resolve-term` takes.
-fn listed(conflict: &Value) -> String {
+/// A conflict, its versions and its open blocks in the order of the text, with
+/// the ids that `resolve-term` and `resolve-block` take.
+fn listed(conflict: &Value, names: &Value) -> String {
     let document = &conflict["document"];
     let places = || document["placements"].as_array().into_iter().flatten();
     let paths = places().filter_map(|place| place["path"].as_str());
@@ -170,10 +275,13 @@ fn listed(conflict: &Value) -> String {
         paths.join(", "),
         conflict["conflictId"].as_str().unwrap_or("")
     );
+    let mut bases = document["bases"].as_array().into_iter().flatten();
+    let has_file = |base: &Value| base["values"][0]["value"]["kind"] != "absent";
+    let was_there = paths.len() == 1 && bases.any(has_file);
     for terms in ["bases", "sides"] {
         for term in document[terms].as_array().into_iter().flatten() {
-            let values = term["values"].as_array().into_iter().flatten();
-            let absent = values.filter(|value| value["value"]["kind"] == "absent");
+            let values = || term["values"].as_array().into_iter().flatten();
+            let absent = values().filter(|value| value["value"]["kind"] == "absent");
             let absent = absent.filter_map(|value| {
                 let place = places().find(|place| place["placementId"] == value["placementId"]);
                 place?["path"].as_str()
@@ -187,9 +295,51 @@ fn listed(conflict: &Value) -> String {
                 term["provenance"]["stepId"].as_str().unwrap_or("")
             ));
             if !absent.is_empty() {
-                output.push_str(&format!("  without {}", absent.join(", ")));
+                // The file of a conflict on more paths may have moved.
+                let is_deleted = was_there && terms == "sides";
+                let verb = if is_deleted { "deleted" } else { "without" };
+                output.push_str(&format!("  {verb} {}", absent.join(", ")));
+            }
+            let mut values = values();
+            if values.clone().any(|value| value["value"]["kind"] == "tree") {
+                output.push_str("  a folder");
+            }
+            if values.any(|value| value["value"]["executable"] == true) {
+                output.push_str("  executable");
+            }
+            let name = term["termId"].as_str().map(|id| &names[id]);
+            if let Some(name) = name.and_then(Value::as_str) {
+                output.push_str(&format!("  ({name})"));
             }
         }
     }
+    let blocks = document["blocks"].as_array().into_iter().flatten();
+    let open = blocks.filter(|block| block["resolution"].is_null());
+    let open: BTreeSet<_> = open.filter_map(|block| block["blockId"].as_str()).collect();
+    let segments = document["segments"].as_array().into_iter().flatten();
+    for block in segments.filter_map(|segment| segment["blockId"].as_str()) {
+        if open.contains(block) {
+            output.push_str(&format!("\n  block  {block}"));
+        }
+    }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_asked_for_where_a_version_is_one() {
+        let side = |kind: &str| json!({"termId": kind, "values": [{"value": {"kind": kind}}]});
+        for (kind, is_asked) in [("tree", false), ("symlink", false), ("file", true)] {
+            let sides = [side("tree"), side(kind), side("absent")];
+            let placements = [json!({"path": "path"})];
+            let document = json!({"sides": sides, "placements": placements});
+            let data = json!({"conflicts": [{"document": document}], "layer": "main"});
+            let text = render(&CliCommand::Conflicts { layer: None }, &data).unwrap();
+            assert!(text.contains("resolve-term"), "{text}");
+            assert_eq!(text.contains("resolve-file"), is_asked, "{text}");
+        }
+    }
 }

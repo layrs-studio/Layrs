@@ -35,10 +35,13 @@ pub(in crate::graph_merge) fn check(value: &Value) -> MergeResult<()> {
         return Err(invalid("rename placement order"));
     }
     let mut origins = BTreeSet::new();
-    let mut parse_terms = |key: &str, kind: &str, count: usize| -> MergeResult<Vec<Value>> {
+    let mut parse_terms = |key: &str,
+                           kind: &str,
+                           count: std::ops::RangeInclusive<usize>|
+     -> MergeResult<Vec<Value>> {
         let terms = value[key]
             .as_array()
-            .filter(|t| t.len() == count)
+            .filter(|terms| count.contains(&terms.len()))
             .ok_or_else(|| invalid("rename term count"))?;
         let mut output = vec![];
         for original in terms {
@@ -85,8 +88,8 @@ pub(in crate::graph_merge) fn check(value: &Value) -> MergeResult<()> {
         }
         Ok(output)
     };
-    let bases = parse_terms("bases", "base", 1)?;
-    let sides = parse_terms("sides", "side", 2)?;
+    let bases = parse_terms("bases", "base", 1..=1)?;
+    let sides = parse_terms("sides", "side", 2..=MAX_SIDES)?;
     let mut expected = json!({"schemaVersion":"layrs.scm.conflict.v1","kind":"rename","placements":placements,
         "bases":bases,"sides":sides,"lensPin":null,"lensImplementationDigest":null,"renderedObjectId":null,
         "resolutionState":"unresolved","placementResolutions":[],"blocks":[],"segments":[],"originStepIds":origins});

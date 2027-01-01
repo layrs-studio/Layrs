@@ -122,16 +122,12 @@ impl GraphObjects {
         };
         let parsed = PlannedConflict::from_canonical_bytes(conflict.canonical_json())
             .map_err(|_| NativeRemoteError::Invalid("invalid Conflict"))?;
-        if parsed
+        let files = parsed
             .payload_file_ids()
-            .map_err(|_| NativeRemoteError::Invalid("invalid Conflict payload"))?
-            .is_empty()
-        {
-            return Ok(());
-        }
+            .map_err(|_| NativeRemoteError::Invalid("invalid Conflict payload"))?;
         let mut payload = BTreeMap::new();
         let mut total = 0u64;
-        for id in conflict_references(conflict)?.files {
+        for id in files {
             total = total
                 .checked_add(self.manifest(&id)?.byte_length())
                 .filter(|total| *total <= MAX_TOTAL as u64)
@@ -139,7 +135,8 @@ impl GraphObjects {
             let bytes = self.file_bytes(&id)?;
             payload.insert(id, bytes);
         }
-        parsed.validate_payload(&payload, None).map_err(|_| {
+        let checked = parsed.validate_payload(&Files::new(&payload, None, usize::MAX));
+        checked.map(|_| ()).map_err(|_| {
             NativeRemoteError::Invalid("Conflict payload does not reconstruct its origins")
         })
     }

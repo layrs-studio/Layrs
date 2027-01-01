@@ -190,7 +190,7 @@ impl Planner<'_> {
                 self.find_lens_files(&path, [base, a, b], sides, found);
             } else if let [Some(base), Some(a), Some(b)] = targets.map(TreeEntryTarget::file_id) {
                 let contents = [base, a, b];
-                if merged_content(contents).is_some() {
+                if a == b || a == base || b == base {
                     continue;
                 }
                 // The walk meets the same error, and reports it.

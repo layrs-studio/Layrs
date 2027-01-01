@@ -122,7 +122,7 @@ fn rename_terms_apply_all_placements_after_reopen_and_undo_preserves_history() {
                     id.clone(),
                     ConflictReplacement {
                         bytes: b"unsafe".to_vec(),
-                        executable: false
+                        executable: Some(false)
                     }
                 )]),
                 GraphMergeLimits::default()

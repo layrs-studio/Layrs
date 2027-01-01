@@ -4,7 +4,8 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictReplacement {
     pub bytes: Vec<u8>,
-    pub executable: bool,
+    /// None for the bit that the versions tell.
+    pub executable: Option<bool>,
 }
 
 /// Explicit choices per conflict; a conflict without one is retained.
@@ -117,20 +118,24 @@ pub fn resolve_conflicts(
     let step = Step::new(vec![parent.clone()], root).map_err(invalid)?;
     let mut conflicts = BTreeMap::new();
     resolution.conflicts(step.root_tree_id(), 0, &mut conflicts)?;
+    // The proposed ones are counted.
+    let mut kept = 0;
+    for (id, conflict) in &conflicts {
+        if !resolution.proposed_conflicts.contains_key(id) {
+            kept += conflict.canonical_bytes()?.len();
+        }
+    }
+    resolution.charge(kept, "output bytes")?;
     let files = resolution.files.iter().map(|(id, bytes)| (id, &bytes[..]));
-    let (chunks, file_manifests) = single_chunks(files)?;
-    let bundle = InstallationBundle {
+    let (chunks, file_manifests) = captured(files)?;
+    Ok(InstallationBundle {
         step,
         trees: resolution.trees.into_values().collect(),
         conflicts: conflicts.into_values().collect(),
         open: resolution.open,
         chunks,
         file_manifests,
-    };
-    if bundle.canonical_len()? > limits.max_output_bytes {
-        return Err(GraphMergeError::Limit("serialized output bytes"));
-    }
-    Ok(bundle)
+    })
 }
 
 struct Resolution<'a> {
@@ -246,7 +251,12 @@ impl Resolution<'_> {
                 let file = FileId::from_bytes(&replacement.bytes);
                 let bytes = std::borrow::Cow::Borrowed(&replacement.bytes[..]);
                 self.files.insert(file.clone(), bytes);
-                Some(placed(TreeEntryTarget::file(file), replacement.executable))
+                let executable = replacement.executable;
+                let executable = executable.or_else(|| conflict.executable()).ok_or_else(|| {
+                    let rule = "the versions do not agree whether this file is executable: add `--executable` or `--not-executable`";
+                    GraphMergeError::Unsupported(rule.into())
+                })?;
+                Some(placed(TreeEntryTarget::file(file), executable))
             }
             ConflictChoices::Blocks(blocks) => {
                 let Some(choices) = blocks.get(id) else {
@@ -261,6 +271,7 @@ impl Resolution<'_> {
                 }
                 if let Some(conflict) = result.conflict {
                     let id = conflict.id();
+                    self.charge(conflict.canonical_bytes()?.len(), "output bytes")?;
                     self.proposed_conflicts.insert(id.clone(), conflict);
                     Some(placed(TreeEntryTarget::conflict(id), false))
                 } else if let Some((file, executable)) = result.file {

@@ -10,7 +10,8 @@ use super::{
 };
 use layrs_core::projection::{PathSemantics, ReservedPaths};
 use layrs_core::scm::{
-    LayerId, RepositoryView, StepId, Worktree, WorktreeId, WorktreeStatus, WorktreeViewState,
+    LayerHeadSet, LayerId, RepositoryView, StepId, Worktree, WorktreeId, WorktreeStatus,
+    WorktreeViewState,
 };
 use layrs_graph::scm::Ancestry;
 use layrs_store::scm::ScmReader;
@@ -393,6 +394,27 @@ impl NativeWorkspace {
             return self.latest_heads(layer);
         }
         last_of(store, &heads)
+    }
+
+    /// What names the one Layer, but for `layer`, whose last Step is `step` as a folder
+    /// sees it: this one may not know a Room made since. None when several are there:
+    /// nothing tells which one made it.
+    pub(super) fn other_layer_at(&self, step: &StepId, layer: &LayerId) -> Result<Option<String>> {
+        let store = self.session_store()?;
+        let views = Self::views(&store)?;
+        let heads = views.iter().flat_map(|(_, view)| view.layer_heads());
+        let there = heads.filter(|heads| heads.step_ids().contains(step));
+        let there: BTreeSet<_> = there.map(LayerHeadSet::layer_id).collect();
+        let mut there = there.into_iter().filter(|other| *other != layer);
+        let Some(other) = there.next().filter(|_| there.next().is_none()) else {
+            return Ok(None);
+        };
+        let mut state = self.state_with(&store)?;
+        if state.view.heads_of(other).is_empty() {
+            let made_since = NativeScmReader::new(&store)?.get_layer(other)?;
+            state.layers.extend(made_since);
+        }
+        Ok(Some(state.layer_label(other).to_owned()))
     }
 
     /// The identity of the project's own folder, which holds the Store.

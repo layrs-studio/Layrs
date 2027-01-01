@@ -10,7 +10,7 @@ Neuf critères restent à fermer avant une distribution :
 1. **Fusion, plateformes** : Windows et Linux x86_64 sont qualifiés. macOS
    ne se construit pas ; les autres architectures sont refusées à l'exécution.
 2. **Fusion, identités** : mêmes octets et mêmes identifiants pour tous les
-   profils visés. Acquis pour Text et Code sous Windows et Linux.
+   profils visés. Acquis pour les textes sous Windows et Linux.
 3. **Budgets de performance** : les mesures locales existent, pas les
    répétitions sur un environnement stable ni les seuils. Le
    [comparateur](../benchmarks/README.md) ne remplace pas cette calibration.
@@ -80,6 +80,80 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Un téléchargement relancé recommence. Seul garde ses octets reçus un objet
   coupé en route, demandé à part (fichier de plus de 1 Mio, clone partiel) et
   sans compression.
+- Une fusion garde en mémoire au plus 256 Mio de fichiers à la fois, et en écrit
+  autant : un fichier changé des deux côtés que ce qu'il en reste ne contient pas
+  est en conflit entier, comme un texte dont les versions passent ensemble
+  16 777 216 fins de ligne. Un conflit de texte l'est aussi, sans blocs, si le texte
+  n'est pas en UTF-8, s'il a plus de 4 096 blocs ou si les textes en conflit de la
+  fusion passent 64 Mio avec leurs parties : un texte de plus de 16 Mio, par exemple.
+- Quand une ligne est deux fois dans un texte et que chaque côté en retire une autre,
+  la fusion retire les deux, comme `git` : chacune a été supprimée.
+- Le temps d'une fusion de textes n'est borné que fichier par fichier : 40 fichiers
+  de 20 000 lignes presque toutes répétées, dont une sur cinq change de chaque
+  côté, prennent environ 20 secondes.
+- Avec plusieurs ancêtres communs, ils sont fusionnés d'abord entre eux, dans l'ordre
+  de leurs identifiants : le résultat est le même partout, mais un autre ordre
+  pourrait mettre d'autres lignes en conflit.
+- Une personne règle un conflit entre X et Y et garde X ; de l'autre côté, une autre
+  change X en Z. Avec un ancêtre commun, la fusion donne Z sans conflit, comme `git` :
+  garder X était un choix contre Y, pas contre Z. Avec plusieurs, c'est un conflit : la
+  fusion ne distingue pas ce cas d'un choix qui serait perdu. Sur des histoires tirées
+  au hasard, environ 0,1 % des fichiers changés des deux côtés sont ainsi en conflit
+  entier, et jusqu'à 0,2 % quand toutes leurs lignes se touchent. Sur des histoires
+  tirées au hasard où chacun reste dans ses lignes, aucun ; mais c'est une mesure, pas
+  une garantie. Exemple : sur un texte de 40 lignes, `main` change la ligne 4 (A),
+  ajoute `return None` après la 5, puis le retire ; `sud` ajoute `return None` après la
+  34 (B), puis le retire ; `main` prend B et `sud` prend A. Fusionner les deux met le
+  fichier en conflit, et `git` non : une ligne ajoutée compte où qu'elle soit, car elle
+  a pu être déplacée. De même, après avoir réglé un conflit sur un fichier entier, une
+  fusion suivante peut en donner un de trop.
+- Entre deux côtés, celui qui est revenu exactement à ce que tous les ancêtres communs
+  avaient compte comme n'ayant rien changé, comme dans `git` : la fusion prend ce que
+  l'autre a changé. Exemple : deux personnes annulent le même Step avec `revert`, en
+  conflit ; l'une garde le texte qu'elle avait, l'autre prend l'ancien ; la fusion donne
+  l'ancien.
+- Deux personnes écrivent chacune la même ligne, ou le même fichier ; leur travail est
+  réuni ; une troisième, qui n'a que celui de la première, retire cette ligne. La fusion
+  la retire, sans conflit, comme `git` : rien ne dit plus qu'elle a été écrite deux
+  fois. Quand plus de deux têtes sont réunies d'un coup, c'est un conflit.
+- Deux personnes rangent, chacune de son côté, les mêmes lignes dans le même ordre ; une
+  troisième, qui a reçu le travail de la première, change cet ordre. Réunies d'un coup,
+  les trois têtes donnent le nouvel ordre, comme `git`, ou un conflit : cela dépend de
+  leurs identifiants. Aucune ligne ne se perd. Exemple : un fichier a un bloc `b` de six
+  lignes puis un bloc `a` de cinq ; `lea` met `a` devant et retire deux lignes de `b` ;
+  `sud` fait de même, en deux Steps ; `est`, qui a reçu le Step de `lea`, met une ligne
+  de `a` à la fin : elle peut y rester sans conflit.
+- Quand deux têtes sur trois ou plus renomment un fichier, chaque nom peut être un conflit
+  à part, qui ne dit rien de l'autre : en garder deux donne deux fichiers, n'en garder
+  aucun retire le fichier.
+- Une ligne déplacée est une ligne retirée et une ligne ajoutée, comme dans `git` : si
+  l'autre côté la retire, elle reste à sa nouvelle place. Avec plusieurs ancêtres
+  communs, elle peut aussi être deux fois dans le résultat, à l'ancienne place et à la
+  nouvelle, là où `git` donne parfois un conflit. Exemple : les ancêtres ont `p b a` et
+  `p a b` ; un côté a retiré `b` en réglant un conflit, puis l'a remis en tête (`b p a`),
+  l'autre a `p a b` ; le résultat est `b p a b`.
+- Avec plusieurs ancêtres communs, quand une ligne est présente deux fois et qu'un côté
+  en retire une copie, ce retrait peut ne pas être suivi, sans conflit, là où `git` en
+  met un. Exemple : on part de `a a` ; P écrit `a p a`, Q écrit `p a a`, R retire après P
+  le premier `a` (`p a`). Un côté fusionne P et Q (`p a p a`), prend R en gardant tout et
+  ajoute `A` ; l'autre, après R, retire `p`, puis prend Q (`p a`). Le résultat est
+  `p a p a A` : le `p` retiré est là. Compter les copies le verrait, mais mettrait en
+  conflit une personne qui retire un `}` et une autre qui en ajoute un ailleurs.
+- Quand chaque côté ajoute un fichier du même nom, l'un vide et l'autre non, la fusion
+  prend celui qui a un texte, sans conflit, comme `git`. C'est aussi le cas après un
+  déplacement : `main` et `lea` ont le même conflit dans `f` ; `main` le règle avec un
+  fichier vide, `lea` avec `q` ; chacun renomme `f` en `g` ; le résultat est `g` avec `q`.
+- Avec plusieurs ancêtres communs, un seul qui a un conflit, ou plus de deux têtes,
+  savoir si un choix serait perdu demande de lire l'historique depuis ces ancêtres. Un
+  dossier de 5 000 fichiers que 500 Steps ont changé y ajoute environ une seconde. Un
+  texte de 20 000 lignes que 60 Steps ont changé y ajoute environ une seconde, un de
+  100 000 lignes et 40 Steps, cinq secondes et 280 Mio (sur une machine occupée). Pour
+  une fusion passée qui avait elle-même plusieurs ancêtres, les textes réunis entre
+  eux, 64 au plus, restent en mémoire, hors de la limite de 256 Mio, le temps de la
+  relire. Avec plus de deux têtes, l'historique est relu à chaque tête réunie : trois
+  têtes qui ont chacune 60 Steps sur ce texte de 20 000 lignes y ajoutent trois
+  secondes, cinq têtes neuf secondes ; 64 têtes sur 1 000 fichiers, un quart de
+  seconde.
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par

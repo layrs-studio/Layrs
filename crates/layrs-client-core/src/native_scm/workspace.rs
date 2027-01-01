@@ -437,6 +437,21 @@ impl NativeWorkspace {
     /// Walks Operation ancestry, preserving concurrent parents up to the requested
     /// display limit. Missing/cross-Space ancestors remain explicit errors.
     pub fn operations(&self, limit: usize) -> Result<Vec<Operation>> {
+        let mut result = Vec::new();
+        self.visit_operations(limit, |_, operation| {
+            result.push(operation);
+            Ok(true)
+        })?;
+        Ok(result)
+    }
+
+    /// Reads as many operations of this folder, the latest first, as long as `visit`
+    /// returns true.
+    pub(super) fn visit_operations(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(&NativeScmReader, Operation) -> Result<bool>,
+    ) -> Result<()> {
         let store = self.session_store()?;
         let reader = NativeScmReader::new(&store)?;
         let worktree = reader
@@ -444,12 +459,11 @@ impl NativeWorkspace {
             .ok_or(NativeClientError::Missing("Worktree"))?;
         let mut pending = vec![worktree.active_operation_id().clone()];
         let mut visited = BTreeSet::new();
-        let mut result = Vec::new();
         while let Some(id) = pending.pop() {
             if !visited.insert(id.clone()) {
                 continue;
             }
-            if result.len() >= limit.min(100_000) {
+            if visited.len() > limit.min(100_000) {
                 break;
             }
             let operation = reader
@@ -461,9 +475,11 @@ impl NativeWorkspace {
                 ));
             }
             pending.extend(operation.parent_operation_ids().iter().rev().cloned());
-            result.push(operation);
+            if !visit(&reader, operation)? {
+                break;
+            }
         }
-        Ok(result)
+        Ok(())
     }
 }
 

@@ -12,13 +12,21 @@ fn resolve_blocks(
 
 fn fixture() -> (MergeObjects, GraphMergePlan) {
     let mut objects = MergeObjects::default();
-    let base = file_step(&mut objects, b"prefix\r\nzero\r\nsame\r\nzero\r\nfin", &[]);
+    let base = file_step(
+        &mut objects,
+        b"prefix\r\nzero\r\n1\r\n2\r\n3\r\n4\r\nzero\r\nfin",
+        &[],
+    );
     let a = file_step(
         &mut objects,
-        "prefix\r\né\r\nsame\r\né\r\nfin".as_bytes(),
+        "prefix\r\né\r\n1\r\n2\r\n3\r\n4\r\né\r\nfin".as_bytes(),
         std::slice::from_ref(&base),
     );
-    let b = file_step(&mut objects, b"prefix\r\nB\r\nsame\r\nB\r\nfin", &[base]);
+    let b = file_step(
+        &mut objects,
+        b"prefix\r\nB\r\n1\r\n2\r\n3\r\n4\r\nB\r\nfin",
+        &[base],
+    );
     let merged = plan(&objects, std::slice::from_ref(&a), std::slice::from_ref(&b));
     assert_eq!(merged.conflicts(), plan(&objects, &[b], &[a]).conflicts());
     assert_eq!(
@@ -32,7 +40,7 @@ fn fixture() -> (MergeObjects, GraphMergePlan) {
     (objects, merged)
 }
 
-fn install_bundle(objects: &mut MergeObjects, bundle: &InstallationBundle) {
+pub(super) fn install_bundle(objects: &mut MergeObjects, bundle: &InstallationBundle) {
     objects
         .steps
         .insert(bundle.step.id().clone(), bundle.step.clone());
@@ -58,7 +66,9 @@ fn install_bundle(objects: &mut MergeObjects, bundle: &InstallationBundle) {
 fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
     let (mut objects, merged) = fixture();
     let original = merged.conflicts.values().next().unwrap().clone();
-    original.validate_payload(&objects.files, None).unwrap();
+    original
+        .validate_payload(&Files::new(&objects.files, None, usize::MAX))
+        .unwrap();
     let blocks = original.0["blocks"].as_array().unwrap();
     let ids: Vec<_> = blocks
         .iter()
@@ -97,7 +107,9 @@ fn blocks_partial_reopen_final_preserves_originals_anchors_and_exact_bytes() {
         PlannedConflict::from_canonical_bytes(&updated.canonical_bytes().unwrap()).unwrap();
     assert_eq!(&reopened, updated);
     install_bundle(&mut objects, &partial);
-    reopened.validate_payload(&objects.files, None).unwrap();
+    reopened
+        .validate_payload(&Files::new(&objects.files, None, usize::MAX))
+        .unwrap();
     let sources = original.0["bases"]
         .as_array()
         .unwrap()
@@ -207,7 +219,11 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     );
     let mut missing = objects.files.clone();
     missing.remove(conflict.payload_file_ids().unwrap().iter().next().unwrap());
-    assert!(conflict.validate_payload(&missing, None).is_err());
+    assert!(
+        conflict
+            .validate_payload(&Files::new(&missing, None, usize::MAX))
+            .is_err()
+    );
     let unknown = BTreeMap::from([(
         conflict.id(),
         BTreeMap::from([(
@@ -257,7 +273,11 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
     semantic_blocks::reidentify(&mut corrupt).unwrap();
     let corrupt =
         PlannedConflict::from_canonical_bytes(&canonical_json(&corrupt).unwrap()).unwrap();
-    assert!(corrupt.validate_payload(&objects.files, None).is_err());
+    assert!(
+        corrupt
+            .validate_payload(&Files::new(&objects.files, None, usize::MAX))
+            .is_err()
+    );
     let choices = BTreeMap::from([(
         conflict.id(),
         BTreeMap::from([(
@@ -280,22 +300,6 @@ fn blocks_reject_unknown_stale_corruption_missing_payload_and_small_budget() {
         ),
         Err(GraphMergeError::Limit(_))
     ));
-}
-
-#[test]
-fn auto_merged_content_that_cannot_reconstruct_every_original_stays_structural() {
-    let mut objects = MergeObjects::default();
-    let base = file_step(&mut objects, b"base\nsame\nbase\n", &[]);
-    let a = file_step(
-        &mut objects,
-        b"A\nsame\nbase\n",
-        std::slice::from_ref(&base),
-    );
-    let b = file_step(&mut objects, b"B\nsame\nnew\n", &[base]);
-    let merged = plan(&objects, &[a], &[b]);
-    let conflict = merged.conflicts.values().next().unwrap();
-    assert!(conflict.0["blocks"].as_array().unwrap().is_empty());
-    assert!(merged.files.is_empty());
 }
 
 /// Whatever object the document of a Conflict mentions, at any depth, the

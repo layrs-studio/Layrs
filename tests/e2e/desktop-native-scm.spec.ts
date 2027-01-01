@@ -114,8 +114,10 @@ test("native Desktop resolves all paths of a rename conflict together",async ({}
 });
 
 test("native Desktop preserves block drafts through partial resolution and reopen",async ({},testInfo)=>{
-  const base="zero\r\nsame\r\nzero\r\n";
-  const current="B\r\nsame\r\nB\r\n";
+  // Passages with three lines or fewer between them are one, as in git.
+  const between="1\r\n2\r\n3\r\n4\r\n";
+  const base=`zero\r\n${between}zero\r\n`;
+  const current=`B\r\n${between}B\r\n`;
   const root=await makeNativeSpaceFolder(testInfo,[{path:"code.ts",body:base}]);
   const desktop=await launchNativeTauriDesktop(testInfo,{visual:false});
   try {
@@ -128,7 +130,7 @@ test("native Desktop preserves block drafts through partial resolution and reope
     await capture(page,"code.ts");
     await switchLayer(page,"topic");
     await expect.poll(()=>projectedText(resolve(root,"code.ts"))).toBe(base);
-    await writeFile(resolve(root,"code.ts"),"é\r\nsame\r\né\r\n","utf8");
+    await writeFile(resolve(root,"code.ts"),`é\r\n${between}é\r\n`,"utf8");
     await capture(page,"code.ts");
     await switchLayer(page,"main");
     await expect.poll(()=>projectedText(resolve(root,"code.ts"))).toBe(current);
@@ -151,7 +153,7 @@ test("native Desktop preserves block drafts through partial resolution and reope
     await expect(second).toHaveValue("résolution manuelle\n");
     await blocks.getByRole("button",{name:"Prévisualiser le texte de ce passage",exact:true}).click();
     await applyPreview(page,"Aucun conflit ne restera après cette opération.");
-    await expect.poll(()=>projectedText(resolve(root,"code.ts"))).toBe("zero\r\nsame\r\nrésolution manuelle\n");
+    await expect.poll(()=>projectedText(resolve(root,"code.ts"))).toBe(`zero\r\n${between}résolution manuelle\n`);
     await undo(page);
     await openMerge(page,desktop.desktopUrl,root);
     await expect(page.getByRole("region",{name:"Résolution par passages",exact:true}).getByRole("button",{name:"Passage 1 Résolu",exact:true})).toBeVisible();

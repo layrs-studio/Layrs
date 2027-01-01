@@ -7,7 +7,9 @@ use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::graph_merge::{
     GraphMergeLimits, MergeBases, MergeFileSource, MergeObjects, PlannedConflict, RenameMerge,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashSet};
+use std::io::Write;
 
 /// Which Step root Trees the loader reads. So are, recursively, those of the
 /// Steps that a loaded rename Conflict comes from.
@@ -34,7 +36,7 @@ pub(in crate::native_scm) struct NativeFileSource<'r> {
     reader: &'r NativeScmReader<'r>,
     space: SpaceId,
     max_bytes: usize,
-    available: HashSet<FileId>,
+    available: RefCell<HashSet<FileId>>,
 }
 
 impl NativeFileSource<'_> {
@@ -45,44 +47,44 @@ impl NativeFileSource<'_> {
             .ok_or(NativeClientError::Missing("merge File"))
     }
 
-    /// Reads, reconstructs and verifies exact content from an admitted
-    /// FileManifest whose chunks are admitted to the same Space.
+    /// Reads the exact content of a File, unless it is over the limit.
     pub(in crate::native_scm) fn read(&self, id: &FileId) -> Result<Vec<u8>> {
-        let (reader, space) = (self.reader, &self.space);
-        let manifest = admitted_manifest(reader, space, id)?;
-        if manifest.byte_length() > self.max_bytes as u64 {
+        if self.length(id)? > self.max_bytes as u64 {
             return Err(merge_error("File exceeds the input byte limit"));
         }
-        let mut chunks = BTreeMap::new();
-        for chunk in manifest.chunks() {
-            admitted(
-                reader,
-                space,
-                StoreObjectId::ChunkRaw(chunk.chunk_id().clone()),
-            )?;
-            chunks.insert(
-                chunk.chunk_id().clone(),
-                reader
-                    .get_chunk(chunk.chunk_id())?
-                    .ok_or(NativeClientError::Missing("merge Chunk"))?,
-            );
-        }
-        let bytes =
-            manifest.reconstruct(|id| chunks.get(id).map(|chunk| chunk.bytes().to_vec()))?;
-        if FileId::from_bytes(&bytes) != *id {
-            return Err(merge_error("File content mismatch"));
-        }
+        let mut bytes = vec![];
+        write_file(self.reader, &self.space, id, &mut bytes)?;
         Ok(bytes)
     }
 }
 
+/// Writes the exact content of a File, from an admitted FileManifest whose chunks are
+/// admitted to the same Space, and proves it.
+pub(in crate::native_scm) fn write_file(
+    reader: &NativeScmReader<'_>,
+    space: &SpaceId,
+    id: &FileId,
+    output: &mut impl Write,
+) -> Result<()> {
+    let manifest = admitted_manifest(reader, space, id)?;
+    let mut verifier = manifest.verifier();
+    for part in manifest.chunks() {
+        let id = part.chunk_id();
+        admitted(reader, space, StoreObjectId::ChunkRaw(id.clone()))?;
+        let chunk = reader.get_chunk(id)?;
+        let chunk = chunk.ok_or(NativeClientError::Missing("merge Chunk"))?;
+        verifier.push(chunk.bytes())?;
+        output.write_all(chunk.bytes())?;
+    }
+    Ok(verifier.finish()?)
+}
+
 impl MergeFileSource for NativeFileSource<'_> {
-    /// Recorded only for Files reachable from a Tree admitted to this Space, or
-    /// whose own FileManifest is. Durable admission is closed by induction (Tree
-    /// -> FileManifest -> Chunks), so such content is present; `load` still
-    /// verifies it.
+    /// Recorded only for Files that a Tree or a Conflict admitted to this Space
+    /// names. Durable admission is closed by induction (-> FileManifest ->
+    /// Chunks), so such content is present; `load` still verifies it.
     fn contains(&self, id: &FileId) -> bool {
-        self.available.contains(id)
+        self.available.borrow().contains(id)
     }
     fn length(&self, id: &FileId) -> std::result::Result<u64, String> {
         NativeFileSource::length(self, id).map_err(|error| error.to_string())
@@ -90,13 +92,57 @@ impl MergeFileSource for NativeFileSource<'_> {
     fn load(&self, id: &FileId) -> std::result::Result<Vec<u8>, String> {
         self.read(id).map_err(|error| error.to_string())
     }
+    fn step(&self, id: &StepId) -> std::result::Result<Option<Step>, String> {
+        if_there(admitted_step(self.reader, &self.space, id))
+    }
+    fn tree(&self, id: &TreeId) -> std::result::Result<Option<Tree>, String> {
+        let tree = if_there(admitted_tree(self.reader, &self.space, id))?;
+        let entries = tree.iter().flat_map(Tree::entries);
+        let files = entries.filter_map(|entry| entry.target().file_id().cloned());
+        self.available.borrow_mut().extend(files);
+        Ok(tree)
+    }
+    fn conflict(&self, id: &ConflictId) -> std::result::Result<Option<PlannedConflict>, String> {
+        let Some(value) = if_there(admitted_conflict(self.reader, &self.space, id))? else {
+            return Ok(None);
+        };
+        let conflict = PlannedConflict::from_canonical_bytes(value.canonical_json());
+        let conflict = conflict.map_err(|error| error.to_string())?;
+        let names = conflict.references().map_err(|error| error.to_string())?;
+        self.available.borrow_mut().extend(names.files);
+        Ok(Some(conflict))
+    }
+}
+
+fn if_there<T>(read: Result<T>) -> std::result::Result<Option<T>, String> {
+    match read {
+        Ok(found) => Ok(Some(found)),
+        Err(NativeClientError::Missing(_)) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn admitted(reader: &NativeScmReader<'_>, space: &SpaceId, object: StoreObjectId) -> Result<()> {
     if !reader.object_admitted_to_space(&object, space)? {
-        return Err(merge_error("object is outside the native Space"));
+        return Err(NativeClientError::Missing("object admitted to this Space"));
     }
     Ok(())
+}
+
+fn admitted_tree(reader: &NativeScmReader<'_>, space: &SpaceId, id: &TreeId) -> Result<Tree> {
+    admitted(reader, space, StoreObjectId::Tree(id.clone()))?;
+    let tree = reader.get_tree(id)?;
+    tree.ok_or(NativeClientError::Missing("merge Tree"))
+}
+
+fn admitted_conflict(
+    reader: &NativeScmReader<'_>,
+    space: &SpaceId,
+    id: &ConflictId,
+) -> Result<CanonicalConflict> {
+    admitted(reader, space, StoreObjectId::Conflict(id.clone()))?;
+    let conflict = reader.get_conflict(id)?;
+    conflict.ok_or(NativeClientError::Missing("merge Conflict"))
 }
 
 fn admitted_manifest(
@@ -147,7 +193,7 @@ pub(in crate::native_scm) fn load_objects<'r>(
             let unique: BTreeSet<_> = heads.into_iter().collect();
             let unique: Vec<_> = unique.into_iter().collect();
             let bases = loader.merge_bases(&unique)?;
-            let bases = MergeBases::of(bases, |id| loader.parents(id))?;
+            let bases = MergeBases::of(&unique, bases, |id| loader.parents(id))?;
             roots.extend(bases.to_read().into_iter().cloned());
         }
     }
@@ -164,7 +210,7 @@ pub(in crate::native_scm) fn load_objects<'r>(
             reader,
             space: space.clone(),
             max_bytes: limits.max_input_bytes,
-            available: loader.available,
+            available: RefCell::new(loader.available),
         },
     })
 }
@@ -227,11 +273,7 @@ impl Loader<'_> {
         if self.objects.trees.contains_key(id) {
             return Ok(());
         }
-        self.admitted(StoreObjectId::Tree(id.clone()))?;
-        let tree = self
-            .reader
-            .get_tree(id)?
-            .ok_or(NativeClientError::Missing("merge Tree"))?;
+        let tree = admitted_tree(self.reader, self.space, id)?;
         self.charge(tree.payload_len()?)?;
         for entry in tree.entries() {
             self.paths += 1;
@@ -251,8 +293,8 @@ impl Loader<'_> {
             return Err(merge_error("object depth limit"));
         }
         match target {
-            // Reached from an admitted Tree: present by admission closure.
-            // Content is read only if the Weave or a checkout needs it.
+            // Reached from an admitted Tree or Conflict: present by admission
+            // closure. Content is read only if the Weave or a checkout needs it.
             TreeEntryTarget::File { file_id } => {
                 self.available.insert(file_id.clone());
             }
@@ -284,19 +326,13 @@ impl Loader<'_> {
         if self.objects.conflicts.contains_key(id) {
             return Ok(());
         }
-        self.admitted(StoreObjectId::Conflict(id.clone()))?;
-        let value = self
-            .reader
-            .get_conflict(id)?
-            .ok_or(NativeClientError::Missing("merge Conflict"))?;
+        let value = admitted_conflict(self.reader, self.space, id)?;
         self.charge(value.canonical_json().len())?;
         let conflict =
             PlannedConflict::from_canonical_bytes(value.canonical_json()).map_err(merge_error)?;
         self.objects.conflicts.insert(id.clone(), conflict.clone());
         let names = conflict.references().map_err(merge_error)?;
-        for file in names.files {
-            self.file(file)?;
-        }
+        self.available.extend(names.files);
         for tree in names.trees {
             self.target(&TreeEntryTarget::tree(tree), depth + 1)?;
         }
@@ -309,13 +345,6 @@ impl Loader<'_> {
                 .origins
                 .iter()
                 .for_each(|step| self.root(step.clone()));
-        }
-        Ok(())
-    }
-    fn file(&mut self, id: FileId) -> Result<()> {
-        if !self.available.contains(&id) {
-            admitted_manifest(self.reader, self.space, &id)?;
-            self.available.insert(id);
         }
         Ok(())
     }

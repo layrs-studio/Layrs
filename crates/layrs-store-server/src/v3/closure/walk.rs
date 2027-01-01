@@ -2,7 +2,7 @@
 //! proven once, level by level, then the files these levels named.
 use super::*;
 use layrs_core::scm::Step;
-use layrs_weave::graph_merge::PlannedConflict;
+use layrs_weave::graph_merge::{Files, PlannedConflict};
 use std::collections::btree_map::Entry;
 
 pub(super) const MAX_OBJECTS: usize = 100_000;
@@ -55,10 +55,11 @@ impl<'a> ClosureWalk<'a> {
             self.enter_level().await?;
         }
         self.enter_files().await?;
+        // Many Conflicts may name the same files, which are verified once.
+        let files = Files::new(&self.payload, None, usize::MAX);
         for conflict in self.closure.conflict_documents.values() {
-            conflict
-                .validate_payload(&self.payload, None)
-                .map_err(corrupt)?;
+            let compared = conflict.validate_payload(&files).map_err(corrupt)?;
+            charge_amplified(&mut self.verification_bytes, compared)?;
         }
         Ok(())
     }
@@ -160,9 +161,8 @@ impl<'a> ClosureWalk<'a> {
         }
         edges.extend(named.files.iter().map(|id| (None, Some(id.clone()))));
         edges.sort();
-        if !conflict.payload_file_ids().map_err(corrupt)?.is_empty() {
-            self.payload_ids.extend(named.files.iter().cloned());
-        }
+        self.payload_ids
+            .extend(conflict.payload_file_ids().map_err(corrupt)?);
         self.files.extend(named.files);
         let id = conflict.id();
         self.closure.conflict_edges.insert(id.clone(), edges);

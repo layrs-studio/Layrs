@@ -59,22 +59,27 @@ different occurrences have different anchors and therefore different
 
 ## CF-001 — clean text auto-merge
 
-**Given** a base text file and two heads that modify disjoint line ranges,
-**when** an accepted Weave reconciles those heads with an exact Text Lens pin,
+**Given** a base text file for which the project selects no Lens, whose versions
+fit in the limits of the merge, and two heads whose changes, as the comparison of
+lines of ADR 0010 finds them, neither overlap nor touch (past its limit, all that
+differs is one change), **when** an accepted Weave reconciles those heads,
 **then** it creates one clean result Step with both modifications, a Weave
-receipt with outcome `clean`, no ConflictObject, and one deterministic Lens
-execution record.
+receipt with outcome `clean`, no ConflictObject and no Lens execution record.
+The name of the file changes nothing.
 
 Repeating the pure reconciliation with identical inputs and resource profile
 must produce the same tree and Step IDs.
 
 ## CF-002 — overlapping text conflict
 
-**Given** two heads that modify the same base line differently, **when** they
-are Woven, **then** the accepted Weave creates a conflicted result Step. Its
-tree references a content ConflictObject containing the exact base and side
-file objects, exact Text Lens pin and implementation digest, conflict blocks,
-segments, and an optional rendered marker object.
+**Given** two heads that modify the same base line differently, in a UTF-8 file
+for which the project selects no Lens and that fits in the limits of the merge,
+**when** they are Woven, **then** the accepted Weave creates a conflicted result
+Step. Its tree references a content ConflictObject containing the exact base and
+side file objects, conflict blocks, segments, and an optional rendered marker
+object. What either side changed elsewhere in the file is in the segments,
+merged; a change that touches those lines is in their block, unless both sides
+made it alike.
 
 The rendered marker object is not the authoritative tree value.
 
@@ -187,7 +192,7 @@ creates a deterministic virtual base or preserves all base terms. Database row
 order, timestamp, actor, device, and Layer name must not select a winner.
 
 Work that both sides took from the same Steps, in any order, is no conflict: only
-what both changed since then is one.
+what both changed since then is one, by lines within a text.
 
 A recorded virtual base has its ASCII-sorted source Step IDs, exact algorithm ID
 and version, and resulting Tree or CAS object. Repeating derivation with the same

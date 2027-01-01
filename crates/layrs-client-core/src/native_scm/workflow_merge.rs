@@ -8,7 +8,7 @@ use layrs_store_local::scm_v1::NativeScmReader;
 use layrs_weave::{
     graph_merge::GraphMergeLimits, reconciliation::FileMergePolicy, wasm_host::WasmHost,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What `NativeWorkspace::plan_merge_steps` finds to do.
 pub enum NativeMergePlan {
@@ -37,105 +37,14 @@ fn invalid<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> NativeClie
     move |error| NativeClientError::InvalidSnapshot(format!("{what}: {error}"))
 }
 
+/// Which of the `sides` of a merge was alone among the `heads` that a folder had: the
+/// last such one is its own, and a head beside it was received.
+fn alone<'h>(heads: &'h [StepId], sides: &BTreeSet<StepId>) -> Option<&'h StepId> {
+    let mut heads = heads.iter().filter(|head| sides.contains(head));
+    heads.next().filter(|_| heads.next().is_none())
+}
+
 impl NativeWorkspace {
-    /// Reads only a term reachable from the selected Layer's canonical conflicts.
-    pub fn conflict_variant(
-        &self,
-        layer: &LayerId,
-        conflict: &ConflictId,
-        term: &ObjectId,
-    ) -> Result<serde_json::Value> {
-        let documents = self.layer_conflicts(layer)?;
-        let document = documents
-            .iter()
-            .find(|c| c["conflictId"].as_str() == Some(conflict.as_str()))
-            .ok_or(NativeClientError::Missing(
-                "conflict reachable from selected Layer",
-            ))?;
-        let variant = ["bases", "sides"]
-            .iter()
-            .flat_map(|k| document["document"][k].as_array().into_iter().flatten())
-            .find(|v| v["termId"].as_str() == Some(term.as_str()))
-            .ok_or(NativeClientError::Missing("term in conflict"))?;
-        let value = &variant["values"][0]["value"];
-        if variant["values"]
-            .as_array()
-            .is_none_or(|values| values.len() != 1)
-            || document["document"]["placements"]
-                .as_array()
-                .is_none_or(|placements| placements.len() != 1)
-        {
-            return Err(NativeClientError::InvalidState(
-                "variant preview requires one canonical placement",
-            ));
-        }
-        let path = &document["document"]["placements"][0]["path"];
-        if value["kind"] != "file" {
-            return Ok(
-                serde_json::json!({"conflictId":conflict,"termId":term,"path":path,"value":value,"text":null}),
-            );
-        }
-        let state = self.state()?;
-        let store = self.open_store()?;
-        let reader = NativeScmReader::new(&store)?;
-        let input = super::merge::load_objects(
-            &reader,
-            state.space.id(),
-            layer_heads(&state, layer)?.to_vec(),
-            super::merge::TreeScope::Heads,
-            GraphMergeLimits::default(),
-        )?;
-        let file = FileId::parse(
-            value["objectId"]
-                .as_str()
-                .ok_or(NativeClientError::Missing("variant File ID"))?,
-        )?;
-        let length = input.files.length(&file)?;
-        let text = if length <= 1024 * 1024 {
-            let text = String::from_utf8(input.files.read(&file)?).ok();
-            text.filter(|text| !text.contains('\0'))
-        } else {
-            None
-        };
-        Ok(
-            serde_json::json!({"conflictId":conflict,"termId":term,"path":path,"value":value,"byteLength":length,"text":text}),
-        )
-    }
-    /// Bounded text comparison; omitted binary/large/structural content is never
-    /// represented as an empty file or a successful identical comparison.
-    pub fn compare_conflict_variants(
-        &self,
-        layer: &LayerId,
-        conflict: &ConflictId,
-        before: &ObjectId,
-        after: &ObjectId,
-    ) -> Result<serde_json::Value> {
-        let operation = self.state()?.operation.id().clone();
-        let left = self.conflict_variant(layer, conflict, before)?;
-        let right = self.conflict_variant(layer, conflict, after)?;
-        if self.state()?.operation.id() != &operation {
-            return Err(NativeClientError::StaleCapture);
-        }
-        fn entries(value: &serde_json::Value) -> Option<Vec<layrs_core::scm::DiffEntry<'_>>> {
-            match value["value"]["kind"].as_str()? {
-                "absent" => Some(vec![]),
-                "file" => Some(vec![layrs_core::scm::DiffEntry {
-                    path: value["path"].as_str()?,
-                    content: layrs_core::scm::DiffContent::File {
-                        bytes: value["text"].as_str()?.as_bytes(),
-                        executable: value["value"]["executable"].as_bool().unwrap_or(false),
-                    },
-                }]),
-                _ => None,
-            }
-        }
-        let changes = entries(&left)
-            .zip(entries(&right))
-            .map(|(left, right)| layrs_core::scm::diff_entries(&left, &right));
-        Ok(
-            serde_json::json!({"conflictId":conflict,"beforeTerm":before,"afterTerm":after,"available":changes.is_some(),"changes":changes,"before":left,"after":right}),
-        )
-    }
     pub fn layer_named(&self, name: &str) -> Result<LayerId> {
         Self::layer_named_in(&self.state()?, name)
     }
@@ -326,6 +235,65 @@ impl NativeWorkspace {
     pub fn layer_conflicts(&self, layer: &LayerId) -> Result<Vec<serde_json::Value>> {
         self.conflicts_at(layer_heads(&self.state()?, layer)?)
     }
+    /// The names of the Layers that the sides of conflicts in `layer` come from, by
+    /// term: that of `layer` for the one that this folder had, which tells one
+    /// received beside it, and of another one for the Step where it still is. None
+    /// when this folder had no side of its own: a guess could be wrong.
+    pub fn conflict_side_names<'d>(
+        &self,
+        layer: &LayerId,
+        documents: impl IntoIterator<Item = &'d serde_json::Value>,
+    ) -> Result<BTreeMap<String, String>> {
+        // Conflicts of one merge have the same sides.
+        let mut merges = BTreeMap::<BTreeSet<StepId>, Vec<(StepId, String)>>::new();
+        for document in documents {
+            let sides = document["sides"].as_array().into_iter().flatten();
+            let sides = sides.map(|side| {
+                let step = side["provenance"]["stepId"].as_str().unwrap_or_default();
+                let term = side["termId"].as_str().unwrap_or_default();
+                Ok((StepId::parse(step)?, term.to_owned()))
+            });
+            let sides: Vec<_> = sides.collect::<Result<_>>()?;
+            let steps = sides.iter().map(|side| side.0.clone()).collect();
+            merges.entry(steps).or_default().extend(sides);
+        }
+        if merges.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let state = self.state()?;
+        let mut had = vec![];
+        let mut unknown: Vec<_> = merges.keys().collect();
+        self.visit_operations(usize::MAX, |reader, operation| {
+            let view = reader.get_repository_view(operation.resulting_view_id())?;
+            let view = view.ok_or(NativeClientError::Missing("View"))?;
+            let heads = view.heads_of(layer).to_vec();
+            unknown.retain(|sides| alone(&heads, sides).is_none());
+            had.push(heads);
+            Ok(!unknown.is_empty())
+        })?;
+        let mut names = BTreeMap::new();
+        for (steps, sides) in merges {
+            let Some(own) = had.iter().find_map(|heads| alone(heads, &steps)) else {
+                continue;
+            };
+            let beside = |heads: &Vec<StepId>, step| heads.contains(own) && heads.contains(step);
+            let mut labels = BTreeMap::new();
+            for step in &steps {
+                let label = if own == step {
+                    Some(state.layer_label(layer).to_owned())
+                } else if had.iter().any(|heads| beside(heads, step)) {
+                    Some(format!("{}, received", state.layer_label(layer)))
+                } else {
+                    self.other_layer_at(step, layer)?
+                };
+                labels.extend(label.map(|label| (step, label)));
+            }
+            for (step, term) in sides {
+                names.extend(labels.get(&step).map(|label| (term, label.clone())));
+            }
+        }
+        Ok(names)
+    }
     /// The conflict documents that `steps` hold, by path.
     pub fn conflicts_at(&self, steps: &[StepId]) -> Result<Vec<serde_json::Value>> {
         let state = self.state()?;
@@ -399,5 +367,30 @@ impl NativeWorkspace {
             paths.min().map(str::to_owned)
         });
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_head_received_beside_that_of_the_folder_is_not_its_own() {
+        let step = |digit: &str| StepId::parse(format!("blake3:{}", digit.repeat(64))).unwrap();
+        let [older, ours, received, merge] = ["0", "1", "2", "3"].map(step);
+        for (ours, received) in [(&ours, &received), (&received, &ours)] {
+            let mut both = vec![ours.clone(), received.clone()];
+            both.sort();
+            let sides = both.iter().cloned().collect();
+            let had = [
+                vec![merge.clone()],
+                both,
+                vec![ours.clone()],
+                vec![older.clone()],
+            ];
+            let own = |had: &[Vec<_>]| had.iter().find_map(|heads| alone(heads, &sides)).cloned();
+            assert_eq!(own(&had), Some(ours.clone()));
+            assert_eq!(own(&had[..2]), None);
+        }
     }
 }

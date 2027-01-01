@@ -270,9 +270,24 @@ fn execute(
         CliCommand::ConflictVariant {
             layer,
             conflict,
-            term,
+            term: None,
+            output,
+            ..
+        } => conflicts::merged_text(workspace, layer, conflict, output.as_deref())?,
+        CliCommand::ConflictVariant {
+            layer,
+            conflict,
+            term: Some(term),
             against,
-        } => conflicts::variant(workspace, layer, conflict, term, against.as_deref())?,
+            output,
+        } => conflicts::variant(
+            workspace,
+            layer,
+            conflict,
+            term,
+            against.as_deref(),
+            output.as_deref(),
+        )?,
         CliCommand::Conflicts { layer } => conflicts::list(workspace, layer.as_deref())?,
         CliCommand::OperationHistory {
             search,
@@ -706,15 +721,26 @@ fn human_output(command: &CliCommand, data: &serde_json::Value) -> String {
         CliCommand::Releases => rows(data, "releases", &["version", "targetStepId"]),
         CliCommand::Timeline { .. } => rows(data, "operations", &["summary", "operationId"]),
         CliCommand::Recover => format!("Recovered {} interrupted operation(s).", data["recovered"]),
+        CliCommand::ConflictVariant {
+            output: Some(file), ..
+        } => format!("Wrote {}", file.display()),
+        CliCommand::ConflictVariant { term: None, .. } => {
+            data["text"].as_str().unwrap_or("").into()
+        }
         CliCommand::ConflictVariant { against, .. } => {
             if against.is_none() {
+                let other = match data["value"]["kind"].as_str() {
+                    Some("file") => {
+                        "Not shown: it is no text, or is too long. `--output FILE` writes it as it is."
+                    }
+                    Some("absent") => "This version has nothing there.",
+                    _ => "This version has something else than a file there: `--json` tells what.",
+                };
                 format!(
                     "{}\n{}\n{}",
                     data["termId"].as_str().unwrap_or(""),
                     data["path"].as_str().unwrap_or(""),
-                    data["text"]
-                        .as_str()
-                        .unwrap_or("Text unavailable (binary, structural value or size limit).")
+                    data["text"].as_str().unwrap_or(other)
                 )
             } else if data["available"] != true {
                 "Text comparison unavailable (binary, structural value or size limit). Use --json to inspect exact variant identities.".into()

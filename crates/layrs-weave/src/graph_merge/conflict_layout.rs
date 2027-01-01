@@ -6,9 +6,11 @@ impl PlannedConflict {
     }
 
     /// Whether a server takes this Conflict only with the receipt of the Weave
-    /// that made it, or from a parent Step that holds it.
+    /// that made it, or from a parent Step that holds it, with no more of its
+    /// blocks resolved.
     pub fn needs_receipt(&self) -> bool {
-        !self.0["lensPin"].is_null() || self.is_multi_placement()
+        let is_partial = self.0["resolutionState"] == "partial";
+        !self.0["lensPin"].is_null() || self.is_multi_placement() || is_partial
     }
 
     /// Tree occurrences occupy the outermost declared paths. Descendant

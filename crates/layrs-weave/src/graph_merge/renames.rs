@@ -48,23 +48,41 @@ impl Planner<'_> {
         bases: &[StepId],
         sides: &[StepId],
     ) -> MergeResult<()> {
-        let ([base], [_, _]) = (bases, sides) else {
+        let [base] = bases else {
             return Ok(());
         };
+        // A conflict of moved files names one base.
         if self.join || self.plan.merge_bases != bases {
             let (objects, limits) = (self.objects, self.plan.limits);
             let movements = Movements::read(objects, base, sides, limits)?;
             for path in movements.iter().flat_map(Movements::diverging).flatten() {
-                let id = self.join.then(undecided);
-                self.moved.insert(path.to_string(), id);
+                let id = self.join.then(|| self.undecided(path.as_str()));
+                self.moved.insert(path.to_string(), id.transpose()?);
             }
             return Ok(());
         }
         for conflict in conflicts(self.objects, base, sides, self.plan.limits)? {
-            let id = conflict.id();
-            for path in conflict.anchor_paths()? {
+            let (id, paths) = (conflict.id(), conflict.anchor_paths()?);
+            if sides.len() > 2 {
+                let is_open = |path: &str| self.moved.contains_key(path);
+                // Two of them may have settled it, or have it in a conflict of a folder.
+                if !paths.iter().any(|path| is_open(path.as_str())) {
+                    continue;
+                }
+                let is_in_one = |path: &RepoPath| {
+                    let mut folders = path.as_str().match_indices('/');
+                    folders.any(|(end, _)| is_open(&path.as_str()[..end]))
+                };
+                if paths.iter().any(is_in_one) {
+                    for path in paths {
+                        self.moved.entry(path.to_string()).or_default();
+                    }
+                    continue;
+                }
+            }
+            for path in paths {
                 let other = self.moved.insert(path.to_string(), Some(id.clone()));
-                if other.is_some() {
+                if other.flatten().is_some() {
                     return Err(invalid("overlapping rename conflict anchors"));
                 }
             }
@@ -77,37 +95,23 @@ impl Planner<'_> {
     /// The places of the values that two sides hold and that the result `root` lost,
     /// or has twice though a base had them: the join of several bases does not tell
     /// which side moved them.
+    /// A loss that the sides made is left, as with one base: a base had every copy and
+    /// each side removed those of the other, or each wrote something else over them.
     pub(super) fn misplaced(
         &self,
         root: &TreeId,
         sides: &[StepId],
     ) -> MergeResult<BTreeSet<RepoPath>> {
         let mut paths = BTreeSet::new();
-        if self.plan.merge_bases.len() > 1 {
-            for (at, one) in sides.iter().enumerate() {
-                for other in &sides[..at] {
-                    self.misplaced_by(root, one, other, &mut paths)?;
-                }
-            }
-        }
-        Ok(paths)
-    }
-
-    /// A loss that the sides made is left, as with one base: a base had every copy and
-    /// each side removed those of the other, or each wrote something else over them.
-    fn misplaced_by(
-        &self,
-        root: &TreeId,
-        one: &StepId,
-        other: &StepId,
-        paths: &mut BTreeSet<RepoPath>,
-    ) -> MergeResult<()> {
+        let ([one, other], [_, _, ..]) = (sides, &self.plan.merge_bases[..]) else {
+            return Ok(paths);
+        };
         let (objects, limits) = (self.objects, self.plan.limits);
         let [a, b] = [one, other].map(|side| objects.steps[side].root_tree_id());
         let apart = &values_only_in(objects, a, b, true, content, limits)?
             & &values_only_in(objects, b, a, true, content, limits)?;
         if apart.is_empty() {
-            return Ok(());
+            return Ok(paths);
         }
         let read = |step| {
             let files = Snapshot::read(objects, step, limits)?.entries;
@@ -124,7 +128,8 @@ impl Planner<'_> {
         // One that this merge made has what both sides hold there.
         let is_open = |entry: &TreeEntry| {
             let conflict = entry.target().conflict_id();
-            conflict.is_some_and(|id| self.plan.conflicts.contains_key(id))
+            let is_made = conflict.is_some_and(|id| self.plan.conflicts.contains_key(id));
+            is_made || self.is_undecided(entry)
         };
         for value in &apart {
             let (a, b) = (&in_one[value], &in_other[value]);
@@ -155,11 +160,11 @@ impl Planner<'_> {
                 paths.extend(a.iter().chain(b).cloned());
             }
         }
-        Ok(())
+        Ok(paths)
     }
 
     /// What the result `root` has at `path`, or the Conflict that it has above.
-    fn placed(&self, root: &TreeId, path: &RepoPath) -> Option<&TreeEntry> {
+    pub(super) fn placed(&self, root: &TreeId, path: &RepoPath) -> Option<&TreeEntry> {
         let tree = |id| self.plan.trees.get(id).or(self.objects.trees.get(id));
         let (mut folder, mut found) = (tree(root), None);
         for name in path.as_str().split('/') {
@@ -332,8 +337,10 @@ impl Movements {
                 held.any(is_conflict)
             })
         };
-        let groups = self.diverging().into_iter();
-        for paths in groups.filter(|paths| !in_conflict(paths)) {
+        for paths in self.diverging() {
+            if in_conflict(&paths) {
+                continue;
+            }
             if paths.len() > MAX_PLACEMENTS {
                 return Err(GraphMergeError::Limit(
                     "4096 paths in one conflict of moved files",
@@ -372,7 +379,7 @@ impl Movements {
     }
 }
 
-/// Whether two sides changed `paths`, each in its own way.
+/// Whether two of the sides changed `paths`, each in its own way.
 fn diverge(paths: &BTreeSet<&RepoPath>, base: &Snapshot, sides: &[Snapshot]) -> bool {
     let same = |a: &Snapshot, b: &Snapshot| {
         paths
@@ -380,7 +387,7 @@ fn diverge(paths: &BTreeSet<&RepoPath>, base: &Snapshot, sides: &[Snapshot]) -> 
             .all(|path| a.entries.get(*path) == b.entries.get(*path))
     };
     let changed: Vec<_> = sides.iter().filter(|side| !same(side, base)).collect();
-    matches!(changed[..], [one, other, ..] if !same(one, other))
+    changed.iter().any(|side| !same(side, changed[0]))
 }
 
 /// Values of the leaves of `tree` at the paths that `other` does not have, and, if

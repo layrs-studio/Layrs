@@ -2,6 +2,7 @@
 //! what is planned, charged or reported.
 use super::lazy::{lazy, snapshot};
 use super::*;
+use crate::reconciliation::NativeLens;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ struct Calls {
     finished: AtomicUsize,
 }
 
-/// `InProcess` behind a `hook`, which gets the path, how many times that
+/// The built-in Lens behind a `hook`, which gets the path, how many times that
 /// path was called before, all the calls and the flag of this one.
 struct Fake<F> {
     workers: usize,
@@ -54,13 +55,14 @@ impl<F: Fn(&str, usize, &Calls, &AtomicBool) -> MergeResult<()> + Sync> Fake<F> 
 }
 impl<F: Fn(&str, usize, &Calls, &AtomicBool) -> MergeResult<()> + Sync> FileExecutor for Fake<F> {
     fn profile(&self) -> Option<EnforcedProfile> {
-        InProcess.profile()
+        None
     }
     fn lens_for(&self, path: &str) -> Option<LensPin> {
-        InProcess.lens_for(path)
+        let text = reconciliation::native_manifest(NativeLens::Text).pin();
+        text.filter(|_| path.ends_with(".txt"))
     }
     fn implementation_digest(&self, pin: &LensPin) -> Option<String> {
-        InProcess.implementation_digest(pin)
+        Some(pin.digest.clone())
     }
     fn workers(&self) -> usize {
         self.workers
@@ -83,8 +85,17 @@ impl<F: Fn(&str, usize, &Calls, &AtomicBool) -> MergeResult<()> + Sync> FileExec
         calls.finished.fetch_add(1, SeqCst);
         calls.running.fetch_sub(1, SeqCst);
         result?;
-        InProcess.reconcile(request, policy, cancelled)
+        reconciliation::reconcile_file(request, policy)
+            .map_err(|error| invalid(format!("{error:?}")))
     }
+}
+
+/// A merge with a Lens for `.txt` files.
+pub(super) fn with_lens(objects: &MergeObjects, one: &StepId, other: &StepId) -> GraphMergePlan {
+    let lens = Fake::new(1, |_, _, _, _| Ok(()));
+    let heads = [one, other].map(std::slice::from_ref);
+    let limits = GraphMergeLimits::default();
+    plan_with(Some(&lens), objects, None, heads, policy(), limits).unwrap()
 }
 
 fn wait_until(what: &str, done: impl Fn() -> bool) {

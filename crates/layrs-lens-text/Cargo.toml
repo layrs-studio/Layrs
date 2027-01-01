@@ -10,3 +10,5 @@ path = "src/lib.rs"
 
 [dependencies]
 layrs-lens-sdk = { path = "../layrs-lens-sdk" }
+# Exact: two versions could merge the same texts differently.
+similar = { version = "=2.7.0", default-features = false }

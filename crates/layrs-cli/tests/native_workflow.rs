@@ -4,7 +4,6 @@ use command::*;
 use serde_json::Value;
 use std::{
     fs,
-    path::PathBuf,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,7 +27,7 @@ impl Checkout {
 
 #[cfg(windows)]
 #[test]
-fn cli_configured_wasm_merges_independent_edits_and_rejects_a_wrong_pin() {
+fn a_merge_refuses_a_lens_host_with_another_digest() {
     let checkout = Checkout::new();
     fs::write(checkout.0.join("code.ts"), b"a\nb\nc\n").unwrap();
     checkout.run(&["init", "Sandbox"]);
@@ -39,7 +38,7 @@ fn cli_configured_wasm_merges_independent_edits_and_rejects_a_wrong_pin() {
     fs::write(checkout.0.join("code.ts"), b"a\nb\nC\n").unwrap();
     checkout.run(&["step"]);
     checkout.run(&["layer", "use", "main"]);
-    let worker = PathBuf::from(env!("CARGO_BIN_EXE_layrs"))
+    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_layrs"))
         .parent()
         .unwrap()
         .join("layrs-lens-worker.exe");
@@ -69,35 +68,24 @@ fn cli_configured_wasm_merges_independent_edits_and_rejects_a_wrong_pin() {
     assert_eq!(fs::read(checkout.0.join("code.ts")).unwrap(), b"A\nb\nC\n");
 }
 
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+/// Two lines too far apart for one block, and an end without a line feed.
+fn two_blocks(first: &str, last: &str) -> Vec<u8> {
+    format!("{first}\r\n1\r\n2\r\n3\r\n4\r\n{last}\r\nend").into_bytes()
+}
+
 #[test]
 fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_commands() {
     let checkout = Checkout::new();
-    fs::write(checkout.0.join("code.ts"), b"zero\r\nsame\r\nzero\r\n").unwrap();
+    fs::write(checkout.0.join("code.ts"), two_blocks("zero", "zero")).unwrap();
     checkout.run(&["init", "Blocks"]);
     checkout.run(&["layer", "create", "topic"]);
-    fs::write(checkout.0.join("code.ts"), b"A\r\nsame\r\nA\r\n").unwrap();
+    fs::write(checkout.0.join("code.ts"), two_blocks("A", "A")).unwrap();
     checkout.run(&["step"]);
     checkout.run(&["layer", "use", "topic"]);
-    fs::write(checkout.0.join("code.ts"), b"B\r\nsame\r\nB\r\n").unwrap();
+    fs::write(checkout.0.join("code.ts"), two_blocks("B", "B")).unwrap();
     checkout.run(&["step"]);
     checkout.run(&["layer", "use", "main"]);
-    let worker = PathBuf::from(env!("CARGO_BIN_EXE_layrs"))
-        .parent()
-        .unwrap()
-        .join(if cfg!(windows) {
-            "layrs-lens-worker.exe"
-        } else {
-            "layrs-lens-worker"
-        });
-    let digest =
-        layrs_lens_sdk::sha256_digest(&fs::read(&worker).expect("build layrs-lens-worker first"));
-    let mut weave = layrs(&checkout.0, &["weave", "topic", "--into", "main"]);
-    conflicted(
-        weave
-            .env("LAYRS_LENS_WORKER", &worker)
-            .env("LAYRS_LENS_WORKER_SHA256", &digest),
-    );
+    checkout.conflicted(&["weave", "topic", "--into", "main"]);
     let docs = checkout.run(&["weave", "conflicts"]);
     let doc = &docs["conflicts"][0]["document"];
     let conflict = doc["conflictId"].as_str().unwrap();
@@ -167,7 +155,7 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
     assert_eq!(partial["resolution"]["materialized"], false);
     assert_eq!(
         fs::read(checkout.0.join("code.ts")).unwrap(),
-        b"A\r\nsame\r\nA\r\n"
+        two_blocks("A", "A")
     );
     let docs = checkout.run(&["weave", "conflicts"]);
     let doc = &docs["conflicts"][0]["document"];
@@ -177,14 +165,229 @@ fn cli_resolve_block_guards_preview_and_preserves_manual_fragment_across_command
     let term = doc["blocks"][1]["baseValues"][0]["termId"]
         .as_str()
         .unwrap();
+    let human = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .current_dir(&checkout.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let listed = human(&["weave", "conflicts"]);
+    let blocks = listed.lines().filter_map(|l| l.strip_prefix("  block  "));
+    assert_eq!(blocks.collect::<Vec<_>>(), [block]);
+    let names = |line: &str| {
+        Some(
+            line.strip_prefix("  side  ")?
+                .rsplit_once("  ")?
+                .1
+                .to_owned(),
+        )
+    };
+    let mut names: Vec<_> = listed.lines().filter_map(names).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["(main)", "(topic)"]);
+    let marked = human(&["conflict-variant", conflict, "--layer", "main"]);
+    // The same text goes to a new file, never over another one or in the folder.
+    let save = |file| {
+        let layer = ["--layer", "main"];
+        [["conflict-variant", conflict], ["--output", file], layer].concat()
+    };
+    outcome(&mut layrs(&checkout.0, &save(file)), false);
+    outcome(&mut layrs(&checkout.0, &save("draft")), false);
+    assert!(!checkout.0.join("draft").exists());
+    fs::remove_file(&manual).unwrap();
+    checkout.run(&save(file));
+    assert_eq!(fs::read_to_string(&manual).unwrap(), marked);
+    // The version of this folder is the first.
+    let open = "<<<<<<< main\r\nA\r\n=======\r\nB\r\n>>>>>>> topic";
+    let mut lines = [open, "manuel 🦀"];
+    if marked.starts_with("manuel") {
+        lines.reverse();
+    }
+    let [first, last] = lines;
+    assert_eq!(marked.as_bytes(), two_blocks(first, last));
     let done = checkout.run(&["resolve-block", conflict, block, "--term", term]);
     assert_eq!(done["resolution"]["materialized"], true);
     let bytes = fs::read(checkout.0.join("code.ts")).unwrap();
-    assert!(
-        bytes == "manuel 🦀\r\nsame\r\nzero\r\n".as_bytes()
-            || bytes == "zero\r\nsame\r\nmanuel 🦀\r\n".as_bytes()
-    );
+    assert!(bytes == two_blocks("manuel 🦀", "zero") || bytes == two_blocks("zero", "manuel 🦀"));
     fs::remove_file(manual).unwrap();
+}
+
+/// Which of them the merge took it from is not recorded.
+#[test]
+fn a_side_that_two_layers_made_alike_has_the_name_of_its_step() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("file");
+    fs::write(&file, b"start\n").unwrap();
+    checkout.run(&["init", "names"]);
+    let change = |layer: &str, text: &str| {
+        checkout.run(&["layer", "use", layer]);
+        fs::write(&file, text).unwrap();
+        checkout.run(&["step"])
+    };
+    checkout.run(&["layer", "create", "early"]);
+    checkout.run(&["layer", "use", "early"]);
+    // Made from it, before the change.
+    checkout.run(&["layer", "create", "late"]);
+    let same = change("early", "same\n");
+    change("main", "other\n");
+    let last_marker = |layer: &str| {
+        checkout.conflicted(&["weave", layer, "--into", "main"]);
+        let list = checkout.run(&["weave", "conflicts"]);
+        let conflict = list["conflicts"][0]["conflictId"].as_str().unwrap();
+        let shown = checkout.run(&["conflict-variant", conflict, "--layer", "main"]);
+        let text = shown["text"].as_str().unwrap().to_owned();
+        text.lines().last().unwrap().to_owned()
+    };
+    assert_eq!(last_marker("early"), ">>>>>>> early");
+    checkout.run(&["undo"]);
+    assert_eq!(change("late", "same\n")["stepId"], same["stepId"]);
+    checkout.run(&["layer", "use", "main"]);
+    let step = &same["stepId"].as_str().unwrap()[7..19];
+    assert_eq!(last_marker("late"), format!(">>>>>>> Step {step}"));
+}
+
+/// The Step that chose is no longer the last one of its Layer: the history is read.
+#[test]
+fn a_file_deleted_again_is_in_a_conflict_that_says_who_deleted_it() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("file");
+    let layer = |name: &str, from: &str| {
+        checkout.run(&["layer", "use", from]);
+        checkout.run(&["layer", "create", name]);
+        checkout.run(&["layer", "use", name]);
+    };
+    fs::write(&file, "text").unwrap();
+    checkout.run(&["init", "Crossed"]);
+    for name in ["one", "other"] {
+        layer(name, "main");
+        fs::remove_file(&file).unwrap();
+        fs::write(checkout.0.join(name), name).unwrap();
+        checkout.run(&["step"]);
+    }
+    layer("back", "one");
+    fs::write(&file, "text").unwrap();
+    checkout.run(&["step"]);
+    layer("again", "back");
+    fs::remove_file(&file).unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["weave", "other"]);
+    fs::write(checkout.0.join("later"), "later").unwrap();
+    checkout.run(&["step"]);
+
+    layer("all", "one");
+    checkout.run(&["weave", "other"]);
+    checkout.run(&["weave", "back"]);
+    assert!(file.exists());
+    checkout.conflicted(&["weave", "again"]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
+    let listed = command
+        .current_dir(&checkout.0)
+        .args(["weave", "conflicts"]);
+    let listed = String::from_utf8(listed.output().unwrap().stdout).unwrap();
+    let deleted: Vec<_> = listed
+        .lines()
+        .filter(|line| line.contains("deleted"))
+        .collect();
+    let [side] = deleted[..] else {
+        panic!("{listed}");
+    };
+    assert!(side.ends_with("  deleted file  (again)"), "{listed}");
+}
+
+#[test]
+fn a_conflict_of_a_file_and_a_folder_tells_them_apart_and_takes_either() {
+    let checkout = Checkout::new();
+    let path = checkout.0.join("path");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("inside"), "0").unwrap();
+    checkout.run(&["init", "Mixed"]);
+    checkout.run(&["layer", "create", "topic"]);
+    fs::write(path.join("inside"), "1").unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "topic"]);
+    fs::remove_dir_all(&path).unwrap();
+    fs::write(&path, "file").unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "main"]);
+    checkout.conflicted(&["weave", "topic"]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_layrs"));
+    let listed = command
+        .current_dir(&checkout.0)
+        .args(["weave", "conflicts"]);
+    let listed = String::from_utf8(listed.output().unwrap().stdout).unwrap();
+    let side = |name: &str| listed.lines().find(|line| line.ends_with(name));
+    assert!(side("  a folder  (main)").is_some(), "{listed}");
+    let side = side("  (topic)").unwrap();
+    assert!(!side.contains("a folder"), "{listed}");
+    assert!(listed.contains("`layrs resolve-file "), "{listed}");
+
+    let conflicts = checkout.run(&["weave", "conflicts"]);
+    let id = conflicts["conflicts"][0]["conflictId"].as_str().unwrap();
+    let outside = Checkout::new();
+    let kept = outside.0.join("kept");
+    fs::write(&kept, "kept").unwrap();
+    checkout.run(&[
+        "resolve-file",
+        id,
+        kept.to_str().unwrap(),
+        "--layer",
+        "main",
+    ]);
+    assert_eq!(fs::read(&path).unwrap(), b"kept");
+    checkout.run(&["undo"]);
+    let term = side.split_whitespace().nth(1).unwrap();
+    checkout.run(&["resolve-term", id, term, "--layer", "main"]);
+    assert_eq!(fs::read(&path).unwrap(), b"file");
+}
+
+#[test]
+fn a_version_of_a_conflict_is_written_byte_for_byte() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("file");
+    fs::write(&file, b"start\0").unwrap();
+    checkout.run(&["init", "versions"]);
+    checkout.run(&["layer", "create", "topic"]);
+    fs::write(&file, b"main\0\xff\r\n").unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "topic"]);
+    fs::remove_file(&file).unwrap();
+    checkout.run(&["step"]);
+    checkout.run(&["layer", "use", "main"]);
+    checkout.conflicted(&["weave", "topic", "--into", "main"]);
+    let list = checkout.run(&["weave", "conflicts"]);
+    let document = &list["conflicts"][0]["document"];
+    let conflict = document["conflictId"].as_str().unwrap();
+    let outside = Checkout::new();
+    let kept = outside.0.join("version");
+    let output = ["--output", kept.to_str().unwrap()];
+    for side in document["sides"].as_array().unwrap() {
+        let show = [
+            "conflict-variant",
+            conflict,
+            side["termId"].as_str().unwrap(),
+        ];
+        let show = [&show[..], &["--layer", "main"]].concat();
+        let shown = Command::new(env!("CARGO_BIN_EXE_layrs"))
+            .current_dir(&checkout.0)
+            .args(&show)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8(shown.stdout).unwrap();
+        let is_file = side["values"][0]["value"]["kind"] == "file";
+        assert_eq!(shown.contains("--output"), is_file, "{shown}");
+        outcome(
+            &mut layrs(&checkout.0, &[&show[..], &output].concat()),
+            is_file,
+        );
+        assert_eq!(kept.exists(), is_file);
+        if is_file {
+            assert_eq!(fs::read(&kept).unwrap(), b"main\0\xff\r\n");
+            fs::remove_file(&kept).unwrap();
+        }
+    }
 }
 
 #[test]

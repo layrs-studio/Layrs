@@ -72,10 +72,15 @@ records that fact. If several minimal merge bases exist, the engine must either:
 The native planner first reconciles them two by two, over their own merge bases
 and without a Lens. It uses the result only to tell what each side changed, and
 records no virtual base: the receipt and the ConflictObjects name the real ones,
-from which the same result is derived again. Where these bases conflict, all
-their terms are retained; when a side made that path a folder, for each file in
-it. When two sides resolved one Conflict of moved files each in its own way,
-each of its paths is a Conflict.
+from which the same result is derived again. Each conflict in it has an ID of its
+own. Where two texts conflict, the result has one line with a NUL byte and that
+ID: it is equal to no line of a text, nor to that of another conflict. Where
+anything else does, the entry is that ID. What a side has there is then its own
+change: a line that two resolutions kept, each in its place, is never taken for
+one that a side removed, nor a new conflict for an older one, and two sides that
+settled it each in its own way are in conflict. A base in which a conflict was
+recorded is read the same way. When two sides resolved one Conflict of moved files
+each in its own way, each of its paths is a Conflict.
 
 With several merge bases, the result is then compared with each pair of sides. A
 file that both keep, each at places of its own, and that the result has at none,
@@ -83,6 +88,32 @@ or twice though a base had it, becomes a Conflict at each of these places. What
 two sides hold so never leaves the result without a Conflict, unless a base had
 every copy and each side removed those of the other, or each wrote another file
 over them.
+
+One of several bases may have again what another one had replaced. What a side chose since
+would then look like an old version, so the history is asked. The same goes for a file that
+a base has in conflict, itself or a folder above it, even when it is the only base: each
+side has settled it since. Where the result does not have what a side has, and did not have
+in one of the bases, the file is a Conflict if a Step that some side does not hold chose
+something there: wrote, removed or settled a line, a whole file, that it is not there, or
+its executable bit.
+Lines that touch count together, and so do equal ones that follow each other. A line that
+was moved, or that is there twice, has no sure place: one that a Step of this side alone
+added or removed also counts by its text, wherever it is. A Step chose what none of its
+parents had. Whoever settled a conflict, of a merge or of a revert, chose between the
+versions that this Conflict has, even when they kept one of them as it was; if it was on a
+folder, between what each version of the folder has there. In a merge that was settled in
+its own Step, as `git` has it, these versions are what the lines of its parents give. A
+merge without a conflict chooses nothing. If a Step or a content is not there, the file is a
+Conflict too; if one is damaged, the Weave is rejected. Only the history counts, never a
+time nor a name. Two sides with one base that has no Conflict read nothing of this.
+
+More than two sides are merged as two at a time, in the order of their IDs: two of them may
+have settled between them what the ancestor of all does not have. What is in conflict on the
+way is one Conflict of them all, which names their ancestors and not what was merged on the
+way. There, the history is read with one base too: this base may have what someone wrote and
+another took back, when one of the sides wrote the same alone. An order of lines that two
+sides chose alike may count once, as in `git`: when someone who had it from one of them
+changes it, the result has the new order or is a Conflict, by the order of the IDs.
 
 A Conflict of moved files that a side still has is merged whole. When the other
 side changed a part of it, the Weave is rejected until it is resolved.
@@ -93,6 +124,44 @@ folder, or back, is one Conflict, even if the other side only deletes in it.
 The engine must not choose one base using iteration, timestamp, Layer name, or
 database row order. Ambiguity that the configured algorithm cannot represent
 rejects the Weave before it mutates repository references.
+
+### Texts merge by lines
+
+A file that several sides changed is merged by lines if it is a text: if it has no
+NUL byte, whatever its name and its length. Only a Lens that the project has for
+it, asked when there are one base and two sides, takes its place, unless it has no
+answer: the file is more than a Lens may read, or its execution failed. What one
+side changed is taken, what both changed alike is taken once, and lines that both
+changed, or two different additions at one place, are a block of the conflict. So
+are changes that touch, and two blocks with three lines or fewer between them are
+one. Any other line that both wrote alike is out of the block, which then has no
+base to go back to: that line may replace a part of it. The order of the sides
+changes nothing.
+Two sides that add the same path merge as over an empty base. A conflict of more than
+two sides is one of the whole file.
+
+The `similar` library finds the lines that changed, with the algorithm of Myers.
+It is a published library with a permissive licence, at an exact version:
+another one could merge the same texts differently. Its limit of time is not
+used, for the same reason. Where more than 10,000 of the lines that both files
+have would be removed or added, as when 6,000 lines are turned over, all that
+differs is one change instead. The result is nearly always the one of `git
+merge-file`; where lines repeat, several merges are right, and the two may
+choose differently.
+
+This merge belongs to the merge algorithm, as the one of folders does. It is not
+a Lens execution: the receipt has none for it, its policy digest covers the
+sources of the merge, and the ConflictObject has no pin. A preview, a Weave, a
+replay and a revert all make the same one.
+
+A conflict has no blocks when its texts are not UTF-8, when it would have more
+than 4,096 of them, when what its readers must check passes 64 MiB for one merge
+(the versions that its blocks come from, and the parts that they and the merged
+text make), or when the sides do not have the same executable bit and the bases do
+not have one either, which would tell the one that changed. A file that several
+sides changed, each in its own way, is a conflict too, and never a failure, when
+its versions do not fit in the budget of the merge or have together more than
+16,777,216 line ends.
 
 ### Preview is pure
 
@@ -203,15 +272,14 @@ A timeout, quota violation, unavailable implementation, invalid signature,
 digest mismatch, trap, or invalid output does not lose either side. It produces
 a structurally resolvable conflict when safe to do so. Security, authorization,
 or canonical-data violations reject the command instead of being hidden as a
-content conflict. The native host records structural fallback for quota
-violations, traps and invalid output, which repeat for the same input, and
-rejection for a timeout, which depends on the machine: the merge changes nothing
-and can be run again.
+content conflict. The native host records structural fallback, which for a text
+is the merge by lines, for quota violations, traps and invalid output, which
+repeat for the same input, and rejection for a timeout, which depends on the
+machine: the merge changes nothing and can be run again.
 
 ### Structural fallback remains resolvable
 
-Text and Raw Lenses may auto-merge content or expose semantic blocks. Code and
-Image Lenses may later add richer behavior. Regardless of Lens capability, the
+A Lens may auto-merge content or expose semantic blocks. Regardless of it, the
 core can persist the bases and sides as a ConflictObject and offers applicable
 whole-value choices.
 

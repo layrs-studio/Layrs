@@ -1,8 +1,10 @@
 # Synchronisation des conflits natifs
 
-Le service admet les conflits structurels et le sous-ensemble texte/code natif
-à un placement : une base réelle, deux côtés et des blocs de texte UTF-8 sans
-NUL. Les octets CRLF, fragments vides et occurrences répétées sont conservés.
+Le service admet les conflits structurels et les conflits de texte à un
+placement : deux côtés, zéro, une ou plusieurs bases réelles et des blocs de texte
+UTF-8 sans NUL. Les octets CRLF, fragments vides et occurrences répétées sont
+conservés. Un conflit de la fusion par lignes n'a pas de pin et son Weave n'a pas
+d'exécution ; celui d'une Lens de projet en a.
 Le sous-ensemble renommage exact admet aussi les placements multiples couplés :
 une base réelle, deux côtés, toutes les valeurs/absences, choix d'un terme entier.
 Les formes virtuelles, les autres formes multi-placements et les pins inconnus
@@ -17,8 +19,10 @@ restent refusés. Cette admission ne remplace pas les droits du Space ni ses Gat
 - Rôles des termes recalculés à partir du contenu du Step d'origine au chemin
   annoncé ; correspondance entre exécution, pin, chemin et Conflict produit.
 - Manifeste et chunks disponibles et vérifiés dans le même Space pour chaque
-  original, fragment, segment commun et résultat manuel. Les ancres doivent
-  reconstruire intégralement les trois originaux, sans recherche de sous-chaîne.
+  original, fragment, segment fusionné et résultat manuel. Chaque fragment doit
+  être exactement ce que son original a à la place annoncée, après celle du bloc
+  précédent, sans recherche de sous-chaîne. Le texte entre les blocs est celui de
+  l'auteur, comme celui d'une fusion sans conflit.
 - Pour un nouveau conflit épinglé, présence d'un Weave valide qui le produit.
   Une résolution partielle doit prolonger au même chemin un conflit d'un
   parent direct. Elle conserve origines, blocs, ancres et pin, ainsi que toute

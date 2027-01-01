@@ -80,14 +80,18 @@ pub enum CliCommand {
     ConflictVariant {
         layer: String,
         conflict: String,
-        term: String,
+        /// The merged text with its open blocks when there is none.
+        term: Option<String>,
         against: Option<String>,
+        /// Where it goes, rather than on the screen.
+        output: Option<PathBuf>,
     },
     ResolveFile {
         layer: String,
         conflict: String,
         file: PathBuf,
-        executable: bool,
+        /// `None` to keep the mode that the versions of the file agree on.
+        executable: Option<bool>,
         preview: bool,
     },
     ResolveTerm {
@@ -402,33 +406,40 @@ fn take_layer(args: &mut Vec<String>, command: &str) -> Result<String, CliParseE
 fn parse_conflict_variant(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let layer = take_layer(&mut args, "conflict-variant")?;
     let against = take_string_option(&mut args, "--against")?;
-    let [conflict, term] = args.as_slice() else {
-        return Err(CliParseError::new(
-            "usage: conflict-variant CONFLICT_ID TERM_ID --layer LAYER [--against TERM_ID]",
-        ));
+    let output = take_string_option(&mut args, "--output")?;
+    let (conflict, term) = match args.as_slice() {
+        [conflict] if against.is_none() => (conflict, None),
+        [conflict, term] if output.is_none() || against.is_none() => (conflict, Some(term)),
+        _ => {
+            return Err(CliParseError::new(
+                "usage: conflict-variant CONFLICT_ID [TERM_ID] [--output FILE | --against TERM_ID] --layer LAYER",
+            ));
+        }
     };
     Ok(CliCommand::ConflictVariant {
         layer,
         conflict: conflict.clone(),
-        term: term.clone(),
+        term: term.cloned(),
         against,
+        output: output.map(PathBuf::from),
     })
 }
 
 fn parse_resolve_file(mut args: Vec<String>) -> Result<CliCommand, CliParseError> {
     let layer = take_layer(&mut args, "resolve-file")?;
-    let executable = take_bool_flag(&mut args, "--executable")?;
+    let is = take_bool_flag(&mut args, "--executable")?;
+    let is_not = take_bool_flag(&mut args, "--not-executable")?;
     let preview = take_bool_flag(&mut args, "--preview")?;
-    let [conflict, file] = args.as_slice() else {
+    let ([conflict, file], false) = (args.as_slice(), is && is_not) else {
         return Err(CliParseError::new(
-            "usage: resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]",
+            "usage: resolve-file CONFLICT_ID FILE --layer LAYER [--executable|--not-executable] [--preview]",
         ));
     };
     Ok(CliCommand::ResolveFile {
         layer,
         conflict: conflict.clone(),
         file: PathBuf::from(file),
-        executable,
+        executable: (is || is_not).then_some(is),
         preview,
     })
 }

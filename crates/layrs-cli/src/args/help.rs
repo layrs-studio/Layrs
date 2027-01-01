@@ -229,7 +229,9 @@ Commands:
   layrs undo
   layrs redo [OPERATION_ID]
   layrs recover
-  layrs conflict-variant CONFLICT_ID TERM_ID --layer LAYER [--against TERM_ID]
+  layrs conflict-variant CONFLICT_ID [TERM_ID] [--output FILE | --against TERM_ID] --layer LAYER
+    Without TERM_ID, the merged text with its open blocks between markers.
+    --output writes it, or this version whatever it is, to a new FILE.
   layrs markers
   layrs marker create NAME
   layrs marker hide MARKER_ID
@@ -252,7 +254,7 @@ Commands:
     `layrs merge` is the same command.
   layrs weave status | conflicts [--layer LAYER]
   layrs resolve-term CONFLICT_ID TERM_ID --layer LAYER [--preview]
-  layrs resolve-file CONFLICT_ID FILE --layer LAYER [--executable] [--preview]
+  layrs resolve-file CONFLICT_ID FILE --layer LAYER [--executable|--not-executable] [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --term TERM [--preview]
   layrs resolve-block CONFLICT BLOCK --layer LAYER --file FILE --sources TERM,... [--preview]
     Apply a prior preview with --expected-operation OP --expected-step STEP.

@@ -1,13 +1,18 @@
 #[path = "semantic_conflict_adversarial.rs"]
 mod adversarial;
+#[path = "../../../layrs-weave/tests/support/project_lens.rs"]
+#[allow(dead_code)]
+mod project_lens;
 #[path = "semantic_review_drill.rs"]
 mod review;
 // Real pinned WASM -> TLS -> independent Store -> partial/final resolution.
-use crate::endpoint::{Endpoint, applied};
+use crate::endpoint::{Endpoint, applied, ok};
+use base64::Engine;
 use layrs_client_core::native_scm::{NativeRemote, NativeWorkspace};
-use layrs_core::scm::{ConflictId, ObjectId};
+use layrs_core::scm::{ConflictId, ObjectId, SpaceId, StepId};
 use layrs_sync::v3::LayerMutationMode;
-use layrs_weave::{graph_merge::ConflictBlockResolution, reconciliation::*, wasm_host::*};
+use layrs_weave::graph_merge::ConflictBlockResolution;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
 fn choices(
@@ -24,6 +29,26 @@ fn choices(
             ),
         )]),
     )])
+}
+
+fn head(workspace: &NativeWorkspace) -> StepId {
+    let state = workspace.state().unwrap();
+    let mut worktrees = state.view.worktrees().iter();
+    let worktree = worktrees.find(|w| w.worktree_id() == workspace.worktree_id());
+    worktree.unwrap().base_step_id().unwrap().clone()
+}
+
+/// Installs the Lens on the server, for the `.ts` files of this Space.
+fn install(server: &Endpoint, space: &SpaceId, module: &[u8]) {
+    let bytes = base64::engine::general_purpose::STANDARD.encode(module);
+    let file = json!({"path":"reconcile.wasm", "bytesBase64":bytes});
+    let manifest = project_lens::manifest(module);
+    let packet = json!({"manifest":manifest, "files":[file], "approveUnsigned":true});
+    let installed: Value = ok(server.post("/v3/lenses", packet));
+    let association = json!({"extension":".ts", "lensId":manifest.id});
+    let pins =
+        json!({"expectedRevision":0, "pins":[installed["pin"]], "associations":[association]});
+    ok::<Value>(server.put(&format!("/v3/spaces/{space}/lenses"), pins));
 }
 
 pub fn run(
@@ -53,20 +78,11 @@ pub fn run(
     a.switch_layer("topic").unwrap();
     std::fs::write(aroot.join("code.ts"), "\u{e9}\r\nsame\r\n\u{e9}\r\n").unwrap();
     a.capture().unwrap();
-    let source = a
-        .state()
-        .unwrap()
-        .view
-        .worktrees()
-        .iter()
-        .find(|w| w.worktree_id() == a.worktree_id())
-        .unwrap()
-        .base_step_id()
-        .unwrap()
-        .clone();
+    let source = head(&a);
     a.switch_layer("main").unwrap();
     std::fs::write(aroot.join("code.ts"), b"B\r\nsame\r\nB\r\n").unwrap();
     a.capture().unwrap();
+    let main = head(&a);
     let layer = a
         .state()
         .unwrap()
@@ -76,30 +92,18 @@ pub fn run(
         .unwrap()
         .id()
         .clone();
-    let executable = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(if cfg!(windows) {
-            "layrs-lens-worker.exe"
-        } else {
-            "layrs-lens-worker"
-        });
-    let digest = layrs_lens_sdk::sha256_digest(
-        &std::fs::read(&executable).expect("build pinned Lens worker first"),
-    );
-    let host = WasmHost::open(&executable, &digest, SandboxLimits::default()).unwrap();
+    // The order in which the Lens gets the sides.
+    let mut sides = [(&source, "\u{e9}\r\n"), (&main, "B\r\n")];
+    sides.sort();
+    let block = ["zero\r\n", sides[0].1, sides[1].1];
+    let answer = project_lens::conflict(&[&block, &["same\r\n"], &block]);
+    let module = project_lens::answering(answer);
+    let host = project_lens::host(&module, Default::default());
     let preview = a
         .preview_sandboxed_merge(
-            &[source],
+            std::slice::from_ref(&source),
             &layer,
-            FileMergePolicy {
-                unsupported: FailureAction::StructuralFallback,
-                quota: FailureAction::Reject,
-                limits: Default::default(),
-            },
+            project_lens::policy(),
             Default::default(),
             &host,
         )
@@ -118,6 +122,7 @@ pub fn run(
     let provision = remote
         .provision(&a, "semantic-sync", "blocks", None)
         .unwrap();
+    install(server, &provision.space_id, &module);
     lose_response.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(
         remote.publish(&a, LayerMutationMode::Advance),
