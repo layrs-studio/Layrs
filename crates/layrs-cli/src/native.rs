@@ -66,11 +66,11 @@ pub fn run(cli: &Cli) -> Result<Rendered, CliError> {
             timeout_seconds,
         } => git::resume(checkpoint, digest, *timeout_seconds)
             .map(|plan| git::dry_run(&plan, "cached commits")),
-        command => run_in_folder(&cli.root()?, command),
+        command => run_in_folder(cli, &cli.root()?, command),
     }
 }
 
-fn run_in_folder(root: &Path, command: &CliCommand) -> Result<Rendered, CliError> {
+fn run_in_folder(cli: &Cli, root: &Path, command: &CliCommand) -> Result<Rendered, CliError> {
     if let CliCommand::Init { name, path } = command {
         let path = path.as_deref().map(absolute).transpose()?;
         return init(path.as_deref().unwrap_or(root), name);
@@ -78,13 +78,13 @@ fn run_in_folder(root: &Path, command: &CliCommand) -> Result<Rendered, CliError
     crate::native_vfs::refuse_ordinary_workspace(root)?;
     match command {
         CliCommand::Doctor => return doctor(root),
-        CliCommand::Worktree(command) => return worktree::run(root, command),
+        CliCommand::Worktree(command) => return worktree::run(cli, root, command),
         // Maintenance must run before opening a Store fenced by an interrupted
         // compaction.
         CliCommand::Compact { resume } => return maintenance::compact(root, *resume),
         _ => {}
     }
-    let (workspace, opening) = discover(root, command).map_err(not_found)?;
+    let (workspace, opening) = discover(&cli.start(root), command).map_err(not_found)?;
     run_in_workspace(&workspace, opening, command)
 }
 

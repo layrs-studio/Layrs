@@ -123,7 +123,7 @@ pub fn run(cli: &Cli, command: &RoomCommand) -> Result<Rendered, CliError> {
         layrs_store_local::scm_v1::request_catalog_warmup();
     }
     let span = layrs_store_local::perf::span("room.here");
-    let here = Here::find(&cli.root()?)?;
+    let here = Here::find(&cli.start(&cli.root()?))?;
     drop(span);
     let workspace = &here.folder.workspace;
     workspace.release_session();

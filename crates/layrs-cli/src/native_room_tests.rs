@@ -1,16 +1,14 @@
 use super::*;
 use crate::args::{CliCommand, GlobalFlags};
+use crate::temp_dir::TempDir;
 use std::fs;
-
-#[path = "../../layrs-client-core/tests/temp_dir/mod.rs"]
-mod temp_dir;
 
 /// What is written in a Room between the capture of its drop and the deletion
 /// of its folder is kept: the drop refuses and puts the folder back, also when
 /// told to delete ignored files.
 #[test]
 fn a_drop_refuses_what_changed_since_its_capture() {
-    let root = temp_dir::TempDir::new("room-drop");
+    let root = TempDir::new("room-drop");
     let folder = root.join("room");
     fs::create_dir_all(root.join("project")).unwrap();
     fs::write(root.join("project/a.txt"), b"one").unwrap();
@@ -89,7 +87,7 @@ fn a_drop_refuses_what_changed_since_its_capture() {
 /// captures without waiting for a merge, and has no merge wait for that.
 #[test]
 fn a_room_is_made_and_dropped_from_what_it_waited_for() {
-    let root = temp_dir::TempDir::new("room-waits");
+    let root = TempDir::new("room-waits");
     fs::create_dir_all(root.join("project")).unwrap();
     let project = NativeWorkspace::initialize(root.join("project"), "Rooms").unwrap();
     let globals = GlobalFlags {

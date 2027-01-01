@@ -1,5 +1,5 @@
 use crate::{
-    args::WorktreeCommand,
+    args::{Cli, WorktreeCommand},
     error::{CliError, error},
     input::absolute_text,
     render::Rendered,
@@ -7,7 +7,7 @@ use crate::{
 use layrs_client_core::native_scm::{NativeWorkspace, WorkspaceAction, execute_workspace};
 use std::path::Path;
 
-pub(super) fn run(root: &Path, command: &WorktreeCommand) -> Result<Rendered, CliError> {
+pub(super) fn run(cli: &Cli, root: &Path, command: &WorktreeCommand) -> Result<Rendered, CliError> {
     let action = match command {
         WorktreeCommand::List => WorkspaceAction::ListWorktrees,
         WorktreeCommand::Create { path, layer, step } => WorkspaceAction::CreateWorktree {
@@ -40,7 +40,7 @@ pub(super) fn run(root: &Path, command: &WorktreeCommand) -> Result<Rendered, Cl
     } else if matches!(command, WorktreeCommand::Open { .. }) {
         root.to_path_buf()
     } else {
-        NativeWorkspace::discover(root)
+        NativeWorkspace::discover(cli.start(root))
             .and_then(|workspace| workspace.checkout_root())
             .map_err(error)?
     };

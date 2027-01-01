@@ -113,3 +113,27 @@ fn the_help_of_a_command_is_its_own_lines() {
     assert!(!told.contains("layrs room new"), "{told}");
     assert_eq!(wrong(&["nothing"]), None);
 }
+
+/// Even if the file takes its place once `start` has looked, or once `root` has
+/// for a path that can only be a folder.
+#[test]
+fn a_folder_replaced_by_a_file_is_refused() {
+    use layrs_client_core::native_scm::NativeWorkspace;
+    let project = crate::temp_dir::TempDir::new("args");
+    NativeWorkspace::initialize(&*project, "Args").unwrap();
+    let child = project.join("child");
+    for given in ["child", "child/", "child/."] {
+        std::fs::create_dir(&child).unwrap();
+        let space = project.join(given);
+        let cli = parse_args(["--space", space.to_str().unwrap(), "status"]).unwrap();
+        let root = cli.root().unwrap();
+        let start = cli.start(&root);
+        NativeWorkspace::discover(&start).unwrap();
+        std::fs::remove_dir(&child).unwrap();
+        std::fs::write(&child, b"a file").unwrap();
+        assert!(NativeWorkspace::discover(&start).is_err(), "{given}");
+        let late = NativeWorkspace::discover(cli.start(&root));
+        assert_eq!(late.is_ok(), given == "child", "{given}");
+        std::fs::remove_file(&child).unwrap();
+    }
+}
