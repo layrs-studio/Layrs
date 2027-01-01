@@ -141,7 +141,7 @@ impl<'a> CompositeAdmissionResolver<'a> {
     }
 
     fn build(reader: &'a dyn ScmReader, batch: &'a WriteBatch, bounded: bool) -> Result<Self> {
-        preflight_batch_budgets(batch)?;
+        let references = preflight_batch_budgets(batch)?;
         let new_operations = new_operations(reader, batch)?;
         let published_by_space = published_by_space(batch);
         let spaces = new_operations.values().map(Operation::space_id);
@@ -182,7 +182,13 @@ impl<'a> CompositeAdmissionResolver<'a> {
             ancestor_cache: Mutex::default(),
             ancestor_queries: Budget::new("ancestor queries", MAX_ANCESTOR_QUERIES),
             ancestor_relations: Budget::new("ancestor relations", MAX_ANCESTOR_RELATIONS),
-            admission_visits: Budget::new("admission object visits", MAX_ADMISSION_VISITS),
+            // Each object counts once per Space, stored already or not. The limit
+            // grows once by what the batch names, in memory already, whatever its
+            // Spaces: a Step names any number of files.
+            admission_visits: Budget::new(
+                "admission object visits",
+                MAX_ADMISSION_VISITS + references,
+            ),
             admission_edge_visits: Budget::new("admission edge visits", MAX_ADMISSION_EDGE_VISITS),
             failure: Mutex::default(),
             memo_scope: None,
@@ -216,6 +222,13 @@ impl<'a> CompositeAdmissionResolver<'a> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_published(&self, id: &OperationId) -> Result<bool> {
         self.frontier_retains(id)
+    }
+
+    /// Test support: as if `left` were all that is left of `MAX_ADMISSION_VISITS`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_admission_visits_left(self, left: usize) -> Result<Self> {
+        self.admission_visits.charge(MAX_ADMISSION_VISITS - left)?;
+        Ok(self)
     }
 
     /// Validates all contextual references without writing or opening a

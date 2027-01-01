@@ -128,6 +128,70 @@ fn the_references_of_a_whole_batch_have_no_limit() {
     cleanup(&root);
 }
 
+/// Here a file, a link and a folder: four visits in one Space, eight in two.
+#[test]
+fn a_tree_names_any_number_of_objects_stored_before_it() {
+    use layrs_store::scm::StoreError;
+    let root = unique_root("stored-before");
+    let fixture = fixture();
+    seed(&root, &fixture);
+    let other = Space::new(
+        SpaceId::parse("space:other").unwrap(),
+        "Other",
+        Timestamp::parse("2026-07-19T12:00:00Z").unwrap(),
+        Metadata::empty(),
+    )
+    .unwrap();
+    let admitted = |object: &CanonicalObject, space: &Space| {
+        SpaceObjectAdmission::new(space.id().clone(), object.object_id())
+    };
+    let stored = fixture.objects.iter();
+    let stored = stored.map(|object| admitted(object, &other)).collect();
+    let space = EntityRecord::Space(other.clone());
+    plant(&root, "other", vec![], vec![space], stored);
+    let targets = fixture.objects.iter().filter_map(|object| match object {
+        CanonicalObject::FileManifest(file) => Some(TreeEntryTarget::file(file.file_id().clone())),
+        CanonicalObject::Symlink(link) => Some(TreeEntryTarget::symlink(link.id().clone())),
+        CanonicalObject::Tree(folder) => Some(TreeEntryTarget::tree(folder.id().clone())),
+        _ => None,
+    });
+    let entries = targets.enumerate().map(|(index, target)| {
+        let name = RepoPathComponent::parse(index.to_string()).unwrap();
+        TreeEntry::new(name, target, false)
+    });
+    let tree = Tree::new(entries.collect()).unwrap();
+    let tree = CanonicalObject::Tree(tree);
+    let store = open(&root).unwrap();
+    let reader = NativeScmReader::new(&store).unwrap();
+    let validated = |spaces: &[&Space], left| {
+        let admissions = spaces.iter().map(|space| admitted(&tree, space));
+        let batch = WriteBatch::new(
+            transaction("stored-before"),
+            vec![tree.clone()],
+            vec![],
+            admissions.collect(),
+            vec![],
+        )
+        .unwrap();
+        let resolver = CompositeAdmissionResolver::new(&reader, &batch).unwrap();
+        let resolver = resolver.with_admission_visits_left(left).unwrap();
+        resolver.validate_batch()
+    };
+    let both = [&fixture.space, &other];
+    validated(&both[..1], 1).unwrap();
+    validated(&both, 5).unwrap();
+    assert!(matches!(
+        validated(&both, 4),
+        Err(StoreError::AdmissionBudgetExceeded {
+            resource: "admission object visits",
+            limit: 524_291
+        })
+    ));
+    drop(reader);
+    drop(store);
+    cleanup(&root);
+}
+
 #[test]
 fn history_parent_edges_remain_limited_to_16384() {
     use layrs_store::scm::StoreError;
