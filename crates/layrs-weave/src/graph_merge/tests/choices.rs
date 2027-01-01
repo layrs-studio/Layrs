@@ -154,12 +154,8 @@ fn what_a_merge_of_three_steps_does_not_give_is_a_choice() {
         let given = plan(&history.0, &heads[..1], &heads[1..]);
         install(&mut history.0, &given);
         let given = history.files(given.step().id())[FILE].clone();
-        let expected = if is_settled {
-            CONFLICT
-        } else {
-            WITH.0.unwrap()
-        };
-        assert_eq!(given, expected);
+        // Many at once: who took the line back chose so, and who wrote it apart too.
+        assert_eq!(given, CONFLICT);
         // As `git` has it, in the merge itself.
         let of_three = history.step(&history.files(&second), &[one, two, three]);
         let merged = history.merge(&of_three, &all);

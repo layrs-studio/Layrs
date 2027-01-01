@@ -105,15 +105,13 @@ folder, between what each version of the folder has there. In a merge that was s
 its own Step, as `git` has it, these versions are what the lines of its parents give. A
 merge without a conflict chooses nothing. If a Step or a content is not there, the file is a
 Conflict too; if one is damaged, the Weave is rejected. Only the history counts, never a
-time nor a name, and with one base that has no Conflict nothing of this is read.
+time nor a name. Two sides with one base that has no Conflict read nothing of this.
 
 More than two sides are merged as two at a time, in the order of their IDs: two of them may
 have settled between them what the ancestor of all does not have. What is in conflict on the
-way, or between any two of them alone, is one Conflict of them all, which names their
-ancestors and not what was merged on the way. Merged in another order, they may give
-something else: someone may have written what another took back. So a file is a Conflict too
-where the result drops or brings a line that merging one of the sides with any one of the
-others leaves as it is.
+way is one Conflict of them all, which names their ancestors and not what was merged on the
+way. There, the history is read with one base too: this base may have what someone wrote and
+another took back, when one of the sides wrote the same alone.
 
 A Conflict of moved files that a side still has is merged whole. When the other
 side changed a part of it, the Weave is rejected until it is resolved.

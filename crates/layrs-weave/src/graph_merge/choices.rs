@@ -7,39 +7,38 @@ use super::text::is_mergeable;
 use super::*;
 use layrs_graph::scm::steps_beyond;
 use layrs_lens_text::{Block, Piece, changed_lines, changes_touch, merge};
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 
-pub(super) type Paths = BTreeSet<RepoPath>;
+type Paths = BTreeSet<RepoPath>;
 type Text = Vec<u8>;
 
 /// The Steps that a side has beyond the bases, by the path that they touched.
-pub(super) type Beyond = Rc<BTreeMap<RepoPath, Vec<StepId>>>;
+type Beyond = BTreeMap<RepoPath, Vec<StepId>>;
 
 /// What the Steps have at one path.
-pub(super) struct PathHistory<'p> {
-    pub(super) planner: &'p Planner<'p>,
-    pub(super) path: &'p RepoPath,
-    pub(super) side: &'p StepId,
+struct PathHistory<'p> {
+    planner: &'p Planner<'p>,
+    path: &'p RepoPath,
+    side: &'p StepId,
     /// All the paths to look at: the history is read once for all.
-    pub(super) asked: &'p Paths,
-    pub(super) beyond: &'p RefCell<Option<Beyond>>,
+    asked: &'p Paths,
+    beyond: &'p OnceCell<Beyond>,
 }
 
 impl Planner<'_> {
     /// The paths where the result `root` drops what one of the `sides` chose.
     pub(super) fn overruled(&self, root: &TreeId, sides: &[StepId]) -> MergeResult<Paths> {
-        let (mut paths, mut overruled) = (Paths::new(), Paths::new());
-        if self.plan.merge_bases.len() < 2 && self.objects.conflicts.is_empty() {
+        let mut overruled = Paths::new();
+        if !self.join && self.plan.merge_bases.len() < 2 && self.objects.conflicts.is_empty() {
             return Ok(overruled);
         }
         for side in sides {
-            paths.extend(self.differing("", &[self.root_of(side)?, Some(root.clone())], None)?);
-        }
-        for side in sides {
-            let beyond = RefCell::default();
+            let paths = self.differing("", &[self.root_of(side)?, Some(root.clone())], None)?;
+            let beyond = OnceCell::new();
             for path in &paths - &overruled {
                 let history = PathHistory {
                     planner: self,
@@ -61,7 +60,7 @@ impl Planner<'_> {
 
     /// The paths, but those of folders, that are not the same in all `folders`, which are at
     /// `prefix`. With `asked`, looks only for those paths.
-    pub(super) fn differing(
+    fn differing(
         &self,
         prefix: &str,
         folders: &[Option<TreeId>],
@@ -81,13 +80,10 @@ impl Planner<'_> {
             let path = RepoPath::parse(path).map_err(invalid)?;
             // It, and those inside.
             let is_near = |next: &&RepoPath| next.as_str().starts_with(path.as_str());
-            let is_in = |next: &&RepoPath| {
-                let inside = &next.as_str()[path.as_str().len()..];
-                inside.is_empty() || inside.starts_with('/')
-            };
+            let is_in = |next: &&RepoPath| Path::new(next.as_str()).starts_with(path.as_str());
             let near = asked.map(|asked| asked.range(&path..).take_while(is_near).filter(is_in));
-            let mut near = near.map(Iterator::peekable);
-            if near.as_mut().is_some_and(|near| near.peek().is_none()) {
+            let near = near.map(Vec::from_iter);
+            if near.as_ref().is_some_and(Vec::is_empty) {
                 continue;
             }
             let mut inside = vec![None; trees.len() - named.len()];
@@ -147,7 +143,7 @@ fn together(base: &[u8], sides: [&[u8]; 2], conflict: impl Fn(&Block) -> Text) -
     text
 }
 
-pub(super) fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split_inclusive(|byte| *byte == b'\n')
 }
 
@@ -168,6 +164,16 @@ impl<'t> Replaced<'t> {
         Self { has, places, lines }
     }
 
+    /// Whether both texts have what the side has there and beside, in the same order.
+    fn is_far_from(&self, texts: [&[u8]; 2]) -> bool {
+        let has: Vec<_> = lines(self.has).collect();
+        let beside = |at: &Range<usize>| has[at.start.max(1) - 1..].iter().take(at.len() + 2);
+        let near: HashSet<_> = self.places.iter().flat_map(beside).collect();
+        let is_near = |(one, next): &(&[u8], &[u8])| near.contains(one) || near.contains(next);
+        let [before, own] = texts.map(|text| lines(text).zip(lines(text).skip(1)).filter(is_near));
+        before.eq(own)
+    }
+
     /// Whether the change of `before` to `own`, which the side has, made some of it, or what
     /// is beside. The place of a line that was moved, or is there twice, is not sure: it
     /// counts wherever it is.
@@ -186,7 +192,7 @@ impl<'t> Replaced<'t> {
     }
 }
 
-pub(super) fn each<I, T>(ids: &[I], read: impl Fn(&I) -> MergeResult<T>) -> MergeResult<Vec<T>> {
+fn each<I, T>(ids: &[I], read: impl Fn(&I) -> MergeResult<T>) -> MergeResult<Vec<T>> {
     ids.iter().map(read).collect()
 }
 
@@ -211,18 +217,10 @@ impl PathHistory<'_> {
         Ok(found)
     }
 
-    pub(super) fn lines_at(&self, step: &StepId) -> MergeResult<Text> {
-        self.lines_of(self.entry_at(step)?.as_ref(), None)
-    }
-
     /// An entry as one text, to compare and merge all that it is by lines: whether it is there
     /// and executable, then its content, far enough for a change of one not to touch the other.
     /// With a `side`, what is in conflict is as this one has it.
-    pub(super) fn lines_of(
-        &self,
-        entry: Option<&TreeEntry>,
-        side: Option<&StepId>,
-    ) -> MergeResult<Text> {
+    fn lines_of(&self, entry: Option<&TreeEntry>, side: Option<&StepId>) -> MergeResult<Text> {
         let (planner, target) = (self.planner, entry.map(TreeEntry::target));
         let whole = format!("\0{target:?}\n");
         let (mut text, mut bit) = (None, entry.map(TreeEntry::executable));
@@ -237,7 +235,7 @@ impl PathHistory<'_> {
             let files = if is_merged { &merged } else { planner.files };
             (text, bit) = conflict.file_with(side, files)?.unzip();
             if let (None, Some(side)) = (&text, side) {
-                return self.lines_at(side);
+                return self.lines_of(self.entry_at(side)?.as_ref(), None);
             }
         }
         let bit = bit.map_or(whole.clone(), |bit| bit.to_string());
@@ -246,22 +244,22 @@ impl PathHistory<'_> {
     }
 
     /// Whether a merge to this entry drops what the side chose since the bases. One base tells
-    /// all that was changed, but for a conflict in it: each side has settled that.
+    /// all that was changed, but for a conflict in it: each side has settled that. With many
+    /// heads, one may have written alone what a base has from another.
     fn drops(&self, merged: Option<&TreeEntry>) -> MergeResult<bool> {
-        if self.planner.join && merged.is_some_and(|entry| self.planner.is_undecided(entry)) {
+        let is_open = |entry| self.planner.is_undecided(entry);
+        let is_left = || Ok(merged.is_some_and(is_open) || !self.beyond()?.contains_key(self.path));
+        if self.planner.join && is_left()? {
             return Ok(false);
         }
         let bases = each(&self.planner.plan.merge_bases, |base| self.entry_at(base))?;
         let has = self.entry_at(self.side)?;
-        let is_told = !bases.iter().flatten().any(is_conflict);
+        let is_told = !self.planner.join && !bases.iter().flatten().any(is_conflict);
         if is_told && (bases.len() < 2 || bases.iter().all(|base| *base == has)) {
             return Ok(false);
         }
         let has = self.lines_of(has.as_ref(), None)?;
         let merged = self.lines_of(merged, Some(self.side))?;
-        if has == merged {
-            return Ok(false);
-        }
         let replaced = Replaced::new(&has, &merged);
         let base = |base: &Option<_>| self.lines_of(base.as_ref(), None);
         let changed = |from| Ok(replaced.has_some_of(&base(from)?, &has));
@@ -273,11 +271,11 @@ impl PathHistory<'_> {
         any(steps, |step| self.chose(step, &replaced))
     }
 
-    fn beyond(&self) -> MergeResult<Beyond> {
-        if let Some(known) = &*self.beyond.borrow() {
-            return Ok(known.clone());
+    fn beyond(&self) -> MergeResult<&Beyond> {
+        if let Some(known) = self.beyond.get() {
+            return Ok(known);
         }
-        let mut beyond = BTreeMap::<_, Vec<_>>::new();
+        let mut beyond = Beyond::new();
         let bases = self.planner.plan.merge_bases.iter().cloned().collect();
         let parents_of = |id: &StepId| self.planner.parents_of(id);
         for step in steps_beyond(vec![self.side.clone()], &bases, parents_of)? {
@@ -289,8 +287,7 @@ impl PathHistory<'_> {
                 beyond.entry(path).or_default().push(step.clone());
             }
         }
-        let mut known = self.beyond.borrow_mut();
-        Ok(known.insert(Rc::new(beyond)).clone())
+        Ok(self.beyond.get_or_init(|| beyond))
     }
 
     /// Whether whoever made `step` wrote some of what is `replaced`, or settled a conflict
@@ -302,7 +299,10 @@ impl PathHistory<'_> {
             return Ok(false);
         }
         let own = self.lines_of(entry.as_ref(), None)?;
-        let made = |other: Text| Ok(other != own && replaced.has_some_of(&other, &own));
+        let made = |other: Text| {
+            let is_far = self.planner.join && replaced.is_far_from([&other, &own]);
+            Ok(!is_far && other != own && replaced.has_some_of(&other, &own))
+        };
         let parents = self.planner.parents_of(step)?;
         let [parent] = &parents[..] else {
             // Merged as bases are.
@@ -323,7 +323,7 @@ impl PathHistory<'_> {
         let held = |joined: &BTreeMap<&StepId, Text>, step: Option<&StepId>| {
             let Some(step) = step else { return Ok(vec![]) };
             let known = joined.get(step).cloned();
-            known.map_or_else(|| self.lines_at(step), Ok)
+            known.map_or_else(|| self.lines_of(self.entry_at(step)?.as_ref(), None), Ok)
         };
         for join in &merge.joins {
             let base = held(&joined, join.walked.first())?;

@@ -209,7 +209,13 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
                 "Keep a version of a whole file or folder with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`."
             ));
             let paths = |conflict: &&Value| count(&conflict["document"]["placements"]);
-            if conflicts.iter().any(|conflict| paths(conflict) == 1) {
+            let takes_file = |conflict: &&Value| {
+                let sides = conflict["document"]["sides"].as_array();
+                let first = |side: &'_ Value| side["values"][0]["value"]["kind"].clone();
+                let mut kinds = sides.into_iter().flatten().map(first);
+                paths(conflict) == 1 && kinds.any(|kind| kind != "absent" && kind != "tree")
+            };
+            if conflicts.iter().any(takes_file) {
                 let moved = conflicts.iter().any(|conflict| paths(conflict) > 1);
                 let but = if moved { ", unless it was moved," } else { "" };
                 lines.push(format!(
@@ -314,4 +320,23 @@ fn listed(conflict: &Value, names: &Value) -> String {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_asked_for_where_a_version_is_one() {
+        let side = |kind: &str| json!({"termId": kind, "values": [{"value": {"kind": kind}}]});
+        for (kind, is_asked) in [("tree", false), ("file", true)] {
+            let sides = [side("tree"), side(kind), side("absent")];
+            let placements = [json!({"path": "path"})];
+            let document = json!({"sides": sides, "placements": placements});
+            let data = json!({"conflicts": [{"document": document}], "layer": "main"});
+            let text = render(&CliCommand::Conflicts { layer: None }, &data).unwrap();
+            assert!(text.contains("resolve-term"), "{text}");
+            assert_eq!(text.contains("resolve-file"), is_asked, "{text}");
+        }
+    }
 }

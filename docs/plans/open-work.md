@@ -115,8 +115,7 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
 - Deux personnes écrivent chacune la même ligne, ou le même fichier ; leur travail est
   réuni ; une troisième, qui n'a que celui de la première, retire cette ligne. La fusion
   la retire, sans conflit, comme `git` : rien ne dit plus qu'elle a été écrite deux
-  fois. Quand plus de deux têtes sont réunies d'un coup, c'est un conflit, sauf pour une
-  ligne qui est plusieurs fois dans le texte.
+  fois. Quand plus de deux têtes sont réunies d'un coup, c'est un conflit.
 - Quand deux têtes sur trois ou plus renomment autrement un fichier que leur ancêtre
   commun n'a pas, chaque nouveau nom est un conflit à part : en garder deux donne deux
   fichiers.
@@ -137,11 +136,13 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   prend celui qui a un texte, sans conflit, comme `git`. C'est aussi le cas après un
   déplacement : `main` et `lea` ont le même conflit dans `f` ; `main` le règle avec un
   fichier vide, `lea` avec `q` ; chacun renomme `f` en `g` ; le résultat est `g` avec `q`.
-- Avec plusieurs ancêtres communs, ou un seul qui a un conflit, savoir si un choix
-  serait perdu demande de lire l'historique depuis ces ancêtres. Un dossier de 5 000
-  fichiers que 500 Steps ont changé y ajoute environ une seconde. Un texte de 20 000
-  lignes que 60 Steps ont changé y ajoute environ une seconde, un de 100 000 lignes et
-  40 Steps, cinq secondes et 280 Mio (sur une machine occupée).
+- Avec plusieurs ancêtres communs, un seul qui a un conflit, ou plus de deux têtes,
+  savoir si un choix serait perdu demande de lire l'historique depuis ces ancêtres. Un
+  dossier de 5 000 fichiers que 500 Steps ont changé y ajoute environ une seconde. Un
+  texte de 20 000 lignes que 60 Steps ont changé y ajoute environ une seconde, un de 100
+  000 lignes et 40 Steps, cinq secondes et 280 Mio (sur une machine occupée). Trois
+  têtes qui ont chacune 60 Steps sur ce texte de 20 000 lignes y ajoutent une seconde et
+  demie, cinq têtes quatre secondes.
 - Après deux ancêtres communs, un fichier déplacé d'un côté est en conflit avec
   un fichier de même contenu que l'autre côté ajoute.
 - Une fusion refuse un conflit de renommage de plus de 4 096 chemins : par

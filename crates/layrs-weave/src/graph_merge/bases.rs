@@ -7,11 +7,9 @@
 //! of its own (`undecided`): where two texts conflict, on a line (`open_line`); where
 //! anything else does, as the entry.
 //!
-//! More than two sides are merged two at a time in the same way, with what makes sure
-//! that two sides lose nothing.
-use super::choices::{PathHistory, Paths, each, lines};
+//! More than two sides are merged two at a time in the same way, each time with what makes
+//! sure that no side loses what it chose.
 use super::*;
-use std::collections::HashSet;
 
 /// Merges of bases that one of two sides may make. Bases beyond it are read as they
 /// are: an entry that differs between the sides is then a Conflict.
@@ -38,9 +36,8 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Merges many `sides`, as merging two at a time does. What is in conflict there, or
-    /// between any two of them alone, is in a Conflict of them all, and so is what none
-    /// of the others alone would change of what a side has.
+    /// Merges many `sides`, as merging two at a time does. What is in conflict on the way is
+    /// in a Conflict of them all.
     pub(super) fn of_all(
         &mut self,
         given: &'a MergeObjects,
@@ -53,65 +50,9 @@ impl<'a> Planner<'a> {
             self.mark_open(given, objects.steps[&join.id].root_tree_id(), "")?;
         }
         let root = objects.steps[&bases.walked[0]].root_tree_id();
-        for path in self.unexplained(bases, sides, root)? {
-            self.moved.insert(path.to_string(), None);
-        }
         self.install_renames(&bases.steps, sides)?;
         self.joined = Some((given, root.clone()));
         self.root(&bases.steps, sides)
-    }
-
-    /// The paths where the result `root` drops or brings a line that merging one of many
-    /// `sides` with any one of the others leaves as it is.
-    fn unexplained(
-        &self,
-        bases: &MergeBases,
-        sides: &[StepId],
-        root: &TreeId,
-    ) -> MergeResult<Paths> {
-        let mut paths = Paths::new();
-        let (asked, beyond) = Default::default();
-        let root_of = |id| self.objects.steps[id].root_tree_id();
-        for side in sides {
-            let is_pair = |join: &&Join| {
-                join.sides.contains(side) && join.sides.iter().all(|side| sides.contains(side))
-            };
-            let pairs: Vec<_> = bases.joins.iter().filter(is_pair).collect();
-            let changed = [side, &bases.walked[0]].map(|id| Some(root_of(id).clone()));
-            for path in self.differing("", &changed, None)? {
-                let history = PathHistory {
-                    planner: self,
-                    path: &path,
-                    side,
-                    asked: &asked,
-                    beyond: &beyond,
-                };
-                let merged = self.placed(root, &path);
-                let given = pairs
-                    .iter()
-                    .map(|join| self.placed(root_of(&join.id), &path));
-                let given: Vec<_> = given.collect();
-                let is_open = |entry: &Option<&_>| entry.is_some_and(|e| self.is_undecided(e));
-                if given.contains(&merged) || given.iter().chain([&merged]).any(is_open) {
-                    continue;
-                }
-                let texts = each(&given, |entry| history.lines_of(*entry, None))?;
-                let given: Vec<HashSet<_>> =
-                    texts.iter().map(|text| lines(text).collect()).collect();
-                let (has, merged) = (history.lines_at(side)?, history.lines_of(merged, None)?);
-                let [has, merged] = [&has, &merged].map(|text| lines(text).collect::<HashSet<_>>());
-                let is_changed = |line: &&[u8]| {
-                    given
-                        .iter()
-                        .any(|one| one.contains(line) != has.contains(line))
-                };
-                if !has.symmetric_difference(&merged).all(is_changed) {
-                    paths.insert(path);
-                }
-                self.files.release();
-            }
-        }
-        Ok(paths)
     }
 
     /// Marks the paths that are undecided in the Tree `id` of a join.
@@ -182,11 +123,6 @@ impl MergeBases {
             left: MAX_JOINS,
         };
         let are_many = heads.len() > 2;
-        for (at, one) in heads.iter().enumerate().filter(|_| are_many) {
-            for other in &heads[..at] {
-                joiner.join(&[other.clone(), one.clone()], true)?;
-            }
-        }
         let walked = joiner.join(if are_many { heads } else { &steps }, are_many)?;
         let joins = joiner.joins;
         Ok(Self {
