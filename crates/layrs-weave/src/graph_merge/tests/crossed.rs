@@ -782,8 +782,8 @@ fn chosen_by<'w>(
     way.windows(2).find(has_chosen).map(|pair| &pair[0])
 }
 
-/// Whether each line of `fact` that `step` put somewhere is still between the same two lines,
-/// from `own` to `given`: others went past it.
+/// Whether each line of `fact` that `step` put somewhere is in `given`, between the same two
+/// lines as in `own`, but those that only one of both has: others went past it.
 fn are_still_beside(
     history: &History,
     step: &StepId,
@@ -796,17 +796,18 @@ fn are_still_beside(
     let put = layrs_lens_text::changed_lines(now.as_bytes(), before.as_bytes());
     let lines: Vec<_> = now.lines().collect();
     let mut put = put.into_iter().flat_map(|range| &lines[range]);
+    let beside = |text: &str, other: &str, line: &str| {
+        let in_both = text
+            .lines()
+            .filter(|line| other.lines().any(|other| other == *line));
+        let lines: Vec<_> = [""].into_iter().chain(in_both).chain([""]).collect();
+        let places = lines.windows(3).filter(|lines| lines[1] == line);
+        let places = places.map(|lines| [lines[0].to_owned(), lines[2].to_owned()]);
+        places.collect::<BTreeSet<_>>()
+    };
     put.all(|line| {
-        let beside = |text: &str| {
-            let lines: Vec<_> = ["", text, ""]
-                .join("\n")
-                .lines()
-                .map(String::from)
-                .collect();
-            let at = lines.iter().position(|other| other == line);
-            at.map(|at| [lines.get(at - 1).cloned(), lines.get(at + 1).cloned()])
-        };
-        !fact.contains(line) || beside(own) == beside(given)
+        let [has, gets] = [beside(own, given, line), beside(given, own, line)];
+        !fact.contains(line) || !has.is_empty() && has.is_subset(&gets)
     })
 }
 
