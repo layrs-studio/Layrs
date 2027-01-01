@@ -395,7 +395,7 @@ impl NativeClient {
             });
         }
         let step = Step::new(vec![base.id().clone()], snapshot.root_tree_id().clone())?;
-        let next = view_on_capture(&reader, &view, &frontier, &layer, &step)?;
+        let next = view_on_capture(&store, &view, &frontier, &layer, &step)?;
         let identity = layrs_store_local::scm_v1::local_identity(&store)?;
         let summary = match reason {
             CaptureReason::BeforeOperation => super::undo::CAPTURED_FIRST,
@@ -476,7 +476,7 @@ fn captured_layer(
 
 /// `view` once the Worktree of `frontier` captured `step` on `layer`.
 fn view_on_capture(
-    reader: &NativeScmReader<'_>,
+    store: &layrs_store_local::scm_v1::NativeStoreOpen,
     view: &RepositoryView,
     frontier: &Frontier<'_>,
     layer: &LayerId,
@@ -485,7 +485,7 @@ fn view_on_capture(
     let base = &step.parent_step_ids()[0];
     let layers = view.layer_heads().iter().map(|held| {
         if held.layer_id() == layer {
-            capture_layer_heads(reader, view, &frontier.heads, layer, base, step.id())
+            capture_layer_heads(store, view, frontier, layer, base, step.id())
         } else {
             Ok(held.clone())
         }

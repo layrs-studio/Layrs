@@ -1,7 +1,10 @@
 //! A Worktree advances its own Operation without consuming another history.
+use super::rooms::heads_beside;
+use super::workspace::visit_operations_of;
 use super::{NativeClientError, Result, WorkspaceState};
 use layrs_core::scm::*;
 use layrs_store::scm::*;
+use layrs_store_local::scm_v1::{NativeScmReader, NativeStoreOpen};
 use std::collections::BTreeSet;
 
 /// The references that the next Operation of a Worktree moves, as they were
@@ -191,18 +194,37 @@ pub(super) fn advance_heads(
     result.into_iter().collect()
 }
 
+/// Whether `worktree` had `step` as a last Step of `layer`: if it no longer has, it left
+/// it, by an undo or a squash.
+fn had_as_last(
+    reader: &NativeScmReader<'_>,
+    worktree: &Worktree,
+    layer: &LayerId,
+    step: &StepId,
+) -> Result<bool> {
+    let mut had = false;
+    visit_operations_of(reader, worktree, usize::MAX, |reader, operation| {
+        let view = reader.get_repository_view(operation.resulting_view_id())?;
+        let view = view.ok_or(NativeClientError::Missing("earlier View"))?;
+        had = view.heads_of(layer).contains(step);
+        Ok(!had)
+    })?;
+    Ok(had)
+}
+
 /// Preserve every observed frontier of the captured Layer. The new Step has
 /// exactly `base` as its parent: remove only ancestors subsumed by that Step.
 pub(super) fn capture_layer_heads(
-    reader: &impl ScmReader,
+    store: &NativeStoreOpen,
     view: &RepositoryView,
-    heads: &[OperationId],
+    frontier: &Frontier<'_>,
     layer: &LayerId,
     base: &StepId,
     next: &StepId,
 ) -> Result<LayerHeadSet> {
-    let mut candidates = BTreeSet::new();
-    for operation_id in heads {
+    let reader = &NativeScmReader::new(store)?;
+    let mut others = BTreeSet::new();
+    for operation_id in &frontier.heads {
         let operation = reader
             .get_operation(operation_id)?
             .ok_or(NativeClientError::Missing("Operation head"))?;
@@ -214,12 +236,22 @@ pub(super) fn capture_layer_heads(
         let other = reader
             .get_repository_view(operation.resulting_view_id())?
             .ok_or(NativeClientError::Missing("head View"))?;
-        if let Some(h) = other.layer_heads().iter().find(|h| h.layer_id() == layer) {
-            candidates.extend(h.step_ids().iter().cloned());
+        for step in other.heads_of(layer) {
+            if step != base && !reader.is_step_ancestor(step, base)? {
+                others.insert(step.clone());
+            }
         }
     }
-    if let Some(h) = view.layer_heads().iter().find(|h| h.layer_id() == layer) {
-        candidates.extend(h.step_ids().iter().cloned());
+    let mut candidates: BTreeSet<_> = view.heads_of(layer).iter().cloned().collect();
+    others.retain(|step| !candidates.contains(step));
+    if !others.is_empty() {
+        let beside = heads_beside(store, frontier.worktree.id(), layer)?;
+        others.retain(|step| beside.contains(step));
+    }
+    for step in others {
+        if !had_as_last(reader, frontier.worktree, layer, &step)? {
+            candidates.insert(step);
+        }
     }
     let mut preserved = Vec::new();
     let mut next_subsumed = false;

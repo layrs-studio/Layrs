@@ -442,29 +442,46 @@ impl NativeWorkspace {
         let worktree = reader
             .get_worktree(&self.worktree_id)?
             .ok_or(NativeClientError::Missing("Worktree"))?;
-        let mut pending = vec![worktree.active_operation_id().clone()];
-        let mut visited = BTreeSet::new();
         let mut result = Vec::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id.clone()) {
-                continue;
-            }
-            if result.len() >= limit.min(100_000) {
-                break;
-            }
-            let operation = reader
-                .get_operation(&id)?
-                .ok_or(NativeClientError::Missing("Operation ancestor"))?;
-            if operation.space_id() != worktree.space_id() {
-                return Err(NativeClientError::InvalidState(
-                    "Operation belongs to another Space",
-                ));
-            }
-            pending.extend(operation.parent_operation_ids().iter().rev().cloned());
+        visit_operations_of(&reader, &worktree, limit, |_, operation| {
             result.push(operation);
-        }
+            Ok(true)
+        })?;
         Ok(result)
     }
+}
+
+/// Reads as many operations of `worktree`, the latest first, as long as `visit`
+/// returns true.
+pub(super) fn visit_operations_of<'r>(
+    reader: &NativeScmReader<'r>,
+    worktree: &Worktree,
+    limit: usize,
+    mut visit: impl FnMut(&NativeScmReader<'r>, Operation) -> Result<bool>,
+) -> Result<()> {
+    let mut pending = vec![worktree.active_operation_id().clone()];
+    let mut visited = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        if visited.len() > limit.min(100_000) {
+            break;
+        }
+        let operation = reader
+            .get_operation(&id)?
+            .ok_or(NativeClientError::Missing("Operation ancestor"))?;
+        if operation.space_id() != worktree.space_id() {
+            return Err(NativeClientError::InvalidState(
+                "Operation belongs to another Space",
+            ));
+        }
+        pending.extend(operation.parent_operation_ids().iter().rev().cloned());
+        if !visit(reader, operation)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Creates the Store of a new project, which holds no Step until `first` is
