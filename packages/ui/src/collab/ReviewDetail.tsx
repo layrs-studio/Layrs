@@ -25,7 +25,8 @@ export type ReviewTab = "discussion" | "files" | "validations";
 /**
  * One review at an exact proposal version. A version requested by a
  * link (e.g. a notification) must exist exactly; it is shown read-only with a
- * warning instead of silently jumping to the latest one.
+ * warning instead of silently jumping to the latest one. Another review or
+ * scope needs another `key`.
  */
 export function ReviewDetail({
   scope,
@@ -53,7 +54,7 @@ export function ReviewDetail({
   version: number | null;
   references: ProjectReferences;
   people?: PeopleDirectory;
-  draftIdentity?: ReviewDraftIdentity;
+  draftIdentity: ReviewDraftIdentity;
   tab: ReviewTab;
   onTabChange: (tab: ReviewTab) => void;
   onOpenVersion: (version: number | null) => void;
@@ -77,30 +78,23 @@ export function ReviewDetail({
     if (version !== null) exactReviewVersion(loaded.versions, { reviewId, version });
     if (!alive()) return;
     setDetail(loaded);
-    setError(null);
-    setRefreshError(null);
   }
 
+  const current = detail?.versions.at(-1);
+  const shown = version === null ? current : detail?.versions.find((item) => item.version === version);
+
+  /** Read again, what is on screen and what is being written stay, whatever the answer. */
   function load() {
-    return tasks.run("detail", fetchDetail, (cause) => {
-      setDetail(null);
-      setError(cause);
-    });
-  }
-
-  useEffect(() => {
-    setDetail(null);
     setError(null);
     setRefreshError(null);
-    void load();
-  }, [key, version]);
+    return tasks.read("detail", fetchDetail, shown ? setRefreshError : setError);
+  }
+
+  useEffect(() => void load(), [version]);
 
   useEffect(() => {
     setVisited((current) => (current.has(tab) ? current : new Set(current).add(tab)));
   }, [tab]);
-
-  const current = detail?.versions.at(-1);
-  const shown = detail && current ? (version === null ? current : detail.versions.find((item) => item.version === version)) : undefined;
 
   if (error)
     return (
@@ -191,7 +185,7 @@ export function ReviewDetail({
         </Banner>
       )}
 
-      {refreshError ? <CollabError error={refreshError} title="Revue non actualisée" kept="L’action a été enregistrée ; l’affichage peut être en retard." onRetry={() => void tasks.run("detail", fetchDetail, setRefreshError)} /> : null}
+      {refreshError ? <CollabError error={refreshError} title="Revue non actualisée" kept="Vos actions sont enregistrées ; l’affichage peut être en retard." onRetry={() => void load()} /> : null}
 
       <Card className="collab-gate">
         <div className="collab-gate__facts">
@@ -257,7 +251,6 @@ export function ReviewDetail({
       >
         <div hidden={tab !== "discussion"}>
           <ReviewDiscussion
-            key={`${shown.reviewId}:${shown.version}`}
             scope={scope}
             transport={transport}
             spaceId={spaceId}
@@ -267,15 +260,12 @@ export function ReviewDetail({
             people={people}
             draftIdentity={draftIdentity}
             capabilities={capabilities}
-            onChanged={async () => {
-              setRefreshError(null);
-              await tasks.run("detail", fetchDetail, setRefreshError);
-            }}
+            onChanged={load}
           />
         </div>
         {visited.has("files") && (
           <div hidden={tab !== "files"}>
-            <ReviewFiles scope={key} transport={transport} proposal={shown} references={references} />
+            <ReviewFiles key={shown.version} scope={key} transport={transport} proposal={shown} references={references} />
           </div>
         )}
         {visited.has("validations") && (
@@ -332,7 +322,7 @@ function ReviewFiles({ scope, transport, proposal, references }: { scope: string
   useEffect(() => {
     setParents(null);
     setError(null);
-    void tasks.run(
+    void tasks.read(
       "parents",
       async (alive) => {
         const result = await transport<HistoryPageData>({

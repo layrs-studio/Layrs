@@ -1,6 +1,7 @@
 /* ---------- Feedback ---------- */
 .layrs-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
@@ -17,8 +18,10 @@
 }
 
 .layrs-banner__body {
-  flex: 1;
+  /* The actions go below when the text would be narrower than this. */
+  flex: 1 1 12rem;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .layrs-banner__title {

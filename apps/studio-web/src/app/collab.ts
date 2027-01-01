@@ -42,6 +42,6 @@ export function useCollabContext() {
     references,
     people,
     capabilities: capabilities?.scope === scope ? capabilities.flags : undefined,
-    draftIdentity: principalId ? { origin: location.origin, principalId } : undefined,
+    draftIdentity: { origin: location.origin, principalId },
   };
 }

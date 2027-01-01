@@ -227,15 +227,12 @@ export function folderChildren(entries: NativeProjectionPageEntry[], folder: str
   return [...children.values()].sort((a, b) => Number(b.kind === "tree") - Number(a.kind === "tree") || collator.compare(a.name, b.name));
 }
 
-/** Name search bounded to what is loaded; the caller states that scope. */
-export function searchFiles(entries: NativeProjectionPageEntry[], query: string, limit = 200): FileRow[] {
+/** Name search among what is loaded; the caller states that scope. */
+export function searchFiles(entries: NativeProjectionPageEntry[], query: string): FileRow[] {
   // French has no casing rule of its own: the locale-free form gives the same text, much faster.
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
-  return entries
-    .filter((entry) => fileName(entry.path).toLowerCase().includes(needle))
-    .slice(0, limit)
-    .map(row);
+  return entries.filter((entry) => fileName(entry.path).toLowerCase().includes(needle)).map(row);
 }
 
 export function findFile(entries: NativeProjectionPageEntry[], path: string): FileRow | null {

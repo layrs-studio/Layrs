@@ -9,7 +9,7 @@ import { Tabs } from "../components/Tabs";
 import { useToast } from "../components/Toast";
 import { formatDateTime } from "../foundation/format";
 import { captureTitle, denied, personInSentence } from "./model";
-import { CollabError, DelayedRows, TechnicalDetails } from "./parts";
+import { CollabError, DelayedRows, firstPress, TechnicalDetails, useActsOn } from "./parts";
 import type { CollabCapabilities, CollabTransport, PeopleDirectory, ProjectReferences, PublicationHistory, ReleaseEntry } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 
@@ -45,7 +45,7 @@ export function Releases({
   onTabChange: (tab: ReleasesTab) => void;
 }) {
   return (
-    <section className="collab-releases" aria-label="Versions et repères">
+    <section className="collab-releases" aria-label="Versions et repères" {...firstPress}>
       <Tabs
         label="Versions et repères"
         value={tab}
@@ -72,6 +72,10 @@ export function Releases({
   );
 }
 
+/** A publication of a version, or the revocation of the one that is `revoked`, that was not confirmed. */
+type Failure = { revoked?: string | null; cause: unknown };
+
+/** Mounted per scope, as the whole page is. */
 function ReleaseList({
   scope,
   transport,
@@ -86,108 +90,70 @@ function ReleaseList({
   capabilities?: CollabCapabilities;
 }) {
   const tasks = useScopedTasks(scope);
-  const toast = useToast();
   const [releases, setReleases] = useState<ReleaseEntry[] | null>(null);
   const [selected, setSelected] = useState("");
-  const [history, setHistory] = useState<PublicationHistory | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [actionError, setActionError] = useState<unknown>(null);
-  const [revoking, setRevoking] = useState(false);
-  const [reason, setReason] = useState("");
-  const pending = useRef({ signature: "", requestId: "" });
+  const [failures, setFailures] = useState<Record<string, Failure | null>>({});
+  const [refreshes, setRefreshes] = useState(0);
+  const toast = useToast();
+  const pending = useRef(new Map<string, string>());
+  const release = releases?.find((item) => item.record.releaseId === selected);
 
-  function loadList() {
-    return tasks.run(
+  const setFailure = (releaseId: string, failure: Failure | null) => setFailures((known) => ({ ...known, [releaseId]: failure }));
+  /** Reads the versions again, then the publications of the one shown. */
+  const refresh = () => setRefreshes((count) => count + 1);
+
+  /** Belongs to the list: a version left and shown again is still being published. Resolves to whether it was done. */
+  function change(release: ReleaseEntry["record"], history: PublicationHistory, reason?: string) {
+    const revoke = reason !== undefined;
+    const command = { action: revoke ? "revokeRelease" : "publishRelease", release: release.releaseId, ...(revoke && { publication: history.activePublicationId }) };
+    const body = { expectedLastEventId: history.lastEventObjectId, ...(revoke && { reason }) };
+    // The same change sent again after a lost answer keeps its identifier.
+    const signature = JSON.stringify({ command, body });
+    const requestId = pending.current.get(signature) ?? crypto.randomUUID();
+    pending.current.set(signature, requestId);
+    return tasks.run(release.releaseId, async (alive) => {
+      setFailure(release.releaseId, null);
+      try {
+        await transport({ ...command, request: { ...body, requestId } });
+      } catch (cause) {
+        if (alive()) toast.show({ tone: "danger", title: `${revoke ? "Révocation" : "Publication"} de ${release.version} non confirmée` });
+        setFailure(release.releaseId, { revoked: revoke ? history.activePublicationId : undefined, cause });
+        throw cause;
+      }
+      if (!alive()) return;
+      toast.show({
+        tone: "success",
+        title: revoke ? `Publication de ${release.version} révoquée` : `Version ${release.version} publiée`,
+        description: revoke ? "Le manifeste et l’historique restent conservés." : "Publication confirmée par le serveur.",
+      });
+      refresh();
+    });
+  }
+
+  useEffect(() => {
+    void tasks.read(
       "list",
       async (alive) => {
         setError(null);
         const response = await transport<{ releases: ReleaseEntry[] }>({ action: "listReleases" });
         if (!alive()) return;
         setReleases(response.releases);
-        const keep = response.releases.some((release) => release.record.releaseId === selected);
-        const next = keep ? selected : (response.releases[0]?.record.releaseId ?? "");
-        setSelected(next);
-        if (!keep) setHistory(null);
+        setSelected((current) => (response.releases.some((release) => release.record.releaseId === current) ? current : (response.releases[0]?.record.releaseId ?? "")));
       },
-      (cause) => {
-        setReleases(null);
-        setError(cause);
-      },
+      setError,
     );
-  }
-
-  function loadHistory(release: string) {
-    return tasks.run(
-      "history",
-      async (alive) => {
-        const value = await transport<PublicationHistory>({ action: "releasePublications", release });
-        if (alive()) setHistory(value.releaseId === release ? value : null);
-      },
-      (cause) => {
-        setHistory(null);
-        setActionError(cause);
-      },
-    );
-  }
-
-  useEffect(() => {
-    setReleases(null);
-    setSelected("");
-    setHistory(null);
-    setError(null);
-    setActionError(null);
-    pending.current = { signature: "", requestId: "" };
-    void loadList();
-  }, [scope]);
-
-  useEffect(() => {
-    setHistory(null);
-    setActionError(null);
-    setReason("");
-    if (selected) void loadHistory(selected);
-  }, [selected]);
-
-  const release = releases?.find((item) => item.record.releaseId === selected) ?? null;
-  const state = publicationState(history);
-
-  function mutate(revoke: boolean) {
-    if (!history || !release || history.releaseId !== release.record.releaseId) return;
-    const command = { action: revoke ? "revokeRelease" : "publishRelease", release: release.record.releaseId, ...(revoke ? { publication: history.activePublicationId } : {}) };
-    const body = { expectedLastEventId: history.lastEventObjectId, ...(revoke ? { reason } : {}) };
-    const signature = JSON.stringify({ command, body });
-    if (pending.current.signature !== signature) pending.current = { signature, requestId: crypto.randomUUID() };
-    void tasks.run(
-      "mutation",
-      async (alive) => {
-        setActionError(null);
-        await transport({ ...command, request: { ...body, requestId: pending.current.requestId } });
-        pending.current = { signature: "", requestId: "" };
-        if (!alive()) return;
-        setRevoking(false);
-        setReason("");
-        toast.show({
-          tone: "success",
-          title: revoke ? `Publication de ${release.record.version} révoquée` : `Version ${release.record.version} publiée`,
-          description: revoke ? "Le manifeste et l’historique restent conservés." : "Publication confirmée par le serveur.",
-        });
-        const value = await transport<PublicationHistory>({ action: "releasePublications", release: release.record.releaseId });
-        if (alive()) setHistory(value);
-      },
-      setActionError,
-    );
-  }
-
-  const busy = tasks.isBusy("mutation");
+  }, [refreshes]);
 
   return (
     <div className="collab-split collab-split--releases">
       <div className="collab-split__list">
         <div className="collab-toolbar">
-          <Button size="sm" icon={<RefreshCw aria-hidden size={14} />} busy={tasks.isBusy("list")} busyLabel="Actualisation…" onClick={() => void loadList()}>
+          <Button size="sm" icon={<RefreshCw aria-hidden size={14} />} busy={tasks.isBusy("list")} busyLabel="Actualisation…" onClick={refresh}>
             Actualiser
           </Button>
         </div>
-        {error ? <CollabError error={error} title="Versions non chargées" onRetry={() => void loadList()} /> : null}
+        {error ? <CollabError error={error} title={releases ? "Versions non actualisées" : "Versions non chargées"} onRetry={refresh} /> : null}
         <DelayedRows active={tasks.isBusy("list") && !releases} label="Chargement des versions…" />
         {releases && !releases.length && (
           <EmptyState compact icon={<Tag size={20} />} title="Aucune version publiable">
@@ -214,96 +180,189 @@ function ReleaseList({
       </div>
       <div className="collab-split__detail" role="region" aria-label="Publication de la version">
         {release ? (
-          <div className="collab-release">
-            <header className="collab-release__head">
-              <h2>{release.record.version}</h2>
-              {state && <Badge tone={state.tone}>{state.label}</Badge>}
-            </header>
-            {release.record.title && release.record.title !== release.record.version && <p>{release.record.title}</p>}
-            {release.record.notes && <p className="collab-muted collab-thread__text">{release.record.notes}</p>}
-            <dl className="collab-facts">
-              <div>
-                <dt>Cible</dt>
-                <dd>{captureTitle(release.record.targetStepId, references)}</dd>
-              </div>
-              {release.record.createdAt && (
-                <div>
-                  <dt>Créée</dt>
-                  <dd>{formatDateTime(release.record.createdAt)}</dd>
-                </div>
-              )}
-            </dl>
-            <TechnicalDetails items={[{ label: "Capture cible", value: release.record.targetStepId, copy: "Copier la capture" }, { label: "Version", value: release.record.releaseId }]} />
-            {actionError ? <CollabError error={actionError} title={history?.activePublicationId ? "Révocation non appliquée" : "Publication non appliquée"} kept="Rien n’a changé côté serveur si le refus est confirmé ; l’historique ci-dessous fait foi." /> : null}
-            <DelayedRows active={tasks.isBusy("history") && !history} rows={2} label="Chargement des publications…" />
-            {history && (
-              <>
-                <div className="collab-actions">
-                  {history.activePublicationId ? (
-                    <Button
-                      variant="danger"
-                      icon={<ShieldOff aria-hidden size={16} />}
-                      disabledReason={denied(capabilities, "revokeReleases") ? "Votre compte ne peut pas révoquer de publication dans ce projet." : busy ? "Opération en cours." : undefined}
-                      onClick={() => setRevoking(true)}
-                    >
-                      Révoquer la publication…
-                    </Button>
-                  ) : (
-                    <Button
-                      variant="primary"
-                      icon={<Send aria-hidden size={16} />}
-                      busy={busy}
-                      busyLabel="Publication…"
-                      disabledReason={denied(capabilities, "publishReleases") ? "Votre compte ne peut pas publier de version dans ce projet." : undefined}
-                      onClick={() => mutate(false)}
-                    >
-                      Publier cette version
-                    </Button>
-                  )}
-                </div>
-                <p className="collab-muted">
-                  Publier rend cette version exacte disponible à l’équipe, sous réserve des protections du projet. Ce n’est pas une diffusion publique sur Internet.
-                </p>
-                <h3 className="collab-subtitle">Historique des publications</h3>
-                {history.events.length ? (
-                  <ol className="collab-events" aria-label="Historique des publications">
-                    {history.events.map((entry) => (
-                      <li key={entry.eventObjectId}>
-                        <strong>{entry.event.kind === "published" ? "Publiée" : "Révoquée"}</strong> <When value={entry.event.occurredAt} /> · par{" "}
-                        {personInSentence(entry.event.actorId, people)}
-                        {entry.event.reason && <p className="collab-thread__text">Motif : {entry.event.reason}</p>}
-                      </li>
-                    ))}
-                  </ol>
-                ) : (
-                  <p className="collab-muted">Jamais publiée.</p>
-                )}
-              </>
-            )}
-            <Dialog
-              open={revoking}
-              onClose={() => setRevoking(false)}
-              title={`Révoquer la publication de ${release.record.version}`}
-              description={`L’équipe ne verra plus ${release.record.version} comme version publiée. Le manifeste, les fichiers et l’historique de la version sont conservés ; elle pourra être publiée de nouveau.`}
-              footer={
-                <>
-                  <Button onClick={() => setRevoking(false)}>Conserver la publication</Button>
-                  <Button variant="danger" busy={busy} busyLabel="Révocation…" disabledReason={!reason.trim() ? "Indiquez un motif." : undefined} onClick={() => mutate(true)}>
-                    Révoquer {release.record.version}
-                  </Button>
-                </>
-              }
-            >
-              <TextAreaField label="Motif de révocation" value={reason} maxLength={4096} onChange={(event) => setReason(event.target.value)} />
-              {actionError ? <CollabError error={actionError} title="Révocation non appliquée" /> : null}
-            </Dialog>
-          </div>
+          <ReleaseDetail
+            key={selected}
+            transport={transport}
+            release={release.record}
+            refreshes={refreshes}
+            busy={tasks.isBusy(selected)}
+            failure={failures[selected] ?? null}
+            onRead={() => setFailure(selected, null)}
+            onChange={(history, reason) => change(release.record, history, reason)}
+            references={references}
+            people={people}
+            capabilities={capabilities}
+          />
         ) : (
           <EmptyState compact icon={<Tag size={20} />} title="Aucune version sélectionnée">
             Choisissez une version pour voir sa publication.
           </EmptyState>
         )}
       </div>
+    </div>
+  );
+}
+
+/** One version and its publications. Mounted per version, so nothing of one is shown or done under another. */
+function ReleaseDetail({
+  transport,
+  release,
+  refreshes,
+  busy,
+  failure,
+  onRead,
+  onChange,
+  references,
+  people,
+  capabilities,
+}: {
+  transport: CollabTransport;
+  release: ReleaseEntry["record"];
+  /** Changes when the publications must be read again. */
+  refreshes: number;
+  /** A publication or a revocation of this version is in progress. */
+  busy: boolean;
+  failure: Failure | null;
+  /** The publications were read since the failure: they tell the outcome. */
+  onRead: () => void;
+  /** Publishes this version, or revokes its publication for a reason. */
+  onChange: (history: PublicationHistory, reason?: string) => Promise<boolean>;
+  references: ProjectReferences;
+  people?: PeopleDirectory;
+  capabilities?: CollabCapabilities;
+}) {
+  const tasks = useScopedTasks(release.releaseId);
+  const [history, setHistory] = useState<PublicationHistory | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  /** The publications as they were when the confirmation was opened: another one is never revoked in their place. */
+  const [revoking, setRevoking] = useState<PublicationHistory | null>(null);
+  const [reason, setReason] = useState("");
+  useActsOn(history?.lastEventObjectId);
+
+  function load() {
+    void tasks.read(
+      "history",
+      async (alive) => {
+        setError(null);
+        const value = await transport<PublicationHistory>({ action: "releasePublications", release: release.releaseId });
+        if (!alive()) return;
+        setHistory(value);
+        if (failure) onRead();
+      },
+      (cause) => {
+        setHistory(null);
+        setError(cause);
+      },
+    );
+  }
+
+  useEffect(load, [refreshes]);
+
+  async function revoke() {
+    if (!revoking || !(await onChange(revoking, reason))) return;
+    setRevoking(null);
+    setReason("");
+  }
+
+  const reading = tasks.isBusy("history");
+  const state = busy ? { label: "Opération en cours", tone: "info" as const } : reading ? null : publicationState(history);
+  const waiting = reading ? "Lecture des publications…" : undefined;
+  const unconfirmed = failure && (
+    <CollabError
+      error={failure.cause}
+      title={failure.revoked ? "Révocation non confirmée" : "Publication non confirmée"}
+      kept="Actualisez pour connaître l’état de cette version. Réessayer ne crée pas de doublon."
+    />
+  );
+
+  /** The confirmation that is open is the one of the revocation that failed. */
+  const again = revoking && failure?.revoked === revoking.activePublicationId;
+
+  return (
+    <div className="collab-release">
+      <header className="collab-release__head">
+        <h2>{release.version}</h2>
+        {state && <Badge tone={state.tone}>{state.label}</Badge>}
+      </header>
+      {release.title && release.title !== release.version && <p>{release.title}</p>}
+      {release.notes && <p className="collab-muted collab-thread__text">{release.notes}</p>}
+      <dl className="collab-facts">
+        <div>
+          <dt>Cible</dt>
+          <dd>{captureTitle(release.targetStepId, references)}</dd>
+        </div>
+        {release.createdAt && (
+          <div>
+            <dt>Créée</dt>
+            <dd>{formatDateTime(release.createdAt)}</dd>
+          </div>
+        )}
+      </dl>
+      <TechnicalDetails items={[{ label: "Capture cible", value: release.targetStepId, copy: "Copier la capture" }, { label: "Version", value: release.releaseId }]} />
+      {!again && unconfirmed}
+      {error ? <CollabError error={error} title="Publications non chargées" onRetry={load} /> : null}
+      <DelayedRows active={reading && !history} rows={2} label="Chargement des publications…" />
+      {history && (
+        <>
+          <div className="collab-actions">
+            {history.activePublicationId ? (
+              <Button
+                variant="danger"
+                icon={<ShieldOff aria-hidden size={16} />}
+                disabledReason={denied(capabilities, "revokeReleases") ? "Votre compte ne peut pas révoquer de publication dans ce projet." : busy ? "Opération en cours." : undefined}
+                onClick={() => setRevoking(history)}
+              >
+                Révoquer la publication…
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                icon={<Send aria-hidden size={16} />}
+                busy={busy}
+                busyLabel="Publication…"
+                disabledReason={denied(capabilities, "publishReleases") ? "Votre compte ne peut pas publier de version dans ce projet." : waiting}
+                onClick={() => void onChange(history)}
+              >
+                Publier cette version
+              </Button>
+            )}
+          </div>
+          <p className="collab-muted">
+            Publier rend cette version exacte disponible à l’équipe, sous réserve des protections du projet. Ce n’est pas une diffusion publique sur Internet.
+          </p>
+          <h3 className="collab-subtitle">Historique des publications</h3>
+          {history.events.length ? (
+            <ol className="collab-events" aria-label="Historique des publications">
+              {history.events.map((entry) => (
+                <li key={entry.eventObjectId}>
+                  <strong>{entry.event.kind === "published" ? "Publiée" : "Révoquée"}</strong> <When value={entry.event.occurredAt} /> · par{" "}
+                  {personInSentence(entry.event.actorId, people)}
+                  {entry.event.reason && <p className="collab-thread__text">Motif : {entry.event.reason}</p>}
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="collab-muted">Jamais publiée.</p>
+          )}
+        </>
+      )}
+      <Dialog
+        open={Boolean(revoking)}
+        onClose={() => setRevoking(null)}
+        title={`Révoquer la publication de ${release.version}`}
+        description={`L’équipe ne verra plus ${release.version} comme version publiée. Le manifeste, les fichiers et l’historique de la version sont conservés ; elle pourra être publiée de nouveau.`}
+        footer={
+          <>
+            <Button onClick={() => setRevoking(null)}>Conserver la publication</Button>
+            <Button variant="danger" busy={busy} busyLabel="Révocation…" disabledReason={!reason.trim() ? "Indiquez un motif." : waiting} onClick={() => void revoke()}>
+              Révoquer {release.version}
+            </Button>
+          </>
+        }
+      >
+        <TextAreaField label="Motif de révocation" value={reason} maxLength={4096} onChange={(event) => setReason(event.target.value)} />
+        {again && unconfirmed}
+      </Dialog>
     </div>
   );
 }

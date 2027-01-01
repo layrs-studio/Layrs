@@ -8,14 +8,13 @@ import { RowGroups } from "../components/RowGroups";
 import { useToast } from "../components/Toast";
 import { useStableCallback } from "../foundation/useStableCallback";
 import { commentHistory, type CommentCorrection, type CommentCorrectionRequest, type ReviewCommentAction } from "../native-review-comment-history";
-import { useReviewCommentDraft } from "../native-review-draft-form";
-import type { ReviewDraftIdentity } from "../native-review-drafts";
+import { useLocalDraft } from "../native-draft-form";
+import { reviewDrafts, type ReviewDraftIdentity, type ReviewDraftInput } from "../native-review-drafts";
 import { actionVerb, decisionSuperseded, denied, personAvatarName, personInSentence, personLabel } from "./model";
-import { CollabError, TechnicalDetails } from "./parts";
+import { AvailableDrafts, CollabError, firstPress, TechnicalDetails, useActsOn } from "./parts";
 import type { CollabCapabilities, CollabTransport, PeopleDirectory, ReviewDetailData, ReviewProposal } from "./types";
 import { useScopedTasks } from "./useScopedTasks";
 
-const none: CommentCorrection[] = [];
 const decisionToasts: Record<string, string> = {
   comment: "Commentaire publié",
   approve: "Approbation enregistrée",
@@ -26,8 +25,9 @@ const decisionToasts: Record<string, string> = {
 
 /**
  * Discussion of one exact proposal version: thread, audited corrections and
- * the composer. The comment stays in its draft until the server confirms it;
- * a retry reuses the same idempotency key and never duplicates the comment.
+ * the composer, which always writes on the current one. The comment stays in
+ * its draft until the server confirms it; a retry reuses the same idempotency
+ * key and never duplicates the comment.
  */
 export function ReviewDiscussion({
   scope,
@@ -49,60 +49,46 @@ export function ReviewDiscussion({
   shown: ReviewProposal;
   current: ReviewProposal;
   people?: PeopleDirectory;
-  draftIdentity?: ReviewDraftIdentity;
-  onChanged: () => Promise<void>;
+  draftIdentity: ReviewDraftIdentity;
+  onChanged: () => Promise<unknown>;
 }) {
   const historical = shown.version !== current.version;
-  const tasks = useScopedTasks(`${scope}|${shown.reviewId}|${shown.version}`);
+  const { reviewId, version } = current;
+  const tasks = useScopedTasks(`${scope}|comment|${reviewId}`);
   const toast = useToast();
-  const [error, setError] = useState<unknown>(null);
-  const pending = useRef({ signature: "", key: "" });
-  const draft = useReviewCommentDraft(scope, draftIdentity, { spaceId, reviewId: shown.reviewId, version: shown.version });
   const actions = useMemo(() => detail.actions.filter((action) => !historical || action.version === shown.version), [detail.actions, historical, shown.version]);
-  const byId = useMemo(() => new Map(detail.actions.map((action) => [action.actionId, action])), [detail.actions]);
-  const corrections = useMemo(() => {
-    const byComment = new Map<string, CommentCorrection[]>();
-    for (const item of detail.commentCorrections ?? none) {
-      const known = byComment.get(item.record.actionId);
+  const thread = useMemo(() => {
+    const corrections = new Map<string, CommentCorrection[]>();
+    for (const item of detail.commentCorrections ?? []) {
+      const known = corrections.get(item.record.actionId);
       if (known) known.push(item);
-      else byComment.set(item.record.actionId, [item]);
+      else corrections.set(item.record.actionId, [item]);
     }
-    return byComment;
-  }, [detail.commentCorrections]);
+    return new Map(detail.actions.map((action) => [action.actionId, threadEntry(reviewId, action, corrections.get(action.actionId) ?? [])]));
+  }, [reviewId, detail.actions, detail.commentCorrections]);
+  const target = { ...draftIdentity, spaceId, reviewId, version };
+  const draft = useLocalDraft(reviewDrafts, target);
+  const input = draft.input;
+  /** The server refuses the answer to a comment of another version. */
+  const replyTo = draft.scope.version === version ? input.replyTo : null;
+  const answered = thread.get(replyTo ?? "");
+  const change = (patch: Partial<ReviewDraftInput>) => draft.change({ replyTo, ...patch }, target);
   const sending = tasks.isBusy("mutation");
   const integrated = detail.lifecycle === "integrated";
   const closed = detail.lifecycle === "closed";
-
-  function keyed(value: Record<string, unknown>) {
-    const signature = JSON.stringify({ review: shown.reviewId, value });
-    if (signature !== pending.current.signature) pending.current = { signature, key: crypto.randomUUID() };
-    return { ...value, idempotencyKey: pending.current.key };
-  }
+  useActsOn(version, detail.lifecycle, draft.key, replyTo);
 
   function decide(action: string) {
-    void tasks.run(
-      "mutation",
-      async (alive) => {
-        setError(null);
-        const sent = draft.submission();
-        const input = sent.input;
-        const payload = {
-          version: shown.version,
-          action,
-          body: input.body,
-          anchor: input.path ? { path: input.path, startLine: input.line, endLine: input.line } : null,
-          replyTo: action === "comment" ? input.replyTo : null,
-        };
-        const request = action === "comment" && sent.draftKey ? { ...payload, idempotencyKey: sent.draftKey } : keyed(payload);
-        await transport({ action: "decide", review: shown.reviewId, request });
-        pending.current = { signature: "", key: "" };
-        draft.clearAfterSuccess(sent);
-        if (!alive()) return;
-        toast.show({ tone: "success", title: decisionToasts[action] ?? "Action enregistrée", description: `Version ${shown.version}` });
-        await onChanged();
-      },
-      setError,
-    );
+    void tasks.run("mutation", async (alive) => {
+      await draft.send(
+        // Only a comment answers another one.
+        ({ body, path, line }) => ({ version, action, body, anchor: path ? { path, startLine: line, endLine: line } : null, replyTo: action === "comment" ? replyTo : null }),
+        (request) => transport({ action: "decide", review: reviewId, request }),
+      );
+      if (!alive()) return;
+      toast.show({ tone: "success", title: decisionToasts[action] ?? "Action enregistrée", description: `Version ${version}` });
+      await onChanged();
+    });
   }
 
   const correct = useStableCallback(async (comment: string, request: CommentCorrectionRequest) => {
@@ -110,7 +96,7 @@ export function ReviewDiscussion({
     const ok = await tasks.run(
       "mutation",
       async (alive) => {
-        await transport({ action: "correctComment", review: shown.reviewId, comment, request });
+        await transport({ action: "correctComment", review: reviewId, comment, request });
         if (alive()) await onChanged();
       },
       (cause) => {
@@ -119,40 +105,35 @@ export function ReviewDiscussion({
     );
     if (!ok) throw failure ?? new Error("Une autre action est en cours.");
   });
-  const reply = useStableCallback((comment: string) => draft.setReplyTo(comment));
+  const reply = useStableCallback((replyTo: string) => change({ replyTo }));
   const row = useCallback(
     (action: ReviewCommentAction) => (
       <ThreadItem
         key={action.actionId}
-        action={action}
-        reviewId={shown.reviewId}
+        entry={thread.get(action.actionId)!}
         shownVersion={shown.version}
-        currentVersion={current.version}
+        currentVersion={version}
         historical={historical}
-        repliedTo={action.replyTo ? byId.get(action.replyTo) : undefined}
-        corrections={corrections.get(action.actionId) ?? none}
+        repliedTo={thread.get(action.replyTo ?? "")}
         people={people}
         busy={sending}
-        canReply={draft.ready}
         onReply={reply}
         onCorrect={correct}
       />
     ),
-    [shown.reviewId, shown.version, current.version, historical, byId, corrections, people, sending, draft.ready, reply, correct],
+    [shown.version, version, historical, thread, people, sending, reply, correct],
   );
 
   let reason: string | undefined;
   if (historical) reason = "Version historique en lecture seule.";
   else if (denied(capabilities, "proposeReviews")) reason = "Votre compte ne peut pas écrire dans les revues de ce projet.";
-  else if (!draft.ready) reason = draft.available ? "Restaurez ou supprimez d’abord le brouillon disponible." : "Préparation du brouillon…";
   const decisionReason =
     reason ??
     (denied(capabilities, "decideReviews") ? "Votre compte ne peut pas approuver ni demander de modifications dans ce projet." : undefined) ??
     (integrated ? "La revue est déjà intégrée." : closed ? "Rouvrez la revue avant de décider." : undefined);
-  const replyTarget = draft.replyTo ? byId.get(draft.replyTo) : null;
 
   return (
-    <div className="collab-discussion" role="region" aria-label="Discussion">
+    <div className="collab-discussion" role="region" aria-label="Discussion" {...firstPress}>
       {actions.length ? (
         <ol className="collab-thread" aria-label="Fil de la revue">
           <RowGroups items={actions} size={20} row={row} />
@@ -169,59 +150,55 @@ export function ReviewDiscussion({
           aria-label="Répondre dans la revue"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!reason && draft.body.trim()) decide("comment");
+            if (!reason && input.body.trim()) decide("comment");
           }}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !reason && draft.body.trim()) {
+            if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !reason && input.body.trim()) {
               event.preventDefault();
               decide("comment");
             }
           }}
         >
-          {draft.available && (
-            <Banner
-              tone="info"
-              title="Brouillon disponible"
-              actions={
-                <>
-                  <Button size="sm" onClick={draft.restore}>
-                    Restaurer le brouillon
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={draft.discard}>
-                    Supprimer le brouillon local
-                  </Button>
-                </>
-              }
-            >
-              Un brouillon est conservé sur cet appareil pour ce compte et la version {shown.version}.
-            </Banner>
-          )}
-          {replyTarget && (
+          <AvailableDrafts
+            drafts={draft.others}
+            disabled={sending}
+            title={(item) => (item.scope.version === version ? "Brouillon disponible" : `Brouillon écrit pour la version ${item.scope.version}`)}
+            text={({ body, path }) => body || path || "Sans texte"}
+            onRestore={draft.restore}
+            onDiscard={draft.discard}
+          />
+          {replyTo && (
             <p className="collab-reply">
               <CornerDownRight aria-hidden size={14} />
-              Réponse à {personInSentence(replyTarget.actorPrincipalId, people)} : « {replyTarget.body.slice(0, 120)} »
-              <Button size="sm" variant="ghost" icon={<X aria-hidden size={14} />} disabled={sending} onClick={() => draft.setReplyTo(null)}>
+              {answered ? `Réponse à ${personInSentence(answered.action.actorPrincipalId, people)} : « ${answered.text.slice(0, 120)} »` : "Réponse à un commentaire pas encore affiché ici"}
+              <Button size="sm" variant="ghost" icon={<X aria-hidden size={14} />} disabled={sending} onClick={() => change({ replyTo: null })}>
                 Annuler la réponse
               </Button>
             </p>
           )}
           <TextAreaField
             label="Commentaire"
-            value={draft.body}
+            value={input.body}
             maxLength={65536}
             rows={4}
-            disabled={!draft.ready || sending}
+            disabled={sending}
             hint="Ctrl+Entrée pour commenter. Le texte accompagne aussi une approbation ou une demande de modifications."
-            onChange={(event) => draft.setBody(event.target.value)}
+            onChange={(event) => change({ body: event.target.value })}
           />
           <details className="collab-details">
             <summary>Ancrer à un fichier (facultatif)</summary>
             <div className="collab-inline-fields">
-              <TextField label="Chemin exact" value={draft.path} maxLength={4096} disabled={!draft.ready || sending} placeholder="docs/guide.md" onChange={(event) => draft.setPath(event.target.value)} />
-              <TextField label="Ligne" type="number" min={1} max={2000000} value={draft.line} disabled={!draft.ready || sending} onChange={(event) => draft.setLine(Number(event.target.value) || 1)} />
+              <TextField label="Chemin exact" value={input.path} maxLength={4096} disabled={sending} placeholder="docs/guide.md" onChange={(event) => change({ path: event.target.value })} />
+              <TextField label="Ligne" type="number" min={1} max={2000000} value={input.line} disabled={sending} onChange={(event) => change({ line: Number(event.target.value) || 1 })} />
             </div>
           </details>
-          {error ? <CollabError error={error} title="Envoi non confirmé" kept="Votre texte est conservé. Réessayer ne crée pas de doublon." /> : null}
+          {draft.failure ? (
+            <CollabError
+              error={draft.failure.error}
+              title="Envoi non confirmé"
+              kept={`Votre texte est conservé. ${draft.failure.latest.version === version ? "Réessayer ne crée pas de doublon." : `Il a pu être reçu pour la version ${draft.failure.latest.version} : relisez le fil avant de le renvoyer.`}`}
+            />
+          ) : null}
           {draft.notice && (
             <p className="collab-muted" role="status">
               {draft.notice}
@@ -238,8 +215,8 @@ export function ReviewDiscussion({
                   Fermer la revue
                 </Button>
               )}
-              {draft.persistedKey && !draft.available && (
-                <Button variant="ghost" disabled={sending} onClick={draft.discard}>
+              {draft.deletable && (
+                <Button variant="ghost" disabled={sending} onClick={draft.erase}>
                   Supprimer le brouillon local
                 </Button>
               )}
@@ -251,16 +228,13 @@ export function ReviewDiscussion({
               <Button disabledReason={decisionReason} icon={<Check aria-hidden size={16} />} onClick={() => decide("approve")}>
                 Approuver cette version
               </Button>
-              <Button type="submit" variant="primary" busy={sending} busyLabel="Envoi…" disabledReason={reason ?? (!draft.body.trim() ? "Écrivez un commentaire." : undefined)}>
+              <Button type="submit" variant="primary" busy={sending} busyLabel="Envoi…" disabledReason={reason ?? (!input.body.trim() ? "Écrivez un commentaire." : undefined)}>
                 Commenter
               </Button>
             </div>
           </div>
           <p className="collab-muted">
-            {draft.persistent
-              ? "Brouillon enregistré sur cet appareil pendant 30 jours, jamais envoyé automatiquement."
-              : "Brouillon gardé dans cette fenêtre seulement : vérifiez votre session pour le conserver sur cet appareil."}{" "}
-            Approuver ne l’intègre pas : l’intégration est une étape distincte.
+            Un brouillon enregistré reste sur cet appareil jusqu’à son envoi ou sa suppression, et n’est jamais envoyé automatiquement. Approuver ne l’intègre pas : l’intégration est une étape distincte.
           </p>
         </form>
       )}
@@ -268,46 +242,45 @@ export function ReviewDiscussion({
   );
 }
 
+type ThreadEntry = { action: ReviewCommentAction; history: ReturnType<typeof commentHistory> | null; text: string };
+
+/** The text an action has now: the original one, without history, when its corrections are not consistent. */
+function threadEntry(reviewId: string, action: ReviewCommentAction, corrections: CommentCorrection[]): ThreadEntry {
+  try {
+    const history = commentHistory(reviewId, action, corrections);
+    return { action, history, text: history.body };
+  } catch {
+    return { action, history: null, text: action.body };
+  }
+}
+
 type Editor = { expectedRevision: number; body: string; reason: string };
 
 const ThreadItem = memo(function ThreadItem({
-  action,
-  reviewId,
+  entry: { action, history, text },
   shownVersion,
   currentVersion,
   historical,
   repliedTo,
-  corrections,
   people,
   busy,
-  canReply,
   onReply,
   onCorrect,
 }: {
-  action: ReviewCommentAction;
-  reviewId: string;
+  entry: ThreadEntry;
   shownVersion: number;
   currentVersion: number;
   historical: boolean;
   /** Comment this one answers. */
-  repliedTo?: ReviewCommentAction;
-  /** Audited corrections of this comment. */
-  corrections: CommentCorrection[];
+  repliedTo?: ThreadEntry;
   people?: PeopleDirectory;
   busy: boolean;
-  canReply: boolean;
   onReply: (comment: string) => void;
   onCorrect: (comment: string, request: CommentCorrectionRequest) => Promise<void>;
 }) {
   const [editor, setEditor] = useState<Editor | null>(null);
   const [error, setError] = useState(false);
   const pending = useRef({ signature: "", key: "" });
-  let history: ReturnType<typeof commentHistory> | null = null;
-  try {
-    history = commentHistory(reviewId, action, corrections);
-  } catch {
-    // An invalid correction chain is never rendered as the current text.
-  }
   const author = personLabel(action.actorPrincipalId, people);
   const superseded = decisionSuperseded(action, currentVersion);
   const own = Boolean(people?.currentPrincipalId) && people?.currentPrincipalId === action.actorPrincipalId;
@@ -315,7 +288,7 @@ const ThreadItem = memo(function ThreadItem({
   async function submit() {
     if (!editor) return;
     const request = { version: action.version, expectedRevision: editor.expectedRevision, body: editor.body, reason: editor.reason };
-    const signature = JSON.stringify([reviewId, action.actionId, request]);
+    const signature = JSON.stringify(request);
     if (pending.current.signature !== signature) pending.current = { signature, key: crypto.randomUUID() };
     setError(false);
     try {
@@ -351,11 +324,11 @@ const ThreadItem = memo(function ThreadItem({
         {repliedTo && (
           <p className="collab-quote">
             <CornerDownRight aria-hidden size={14} />
-            En réponse à {personInSentence(repliedTo.actorPrincipalId, people)} : « {repliedTo.body.slice(0, 160)} »
+            En réponse à {personInSentence(repliedTo.action.actorPrincipalId, people)} : « {repliedTo.text.slice(0, 160)} »
           </p>
         )}
         {!history && <p role="alert">Historique de corrections indisponible : le texte affiché est l’original.</p>}
-        {(history?.body ?? action.body) && <p className="collab-thread__text">{history?.body ?? action.body}</p>}
+        {text && <p className="collab-thread__text">{text}</p>}
         {history && history.revision > 0 && (
           <details className="collab-details">
             <summary>Corrigé · historique des corrections ({history.revision})</summary>
@@ -377,7 +350,7 @@ const ThreadItem = memo(function ThreadItem({
         {!historical && action.action === "comment" && (
           <div className="collab-actions">
             {action.version === shownVersion && (
-              <Button size="sm" variant="ghost" icon={<CornerDownRight aria-hidden size={14} />} disabledReason={busy || !canReply ? "Envoi ou brouillon en attente." : undefined} onClick={() => onReply(action.actionId)}>
+              <Button size="sm" variant="ghost" icon={<CornerDownRight aria-hidden size={14} />} disabledReason={busy ? "Une autre action est en cours." : undefined} onClick={() => onReply(action.actionId)}>
                 Répondre
               </Button>
             )}
@@ -397,7 +370,7 @@ const ThreadItem = memo(function ThreadItem({
             )}
           </div>
         )}
-        {editor && (
+        {editor && !historical && (
           <section className="collab-correction" aria-label="Correction auditée du commentaire">
             <p className="collab-muted">La correction conserve le texte original, son auteur et son ancrage. Elle ne modifie aucune décision.</p>
             <TextAreaField label="Commentaire corrigé" value={editor.body} maxLength={65536} disabled={busy} onChange={(event) => setEditor({ ...editor, body: event.target.value })} />

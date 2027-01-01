@@ -40,7 +40,7 @@ export function ReviewList({
   spaceId: string;
   references: ProjectReferences;
   people?: PeopleDirectory;
-  draftIdentity?: ReviewDraftIdentity;
+  draftIdentity: ReviewDraftIdentity;
   onOpenReview: (reviewId: string) => void;
   filter?: ReviewFilter;
   onFilterChange?: (filter: ReviewFilter) => void;
@@ -56,7 +56,7 @@ export function ReviewList({
   const filter = controlledFilter ?? localFilter;
 
   function load(next = false) {
-    return tasks.run(
+    return tasks.read(
       "reviews",
       async (alive) => {
         setError(null);

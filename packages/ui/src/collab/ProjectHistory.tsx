@@ -73,10 +73,10 @@ export function ProjectHistory({
     setPage(null);
     setObservations({});
     setError(null);
-    if (!anchor || references.restricted) return;
-    void tasks.run(
+    void tasks.read(
       "history",
       async (alive) => {
+        if (!anchor || references.restricted) return;
         const result = await transport<HistoryPageData>({
           action: "stepHistory",
           anchor,
@@ -186,7 +186,7 @@ export function ProjectHistory({
           />
         </details>
         <div className="collab-actions">
-          <Button type="submit" variant="primary" busy={loading} busyLabel="Lecture…" disabledReason={!form.from.trim() ? "Choisissez un point de départ." : undefined}>
+          <Button type="submit" variant="primary" disabledReason={!form.from.trim() ? "Choisissez un point de départ." : undefined}>
             Afficher l’historique
           </Button>
           <Button type="button" variant="ghost" onClick={() => onFiltersChange({ ...emptyHistoryFilters })}>
