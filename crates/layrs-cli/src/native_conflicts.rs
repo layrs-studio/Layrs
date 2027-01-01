@@ -203,7 +203,10 @@ pub(super) fn render(command: &CliCommand, data: &Value) -> Option<String> {
             };
             if conflicts.iter().any(is_whole) {
                 let reason = "A file without blocks is in conflict as a whole: it is not a UTF-8 text, it is too large, more than two sides changed it, they do not agree whether it is executable, or a merge would drop what one of them chose.";
-                lines.push(reason.into());
+                lines.push(format!(
+                    "{reason}\n\
+                     Each version is the one of its side alone: to keep one drops what the others changed in the file. See it with `layrs conflict-variant CONFLICT_ID TERM_ID --against OTHER_TERM_ID --layer {layer}`."
+                ));
             }
             lines.push(format!(
                 "Keep a version of a whole file or folder with `layrs resolve-term CONFLICT_ID TERM_ID --layer {layer}`."

@@ -1,5 +1,6 @@
 use super::*;
 use crate::reconciliation::{FailureAction, FileMergeLimits};
+use std::{fs, path::Path};
 mod ahead;
 mod blocks;
 mod choices;
@@ -423,6 +424,25 @@ fn receipt_hashes_profile_executions_and_result_conflict_closure() {
         receipt.weave_id,
         digest("layrs-weave-receipt-v1", &value).unwrap()
     );
+}
+
+/// A source that a receipt leaves out can change the merge without a trace.
+#[test]
+fn a_receipt_has_the_digest_of_every_source_of_the_merge() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut left = vec![source.join("graph_merge.rs"), source.join("graph_merge")];
+    while let Some(path) = left.pop() {
+        if path.file_stem().unwrap() == "tests" {
+            continue;
+        }
+        if path.is_dir() {
+            let inside = fs::read_dir(&path).unwrap();
+            left.extend(inside.map(|entry| entry.unwrap().path()));
+        } else {
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(receipt::SOURCES.contains(&&*text), "{}", path.display());
+        }
+    }
 }
 
 fn install(objects: &mut MergeObjects, plan: &GraphMergePlan) {
