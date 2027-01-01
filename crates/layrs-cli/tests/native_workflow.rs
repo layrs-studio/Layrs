@@ -360,7 +360,8 @@ fn a_version_of_a_conflict_is_written_byte_for_byte() {
     let list = checkout.run(&["weave", "conflicts"]);
     let document = &list["conflicts"][0]["document"];
     let conflict = document["conflictId"].as_str().unwrap();
-    let kept = std::env::temp_dir().join(format!("layrs-version-{}", std::process::id()));
+    let outside = Checkout::new();
+    let kept = outside.0.join("version");
     let output = ["--output", kept.to_str().unwrap()];
     for side in document["sides"].as_array().unwrap() {
         let show = [
