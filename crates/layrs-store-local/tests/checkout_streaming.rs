@@ -450,3 +450,69 @@ fn a_capture_describes_the_file_that_it_read() {
     let read = fs::metadata(root.0.join("file")).unwrap();
     assert_eq!(found.hashed[0].1, StatKey::of(&read));
 }
+
+/// Two projects, one inside the other: the outer one never answers for what moves.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_moved_has_no_holder() {
+    let root = TestRoot::created("holder");
+    let root = fs::canonicalize(root.path()).unwrap();
+    for folder in [
+        ".layrs",
+        "plain",
+        "inner/.layrs",
+        "inner/deep",
+        "inner/one/two",
+    ] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    let found = |opened: CheckoutReader, file: Option<&str>| {
+        let holder = opened.holder(file.map(|file| file.as_ref()))?.unwrap();
+        let at = holder.root().to_path_buf();
+        holder.confirm(&at, None).map(|()| at)
+    };
+    for (given, from, to) in [
+        ("inner", "inner", "away"),
+        ("inner/one/two", "inner", "away"),
+        ("inner/one/two", "inner/one", "inner/deep/one"),
+        ("inner/one/two", "inner/one", "plain/one"),
+        ("inner/one/two", "inner/one/two", "inner/deep/two"),
+        ("inner/one/two", "inner/one/two", "inner/two"),
+        ("inner/one/two", "inner/one/two", "plain/two"),
+    ] {
+        let open = || CheckoutReader::open(root.join(given), None).unwrap();
+        let opened = open();
+        let (from, to) = (root.join(from), root.join(to));
+        fs::rename(&from, &to).unwrap();
+        assert!(found(opened, None).is_err(), "{given}: {from:?} to {to:?}");
+        fs::rename(&to, &from).unwrap();
+        assert_eq!(found(open(), None).unwrap(), root.join("inner"));
+    }
+    let open = || CheckoutReader::open(root.join("inner"), None).unwrap();
+    for file in ["gone", "../plain"] {
+        assert!(found(open(), Some(file)).is_err(), "{file} is not in it");
+    }
+    let opened = open();
+    fs::rename(root.join("inner"), root.join("away")).unwrap();
+    fs::create_dir_all(root.join("inner/.layrs")).unwrap();
+    assert!(found(opened, None).is_err(), "another project at its place");
+}
+
+/// A folder is looked for from the one below it, never by a whole path.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_folder_has_a_holder_however_long_its_path_is() {
+    let root = TestRoot::created("far-below");
+    let root = fs::canonicalize(root.path()).unwrap();
+    // Two halves, put one below the other: no call takes the whole path.
+    let half = ["long".repeat(50).as_str(); 12].join("/");
+    for name in ["above", "below"] {
+        fs::create_dir_all(root.join(name).join(&half)).unwrap();
+    }
+    fs::create_dir(root.join("above/.layrs")).unwrap();
+    let far = root.join("above").join(&half).join("below");
+    fs::rename(root.join("below"), &far).unwrap();
+    let opened = CheckoutReader::open(far.join(&half), None).unwrap();
+    let holder = opened.holder(None).unwrap().unwrap();
+    assert_eq!(holder.root(), root.join("above"));
+}

@@ -10,3 +10,7 @@ pub mod native_room;
 pub mod native_vfs;
 mod native_weave;
 pub mod render;
+
+#[cfg(test)]
+#[path = "../../layrs-client-core/tests/temp_dir/mod.rs"]
+mod temp_dir;

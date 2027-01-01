@@ -100,6 +100,19 @@ impl Here {
         })
     }
 
+    /// This place, read again after a wait. Another project that took its path
+    /// meanwhile is refused.
+    pub fn again(&self, start: &Path) -> Result<Self, CliError> {
+        let now = Self::find(start)?;
+        if now.folder.workspace.worktree_id() != self.folder.workspace.worktree_id() {
+            return Err(CliError::runtime(format!(
+                "Another project took the place of {} while this command waited, and nothing was changed: see which one is there before you run it again",
+                self.folder.root().display()
+            )));
+        }
+        Ok(now)
+    }
+
     /// The folder, for a command that makes or writes files there.
     pub fn writable(&self) -> Result<&Folder, CliError> {
         if self.in_virtual_room {

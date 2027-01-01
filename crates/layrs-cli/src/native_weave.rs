@@ -27,8 +27,8 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
     // folder is found.
     layrs_store_local::scm_v1::request_catalog_warmup();
     let span = perf::span("weave.here");
-    let root = cli.root()?;
-    let mut here = Here::find(&root)?;
+    let start = cli.start(&cli.root()?);
+    let mut here = Here::find(&start)?;
     drop(span);
     // One merge at a time, until its end: what was read before that may be old.
     let _turn = if asked.preview {
@@ -37,7 +37,7 @@ pub fn run(cli: &Cli, asked: &Weave) -> Result<Rendered, CliError> {
         let workspace = &here.folder.workspace;
         let (turn, waited) = workspace.lock_merges().map_err(error)?;
         if waited || workspace.rooms().map_err(error)? != here.rooms {
-            here = Here::find(&root)?;
+            here = here.again(&start)?;
         }
         Some(turn)
     };

@@ -1,16 +1,14 @@
 use super::*;
 use crate::args::{CliCommand, GlobalFlags};
+use crate::temp_dir::TempDir;
 use std::fs;
-
-#[path = "../../layrs-client-core/tests/temp_dir/mod.rs"]
-mod temp_dir;
 
 /// What is written in a Room between the capture of its drop and the deletion
 /// of its folder is kept: the drop refuses and puts the folder back, also when
 /// told to delete ignored files.
 #[test]
 fn a_drop_refuses_what_changed_since_its_capture() {
-    let root = temp_dir::TempDir::new("room-drop");
+    let root = TempDir::new("room-drop");
     let folder = root.join("room");
     fs::create_dir_all(root.join("project")).unwrap();
     fs::write(root.join("project/a.txt"), b"one").unwrap();
@@ -89,7 +87,7 @@ fn a_drop_refuses_what_changed_since_its_capture() {
 /// captures without waiting for a merge, and has no merge wait for that.
 #[test]
 fn a_room_is_made_and_dropped_from_what_it_waited_for() {
-    let root = temp_dir::TempDir::new("room-waits");
+    let root = TempDir::new("room-waits");
     fs::create_dir_all(root.join("project")).unwrap();
     let project = NativeWorkspace::initialize(root.join("project"), "Rooms").unwrap();
     let globals = GlobalFlags {
@@ -164,4 +162,65 @@ fn a_room_is_made_and_dropped_from_what_it_waited_for() {
     });
     assert_eq!(dropped["stepId"], merged.as_str());
     assert_eq!(project.room("xav").unwrap().merged_layer_id, None);
+}
+
+/// Another project that takes the place of its own while a merge waits: nothing is
+/// merged there, although it has all that the merge names.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_merge_that_waited_refuses_another_project_at_its_place() {
+    use std::{os::unix::fs::MetadataExt, time::Instant};
+    let root = TempDir::new("merge-waits");
+    // Both made at one place, where alone a project opens.
+    let (place, aside) = (root.join("project"), root.join("other"));
+    let made = |name: &str| {
+        fs::create_dir_all(&place).unwrap();
+        let project = NativeWorkspace::initialize(&place, name).unwrap();
+        project.create_layer("topic").unwrap();
+        project.switch_layer("topic").unwrap();
+        fs::write(place.join("topic.txt"), name).unwrap();
+        project.capture().unwrap();
+        project.switch_layer("main").unwrap();
+        project
+    };
+    let other = made("other");
+    let before = other.last_step(other.worktree_id()).unwrap();
+    drop(other);
+    fs::rename(&place, &aside).unwrap();
+    let project = made("project");
+    let asked = crate::args::Weave {
+        source: Some("topic".into()),
+        into: None,
+        preview: false,
+        capture: false,
+    };
+    let cli = Cli {
+        globals: GlobalFlags {
+            space: Some(place.clone()),
+            json: true,
+        },
+        command: CliCommand::Weave(asked.clone()),
+    };
+    let (merge, _) = project.lock_merges().unwrap();
+    // Linux tells there who waits for the lock of a file.
+    let inode = format!(":{} ", merge.metadata().unwrap().ino());
+    let is_awaited = || {
+        let locks = fs::read_to_string("/proc/locks").unwrap();
+        let mut waits = locks.lines().filter(|lock| lock.contains("->"));
+        waits.any(|lock| lock.contains(&inode))
+    };
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| crate::native_weave::run(&cli, &asked));
+        let start = Instant::now();
+        while !is_awaited() && !waits.is_finished() && start.elapsed().as_secs() < 60 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fs::rename(&place, root.join("away")).unwrap();
+        fs::rename(&aside, &place).unwrap();
+        drop(merge);
+        let refused = waits.join().unwrap().unwrap_err();
+        assert!(refused.message.contains("took the place"), "{refused:?}");
+    });
+    let now = NativeWorkspace::open(&place).unwrap();
+    assert_eq!(now.last_step(now.worktree_id()).unwrap(), before);
 }

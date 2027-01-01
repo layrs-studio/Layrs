@@ -2,7 +2,7 @@
 //! No content is read through symlinks; a link is captured as its target text.
 use super::MAX_OBJECT_DEPENDENCIES;
 use crate::layout::has_reparse_point;
-use crate::secure_fs::PinnedDirectory;
+use crate::secure_fs::{PinnedDirectory, moved};
 use layrs_core::scm::{FileId, MAX_CHECKOUT_ENTRIES};
 mod projection;
 mod streaming;
@@ -12,6 +12,7 @@ pub use projection::{
     validate_streaming_projection,
 };
 use std::{
+    ffi::OsStr,
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -205,6 +206,21 @@ impl CheckoutReader {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    /// The checkout that holds this folder, and the `file` named in it: the nearest
+    /// one up with a `.layrs`. Refused if something between them moved meanwhile;
+    /// `confirm` tells whether the checkout itself is still at its path.
+    pub fn holder(mut self, file: Option<&OsStr>) -> io::Result<Option<Self>> {
+        if let Some(file) = file {
+            let named = self.directory.held(file)?;
+            named.ok_or_else(|| moved(&self.root.join(file)))?;
+        }
+        let Some(found) = self.directory.nearest_with(".layrs")? else {
+            return Ok(None);
+        };
+        self.root = found.display_path().to_path_buf();
+        self.directory = found;
+        Ok(Some(self))
     }
     pub fn identity(&self) -> String {
         self.directory.identity_token()

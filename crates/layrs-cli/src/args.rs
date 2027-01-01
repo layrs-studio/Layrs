@@ -8,7 +8,7 @@ pub use blocks::BlockChoice;
 pub use offline::OfflineCommand;
 pub use room::{RoomCommand, RoomLocationAction};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 pub use vfs::VfsCommand;
 pub use worktree::WorktreeCommand;
 
@@ -31,6 +31,17 @@ impl Cli {
                 Ok(root)
             }
             None => std::env::current_dir().map_err(crate::error::error),
+        }
+    }
+
+    /// Where the project is looked for from: `root`, with a `/` at its end unless
+    /// `--space`, as it was given, names something else than a folder. A file that
+    /// takes the place of a folder is then refused.
+    pub(crate) fn start(&self, root: &Path) -> PathBuf {
+        let named = self.globals.space.as_ref().map(std::fs::symlink_metadata);
+        match named {
+            Some(Ok(named)) if !named.is_dir() => root.to_path_buf(),
+            _ => root.join(""),
         }
     }
 }
