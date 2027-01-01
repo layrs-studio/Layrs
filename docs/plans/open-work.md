@@ -98,17 +98,19 @@ Le [contrat](../contracts/partial-projections.md) décrit ce qui existe. Restent
   change X en Z. Avec un ancêtre commun, la fusion donne Z sans conflit, comme `git` :
   garder X était un choix contre Y, pas contre Z. Avec plusieurs, c'est un conflit : la
   fusion ne distingue pas ce cas d'un choix qui serait perdu. Sur des histoires tirées
-  au hasard, 0,08 % des fichiers changés des deux côtés sont ainsi en conflit entier, et
-  de 0,1 à 0,2 % quand toutes leurs lignes se touchent. Sur des histoires tirées au
-  hasard où chacun reste dans ses lignes, aucun ; mais c'est une mesure, pas une
-  garantie. Exemple : sur un texte de 40 lignes, `main` change la ligne 4 (A), ajoute
-  `return None` après la 5, puis le retire ; `sud` ajoute `return None` après la 34 (B),
-  puis le retire ; `main` prend B et `sud` prend A. Fusionner les deux met le fichier en
-  conflit, et `git` non : une ligne ajoutée compte où qu'elle soit, car elle a pu être
-  déplacée. De même, après avoir réglé un conflit sur un fichier entier, une fusion
-  suivante peut en donner un de trop.
+  au hasard, environ 0,1 % des fichiers changés des deux côtés sont ainsi en conflit
+  entier, et jusqu'à 0,2 % quand toutes leurs lignes se touchent. Sur des histoires
+  tirées au hasard où chacun reste dans ses lignes, aucun ; mais c'est une mesure, pas
+  une garantie. Exemple : sur un texte de 40 lignes, `main` change la ligne 4 (A),
+  ajoute `return None` après la 5, puis le retire ; `sud` ajoute `return None` après la
+  34 (B), puis le retire ; `main` prend B et `sud` prend A. Fusionner les deux met le
+  fichier en conflit, et `git` non : une ligne ajoutée compte où qu'elle soit, car elle
+  a pu être déplacée. De même, après avoir réglé un conflit sur un fichier entier, une
+  fusion suivante peut en donner un de trop.
 - Un côté revenu exactement à ce que tous les ancêtres communs avaient compte comme un
   côté qui n'a rien changé, comme dans `git` : la fusion prend ce que l'autre a changé.
+  Exemple : deux personnes annulent le même Step avec `revert`, en conflit ; l'une garde
+  le texte qu'elle avait, l'autre prend l'ancien ; la fusion donne l'ancien.
 - Une ligne déplacée est une ligne retirée et une ligne ajoutée, comme dans `git` : si
   l'autre côté la retire, elle reste à sa nouvelle place. Avec plusieurs ancêtres
   communs, elle peut aussi être deux fois dans le résultat, à l'ancienne place et à la

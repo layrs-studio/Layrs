@@ -285,10 +285,7 @@ impl PlannedConflict {
             .iter()
             .chain(array(&self.0, "sides")?)
         {
-            let origin = text(&term["provenance"]["stepId"])?;
-            names
-                .origins
-                .insert(StepId::parse(origin).map_err(invalid)?);
+            names.origins.insert(origin(term)?);
             for placed in array(term, "values")? {
                 let value = &placed["value"];
                 let object = || text(&value["objectId"]);
@@ -366,6 +363,11 @@ impl PlannedConflict {
         }
     }
 
+    /// The Steps whose versions are in conflict.
+    pub(super) fn sides(&self) -> MergeResult<Vec<StepId>> {
+        array(&self.0, "sides")?.iter().map(origin).collect()
+    }
+
     /// Its text and its executable bit, unless it has no blocks, there is no room for it or
     /// its versions do not agree on the bit: an open block is there as this `side` has it,
     /// or else as in a base.
@@ -422,6 +424,10 @@ impl PlannedConflict {
         };
         assembled(&self.0, MAX_PAYLOAD_BYTES, |id| files.text(id), open)
     }
+}
+
+fn origin(term: &Value) -> MergeResult<StepId> {
+    StepId::parse(text(&term["provenance"]["stepId"])?).map_err(invalid)
 }
 
 /// The one of `values` that is of this term.

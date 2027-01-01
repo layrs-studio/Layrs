@@ -109,6 +109,15 @@ impl History {
         merged.step().id().clone()
     }
 
+    /// Takes `step` back on `target`.
+    pub(super) fn revert(&mut self, step: &StepId, target: &StepId) -> StepId {
+        let limits = GraphMergeLimits::default();
+        let reverted = plan_replay(&self.0, None, step, None, target, true, policy(), limits);
+        let reverted = reverted.unwrap();
+        blocks::install_bundle(&mut self.0, &reverted);
+        reverted.step.id().clone()
+    }
+
     /// The Conflicts that a Step holds itself, not in a version of another one.
     fn open(&self, step: &StepId) -> BTreeSet<ConflictId> {
         let mut trees = BTreeMap::new();

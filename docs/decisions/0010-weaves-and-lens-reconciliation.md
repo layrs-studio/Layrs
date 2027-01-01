@@ -98,13 +98,14 @@ removed or settled a line, a whole file, that it is not there, or its executable
 Lines that touch count together, and so do equal ones that follow each other. A line
 that was moved, or that is there twice, has no sure place: one that a Step of this side
 alone added or removed also counts by its text, wherever it is. A Step chose what none
-of its parents had, and, when it is a merge, where these conflict: whoever settled a
-conflict chose, even the version of one side as it was, be it in the merge or in a Step
-after it. A merge without a conflict chooses nothing. Where nothing tells what was in
-conflict, for a merge of more than two Steps, all that its parents do not agree on
-counts. If a Step or a content is not there, the file is a Conflict too; if one is
-damaged, the Weave is rejected. Only the history counts, never a time nor a name, and
-with one base that has no Conflict nothing of this is read.
+of its parents had. Whoever settled a conflict, of a merge or of a revert, chose between
+the versions that this Conflict has, even when they kept one of them as it was. In a
+merge that was settled in its own Step, as `git` has it, these versions are what the
+lines of its two parents give. A merge without a conflict chooses nothing. Where nothing
+tells what was in conflict, for a merge of more than two Steps, all that its parents do
+not agree on counts. If a Step or a content is not there, the file is a Conflict too; if
+one is damaged, the Weave is rejected. Only the history counts, never a time nor a name,
+and with one base that has no Conflict nothing of this is read.
 
 A Conflict of moved files that a side still has is merged whole. When the other
 side changed a part of it, the Weave is rejected until it is resolved.

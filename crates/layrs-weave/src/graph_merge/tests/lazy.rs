@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 #[derive(Default)]
 pub(super) struct Counting {
-    files: BTreeMap<FileId, Vec<u8>>,
+    pub(super) files: BTreeMap<FileId, Vec<u8>>,
     loads: RefCell<BTreeMap<FileId, usize>>,
     pub(super) corrupt: BTreeSet<FileId>,
     /// What has the Steps and the Trees of the history.

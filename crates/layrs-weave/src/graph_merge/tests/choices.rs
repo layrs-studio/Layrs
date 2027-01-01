@@ -285,9 +285,36 @@ fn what_each_made_of_one_conflict_is_a_choice() {
     }
 }
 
-/// A damaged version of the history is not one that is not there.
+/// The Step of a revert has one parent only: what there was to choose from is in its
+/// Conflict.
 #[test]
-fn a_damaged_version_of_the_history_refuses_the_merge() {
+fn a_line_kept_against_a_revert_is_a_choice() {
+    const PLAIN: &str = "1\n2\n3\n4\n";
+    const KEPT: &str = "1\n2\nq\n3\n4\n";
+    let mut history = History::default();
+    let start = history.start(&[(FILE, PLAIN)]);
+    let mut write = |from: &StepId, text| history.write(from, FILE, Some(text));
+    let taken_back = write(&start, "1\n2\nz\n3\n4\n");
+    let back = write(&taken_back, PLAIN);
+    let one = write(&back, KEPT);
+    let without = write(&one, PLAIN);
+    let other = history.write(&back, "beside", Some("beside"));
+    let other = history.write(&other, FILE, Some(KEPT));
+    let both = history.merge(&one, &other);
+    let both = history.merge(&both, &without);
+    assert_eq!(history.files(&both)[FILE], PLAIN);
+    let with = history.merge(&without, &other);
+    let open = history.revert(&taken_back, &with);
+    assert_eq!(history.files(&open)[FILE], CONFLICT);
+    let kept = history.write(&open, FILE, Some(KEPT));
+    let merged = history.merge(&kept, &both);
+    assert_eq!(history.files(&merged)[FILE], CONFLICT);
+}
+
+/// A version of the history that is not there may be a choice; a damaged one refuses the
+/// merge.
+#[test]
+fn a_damaged_version_of_the_history_is_not_one_that_is_not_there() {
     let mut history = History::default();
     let [second, back, all] = taken_back(&mut history, WITHOUT, WITH);
     let once = history.write(&back, FILE, Some("once"));
@@ -295,10 +322,16 @@ fn a_damaged_version_of_the_history_refuses_the_merge() {
     let heads = [history.merge(&again, &second), all];
     let (read, mut source) = lazy::lazy(&history.read(&heads));
     source.past = history.0.clone();
-    source.corrupt.insert(FileId::from_bytes(b"once"));
+    let once = FileId::from_bytes(b"once");
+    source.corrupt.insert(once.clone());
     let heads = [&heads[..1], &heads[1..]];
-    let refused = merge_from(&read, Some(&source), heads, policy(), Default::default());
+    let merge = |source: &lazy::Counting| {
+        merge_from(&read, Some(source), heads, policy(), Default::default())
+    };
+    let refused = merge(&source);
     assert!(matches!(refused, Err(GraphMergeError::Invalid(_))));
+    source.files.remove(&once);
+    assert_eq!(merge(&source).unwrap().open_conflicts().len(), 1);
 }
 
 /// Who settles a conflict chooses, also when they keep the version of one side as it is.
@@ -434,9 +467,10 @@ fn opposed_choices_on_a_choice_that_would_be_lost_are_in_conflict() {
     let [second, back, all] = taken_back(&mut history, WITHOUT, WITH);
     let again = write(&mut history, &back, WITH);
     let again = history.merge(&again, &second);
+    let open = history.merge(&again, &all);
     let [with, without] = [&again, &all].map(|kept| {
         let files = history.files(kept);
-        history.step(&files, &[&again, &all])
+        history.step(&files, &[&open])
     });
     let merged = history.merge(&with, &without);
     assert_eq!(history.files(&merged)[FILE], CONFLICT);

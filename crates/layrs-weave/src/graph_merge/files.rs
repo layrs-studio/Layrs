@@ -147,9 +147,8 @@ impl<'a> Files<'a> {
         if let Some(bytes) = self.kept.borrow().get(id) {
             return Ok(bytes.len());
         }
-        let source = self
-            .source
-            .ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
+        let source = self.source.filter(|source| source.contains(id));
+        let source = source.ok_or_else(|| GraphMergeError::Missing(id.to_string()))?;
         let length = source.length(id).map_err(invalid)?;
         Ok(usize::try_from(length).unwrap_or(usize::MAX))
     }
