@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && groupadd --gid 10001 layrs && useradd --uid 10001 --gid layrs --no-create-home layrs \
     && mkdir -p /var/lib/layrs/cas && chown -R layrs:layrs /var/lib/layrs
 COPY --from=build /src/target/release/layrs-server /usr/local/bin/layrs-server
+COPY LICENSE THIRD-PARTY.txt /usr/share/doc/layrs/
 USER 10001:10001
 EXPOSE 8787
 ENTRYPOINT ["layrs-server"]

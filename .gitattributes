@@ -4,6 +4,9 @@
 # Keep repository attributes themselves stable on Windows.
 .gitattributes text eol=lf
 
+# Written by scripts/third-party.mjs.
+THIRD-PARTY.txt linguist-generated
+
 # SQLx migration checksums are byte-sensitive. Keep migrations stable on Windows.
 crates/layrs-store-server/migrations/*.sql text eol=lf
 crates/layrs-store-local/src/scm_v1/schema.sql text eol=lf

@@ -63,7 +63,7 @@ for (const binary of binaries) {
   if (!source) throw new Error(`Cargo did not produce ${binary}; incomplete output must not be distributed`);
   add(basename(source), readFileSync(source), true);
 }
-add("LICENSE", readFileSync(join(root, "LICENSE")));
+for (const notice of ["LICENSE", "THIRD-PARTY.txt"]) add(notice, readFileSync(join(root, notice)));
 for (const document of ["README.md", "UPGRADING.md", "ARCHIVE-UPGRADE-TEST.md", "DISTRIBUTION.md", "BACKUPS.md", "RETENTION.md", "GC.md", "LOCAL-COMPACTION.md", "POLICIES.md", "PARTIAL-CHECKOUTS.md", "OBSERVATIONS.md", "STORAGE-BUDGET.md", "OBSERVABILITY.md", "INVITATIONS.md", "NATIVE-CI.md", "NATIVE-CONFLICTS.md", "LOCAL-PILOT.md"]) {
   add(document, readFileSync(join(root, "deploy/selfhost", document)));
 }

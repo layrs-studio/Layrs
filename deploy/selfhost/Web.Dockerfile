@@ -11,4 +11,5 @@ RUN pnpm --filter @layrs/studio-web build
 
 FROM caddy:2.10.2-alpine
 COPY --from=web /src/apps/studio-web/dist /srv/layrs
+COPY LICENSE THIRD-PARTY.txt /srv/layrs/
 COPY deploy/selfhost/Caddyfile /etc/caddy/Caddyfile
