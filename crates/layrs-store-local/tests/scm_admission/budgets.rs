@@ -128,7 +128,7 @@ fn the_references_of_a_whole_batch_have_no_limit() {
     cleanup(&root);
 }
 
-/// Here a file, a link and a folder: four visits in one Space, eight in two.
+/// Here one for each Tree of a batch, which counts for two visits in each Space.
 #[test]
 fn a_tree_names_any_number_of_objects_stored_before_it() {
     use layrs_store::scm::StoreError;
@@ -147,29 +147,28 @@ fn a_tree_names_any_number_of_objects_stored_before_it() {
     };
     let stored = fixture.objects.iter();
     let stored = stored.map(|object| admitted(object, &other)).collect();
-    let space = EntityRecord::Space(other.clone());
-    plant(&root, "other", vec![], vec![space], stored);
+    let space = vec![EntityRecord::Space(other.clone())];
+    plant(&root, "other", vec![], space, stored);
     let targets = fixture.objects.iter().filter_map(|object| match object {
         CanonicalObject::FileManifest(file) => Some(TreeEntryTarget::file(file.file_id().clone())),
         CanonicalObject::Symlink(link) => Some(TreeEntryTarget::symlink(link.id().clone())),
         CanonicalObject::Tree(folder) => Some(TreeEntryTarget::tree(folder.id().clone())),
         _ => None,
     });
-    let entries = targets.enumerate().map(|(index, target)| {
-        let name = RepoPathComponent::parse(index.to_string()).unwrap();
-        TreeEntry::new(name, target, false)
+    let trees = targets.map(|target| {
+        let name = RepoPathComponent::parse("stored").unwrap();
+        CanonicalObject::Tree(Tree::new(vec![TreeEntry::new(name, target, false)]).unwrap())
     });
-    let tree = Tree::new(entries.collect()).unwrap();
-    let tree = CanonicalObject::Tree(tree);
+    let trees: Vec<_> = trees.collect();
     let store = open(&root).unwrap();
     let reader = NativeScmReader::new(&store).unwrap();
     let validated = |spaces: &[&Space], left| {
-        let admissions = spaces.iter().map(|space| admitted(&tree, space));
+        let of = |space| trees.iter().map(move |tree| admitted(tree, space));
         let batch = WriteBatch::new(
             transaction("stored-before"),
-            vec![tree.clone()],
+            trees.clone(),
             vec![],
-            admissions.collect(),
+            spaces.iter().copied().flat_map(of).collect(),
             vec![],
         )
         .unwrap();
@@ -177,16 +176,19 @@ fn a_tree_names_any_number_of_objects_stored_before_it() {
         let resolver = resolver.with_admission_visits_left(left).unwrap();
         resolver.validate_batch()
     };
-    let both = [&fixture.space, &other];
-    validated(&both[..1], 1).unwrap();
-    validated(&both, 5).unwrap();
-    assert!(matches!(
-        validated(&both, 4),
-        Err(StoreError::AdmissionBudgetExceeded {
-            resource: "admission object visits",
-            limit: 524_291
-        })
-    ));
+    let (both, count) = ([&fixture.space, &other], trees.len());
+    validated(&both[..1], count).unwrap();
+    validated(&both, 4 * count).unwrap();
+    for (spaces, left) in [(&both[..1], count - 1), (&both, 4 * count - 1)] {
+        let refused = validated(spaces, left).unwrap_err();
+        assert!(matches!(
+            refused,
+            StoreError::AdmissionBudgetExceeded {
+                resource: "admission object visits",
+                ..
+            }
+        ));
+    }
     drop(reader);
     drop(store);
     cleanup(&root);
