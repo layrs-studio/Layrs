@@ -90,19 +90,21 @@ every copy and each side removed those of the other, or each wrote another file
 over them.
 
 One of several bases may have again what another one had replaced. What a side chose
-since would then look like an old version, so the history is asked. Where the result
-does not have what a side changed since one of the bases, the file is a Conflict if a
-Step that only this side holds chose something there: wrote, removed or settled a line,
-a whole file, that it is not there, or its executable bit. Lines that touch count
-together, and so do equal ones that follow each other. A line that was moved, or that is
-there twice, has no sure place: one that a Step of this side alone added or removed also
-counts by its text, wherever it is. A Step chose what none of its parents had, and, when
-it is a merge, where these conflict: whoever settled a conflict chose, even the version
-of one side as it was. A merge without a conflict chooses nothing. Where nothing tells
-what was in conflict, for a merge of more than two Steps, all that its parents do not
-agree on counts. If a Step or a content is not there, the file is a Conflict too; if one
-is damaged, the Weave is rejected. Only the history counts, never a time nor a name, and
-with one base nothing of this is read.
+since would then look like an old version, so the history is asked. The same goes for a
+file that a base has in conflict, even when it is the only base: each side has settled
+it since. Where the result does not have what a side changed since one of the bases, the
+file is a Conflict if a Step that only this side holds chose something there: wrote,
+removed or settled a line, a whole file, that it is not there, or its executable bit.
+Lines that touch count together, and so do equal ones that follow each other. A line
+that was moved, or that is there twice, has no sure place: one that a Step of this side
+alone added or removed also counts by its text, wherever it is. A Step chose what none
+of its parents had, and, when it is a merge, where these conflict: whoever settled a
+conflict chose, even the version of one side as it was, be it in the merge or in a Step
+after it. A merge without a conflict chooses nothing. Where nothing tells what was in
+conflict, for a merge of more than two Steps, all that its parents do not agree on
+counts. If a Step or a content is not there, the file is a Conflict too; if one is
+damaged, the Weave is rejected. Only the history counts, never a time nor a name, and
+with one base that has no Conflict nothing of this is read.
 
 A Conflict of moved files that a side still has is merged whole. When the other
 side changed a part of it, the Weave is rejected until it is resolved.

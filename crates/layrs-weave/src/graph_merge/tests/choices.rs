@@ -262,6 +262,29 @@ fn a_settled_block_is_a_choice_in_its_own_lines_only() {
     assert_eq!(history.files(&merged)[FILE], with(4, "ours"));
 }
 
+/// Both settled the same conflict, which is then the one ancestor that they have in common:
+/// the line that one of them refused does not come back, not even beside a smaller block.
+#[test]
+fn what_each_made_of_one_conflict_is_a_choice() {
+    for refused in [&["b\na\n", "b\n"][..], &["b\na\n"]] {
+        let mut history = History::default();
+        let start = history.start(&[(FILE, "a\nb\n")]);
+        let one = history.write(&start, FILE, Some("b\na\n"));
+        let other = history.write(&start, FILE, Some("a\nq\nb\n"));
+        let open = history.merge(&one, &other);
+        let mut settled = |texts: &[&str]| {
+            let write = |step, text: &&str| history.write(&step, FILE, Some(text));
+            texts.iter().fold(open.clone(), write)
+        };
+        let without = settled(refused);
+        let with = settled(&["b\na\nq\nb\n", "a\nq\nb\n"]);
+        let merged = history.merge(&without, &with);
+        let conflict = history.0.entry_at(&merged, FILE).unwrap().target();
+        let conflict = &history.0.conflicts[conflict.conflict_id().unwrap()];
+        assert_eq!(conflict.0["blocks"], json!([]), "{refused:?}");
+    }
+}
+
 /// A damaged version of the history is not one that is not there.
 #[test]
 fn a_damaged_version_of_the_history_refuses_the_merge() {
